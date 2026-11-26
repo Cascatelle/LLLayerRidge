@@ -1,6 +1,10 @@
 #include "snapshot_adapter.hpp"
 
 #include "mc/world/level/ChunkPos.h"
+#include "mc/world/level/ChunkBlockPos.h"
+#include "mc/world/level/biome/Biome.h"
+#include "mc/deps/core/string/HashedString.h"
+#include <algorithm>
 #include "mc/world/level/block/Block.h"
 #include "mc/world/level/chunk/LevelChunk.h"
 #include "mc/world/level/chunk/SubChunk.h"
@@ -108,6 +112,16 @@ void captureSubChunkSnapshot(const LevelChunk& chunk, const SubChunk& subChunk,
         return;
     }
 
+    for (int z = 0; z < 16; z += 4) {
+        for (int x = 0; x < 16; x += 4) {
+            const ChunkBlockPos pos{BlockPos{x + 2, out.sectionY * 16 + 8, z + 2}, static_cast<short>(chunk.mMin->y)};
+            const auto& name = chunk.getBiome(pos).mHash->getString();
+            auto found = std::ranges::find(out.biomePalette, name);
+            const auto id = static_cast<std::uint16_t>(found - out.biomePalette.begin());
+            if (found == out.biomePalette.end()) out.biomePalette.push_back(name);
+            for (int dz = 0; dz < 4; ++dz) std::fill_n(out.biomeIds.begin() + (z + dz) * 16 + x, 4, id);
+        }
+    }
     SectionPalette palette(out);
     if (extra != nullptr) {
         out.extraLayer.emplace();

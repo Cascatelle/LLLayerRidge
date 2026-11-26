@@ -297,6 +297,8 @@ inline void writeWorld(const fs::path& world) {
     append(current, "MANIFEST-000001\n");
     save(db / "CURRENT", current);
     saveTable(db / "000003.ldb", {
+        // Large non-terrain structure data shares a compressed block with terrain.
+        internal(Bytes{'s','t','r'}, 2, Bytes(9*1024*1024,0)),
         internal(chunkKey(-1, 1, -4), 4, uniform(9, -4, "minecraft:deepslate")),
         internal(chunkKey(-1, 1, -3), 5, layered()),
         internal(chunkKey(-1, 1, -2), 6, uniform(8, -2, "minecraft:stone")),

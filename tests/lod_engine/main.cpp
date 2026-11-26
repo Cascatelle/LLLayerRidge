@@ -7,6 +7,8 @@
 #include <chrono>
 #include <iostream>
 #include <mutex>
+#include <unordered_map>
+#include <set>
 #include <thread>
 
 namespace {
@@ -172,10 +174,13 @@ void testExploredIsland() {
         for (int x = 2; x < 4; ++x) expanded.insert({x, z});
     }
     const LodScheduler scheduler;
-    const auto seam = scheduler.select({1, 0, 8, 70, 8, 80}, kWorld, 16, 1536, expanded, available);
+    const auto seam = scheduler.select({1, 0, 8, 70, 16, 81}, kWorld, 16, 1536, expanded, available);
     check(seam.size() + 1 == expected.size() &&
         std::ranges::find(seam, TileKey{kWorld, 0, 0, 1, 0}) == seam.end(),
         "A fully loaded tile 56 blocks from the camera escaped RD5 safe-zone suppression");
+    const auto diagonal = scheduler.select({1, 0, 8, 70, 0, 80}, kWorld, 16, 1536, expanded, available);
+    check(std::ranges::find(diagonal, TileKey{kWorld, 0, 0, 1, 0}) != diagonal.end(),
+        "Circular safe zone incorrectly removed a diagonal edge tile");
     const TileKey edge{kWorld, 0, 0, 7, 0};
     const TileKeys distantPatch{edge, {kWorld, 0, 1, 3, 0}, {kWorld, 0, 2, 1, 0}, {kWorld, 0, 3, 0, 0}};
     check(scheduler.select({1, 0, 0, 70, 0, 256}, kWorld, 16, 1536, {}, distantPatch) == std::vector{edge},
@@ -295,6 +300,181 @@ void testImport(const fs::path& path) {
     until([&] { return engine.updateCamera({32, 0, 0, 64, 0, 0}); }, "Import cache camera contention");
     until([&] { return engine.stats().storedTiles == 10 && engine.stats().activeTiles > 0; }, "Import cache did not reopen");
     check(!engine.stats().importedTiles, "Warm cache imported the same dimension again");
+    engine.closeWorld();
+    until([&] { return engine.stats().worldEpoch == 0; }, "Warm cache did not close");
+    config.worldEpoch = 33;
+    config.dbPath = path/"partial.sqlite";
+    TileDatabase(config.dbPath).putBatch(std::span{&*live,1});
+    until([&] { return engine.openWorld(config); }, "Partial cache reopen failed");
+    until([&] { return engine.updateCamera({33,0,5000,64,5000,0}); }, "Distant camera failed");
+    until([&] { return engine.stats().scannedSectors == 1; }, "Empty sector never completed");
+    until([&] { return engine.updateCamera({33,0,0,64,0,0}); }, "Teleport failed");
+    until([&] { return engine.stats().scannedSectors == 2 && engine.stats().importedTiles == 1; },
+        "Teleport did not import missing terrain alongside the existing live tile");
+}
+
+void testBurst(const fs::path& path) {
+    LodEngine engine([](auto, auto) { return true; });
+    WorldSessionConfig config;
+    config.worldEpoch = 77;
+    config.worldHash = kWorld;
+    config.dbPath = path;
+    until([&] { return engine.openWorld(config); }, "Burst open failed");
+    std::atomic_uint rejected{};
+    std::vector<std::jthread> writers;
+    for (int producer = 0; producer < 8; ++producer) {
+        writers.emplace_back([&, producer] {
+            for (int z = 0; z < 32; ++z)
+                for (int x = 0; x < 32; ++x) {
+                    if (!engine.submitSubChunk(77, 0, 1,
+                                               section(x, z, static_cast<short>(producer), "minecraft:stone")))
+                        ++rejected;
+                }
+        });
+    }
+    writers.clear();
+    check(!rejected && !engine.stats().droppedSnapshots, "Concurrent burst rejected a section");
+    engine.closeWorld();
+    until([&] { return !engine.stats().queuedSnapshots && !engine.stats().worldEpoch; }, "Burst did not drain");
+    const TileDatabase db(path, DatabaseMode::ReadOnly);
+    const auto keys = db.keys(kWorld, 0, 0);
+    check(keys.size() == 256, "Burst lost columns");
+    for (const auto& key : keys) {
+        const auto tile = db.getTile(key);
+        for (auto col : {0U, 16U, 512U, 528U})
+            check(tile->columnSpans(col).size() == 8, "Burst lost a revision");
+    }
+    std::cout << "PASS 8 producers, 8192 unique sections, 256 persisted LOD0 tiles, 0 rejected/dropped\n";
+}
+
+void testPalette(const ColorLut& colors) {
+    const auto fallback = colors.lookup("unknown:missing").topLinear;
+    auto path = fs::path(__FILE__).parent_path().parent_path() / "fixtures" / "m1_world_materials.txt";
+    std::ifstream in(path);
+    unsigned count{}, missing{};
+    for (std::string line; std::getline(in, line);) {
+        if (line.ends_with('\r')) line.pop_back();
+        ++count;
+        if (colors.lookup(line).topLinear == fallback) {
+            ++missing;
+            std::cerr << "Missing material " << line << '\n';
+        }
+    }
+    check(count == 428 && missing == 0, "Real cache palette coverage failed");
+}
+
+void testResourceColors(const fs::path& root) {
+    fs::create_directories(root / "textures" / "blocks");
+    std::ofstream(root / "blocks.json") << R"({"fixture":{"textures":{"up":"red","side":"blue"}}})";
+    std::ofstream(root / "textures" / "terrain_texture.json")
+        << R"({"texture_data":{"red":{"textures":["textures/blocks/red"]},"blue":{"textures":{"path":"textures/blocks/blue"}}}})";
+    // Two opaque pixels plus one transparent pixel. The arithmetic mean is in linear light.
+    constexpr unsigned char png[] = {
+        137, 80, 78, 71, 13,  10,  26,  10,  0,   0,  0,   13, 73, 72, 68, 82, 0,   0,   0,  3,   0,   0,   0,  1,  8,
+        6,   0,  0,  0,  27,  224, 20,  180, 0,   0,  0,   16, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0,  68, 64,
+        12,  36, 1,  28, 240, 3,   253, 81,  216, 89, 174, 0,  0,  0,  0,  73, 69,  78,  68, 174, 66,  96,  130};
+    std::ofstream(root / "textures" / "blocks" / "red.png", std::ios::binary)
+        .write(reinterpret_cast<const char*>(png), sizeof(png));
+    unsigned char tga[22]{};
+    tga[2] = 2;
+    tga[12] = 1;
+    tga[14] = 1;
+    tga[16] = 32;
+    tga[17] = 8;
+    tga[18] = 255;
+    tga[21] = 255;
+    std::ofstream(root / "textures" / "blocks" / "blue.tga", std::ios::binary)
+        .write(reinterpret_cast<const char*>(tga), sizeof(tga));
+    std::ofstream(root / "biomes_client.json")
+        << R"({/* fixture */"biomes":{"minecraft:ocean":{"water_surface_color":"#0000ff"}}})";
+    ColorLut colors;
+    check(colors.loadResourcePack(root) == 1, "Pack texture lookup failed");
+    const auto style = colors.lookup("minecraft:fixture");
+    check(std::abs(style.topLinear[0] - 0.5F) < 0.001F && style.topLinear[1] == 0 && style.sideLinear[2] == 1,
+          "Texture face selection, alpha weighting or linear-light average failed");
+    check(colors.tinted("minecraft:water", "minecraft:ocean").topLinear == std::array{0.F, 0.F, 1.F},
+          "Pack water tint failed");
+    auto snap = section(0, 0, 0, "minecraft:grass_block");
+    snap.biomePalette = {"minecraft:jungle", "minecraft:swampland"};
+    for (std::size_t i = 0; i < snap.biomeIds.size(); ++i)
+        snap.biomeIds[i] = i % 2;
+    const auto tile = ingestTile({kWorld, 0, 0, 0, 0}, std::span{&snap, 1}, 1, 1, colors);
+    const auto mesh = buildTileMesh(tile, colors);
+    std::set<std::array<std::uint8_t, 4>> tops;
+    for (const auto& v : mesh.opaqueVertices)
+        if (v.normal[1] > 0) tops.insert(v.rgba);
+    check(tops.size() == 2, "Biome tints did not survive ingestion and meshing");
+    check(colors.lookup("example:acacia_double_slab").topLinear == colors.lookup("minecraft:acacia_planks").topLinear &&
+              colors.lookup("minecraft:blue_stained_glass").surface == SpanFlags::Translucent &&
+              colors.lookup("minecraft:spruce_fence").surface == SpanFlags::None,
+          "Fallback families or geometry classification failed");
+}
+
+void testInstalledWorld(const fs::path& cache, const fs::path& world, const fs::path& pack, int x, int z) {
+    const auto start = std::chrono::steady_clock::now();
+    std::atomic_bool horizon{};
+    std::mutex visibleMutex;
+    std::unordered_map<TileKey, double> distant;
+    LodEngine engine(
+        [&](auto, auto changes) {
+            std::lock_guard lock(visibleMutex);
+            for (const auto& change : changes) {
+                if (!change.mesh || change.mesh->opaqueVertices.empty()) {
+                    distant.erase(change.key);
+                    continue;
+                }
+                const auto size = static_cast<int>(tileBlockSize(change.key.lod));
+                const auto dx = std::max({change.key.tileX * size - x, x - (change.key.tileX + 1) * size, 0});
+                const auto dz = std::max({change.key.tileZ * size - z, z - (change.key.tileZ + 1) * size, 0});
+                const auto distance = std::hypot(dx, dz);
+                if (distance >= 256) {
+                    horizon = true;
+                    distant[change.key] = distance;
+                }
+            }
+            return true;
+        },
+        [](auto message) { std::cerr << message << std::endl; });
+    WorldSessionConfig config;
+    config.worldEpoch = 1;
+    config.worldHash = kWorld;
+    config.dbPath = cache;
+    config.vanillaPackDir = pack;
+    config.singleplayerWorldDir = world;
+    config.log = [](auto message) { std::cout << message << std::endl; };
+    until([&] { return engine.openWorld(config); }, "Installed world open failed");
+    until([&] { return engine.updateCamera({1, 0, double(x), 84, double(z), 256}); }, "Installed camera failed");
+    while (!horizon && std::chrono::steady_clock::now() - start < 90s)
+        std::this_thread::sleep_for(10ms);
+    check(horizon, "No nonempty terrain mesh beyond 256 blocks in the installed world");
+    std::cout << "PASS installed world cold start: first nonempty mesh beyond RD16 in "
+              << std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count()
+              << " ms, importedLod0=" << engine.stats().importedTiles << std::endl;
+    std::this_thread::sleep_until(start + 10s);
+    {
+        std::lock_guard lock(visibleMutex);
+        auto farthest = std::ranges::max_element(distant, {}, [](const auto& entry) { return entry.second; });
+        std::cout << "At 10 s: importedLod0=" << engine.stats().importedTiles
+                  << " nonempty tiles beyond RD16=" << distant.size()
+                  << " farthest nearest edge=" << (farthest == distant.end() ? 0 : int(farthest->second)) << " blocks"
+                  << std::endl;
+    }
+    engine.closeWorld();
+}
+
+void testImmediateClose(const fs::path& path) {
+    {
+        LodEngine engine([](auto, auto) { return true; });
+        WorldSessionConfig session;
+        session.worldHash = kWorld;
+        session.worldEpoch = 1;
+        session.dbPath = path;
+        until([&] { return engine.openWorld(session); }, "Open failed");
+        submit(engine,1,1,section(0,0,0,"minecraft:stone"));
+        engine.closeWorld();
+    }
+    check(TileDatabase(path,DatabaseMode::ReadOnly).getTile({kWorld,0,0,0,0}).has_value(),
+        "Immediate leave discarded an accepted section");
 }
 
 void testColors() {
@@ -312,7 +492,7 @@ void testColors() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         const Scratch scratch;
         testLive(scratch.path / "live.sqlite");
@@ -325,6 +505,19 @@ int main() {
         std::cout << "PASS parent removal and child uploads in one cut update\n";
         testImport(scratch.path);
         std::cout << "PASS background read-only LevelDB import, live tile precedence and warm cache\n";
+        testImmediateClose(scratch.path / "immediate.sqlite");
+        testBurst(scratch.path / "burst.sqlite");
+        testResourceColors(scratch.path / "pack");
+        testPalette(ColorLut{});
+        std::cout << "PASS resource pack PNG/TGA face colors, 428 real material IDs, biome-colored mesh\n";
+        if (argc >= 2) {
+            ColorLut installed;
+            const auto count = installed.loadResourcePack(fs::path(argv[1]));
+            check(count > 0, "Installed pack yielded no textures");
+            testPalette(installed);
+            std::cout << "PASS installed resource pack: " << count << " textured blocks, all 428 material IDs covered\n";
+        }
+        if (argc == 5) testInstalledWorld(scratch.path/"installed.sqlite",argv[2],argv[1],std::stoi(argv[3]),std::stoi(argv[4]));
         testColors();
         std::cout << "PASS extended terrain colors, surface classes and world identity\n";
         return 0;

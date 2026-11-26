@@ -59,7 +59,9 @@ bool covers(std::span<const Interval> coverage, int y) {
     return it != coverage.end() && it->first <= y;
 }
 
-std::vector<Column> visibleColumns(const LodTile& tile) {
+std::vector<Column> visibleColumns(const LodTile& tile, const ColorLut& colors) {
+    std::vector<SpanFlags> surfaces;
+    for (const auto& name : tile.materialPalette) surfaces.push_back(colors.lookup(name).surface);
     std::vector<Column> output(kTileColumnCount);
     for (std::size_t i = 0; i < output.size(); ++i) {
         auto& column = output[i];
@@ -68,6 +70,9 @@ std::vector<Column> visibleColumns(const LodTile& tile) {
             if (span.y0 >= span.y1) {
                 throw std::invalid_argument("Invalid half-open mesh span");
             }
+            const auto surface = surfaces.at(span.materialId);
+            if (surface == SpanFlags::None) continue;
+            if (surface == SpanFlags::Translucent) span.flags = static_cast<std::uint8_t>(surface);
             input[detail::surfaceIndex(span.flags)].push_back(span);
         }
         column.spans[0] = std::move(input[0]);
@@ -210,7 +215,7 @@ TileMesh buildTileMesh(const LodTile& tile, const ColorLut& colors) {
     const auto size = tileBlockSize(mesh.lod);
     mesh.originBlockX = tile.key.tileX * size;
     mesh.originBlockZ = tile.key.tileZ * size;
-    const auto columns = visibleColumns(tile);
+    const auto columns = visibleColumns(tile, colors);
     constexpr auto width = static_cast<int>(kTileCols);
     const auto columnAt = [&](int x, int z) -> const Column& {
         return columns[static_cast<std::size_t>(z * width + x)];
@@ -257,8 +262,11 @@ TileMesh buildTileMesh(const LodTile& tile, const ColorLut& colors) {
             }
         }
     }
+    std::map<std::pair<std::uint16_t,std::uint16_t>,MaterialStyle> styles;
     for (const auto& [face, strips] : planes) {
-        mergePlane(mesh, face, colors.lookup(tile.materialPalette.at(face.material)), strips);
+        const auto [it, inserted] = styles.try_emplace({face.material,face.biome});
+        if (inserted) it->second = colors.tinted(tile.materialPalette.at(face.material),tile.biomePalette.at(face.biome));
+        mergePlane(mesh, face, it->second, strips);
     }
     return mesh;
 }

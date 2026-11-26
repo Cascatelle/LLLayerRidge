@@ -13,6 +13,9 @@ struct ImportOptions {
     std::uint32_t maxRadiusChunks{64}; // Inclusive square radius. Zero selects the entire dimension.
     std::uint8_t maxLod{4};
     std::optional<std::uint64_t> worldHash; // Default identity for offline callers is the canonical save path.
+    std::function<bool(const lod::TileKey&)> skipTile{};
+    // Streaming consumers own persistence and pyramid generation.
+    std::function<void(lod::LodTile&&, std::stop_token)> streamTile{};
 };
 
 struct ImportStats {

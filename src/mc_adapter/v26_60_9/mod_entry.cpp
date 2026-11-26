@@ -13,6 +13,7 @@
 #include "ll/api/mod/ModManagerRegistry.h"
 #include "ll/api/mod/NativeMod.h"
 #include "ll/api/mod/RegisterHelper.h"
+#include "ll/api/service/Bedrock.h"
 #include "mc/client/game/IClientInstance.h"
 #include "mc/client/multiplayer/ClientLevel.h"
 #include "mc/client/player/LocalPlayer.h"
@@ -29,6 +30,7 @@
 #include "mc/world/level/BlockPos.h"
 #include "mc/world/level/BlockSource.h"
 #include "mc/world/level/ChunkPos.h"
+#include "mc/world/Minecraft.h"
 #include "mc/world/level/Level.h"
 #include "mc/world/level/LevelSeed64.h"
 #include "mc/world/level/chunk/ChunkSource.h"
@@ -37,6 +39,7 @@
 #include "mc/world/level/chunk/SubChunk.h"
 #include "mc/world/level/dimension/Dimension.h"
 #include "mc/world/level/dimension/DimensionType.h"
+#include "mc/world/level/storage/DBStorage.h"
 #include "mc/world/level/storage/LevelStorage.h"
 
 #include <Windows.h>
@@ -71,7 +74,8 @@ using ModEvent = Registry::ModCallbackType;
 
 struct Config {
     int hotkeyVk = VK_F8;
-    bool enableSubChunkProbe = true;
+    bool enableSubChunkProbe = false; // Continuous sampling is diagnostic only.
+    bool enableM0CaptureHotkey = false;
     bool enablePixTrigger = true;
     bool enableD3d12TopologyProbe = false;
     bool enableLodBridge = true;
@@ -119,6 +123,7 @@ Config loadConfig(const std::filesystem::path& path) {
         }
     }
     Config config;
+    config.enableM0CaptureHotkey = json.value("enableM0CaptureHotkey", false);
     config.hotkeyVk = static_cast<int>(std::clamp<std::uint64_t>(readUnsigned(json, "hotkeyVk", VK_F8), 1, 254));
     config.enableSubChunkProbe = json.value("enableSubChunkProbe", config.enableSubChunkProbe);
     config.enablePixTrigger = json.value("enablePixTrigger", config.enablePixTrigger);
@@ -143,6 +148,7 @@ Config loadConfig(const std::filesystem::path& path) {
     config.autoCaptureOnceAfterFrames = readUnsigned(json, "autoCaptureOnceAfterFrames", 0);
 
     const auto original = json;
+    json["enableM0CaptureHotkey"] = config.enableM0CaptureHotkey;
     json["hotkeyVk"] = config.hotkeyVk;
     json["enableSubChunkProbe"] = config.enableSubChunkProbe;
     json["enablePixTrigger"] = config.enablePixTrigger;
@@ -313,6 +319,8 @@ struct ScannedChunk {
 };
 
 struct LiveScan {
+    std::chrono::steady_clock::time_point warmUntil{};
+    std::size_t visibilityCursor{};
     std::int64_t epoch{};
     lod_engine::ChunkCoord center{};
     int radius{};
@@ -385,7 +393,6 @@ private:
     std::array<Registry::CallbackId, 4> subscriptions_{};
     std::mutex environmentMutex_;
     probe::ModEnvironmentSnapshot environment_;
-    std::atomic_bool arkeActive_{};
     std::shared_mutex callbackMutex_;
     bool enabled_{};
     std::atomic<std::uint64_t> frameSeq_{};
@@ -397,6 +404,7 @@ private:
     std::atomic<std::int32_t> liveDimension_{};
     std::atomic_bool showLive_{true};
     bool toggleDown_{};
+    std::chrono::steady_clock::time_point nextToggle_{};
     LiveScan scan_;
     struct DeferredSection {
         std::int64_t epoch;
@@ -593,7 +601,7 @@ bool HorizonMod::enable() noexcept {
         subscriptions_[2] = registry.executeOnModLoad(listener(ModEvent::Load), mod);
         subscriptions_[3] = registry.executeOnModUnload(listener(ModEvent::Unload), mod);
 
-        const auto sampleLimit = config_.enableSubChunkProbe ? config_.maxSampledSubChunksPerCapture : 0;
+        const auto sampleLimit = config_.maxSampledSubChunksPerCapture;
         probe_->start(triggerFile_, sampleLimit, [&logger](std::string_view message) {
             logger.error("M0 capture: {}", message);
         });
@@ -715,7 +723,6 @@ bool HorizonMod::unload() noexcept {
 void HorizonMod::refreshEnvironment(std::string_view name, ModEvent event) {
     std::lock_guard lock(environmentMutex_);
     updateEnvironment(environment_, name, event);
-    arkeActive_ = environment_.arkeEnabled || environment_.arkeDllLoaded;
     probe_->setEnvironment(environment_);
 }
 
@@ -768,7 +775,6 @@ void HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRenderO
             cs.skyHorizonColor = {toLin(mainView.skyHorizonColor[0]), toLin(mainView.skyHorizonColor[1]), toLin(mainView.skyHorizonColor[2])};
             cs.renderDistance = mainView.renderDistance;
             cs.inLevel = true;
-            cs.arkeActive = arkeActive_;
             cs.worldEpoch = sample.stamp.worldEpoch;
             cs.qpc = sample.stamp.qpc;
             if (engine_) updateLiveWorld(renderer, mainView, cs);
@@ -809,7 +815,7 @@ void HorizonMod::onSetupFog(LevelRendererPlayer& player, float intensity) noexce
     observe([&] {
         probe_->recordEvent({.stamp = probe::stamp(probe_->worldEpoch()), .event = probe::HookEvent::SetupFog,
                             .skyIntensityOverride = intensity, .underwaterVisionClarity = player.mUnderwaterVisionClarity});
-        if (!config_.extendVanillaFog || !engine_ || !showLive_ || !liveEpoch_ || arkeActive_ ||
+        if (!config_.extendVanillaFog || !engine_ || !showLive_ || !liveEpoch_ || !renderBridge_->usingVanillaPipeline() ||
             !renderBridge_->uploadedTileCount() || player.mFogWasUnderwaterLastCheck ||
             player.mFogWasUnderLavaLastCheck || player.mFogWasUnderPowderSnowLastCheck ||
             !(player.mMobEffectFogLevel <= 0.001F)) return;
@@ -886,16 +892,47 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         const auto levelId = level.getLevelId();
         const auto hash = lod_engine::hashWorldIdentity(levelId, level.getLevelSeed64().mValue);
         lod_engine::WorldSessionConfig session;
+        session.log = [](std::string_view message) {
+            if (const auto mod = ll::mod::NativeMod::current()) mod->getLogger().info("HorizonBedrock M1 {}", message);
+        };
         session.worldEpoch = newEpoch;
         session.worldHash = hash;
         session.dimension = dim;
         // Hexadecimal identity keeps arbitrary world/server names out of filesystem paths.
         session.dbPath = worldsDir_ / std::format("{:016x}.sqlite", hash);
-        if (level.hasLevelStorage()) {
-            const auto& savePath = level.getLevelStorage().getFullPath().value;
-            if (!savePath.empty()) session.singleplayerWorldDir = std::filesystem::path(std::u8string_view{
+        std::string savePath;
+        if (auto dbStorage = ll::service::getDBStorage()) {
+            savePath = dbStorage->getFullPath().value;
+        }
+        if (savePath.empty()) {
+            if (auto srvLevel = ll::service::getLevel(); srvLevel && srvLevel->hasLevelStorage()) {
+                savePath = srvLevel->getLevelStorage().getFullPath().value;
+            }
+        }
+        if (savePath.empty()) {
+            if (auto mc = ll::service::getMinecraft(false)) {
+                if (auto* integrated = mc->getLevel(); integrated && integrated->hasLevelStorage()) {
+                    savePath = integrated->getLevelStorage().getFullPath().value;
+                }
+            }
+        }
+        if (savePath.empty()) {
+            const auto server = renderer.mClientInstance.getServerData();
+            if (server.operator->()) {
+                if (auto* integrated = server->getLevel(); integrated && integrated->hasLevelStorage()) {
+                    savePath = integrated->getLevelStorage().getFullPath().value;
+                }
+            }
+        }
+        if (savePath.empty() && level.hasLevelStorage()) {
+            savePath = level.getLevelStorage().getFullPath().value;
+        }
+        if (!savePath.empty()) {
+            session.singleplayerWorldDir = std::filesystem::path(std::u8string_view{
                 reinterpret_cast<const char8_t*>(savePath.data()), savePath.size()});
         }
+        session.vanillaPackDir = worldsDir_.parent_path().parent_path().parent_path().parent_path() /
+            "data" / "resource_packs" / "vanilla";
         session.lodRadiusChunks = config_.lodRadiusChunks;
         session.enableSingleplayerPreImport = config_.enableSingleplayerPreImport;
         const int first = region.getMinHeight() >> 4;
@@ -917,12 +954,17 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         return;
     }
     const bool down = (GetAsyncKeyState(config_.toggleLodHotkeyVk) & 0x8000) != 0;
-    if (down && !toggleDown_) {
+    const auto now = std::chrono::steady_clock::now();
+    if (down && !toggleDown_ && now >= nextToggle_) {
         DWORD foreground{};
         GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
-        if (foreground == GetCurrentProcessId()) showLive_ = !showLive_.load();
+        if (foreground == GetCurrentProcessId()) {
+            showLive_ = !showLive_.load();
+            nextToggle_ = now + std::chrono::milliseconds(250);
+        }
     }
     toggleDown_ = down;
+    camera.liveRadiusBlocks = config_.lodRadiusChunks * 16.0F;
     camera.drawLod = showLive_;
     if (std::isfinite(view.sunAngleOne)) {
         const auto height = std::cos(view.sunAngleOne);
@@ -1017,13 +1059,14 @@ void HorizonMod::scanLiveChunks(BlockSource& source, const lod_engine::Camera& c
     if (scan.epoch != camera.epoch) {
         scan = {};
         scan.epoch = camera.epoch;
+        scan.warmUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     }
     const auto distance = [](auto a, auto b) { return std::max(std::abs(a.x - b.x), std::abs(a.z - b.z)); };
     const auto moved = distance(center, scan.center);
     if (scan.spiral.empty() || radius != scan.radius || moved >= 4) {
         scan.center = center;
         scan.radius = radius;
-        scan.cursor = scan.section = 0;
+        scan.visibilityCursor = scan.cursor = scan.section = 0;
         scan.spiral.clear();
         std::erase_if(scan.sampled, [&](const auto& item) { return distance(item.first, center) > radius; });
         std::erase_if(scan.loaded, [&](const auto& coord) { return distance(coord, center) > radius; });
@@ -1035,6 +1078,18 @@ void HorizonMod::scanLiveChunks(BlockSource& source, const lod_engine::Camera& c
             for (int z = -ring; z < ring; ++z) add(ring, z);
             for (int x = ring; x > -ring; --x) add(x, ring);
             for (int z = ring; z > -ring; --z) add(-ring, z);
+        }
+    }
+    const bool warming = std::chrono::steady_clock::now() < scan.warmUntil;
+    if (warming) {
+        for (std::size_t n = 0; n < std::min<std::size_t>(128, scan.spiral.size()); ++n) {
+            const auto coord = scan.spiral[scan.visibilityCursor];
+            scan.visibilityCursor = (scan.visibilityCursor + 1) % scan.spiral.size();
+            const ChunkPos position{coord.x, coord.z};
+            const auto* visible = source.getChunk(position);
+            auto chunk = visible ? source.mChunkSource.getAvailableChunk(position) : nullptr;
+            if (!chunk || chunk.get() != visible) scan.loaded.erase(coord);
+            else if (chunk->mLoadState->load() == ChunkState::Loaded) scan.loaded.insert(coord);
         }
     }
     unsigned copied{}, inspected{};
@@ -1076,7 +1131,7 @@ void HorizonMod::scanLiveChunks(BlockSource& source, const lod_engine::Camera& c
         scan.cursor = (scan.cursor + 1) % scan.spiral.size();
         if (!scan.cursor) break;
     }
-    if (frameSeq_.load() % 16 == 0 && scan.lastPublished != scan.loaded) {
+    if ((warming || frameSeq_.load() % 16 == 0) && scan.lastPublished != scan.loaded) {
         auto next = scan.loaded;
         if (engine_->updateLoadedChunks(camera.epoch, std::move(next))) scan.lastPublished = scan.loaded;
     }
@@ -1088,7 +1143,7 @@ void HorizonMod::pollCapture(std::uint64_t frame, const LevelRenderer& renderer,
     if (!lock) {
         return;
     }
-    const bool down = (GetAsyncKeyState(config_.hotkeyVk) & 0x8000) != 0;
+    const bool down = config_.enableM0CaptureHotkey && (GetAsyncKeyState(config_.hotkeyVk) & 0x8000) != 0;
     if (down && !keyDown_) {
         DWORD foregroundProcess{};
         GetWindowThreadProcessId(GetForegroundWindow(), &foregroundProcess);
@@ -1115,7 +1170,7 @@ void HorizonMod::pollCapture(std::uint64_t frame, const LevelRenderer& renderer,
         }
         armedAt_ = frame;
         liveSampled_ = false;
-        if (config_.enableSubChunkProbe && config_.maxSampledSubChunksPerCapture != 0) {
+        if (config_.maxSampledSubChunksPerCapture != 0) {
             nextSampleFrame_ = 0;
             return; // Give a subsequent area-change callback a chance to add terrain.
         }
@@ -1124,7 +1179,7 @@ void HorizonMod::pollCapture(std::uint64_t frame, const LevelRenderer& renderer,
         return;
     }
     if (d3d12Probe_ && !d3d12Probe_->readyForCapture()) return;
-    if (!liveSampled_ && camera && config_.enableSubChunkProbe && config_.maxSampledSubChunksPerCapture != 0) {
+    if (!liveSampled_ && camera && config_.maxSampledSubChunksPerCapture != 0) {
         if (sampling_.test_and_set()) return;
         struct ReleaseSampling {
             std::atomic_flag& flag;
@@ -1174,7 +1229,9 @@ void HorizonMod::onAreaChanged(BlockSource& source, const BlockPos& min, const B
                 }
             }
         }
-        if (!config_.enableSubChunkProbe || !config_.maxSampledSubChunksPerCapture) return;
+        // Legacy production configs serialized enableSubChunkProbe=true. File captures
+        // sample on demand in pollCapture; continuous probes belong to diagnostic mode.
+        if (engine_ || !config_.enableSubChunkProbe || !config_.maxSampledSubChunksPerCapture) return;
         const auto frame = frameSeq_.load();
         if (frame < nextSampleFrame_.load() || sampling_.test_and_set()) {
             return;

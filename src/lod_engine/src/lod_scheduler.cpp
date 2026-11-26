@@ -27,7 +27,7 @@ bool insideVanilla(const lod::TileKey& key, const Camera& camera, const LoadedCh
     const auto size = static_cast<double>(lod::tileBlockSize(0));
     const auto dx = std::abs((key.tileX + 0.5) * size - camera.x);
     const auto dz = std::abs((key.tileZ + 0.5) * size - camera.z);
-    if (std::max(dx, dz) + size / 2 >= camera.vanillaRenderDistanceBlocks - 16.0) return false;
+    if (std::hypot(dx, dz) + size * std::sqrt(0.5) >= camera.vanillaRenderDistanceBlocks - 16.0) return false;
     for (int z = 0; z < 2; ++z) {
         for (int x = 0; x < 2; ++x) {
             if (!loaded.contains({key.tileX * 2 + x, key.tileZ * 2 + z})) return false;

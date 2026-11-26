@@ -152,6 +152,17 @@ void testReader(const fs::path& world) {
     seen = 0;
     static_cast<void>(reader.forEachSubChunk([&](const auto&) { ++seen; return false; }));
     check(seen == 1, "Reader did not stop on visitor request");
+    bool appended = false;
+    (void)reader.forEachSubChunk([&](const auto&) {
+        if (!appended) {
+            std::ofstream out(world/"db"/"000010.log",std::ios::app | std::ios::binary);
+            out.put(0);
+            check(static_cast<bool>(out), "Live WAL append was blocked");
+            appended = true;
+        }
+        return true;
+    });
+    check(appended,"WAL prefix test did not run");
     auto mismatched = uniform(9, -4, "minecraft:stone");
     rejected([&] { static_cast<void>(decodeSubChunk({{0, 0, 0, -1}, 0, mismatched})); },
         "Subchunk decoder accepted a mismatch between key and payload Y");

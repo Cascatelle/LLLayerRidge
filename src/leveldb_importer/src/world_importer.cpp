@@ -114,46 +114,46 @@ void ingestStagedSubChunks(sqlite3* raw, TileDatabase& tiles, const ImportOption
     std::int64_t epoch, ImportStats& stats, std::stop_token stop) {
     const ColorLut colors;
     TileBatch batch(tiles);
-    Statement read(raw, "SELECT tile_x, tile_z, chunk_x, chunk_z, section_y, sequence, payload FROM subchunks "
-        "ORDER BY tile_x, tile_z, chunk_x, chunk_z, section_y DESC");
-    std::optional<TileKey> current;
-    std::uint64_t revision{};
-    std::vector<SubChunkSnapshot> snapshots;
-    const auto flushTile = [&] {
-        if (!snapshots.empty()) {
-            applyOfflineSky(snapshots, opts.dimension, colors);
-            batch.add(ingestTile(*current, snapshots, epoch, revision, colors));
-            snapshots.clear();
-        }
-        revision = 0;
-    };
-    while (read.step()) {
-        if (stop.stop_requested()) return;
-        const TileKey tileKey{stats.worldHash, opts.dimension, 0,
-            static_cast<std::int32_t>(read.integer(0)), static_cast<std::int32_t>(read.integer(1))};
-        if (current != tileKey) {
-            flushTile();
-            current = tileKey;
-        }
-        const SubChunkKey key{static_cast<std::int32_t>(read.integer(2)), static_cast<std::int32_t>(read.integer(3)),
-            opts.dimension, static_cast<std::int8_t>(read.integer(4))};
-        const auto sequence = static_cast<std::uint64_t>(read.integer(5));
-        try {
-            auto decoded = decodeSubChunk({key, sequence, read.blob(6)});
-            if (!decoded) {
-                ++stats.skippedSubChunks;
-                continue;
+    Statement keys(raw, "SELECT tile_x,tile_z FROM subchunks GROUP BY tile_x,tile_z "
+        "ORDER BY (tile_x*2-?1)*(tile_x*2-?1)+(tile_z*2-?2)*(tile_z*2-?2)");
+    keys.integer(1,opts.centerChunkX);
+    keys.integer(2,opts.centerChunkZ);
+    Statement read(raw, "SELECT chunk_x,chunk_z,section_y,sequence,payload FROM subchunks "
+        "WHERE tile_x=? AND tile_z=? ORDER BY chunk_x,chunk_z,section_y DESC");
+    while (keys.step() && !stop.stop_requested()) {
+        const TileKey current{stats.worldHash,opts.dimension,0,
+            static_cast<std::int32_t>(keys.integer(0)),static_cast<std::int32_t>(keys.integer(1))};
+        std::uint64_t revision{};
+        std::vector<SubChunkSnapshot> snapshots;
+        read.integer(1,current.tileX);
+        read.integer(2,current.tileZ);
+        while (read.step()) {
+            if (stop.stop_requested()) return;
+            const SubChunkKey key{static_cast<std::int32_t>(read.integer(0)), static_cast<std::int32_t>(read.integer(1)),
+                opts.dimension, static_cast<std::int8_t>(read.integer(2))};
+            const auto sequence = static_cast<std::uint64_t>(read.integer(3));
+            try {
+                auto decoded = decodeSubChunk({key, sequence, read.blob(4)});
+                if (!decoded) {
+                    ++stats.skippedSubChunks;
+                    continue;
+                }
+                ++stats.decodedSubChunks;
+                stats.negativeYSubChunks += key.subChunkY < 0 ? 1U : 0U;
+                stats.waterLayerSubChunks += decoded->hasWaterOverlay ? 1U : 0U;
+                revision = std::max(revision, sequence);
+                snapshots.push_back(std::move(decoded->snapshot));
+            } catch (const SubChunkDecodeError&) {
+                ++stats.failedSubChunks;
             }
-            ++stats.decodedSubChunks;
-            stats.negativeYSubChunks += key.subChunkY < 0 ? 1U : 0U;
-            stats.waterLayerSubChunks += decoded->hasWaterOverlay ? 1U : 0U;
-            revision = std::max(revision, sequence);
-            snapshots.push_back(std::move(decoded->snapshot));
-        } catch (const SubChunkDecodeError&) {
-            ++stats.failedSubChunks;
         }
+        read.reset();
+        if (snapshots.empty()) continue;
+        applyOfflineSky(snapshots,opts.dimension,colors);
+        auto tile = ingestTile(current,snapshots,epoch,revision,colors);
+        if (opts.streamTile) opts.streamTile(std::move(tile),stop);
+        else batch.add(std::move(tile));
     }
-    flushTile();
     batch.flush();
 }
 
@@ -255,6 +255,20 @@ ImportStats importBedrockWorld(const ImportOptions& opts, std::stop_token stop) 
         {
             Transaction transaction(raw.get());
             Statement put(raw.get(), "INSERT INTO subchunks VALUES(?,?,?,?,?,?,?)");
+            std::vector<std::uint64_t> prefixes;
+            if (opts.maxRadiusChunks > 0 && opts.maxRadiusChunks <= 512) {
+                const auto encoded = [](std::int64_t coord) {
+                    const auto n = static_cast<std::uint32_t>(coord);
+                    return (n>>24) | ((n>>8)&0xff00U) | ((n<<8)&0xff0000U) | (n<<24);
+                };
+                const auto radius = static_cast<int>(opts.maxRadiusChunks);
+                for (int dx=-radius; dx<=radius; ++dx) {
+                    const auto x = encoded(static_cast<std::int64_t>(opts.centerChunkX)+dx);
+                    for (int dz=-radius; dz<=radius; ++dz)
+                        prefixes.push_back((std::uint64_t{x}<<32) | encoded(static_cast<std::int64_t>(opts.centerChunkZ)+dz));
+                }
+                std::ranges::sort(prefixes);
+            }
             stats.levelDb = levelDb.forEachSubChunk([&](const RawSubChunkRecord& record) {
                 const auto& key = record.key;
                 const auto tile = lod0KeyForChunk(stats.worldHash, opts.dimension, key.chunkX, key.chunkZ);
@@ -269,10 +283,11 @@ ImportStats importBedrockWorld(const ImportOptions& opts, std::stop_token stop) 
                 put.reset();
                 return true;
             }, [&](const SubChunkKey& key) {
-                return key.dimension == opts.dimension && (opts.maxRadiusChunks == 0 ||
+                return key.dimension == opts.dimension && (!opts.skipTile || !opts.skipTile(lod0KeyForChunk(
+                    stats.worldHash, opts.dimension, key.chunkX, key.chunkZ))) && (opts.maxRadiusChunks == 0 ||
                     (std::abs(static_cast<std::int64_t>(key.chunkX) - opts.centerChunkX) <= opts.maxRadiusChunks &&
                      std::abs(static_cast<std::int64_t>(key.chunkZ) - opts.centerChunkZ) <= opts.maxRadiusChunks));
-            }, stop);
+            }, stop, prefixes);
             if (stop.stop_requested()) return stats;
             transaction.commit();
         }

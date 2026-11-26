@@ -4,6 +4,7 @@
 
 #include <array>
 #include <map>
+#include <filesystem>
 #include <string>
 #include <string_view>
 
@@ -22,9 +23,13 @@ public:
 
     ColorLut();
     [[nodiscard]] MaterialStyle lookup(std::string_view material) const;
+    [[nodiscard]] MaterialStyle tinted(std::string_view material, std::string_view biome) const;
+    // Returns the number of block definitions with usable texture samples.
+    std::size_t loadResourcePack(const std::filesystem::path& root);
     void replaceOverrides(Table overrides);
 
 private:
+    std::map<std::string, std::uint32_t, std::less<>> waterColors_;
     Table defaults_;
     Table overrides_;
     MaterialStyle fallback_;

@@ -61,6 +61,6 @@ struct SplicePlan {
 };
 
 [[nodiscard]] std::optional<SplicePlan> planSplice(
-    const SubmissionSummary& sub, UINT swapW, UINT swapH, bool arkeActive);
+    const SubmissionSummary& sub, UINT swapW, UINT swapH);
 
 } // namespace horizon::rd::live

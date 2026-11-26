@@ -5,6 +5,12 @@
 #include <snappy.h>
 #include <zlib.h>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -67,11 +73,21 @@ public:
             files_.splice(files_.begin(), files_, found);
         }
         auto& file = files_.front().file;
+#ifdef _WIN32
+        require(file != INVALID_HANDLE_VALUE && offset <= INT64_MAX, "Unable to read LevelDB file");
+        LARGE_INTEGER position;
+        position.QuadPart = static_cast<LONGLONG>(offset);
+        DWORD received{};
+        require(buffer.size() <= MAXDWORD && SetFilePointerEx(file, position, nullptr, FILE_BEGIN) &&
+            ReadFile(file, buffer.data(), static_cast<DWORD>(buffer.size()), &received, nullptr) &&
+            received == buffer.size(), "Truncated LevelDB file or read failure");
+#else
         require(file.is_open(), "Unable to open LevelDB file for reading");
         require(std::in_range<std::streamoff>(offset), "LevelDB file offset out of range");
         file.seekg(static_cast<std::streamoff>(offset));
         file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
         require(static_cast<bool>(file), "Truncated LevelDB file or read failure");
+#endif
     }
 
     [[nodiscard]] Buffer read(const Path& path, std::uint64_t offset, std::size_t size) {
@@ -82,9 +98,16 @@ public:
 
 private:
     struct Entry {
-        explicit Entry(const Path& name) : path(name), file(path, std::ios::binary) {}
         Path path;
+#ifdef _WIN32
+        explicit Entry(const Path& name) : path(name), file(CreateFileW(name.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)) {}
+        ~Entry() { if (file != INVALID_HANDLE_VALUE) CloseHandle(file); }
+        HANDLE file;
+#else
+        explicit Entry(const Path& name) : path(name), file(path, std::ios::binary) {}
         std::ifstream file;
+#endif
     };
     std::list<Entry> files_;
 };
@@ -253,31 +276,120 @@ BlockHandle readHandle(Cursor& cursor) {
     return {cursor.varint<std::uint64_t>(), cursor.varint<std::uint64_t>()};
 }
 
-Buffer inflateBlock(Bytes encoded, bool raw) {
-    z_stream stream{};
-    const auto initialized = raw ? inflateInit2(&stream, -MAX_WBITS) : inflateInit(&stream);
-    require(initialized == Z_OK, "Unable to initialize LevelDB zlib block");
-    const auto end = [](z_stream* value) { inflateEnd(value); };
-    const std::unique_ptr<z_stream, decltype(end)> guard(&stream, end);
-    stream.next_in = const_cast<Bytef*>(encoded.data());
-    stream.avail_in = static_cast<uInt>(encoded.size());
-    std::array<std::uint8_t, 32768> buffer{};
-    Buffer result;
-    int status;
-    do {
-        stream.next_out = buffer.data();
-        stream.avail_out = static_cast<uInt>(buffer.size());
-        status = inflate(&stream, Z_NO_FLUSH);
+class InflateStream {
+  public:
+    InflateStream(Bytes encoded, bool raw, std::stop_token stop) : stop_(stop) {
+        require(inflateInit2(&stream_, raw ? -MAX_WBITS : MAX_WBITS) == Z_OK,
+                "Unable to initialize LevelDB zlib block");
+        stream_.next_in = const_cast<Bytef*>(encoded.data());
+        stream_.avail_in = static_cast<uInt>(encoded.size());
+    }
+    ~InflateStream() { inflateEnd(&stream_); }
+    Bytes next() {
+        if (finished_) return {};
+        if (stop_.stop_requested()) throw std::runtime_error("LevelDB scan cancelled");
+        stream_.next_out = buffer_.data();
+        stream_.avail_out = static_cast<uInt>(buffer_.size());
+        const auto status = inflate(&stream_, Z_NO_FLUSH);
         require(status == Z_OK || status == Z_STREAM_END, "Invalid LevelDB zlib block");
-        const auto produced = buffer.size() - stream.avail_out;
-        require(produced <= kMaxBlockBytes - result.size(), "Inflated LevelDB block exceeds size limit");
-        result.insert(result.end(), buffer.data(), buffer.data() + produced);
-    } while (status != Z_STREAM_END);
-    require(stream.avail_in == 0, "Trailing LevelDB zlib block bytes");
+        finished_ = status == Z_STREAM_END;
+        require(!finished_ || !stream_.avail_in, "Trailing LevelDB zlib block bytes");
+        return Bytes(buffer_).first(buffer_.size() - stream_.avail_out);
+    }
+    void take(std::size_t size, Buffer* out = nullptr) {
+        while (size) {
+            if (available_.empty()) available_ = next();
+            require(!available_.empty(), "Truncated LevelDB value");
+            const auto part = available_.first(std::min(size, available_.size()));
+            if (out) out->insert(out->end(), part.begin(), part.end());
+            size -= part.size();
+            available_ = available_.subspan(part.size());
+            position += part.size();
+        }
+    }
+    std::uint32_t varint() {
+        std::uint32_t value{};
+        for (unsigned shift = 0; shift < 32; shift += 7) {
+            if (available_.empty()) available_ = next();
+            require(!available_.empty(), "Truncated LevelDB entry header");
+            const auto byte = available_.front();
+            take(1);
+            require(shift < 28 || byte < 16, "Invalid LevelDB entry header");
+            value |= std::uint32_t(byte & 127) << shift;
+            if (byte < 128) return value;
+        }
+        throw std::runtime_error("Invalid LevelDB entry header");
+    }
+    std::size_t position{};
+
+  private:
+    z_stream stream_{};
+    std::stop_token stop_;
+    std::array<std::uint8_t, 32768> buffer_{};
+    Bytes available_;
+    bool finished_{};
+};
+
+void appendVarint(Buffer& data, std::uint32_t n) {
+    while (n >= 128) {
+        data.push_back(static_cast<std::uint8_t>(n | 128));
+        n >>= 7;
+    }
+    data.push_back(static_cast<std::uint8_t>(n));
+}
+
+Buffer inflateBlock(Bytes encoded, bool raw, bool terrain, std::stop_token stop) {
+    InflateStream stream(encoded, raw, stop);
+    Buffer result;
+    std::array<std::uint8_t, 4> tail{};
+    std::size_t size{};
+    for (auto part = stream.next(); !part.empty(); part = stream.next()) {
+        size += part.size();
+        require(size <= (terrain ? UINT32_MAX : kMaxBlockBytes), "Inflated LevelDB block exceeds addressable size");
+        if (!terrain || size <= 8 * 1024 * 1024) result.insert(result.end(), part.begin(), part.end());
+        if (part.size() >= tail.size())
+            std::ranges::copy(part.last(4), tail.begin());
+        else {
+            std::move(tail.begin() + part.size(), tail.end(), tail.begin());
+            std::ranges::copy(part, tail.end() - part.size());
+        }
+    }
+    if (result.size() == size) return result;
+
+    // Large structure-template values can share a data block with actual terrain.
+    // Replay its compressed stream, retaining only SubChunk keys and payloads.
+    Cursor footer(tail);
+    const std::size_t count = footer.le<std::uint32_t>();
+    require(count > 0 && count < size / 4, "Invalid LevelDB block restart count");
+    const auto end = size - 4 * (1 + count);
+    InflateStream entries(encoded, raw, stop);
+    Buffer key;
+    result.clear();
+    while (entries.position < end) {
+        const auto shared = entries.varint(), suffix = entries.varint(), value = entries.varint();
+        require(shared <= key.size() && suffix <= 1024 * 1024 && entries.position <= end &&
+                    std::uint64_t(suffix) + value <= end - entries.position,
+                "Invalid oversized LevelDB data entry");
+        key.resize(shared);
+        entries.take(suffix, &key);
+        require(key.size() >= 8, "Invalid LevelDB internal key");
+        const bool terrainKey = parseSubChunkKey(Bytes(key).first(key.size() - 8)).has_value();
+        if (terrainKey) {
+            require(key.size() + std::size_t(value) + 16 <= kMaxBlockBytes - result.size(), "Oversized terrain data");
+            result.push_back(0);
+            appendVarint(result, static_cast<std::uint32_t>(key.size()));
+            appendVarint(result, value);
+            result.insert(result.end(), key.begin(), key.end());
+        }
+        entries.take(value, terrainKey ? &result : nullptr);
+    }
+    appendLe(result, std::uint32_t{0});
+    appendLe(result, std::uint32_t{1});
     return result;
 }
 
-Buffer readBlock(InputFiles& files, const Path& path, BlockHandle handle, std::uint64_t end, LevelDbStats& stats) {
+Buffer readBlock(InputFiles& files, const Path& path, BlockHandle handle, std::uint64_t end, LevelDbStats& stats,
+    bool terrain = false, std::stop_token stop = {}) {
     require(handle.size <= kMaxBlockBytes && handle.offset <= end && end - handle.offset >= kBlockTrailer &&
         handle.size <= end - handle.offset - kBlockTrailer, "Invalid LevelDB block handle");
     auto block = files.read(path, handle.offset, static_cast<std::size_t>(handle.size) + kBlockTrailer);
@@ -304,10 +416,10 @@ Buffer readBlock(InputFiles& files, const Path& path, BlockHandle handle, std::u
     }
     case 2:
         ++stats.zlibBlocks;
-        return inflateBlock(data, false);
+        return inflateBlock(data, false, terrain, stop);
     case 4:
         ++stats.zlibRawBlocks;
-        return inflateBlock(data, true);
+        return inflateBlock(data, true, terrain, stop);
     default: throw std::runtime_error("Unsupported LevelDB block compression type");
     }
 }
@@ -377,7 +489,7 @@ bool newer(const Candidate& a, const Candidate& b) {
 
 class TableCursor {
 public:
-    TableCursor(InputFiles& files, Path path, std::uint64_t expectedSize, LevelDbStats& stats)
+    TableCursor(InputFiles& files, Path path, std::uint64_t expectedSize, LevelDbStats& stats, std::span<const std::uint64_t> prefixes)
         : files_(files), path_(std::move(path)), stats_(stats) {
         readContext(path_, [&] {
             const auto size = std::filesystem::file_size(path_);
@@ -391,7 +503,21 @@ public:
             static_cast<void>(readHandle(handles)); // Optional filters in the metaindex are unnecessary for scanning.
             const auto index = readHandle(handles);
             BlockEntries entries(readBlock(files_, path_, index, end_, stats_));
+            std::uint64_t lower{};
             while (entries.next()) {
+                // The separator is an inclusive upper bound in bytewise user-key order.
+                // Keep both blocks when a separator splits versions of the same chunk.
+                require(entries.key.size() >= 8, "Invalid LevelDB index separator");
+                const auto user = std::string_view(entries.key).substr(0, entries.key.size()-8);
+                std::uint64_t upper{}, nextLower{};
+                for (std::size_t i=0; i<8; ++i) {
+                    const auto byte = i < user.size() ? static_cast<unsigned char>(user[i]) : 0;
+                    nextLower = (nextLower << 8) | byte;
+                    upper = (upper << 8) | (i < user.size() ? byte : 255);
+                }
+                const auto first = std::lower_bound(prefixes.begin(),prefixes.end(),lower);
+                lower = nextLower;
+                if (!prefixes.empty() && (first == prefixes.end() || *first > upper)) continue;
                 Cursor dataHandle(entries.value);
                 blocks_.push_back(readHandle(dataHandle));
             }
@@ -409,7 +535,7 @@ public:
                         return false;
                     }
                     const auto handle = blocks_[nextBlock_++];
-                    entries_.emplace(readBlock(files_, path_, handle, end_, stats_));
+                    entries_.emplace(readBlock(files_, path_, handle, end_, stats_, true, stop));
                     continue;
                 }
                 const std::string_view internal = entries_->key;
@@ -546,7 +672,8 @@ std::optional<SubChunkKey> parseSubChunkKey(std::span<const std::uint8_t> key) {
 
 BedrockLevelDb::BedrockLevelDb(std::filesystem::path dbDirectory) : directory_(std::move(dbDirectory)) {}
 
-LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter& filter, std::stop_token stop) const {
+LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter& filter, std::stop_token stop,
+    std::span<const std::uint64_t> prefixes) const {
     LevelDbStats stats;
     if (stop.stop_requested()) return stats;
     InputFiles files;
@@ -613,7 +740,7 @@ LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter&
             throw std::runtime_error("Missing live LevelDB table " + std::to_string(number));
         }
         require(opened.insert(number).second, "LevelDB table appears in multiple levels");
-        auto table = std::make_unique<TableCursor>(files, found->second, size, stats);
+        auto table = std::make_unique<TableCursor>(files, found->second, size, stats, prefixes);
         if (table->advance(filter, stop)) {
             heap.push(table.get());
             cursors.push_back(std::move(table));
@@ -662,7 +789,7 @@ LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter&
     require(currentManifest(fresh, directory_) == manifestName &&
         std::filesystem::file_size(manifestPath) == manifestSize, "LevelDB changed while reading; use a closed world copy");
     for (const auto& [path, size] : logSizes) {
-        require(std::filesystem::file_size(*path) == size, "LevelDB WAL changed while reading; use a closed world copy");
+        require(std::filesystem::file_size(*path) >= size, "LevelDB WAL prefix was truncated while reading");
     }
     return stats;
 }

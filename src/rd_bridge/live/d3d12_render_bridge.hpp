@@ -17,9 +17,8 @@ struct CameraState {
     Matrix4 view{}, proj{}, invProj{};
     std::array<double, 3> cameraPosDouble{};
     std::array<float, 3> fogColor{}, skyHorizonColor{};
-    float renderDistance{};
+    float renderDistance{}, liveRadiusBlocks{};
     bool inLevel{};
-    bool arkeActive{};
     std::int64_t worldEpoch{}, qpc{};
     std::array<float, 3> sunDirection{-0.45F, 0.8F, -0.35F};
     float skyLightScale{1.0F}, ambientLight{0.18F};
@@ -51,6 +50,7 @@ public:
     [[nodiscard]] bool removeTile(std::int64_t epoch, const lod::TileKey& key);
     [[nodiscard]] bool enqueueTileUpdates(std::int64_t epoch, std::vector<lod::TileUpdate> changes);
     [[nodiscard]] std::size_t uploadedTileCount() const noexcept;
+    [[nodiscard]] bool usingVanillaPipeline() const noexcept;
     [[nodiscard]] std::string diagnostics() const;
 
 private:

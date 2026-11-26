@@ -75,11 +75,14 @@ float4 PSMain(float4 position : SV_Position) : SV_Target0 {
         float4 view = mul(float4(ndc, lod, 1.0), inverseLodProjection);
         float distance = length(view.xyz / view.w);
         float fog = saturate((distance - fogColorStart.w) / max(fogEnd - fogColorStart.w, 0.001));
+        fog = 1.0 - exp2(-5.5 * fog * fog);
         float3 sky = hostColor.Load(int3(hostPixel, 0)).rgb;
         if ((depthFlags & OutputSrgbEncode) != 0u) {
             sky = pow(max(sky, 0.0), 2.2);
         }
         color.rgb = max(color.rgb + (sky - fogColorStart.rgb) * (fog * color.a), 0.0);
+        float aerial = 0.16 * smoothstep(0.45 * fogColorStart.w, 1.6 * fogColorStart.w, distance);
+        color.rgb = lerp(color.rgb, sky * color.a, aerial);
     }
     return encodeOutput(color);
 }

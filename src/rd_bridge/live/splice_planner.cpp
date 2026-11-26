@@ -62,7 +62,7 @@ std::optional<SplicePlan> makePlan(const SubmissionSummary& sub, std::size_t bef
         color.viewFormat == DXGI_FORMAT_R8G8B8A8_UNORM, hardware};
 }
 
-std::optional<SplicePlan> arkePlan(const SubmissionSummary& sub, UINT w, UINT h, bool& arkeActive) {
+std::optional<SplicePlan> arkePlan(const SubmissionSummary& sub, UINT w, UINT h) {
     for (std::size_t i = 0; i < sub.lists.size(); ++i) {
         const auto* list = sub.lists[i];
         if (!list) continue;
@@ -71,7 +71,6 @@ std::optional<SplicePlan> arkePlan(const SubmissionSummary& sub, UINT w, UINT h,
         const Attachment* final{};
         for (const auto& pass : list->passes) {
             if (pass.depth.name == AttachmentName::Depthtex0) {
-                arkeActive = true;
                 if (srvDepth(pass.depth, w, h)) depth = &pass.depth;
             }
             if (!pass.draws) continue;
@@ -95,7 +94,7 @@ std::optional<SplicePlan> arkePlan(const SubmissionSummary& sub, UINT w, UINT h,
     return {};
 }
 
-std::optional<SplicePlan> deferredPlan(const SubmissionSummary& sub, UINT w, UINT h, bool& foundGbuffer) {
+std::optional<SplicePlan> deferredPlan(const SubmissionSummary& sub, UINT w, UINT h) {
     std::unordered_map<std::uint64_t, const Attachment*> gbufferDepths;
     const Attachment* color{};
     const Attachment* depth{};
@@ -109,7 +108,6 @@ std::optional<SplicePlan> deferredPlan(const SubmissionSummary& sub, UINT w, UIN
                 if (srvDepth(pass.depth, w, h) &&
                     std::ranges::count_if(std::span(pass.colors).first(pass.colorCount),
                         [&](const Attachment& rt) { return fullSize(rt, w, h) && rt.samples == 1; }) >= 2) {
-                    foundGbuffer = true;
                     gbufferDepths.try_emplace(pass.depth.identity, &pass.depth);
                 }
                 if (pass.colorCount != 1 || !hdr(pass.colors[0], w, h)) continue;
@@ -177,15 +175,13 @@ std::optional<SplicePlan> classicPlan(const SubmissionSummary& sub, UINT w, UINT
 
 } // namespace
 
-std::optional<SplicePlan> planSplice(const SubmissionSummary& sub, UINT swapW, UINT swapH, bool arkeActive) {
+std::optional<SplicePlan> planSplice(const SubmissionSummary& sub, UINT swapW, UINT swapH) {
     if (!swapW || !swapH || std::ranges::any_of(sub.lists, [](const auto* list) {
             return list && !list->complete;
         })) return {};
-    auto arke = arkePlan(sub, swapW, swapH, arkeActive);
-    if (arkeActive) return arke;
-    bool foundGbuffer = false;
-    auto deferred = deferredPlan(sub, swapW, swapH, foundGbuffer);
-    if (foundGbuffer) return deferred;
+    if (auto arke = arkePlan(sub, swapW, swapH)) return arke;
+    auto deferred = deferredPlan(sub, swapW, swapH);
+    if (deferred) return deferred;
     return classicPlan(sub, swapW, swapH);
 }
 

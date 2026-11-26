@@ -207,7 +207,8 @@ try {
     }
   }
 
-  // Restore RD=16 for cleanliness
+  // Restore RD=16 for cleanliness and let statusThread flush M1 capture diagnostics
+  await sleep(1500);
   await call('settings', { renderDistance: 16 }).catch(() => {});
   await sleep(1000);
 

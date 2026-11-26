@@ -19,12 +19,14 @@ struct WorldSessionConfig {
     bool enableSingleplayerPreImport{true};
     std::size_t maxActiveGpuTiles{1536};
     std::optional<lod::SectionRange> sectionRange;
+    std::filesystem::path vanillaPackDir;
+    std::function<void(std::string_view)> log{};
 };
 
 struct EngineStats {
     std::int64_t worldEpoch{};
     std::uint64_t storedTiles{}, importedTiles{}, droppedSnapshots{};
-    std::size_t queuedSnapshots{}, activeTiles{}, loadedChunks{};
+    std::size_t queuedSnapshots{}, activeTiles{}, loadedChunks{}, scannedSectors{};
 };
 
 class LodEngine {

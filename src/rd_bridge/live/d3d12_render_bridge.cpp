@@ -26,7 +26,7 @@ using Microsoft::WRL::ComPtr;
 using render::RenderMode;
 constexpr std::size_t kFrameSlots = 4;
 constexpr std::size_t kPendingTiles = 1024;
-constexpr std::size_t kUploadsPerFrame = 24;
+constexpr std::size_t kUploadsPerFrame = 32;
 constexpr DWORD kWaitMs = 2000;
 constexpr std::size_t kHookImplementations = 4;
 constexpr std::size_t kMaxPasses = 512;
@@ -331,6 +331,7 @@ struct D3d12RenderBridge::Impl {
     std::atomic<std::int64_t> requestedEpoch{}, uploadedEpoch{};
     std::atomic<std::size_t> uploaded{};
     std::optional<RenderMode> lastMode;
+    std::atomic_bool vanillaMode{};
     bool active{}, failed{};
     std::unique_ptr<GpuContext> gpu;
 
@@ -339,6 +340,7 @@ struct D3d12RenderBridge::Impl {
         if (worldEpoch == epoch) return;
         worldEpoch = epoch;
         ++tileGeneration;
+        vanillaMode = false;
         pending.clear();
         pendingCount = 0;
         uploaded = 0;
@@ -904,7 +906,7 @@ struct D3d12RenderBridge::Impl {
                 summaries.push_back(it == state->recordings.end() ? nullptr : &it->second.summary);
             }
             const SubmissionSummary sub{summaries, state->mainSwap, swapIt->second.backBuffer};
-            plan = planSplice(sub, swapW, swapH, state->camera.arkeActive);
+            plan = planSplice(sub, swapW, swapH);
             if (!plan) {
                 origin(queue, count, lists);
                 return;
@@ -1032,8 +1034,8 @@ struct D3d12RenderBridge::Impl {
                 view.cameraPosDouble = cam.cameraPosDouble;
                 view.viewport = {0.0F, 0.0F, static_cast<float>(swapW), static_cast<float>(swapH), 0.0F, 1.0F};
                 view.fogColor = cam.fogColor;
-                view.fogStart = std::max(cfg.lodFogStart, cam.renderDistance * 0.85F);
-                view.fogEnd = std::max(cfg.lodFogEnd, view.fogStart + 256.0F);
+                view.fogStart = cam.liveRadiusBlocks > 0 ? std::max(64.0F, cam.renderDistance * 0.75F) : cfg.lodFogStart;
+                view.fogEnd = cam.liveRadiusBlocks > 0 ? std::max(cam.liveRadiusBlocks * 0.95F, view.fogStart + 512.0F) : cfg.lodFogEnd;
                 view.sceneDepthClearValue = 1.0F;
                 view.sceneDepthIsReverseZ = false;
                 view.enableDepthCompare = true;
@@ -1067,6 +1069,7 @@ struct D3d12RenderBridge::Impl {
             state->uploaded = tileCountNow;
             state->uploadedEpoch = cam.worldEpoch;
             state->lastMode = plan->mode;
+            state->vanillaMode = plan->mode == RenderMode::VanillaClassicDx12 || plan->mode == RenderMode::VanillaDeferredHdr;
             ++state->spliceCount;
         } catch (const std::exception& e) {
             std::lock_guard lock(gate);
@@ -1295,6 +1298,10 @@ bool D3d12RenderBridge::enqueueTileUpdates(std::int64_t epoch, std::vector<lod::
 
 std::size_t D3d12RenderBridge::uploadedTileCount() const noexcept {
     return impl_->uploadedEpoch == impl_->requestedEpoch ? impl_->uploaded.load() : 0;
+}
+
+bool D3d12RenderBridge::usingVanillaPipeline() const noexcept {
+    return impl_->vanillaMode.load(std::memory_order_relaxed);
 }
 
 std::string D3d12RenderBridge::diagnostics() const {

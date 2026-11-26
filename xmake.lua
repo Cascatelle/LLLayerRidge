@@ -22,7 +22,7 @@ option("with_bedrock")
     set_description("Build and package the LeviLamina DLL")
 option_end()
 
-add_requires("nlohmann_json v3.12.0")
+add_requires("nlohmann_json v3.12.0", "stb 2025.03.14")
 add_requires("sqlite3 3.54.0+100", "zstd v1.5.7", "zlib v1.3.2", "snappy 1.2.2")
 
 if has_config("with_bedrock") then
@@ -93,6 +93,7 @@ rule("hlsl_dxc")
 rule_end()
 
 target("lod_core")
+    add_packages("nlohmann_json", "stb")
     set_kind("static")
     add_files("src/lod_core/src/*.cpp")
     add_headerfiles("src/lod_core/include/(horizon/lod_core/*.hpp)")
@@ -128,6 +129,7 @@ target("lod_engine")
 target_end()
 
 target("lod_engine_tests")
+    set_rundir(os.projectdir())
     set_kind("binary")
     add_deps("lod_engine")
     add_files("tests/lod_engine/main.cpp")

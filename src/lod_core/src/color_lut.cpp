@@ -171,6 +171,60 @@ ColorLut::ColorLut()
     add("bubble_column", 0x4380cf, 0x366bb6, SpanFlags::Water, 0.65F);
     add("frosted_ice", 0xa5c9f8, 0x86ace1, SpanFlags::Translucent, 0.76F);
     add("flowing_lava", 0xff8b22, 0xe95115);
+    struct Dye { const char* name; unsigned dye, clay; };
+    constexpr Dye dyes[]{
+        {"white",0xe9ecec,0xd1b2a1},{"orange",0xf07613,0xa25428},{"magenta",0xbd44b3,0x95586c},
+        {"light_blue",0x3aafd9,0x716c89},{"yellow",0xf8c627,0xba8524},{"lime",0x70b919,0x677535},
+        {"pink",0xed8dac,0xa14e4e},{"gray",0x404549,0x392a23},{"light_gray",0x989da0,0x876b62},
+        {"cyan",0x158991,0x565b5b},{"purple",0x792aac,0x764656},{"blue",0x35399d,0x4a3b5b},
+        {"brown",0x724728,0x4d3323},{"green",0x546d1b,0x4c532a},{"red",0xa12722,0x8f3d2f},
+        {"black",0x141519,0x251710}};
+    constexpr unsigned concrete[]{0xcfd5d6,0xe06101,0xa9309f,0x2389c6,0xf0af15,0x5ea818,0xd5658e,0x36393d,
+        0x7d7d73,0x157788,0x641f9c,0x2c2e8f,0x603b1f,0x495b24,0x8e2020,0x080a0f};
+    constexpr unsigned powder[]{0xe1e3e3,0xe3831f,0xc053b8,0x4ab4d5,0xe8c736,0x7ebd2a,0xe69ab5,0x4c5154,
+        0x9a9a94,0x24939d,0x8337b1,0x46499e,0x7e5536,0x61772e,0xa83732,0x191b20};
+    for (std::size_t i = 0; i < std::size(dyes); ++i) {
+        const auto& dye = dyes[i];
+        for (const auto suffix : {"wool","concrete","concrete_powder","terracotta","stained_glass",
+                                  "glazed_terracotta","shulker_box","bed"}) {
+            const std::string_view type(suffix);
+            auto rgb = dye.dye;
+            if (type == "terracotta") rgb = dye.clay;
+            else if (type == "concrete") rgb = concrete[i];
+            else if (type == "concrete_powder") rgb = powder[i];
+            const bool glass = type == "stained_glass";
+            add(std::string(dye.name) + "_" + suffix, rgb, rgb,
+                glass ? SpanFlags::Translucent : SpanFlags::Opaque, glass ? 0.42F : 1.0F);
+        }
+    }
+    constexpr Solid furniture[]{
+        {"daylight_detector",0xab987e,0x796043},{"nether_bricks",0x46262d,0x3c2027},
+        {"barrel",0x896636,0x705330},{"bookshelf",0xa78652,0x846541},{"crafting_table",0x98683c,0x835f3c},
+        {"bed",0xb34338,0x976d41},{"beehive",0xb99559,0xad8346},{"beacon",0x93dbd8,0x77b7b5},
+        {"blast_furnace",0x565654,0x5d5857},{"bone_block",0xd6cfaa,0xe5dec5},{"brain_coral_block",0xd45ba2,0xc44d94},
+        {"dead_brain_coral_block",0x81796e,0x746c62},{"cake",0xe8d5be,0xb77655},{"cartography_table",0x8f7854,0x705031},
+        {"cauldron",0x393939,0x444444},{"chest",0xaa7a38,0x996c30},{"coal_block",0x181818,0x191919},
+        {"composter",0x775630,0x986a36},{"conduit",0x9d9275,0xa69b82},{"decorated_pot",0x95583f,0x935037},
+        {"dispenser",0x777777,0x797979},{"dropper",0x777777,0x777777},{"dragon_egg",0x241b2d,0x231b2d},
+        {"dried_kelp_block",0x3c4633,0x3a422f},{"emerald_block",0x32bd64,0x25ad58},
+        {"enchanting_table",0x8a4845,0x342736},{"ender_chest",0x293b36,0x263532},
+        {"fletching_table",0xb7a57c,0xb69967},{"furnace",0x777777,0x696969},{"gold_block",0xf7d742,0xecc736},
+        {"grindstone",0x939492,0x868784},{"hopper",0x474747,0x454545},{"iron_block",0xd8d8d8,0xcdcdcd},
+        {"iron",0xc4c4c4,0xbcbcbc},{"jukebox",0x794935,0x88573d},{"lectern",0xb28b57,0x997349},
+        {"lodestone",0x939594,0x808183},{"loom",0xa38966,0x96714b},{"mob_spawner",0x354448,0x303d42},
+        {"observer",0x626262,0x676767},{"ochre_froglight",0xf6d993,0xedca7f},
+        {"pearlescent_froglight",0xf0c9e5,0xe6c3df},{"piston",0xa18c61,0x827b6c},{"sticky_piston",0x89a36a,0x827b6c},
+        {"prismarine",0x639f91,0x60988d},{"quartz",0xe7e0d7,0xdfd9cd},{"quartz_block",0xe7e0d7,0xdfd9cd},
+        {"quartz_pillar",0xe7e0d7,0xdddad1},{"redstone_block",0xb52009,0xab1c07},{"redstone_lamp",0x76502f,0x785131},
+        {"sea_lantern",0xb4d2c7,0xa9cdc2},{"smithing_table",0x423d42,0x46352c},{"smoker",0x68513d,0x5b5550},
+        {"stonecutter_block",0x808080,0x74706a},{"undyed_shulker_box",0x956899,0x916495},
+        {"copper",0xc47754,0xb96d4b},{"copper_block",0xc47754,0xb96d4b},{"exposed_copper",0xa27e68,0x94715e},
+        {"weathered_copper",0x6b997c,0x628b72},{"oxidized_copper",0x529d83,0x498e77}};
+    for (const auto& item : furniture) add(item.name,item.top,item.side);
+    for (const auto name : {"iron_bars","chain","lantern","end_rod","candle","flower_pot","skull","anvil","bell",
+        "beetroot","big_dripleaf","brewing_stand","campfire","carrots","chorus_flower","chorus_plant","fire",
+        "frame","glow_frame","nether_wart","piston_arm_collision","portal","pumpkin_stem","redstone_wire",
+        "scaffolding","sea_pickle","torchflower","trip_wire","tripwire_hook","turtle_egg","wheat","wall_sign"}) add(name,0,0,SpanFlags::None,0.0F);
 }
 
 MaterialStyle ColorLut::lookup(std::string_view material) const {
@@ -180,7 +234,74 @@ MaterialStyle ColorLut::lookup(std::string_view material) const {
     if (const auto it = defaults_.find(material); it != defaults_.end()) {
         return it->second;
     }
+    const auto colon = material.find(':');
+    auto name = material.substr(colon == material.npos ? 0 : colon + 1);
+    if (name.empty()) return fallback_;
+    for (auto suffix : {"_carpet","_banner","_sign","_button","_pressure_plate","_fence","_pane","_chain",
+                        "_lantern","_candle","_skull","_head","_anvil","_torch","_rail","_sapling","_coral",
+                        "_coral_fan","_wall_fan","_lightning_rod","_repeater","_comparator","_campfire","_fire"}) {
+        if (name.ends_with(suffix)) return style(0,0,SpanFlags::None,0);
+    }
+    for (;;) {
+        std::string key = "minecraft:" + std::string(name);
+        for (auto ending : {"","s","_planks"}) {
+            const auto candidate = key + ending;
+            if (auto it = overrides_.find(candidate); it != overrides_.end()) return it->second;
+            if (auto it = defaults_.find(candidate); it != defaults_.end()) return it->second;
+        }
+        const auto before = name;
+        for (std::string_view suffix : {"_double_slab","_slab","_stairs","_wall","_fence_gate","_trapdoor","_door","_shelf"}) {
+            if (name.ends_with(suffix)) { name.remove_suffix(suffix.size()); break; }
+        }
+        if (before != name) continue;
+        for (std::string_view prefix : {"waxed_","polished_","chiseled_","smooth_","cut_","cracked_","mossy_",
+                                        "infested_","stripped_","lit_","normal_","suspicious_"}) {
+            if (name.starts_with(prefix)) { name.remove_prefix(prefix.size()); break; }
+        }
+        if (before != name) continue;
+        if (name == "powder_snow") name = "snow";
+        else if (name == "wooden" || name == "fence_gate" || name == "trapdoor") name = "oak_planks";
+        else break;
+    }
     return fallback_;
+}
+
+MaterialStyle ColorLut::tinted(std::string_view material, std::string_view biome) const {
+    auto result = lookup(material);
+    const bool grass = material == "minecraft:grass" || material == "minecraft:grass_block";
+    const bool leaves = material.ends_with("_leaves") && !material.ends_with("cherry_leaves") &&
+        !material.ends_with("pale_oak_leaves") && !material.ends_with("azalea_leaves");
+    if (!grass && !leaves && result.surface != SpanFlags::Water) return result;
+    if (biome.starts_with("minecraft:")) biome.remove_prefix(10);
+    unsigned vegetation = 0x91bd59, water = 0x448bca;
+    const auto has = [&](std::string_view part) { return biome.find(part) != biome.npos; };
+    if (has("swamp")) { vegetation = 0x6a7039; water = 0x617b64; }
+    else if (has("jungle")) vegetation = 0x59c93c;
+    else if (has("savanna") || has("desert") || has("mesa") || has("badlands")) vegetation = 0xbfb755;
+    else if (has("taiga") || has("snow") || has("frozen")) { vegetation = 0x80a58b; water = 0x435eaf; }
+    else if (has("dark_forest") || has("roofed")) vegetation = 0x527a40;
+    else if (has("forest")) vegetation = has("birch") ? 0x88bb67 : 0x79b453;
+    else if (has("cherry")) { vegetation = 0xb6db61; water = 0x5db7ad; }
+    else if (has("meadow")) vegetation = 0x82b772;
+    else if (has("pale_garden")) vegetation = 0x92978c;
+    else if (has("warm_ocean")) water = has("lukewarm") ? 0x45a4bd : 0x43c5bc;
+    else if (has("cold_ocean")) water = 0x405ead;
+    if (result.surface == SpanFlags::Water) {
+        auto it = waterColors_.find(biome);
+        if (it == waterColors_.end()) it = waterColors_.find("default");
+        if (it != waterColors_.end()) water = it->second;
+        result.topLinear = linearRgb(water);
+        result.sideLinear = result.topLinear;
+    } else {
+        const auto tint = linearRgb(vegetation);
+        const auto plains = linearRgb(0x91bd59);
+        for (int i = 0; i < 3; ++i) {
+            const float multiplier = tint[i] / plains[i];
+            result.topLinear[i] = std::min(1.0F, result.topLinear[i] * multiplier);
+            if (leaves) result.sideLinear[i] = std::min(1.0F, result.sideLinear[i] * multiplier);
+        }
+    }
+    return result;
 }
 
 void ColorLut::replaceOverrides(Table overrides) {

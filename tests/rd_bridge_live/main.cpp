@@ -74,6 +74,7 @@ void testSplicePlannerAllModes() {
     const void* swap = reinterpret_cast<const void*>(0x1000);
     const auto sc0 = fakeAtt(0x2000, 1, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, W, H, 1, AttachmentName::Other, swap, 0);
 
+    std::array<CommandListSummary, 3> arkeFrame;
     // 1. Arke + Photon 1.4 topology (CL[6] Arke Iris -> CL[7..9] Bedrock HUD)
     {
         const auto depth0 = fakeAtt(0x3000, 2, DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_D24_UNORM_S8_UINT, W, H, 1, AttachmentName::Depthtex0);
@@ -92,8 +93,9 @@ void testSplicePlannerAllModes() {
         PassSummary pHud{};
         pHud.colors[0] = sc0; pHud.colorCount = 1; pHud.draws = 1;
         clHud.passes = {pHud};
+        arkeFrame = {clPrep, clArke, clHud};
         std::array<const CommandListSummary*, 3> lists{&clPrep, &clArke, &clHud};
-        const auto plan = planSplice({lists, swap, 0}, W, H, true);
+        const auto plan = planSplice({lists, swap, 0}, W, H);
         require(plan.has_value(), "Arke splice plan must match");
         require(plan->mode == RenderMode::ArkeL1Composite, "Mode must be ArkeL1Composite");
         require(plan->insertBeforeIndex == 2, "Arke splice must insert immediately after Arke CL and before HUD CL");
@@ -124,7 +126,7 @@ void testSplicePlannerAllModes() {
         pCloud.colors[0] = hdr; pCloud.colorCount = 1; pCloud.depth = dsv; pCloud.hasDepthBinding = true; pCloud.draws = 1;
         clClouds.passes = {pCloud};
         std::array<const CommandListSummary*, 4> lists{&clGb, &clLit, &clSky, &clClouds};
-        const auto plan = planSplice({lists, swap, 0}, W, H, false);
+        const auto plan = planSplice({lists, swap, 0}, W, H);
         require(plan.has_value(), "Deferred splice plan must match");
         require(plan->mode == RenderMode::VanillaDeferredHdr, "Mode must be VanillaDeferredHdr");
         require(plan->insertBeforeIndex == 3, "Deferred splice must insert right after Sky and before Clouds");
@@ -147,13 +149,17 @@ void testSplicePlannerAllModes() {
         pHand.colors[0] = msColor; pHand.colorCount = 1; pHand.depth = msDepth; pHand.hasDepthBinding = true; pHand.draws = 1;
         clHand.passes = {pHand};
         std::array<const CommandListSummary*, 3> lists{&clTerrain, &clClear, &clHand};
-        const auto plan = planSplice({lists, swap, 0}, W, H, false);
+        const auto plan = planSplice({lists, swap, 0}, W, H);
         require(plan.has_value(), "Classic MSAA splice plan must match");
         require(plan->mode == RenderMode::VanillaClassicDx12, "Mode must be VanillaClassicDx12");
         require(plan->insertBeforeIndex == 1, "Classic splice must insert immediately before mid-frame depth clear");
         require(plan->useHardwareDepthTest && plan->outputSrgbEncode, "Classic MSAA must select HW depth test + sRGB encode");
     }
-    std::cout << "PASS splice_planner (ArkeL1 + VanillaDeferredHdr + VanillaClassicMSAA)\n";
+    const std::array<const CommandListSummary*,3> resumed{&arkeFrame[0],&arkeFrame[1],&arkeFrame[2]};
+    const auto plan = planSplice({resumed,swap,0},W,H);
+    require(plan && plan->mode == RenderMode::ArkeL1Composite && plan->optionalHostColor,
+        "Re-enabled Arke did not reacquire host sky and scene depth");
+    std::cout << "PASS splice_planner (Arke ON -> VanillaDeferredHdr -> VanillaClassicMSAA -> Arke ON)\n";
 }
 
 struct GpuHarness {
