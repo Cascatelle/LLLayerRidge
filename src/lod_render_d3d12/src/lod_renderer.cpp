@@ -93,6 +93,7 @@ struct GeometryConstants {
     Matrix4 viewProjection;
     std::array<float, 4> fogColorStart;
     std::array<float, 4> fogEnd;
+    std::array<float, 4> sunAndSkyLight;
 };
 
 struct TileConstants {
@@ -112,7 +113,7 @@ struct CompositeConstants {
     float outputRadianceScale;
 };
 
-static_assert(sizeof(GeometryConstants) == 24 * sizeof(std::uint32_t));
+static_assert(sizeof(GeometryConstants) == 28 * sizeof(std::uint32_t));
 static_assert(sizeof(TileConstants) == 4 * sizeof(std::uint32_t));
 static_assert(sizeof(CompositeConstants) == 61 * sizeof(std::uint32_t));
 
@@ -267,6 +268,7 @@ struct GpuTile {
     std::int64_t originX{};
     std::int64_t originZ{};
     float scale{};
+    std::int16_t minY{}, maxY{};
     std::uint64_t lastUse{};
 };
 
@@ -503,6 +505,14 @@ void LodRendererD3D12::uploadTile(ID3D12GraphicsCommandList* list, const lod::Ti
     tile.originX = mesh.originBlockX;
     tile.originZ = mesh.originBlockZ;
     tile.scale = static_cast<float>(tileSize / static_cast<std::int64_t>(lod::kTileCols));
+    tile.minY = std::numeric_limits<std::int16_t>::max();
+    tile.maxY = std::numeric_limits<std::int16_t>::min();
+    for (const auto* vertices : {&mesh.opaqueVertices, &mesh.waterVertices}) {
+        for (const auto& vertex : *vertices) {
+            tile.minY = std::min(tile.minY, vertex.y);
+            tile.maxY = std::max(tile.maxY, vertex.y);
+        }
+    }
     tile.lastUse = submissionFence;
     void* mapped = nullptr;
     const D3D12_RANGE readRange{0, 0};
@@ -615,8 +625,21 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
             std::isfinite(view.outputRadianceScale) && view.outputRadianceScale >= 0.0F ? view.outputRadianceScale : 1.0F;
     }
     const auto viewProjection = storeMatrix(DirectX::XMMatrixMultiply(loadMatrix(view.view), lodProjection));
+    std::array<std::array<float, 4>, 6> clipPlanes{};
+    for (std::size_t row = 0; row < 4; ++row) {
+        const auto* p = viewProjection.data() + row * 4;
+        clipPlanes[0][row] = p[3] + p[0];
+        clipPlanes[1][row] = p[3] - p[0];
+        clipPlanes[2][row] = p[3] + p[1];
+        clipPlanes[3][row] = p[3] - p[1];
+        clipPlanes[4][row] = p[2];
+        clipPlanes[5][row] = p[3] - p[2];
+    }
     const GeometryConstants geometry{viewProjection,
-        {view.fogColor[0], view.fogColor[1], view.fogColor[2], view.fogStart}, {view.fogEnd, 0, 0, 0}};
+        {view.fogColor[0], view.fogColor[1], view.fogColor[2], view.fogStart},
+        {view.fogEnd, std::clamp(view.ambientLight, 0.0F, 1.0F), 0, 0},
+        {view.sunDirection[0], view.sunDirection[1], view.sunDirection[2],
+         std::clamp(view.skyLightScale, 0.12F, 1.0F)}};
 
     impl.ensureSurfaces(width, height, attachments.resourceGeneration);
     const auto& geometryPsos = impl.geometryFor(rightHanded);
@@ -631,7 +654,14 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
     const auto& camera = view.cameraPosDouble;
     for (auto& [key, tile] : impl.tiles) {
         const auto origin = lod::computeTileOriginRelative(tile.originX, tile.originZ, camera[0], camera[1], camera[2]);
-        const auto half = static_cast<double>(tile.scale) * (lod::kTileCols / 2);
+        const auto half = tile.scale * static_cast<float>(lod::kTileCols / 2);
+        const auto halfY = (tile.maxY - tile.minY) * 0.5F;
+        const std::array center{origin[0] + half, origin[1] + tile.minY + halfY, origin[2] + half};
+        if (std::ranges::any_of(clipPlanes, [&](const auto& plane) {
+            const auto furthest = plane[3] + plane[0] * center[0] + plane[1] * center[1] + plane[2] * center[2] +
+                (std::abs(plane[0]) + std::abs(plane[2])) * half + std::abs(plane[1]) * halfY;
+            return furthest < -0.001F;
+        })) continue;
         const auto distance = std::hypot(static_cast<double>(tile.originX) - camera[0] + half,
                                          static_cast<double>(tile.originZ) - camera[2] + half);
         draws.push_back({&tile, {{origin[0], origin[1], origin[2], tile.scale}}, distance});
@@ -665,7 +695,8 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
     list->SetGraphicsRoot32BitConstants(0, rootDwords<GeometryConstants>, &geometry, 0);
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     list->SetPipelineState(geometryPsos.opaque.Get());
-    for (const auto& draw : draws) {
+    for (auto it = draws.rbegin(); it != draws.rend(); ++it) {
+        const auto& draw = *it;
         draw.tile->lastUse = fence;
         drawPart(list, draw.tile->opaque, draw.constantsForTile);
     }

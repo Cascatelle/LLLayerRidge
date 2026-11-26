@@ -5,6 +5,7 @@
 #include <functional>
 #include <optional>
 #include <span>
+#include <stop_token>
 
 namespace horizon::leveldb_importer {
 
@@ -38,7 +39,8 @@ public:
     using Filter = std::function<bool(const SubChunkKey&)>;
 
     // Reads a closed world or a consistent snapshot. Returning false stops enumeration.
-    [[nodiscard]] LevelDbStats forEachSubChunk(const Visitor& visit, const Filter& filter = {}) const;
+    [[nodiscard]] LevelDbStats forEachSubChunk(
+        const Visitor& visit, const Filter& filter = {}, std::stop_token stop = {}) const;
 
 private:
     std::filesystem::path directory_;

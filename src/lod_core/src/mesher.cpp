@@ -243,6 +243,9 @@ TileMesh buildTileMesh(const LodTile& tile, const ColorLut& colors) {
                         add(Normal::NegY, span.y0, x, {z, z + 1});
                     }
                     const auto side = [&](Normal normal, int plane, int u, int nx, int nz) {
+                        if (!opaque && (nx < 0 || nz < 0 || nx >= width || nz >= width)) {
+                            return;
+                        }
                         subtract({span.y0, span.y1}, blockersAt(nx, nz, opaque),
                                  [&](Interval exposed) { add(normal, plane, u, exposed); });
                     };

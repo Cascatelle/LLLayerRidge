@@ -1,5 +1,19 @@
 # HorizonBedrock
 
+## M1 游戏内实时地形
+
+LeviLamina 客户端包 `0.1.0-m1.0` 默认在 `pocMode: "off"` 时启用实时远景。支持原版 Classic、Vibrant Visuals 和 Arke + Photon 的 D3D12 合成路径。F9 切换显示，F8 和 `trigger_capture` 继续用于 M0 诊断。
+
+| 配置 | 默认值 | 作用 |
+| --- | --- | --- |
+| `enableLiveLod` | `true` | 采集游戏已加载的真实子区块并在后台更新 LOD |
+| `lodRadiusChunks` | `128` | 相机周围的调度与单人预导入半径，可设为 16–256 区块 |
+| `enableSingleplayerPreImport` | `true` | 对还没有缓存的维度尝试读取已有的单人 LevelDB 地形 |
+| `extendVanillaFog` | `true` | 在已显示 LOD 时延长原版空气雾 |
+| `toggleLodHotkeyVk` | `120` | 切换实时 LOD 显示的虚拟键码 |
+
+缓存位于模组的 `data/worlds/`。每个世界一个 SQLite WAL 文件，维度独立索引。多人地图的远景数据来自客户端已收到并采集过的区块。单人后台导入也可读取存档里已有、客户端当前未加载的地形。读档期间若原版正在写入 LevelDB，预导入会重试，实时采集继续运行。
+
 WO-01 提供跨版本地形 LOD 核心、独立 D3D12 后端和 Win32 预览器。
 
 | 目标 | 职责 |

@@ -25,8 +25,8 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using render::RenderMode;
 constexpr std::size_t kFrameSlots = 4;
-constexpr std::size_t kPendingTiles = 256;
-constexpr std::size_t kUploadsPerFrame = 16;
+constexpr std::size_t kPendingTiles = 1024;
+constexpr std::size_t kUploadsPerFrame = 24;
 constexpr DWORD kWaitMs = 2000;
 constexpr std::size_t kHookImplementations = 4;
 constexpr std::size_t kMaxPasses = 512;
@@ -308,8 +308,6 @@ struct D3d12RenderBridge::Impl {
         std::int64_t lastPresent{};
         bool gameWindow{};
     };
-    struct PendingTile { lod::TileKey key; lod::TileMesh mesh; };
-
     probe::HookOps ops{};
     probe::D3d12TopologyProbe::ErrorHandler onError;
     BridgeSettings settings;
@@ -325,20 +323,66 @@ struct D3d12RenderBridge::Impl {
     std::unordered_map<const void*, IDXGISwapChain*> swapAliases;
     IDXGISwapChain* mainSwap{};
     std::condition_variable_any queueSpace;
-    std::deque<PendingTile> pending;
+    std::deque<std::vector<lod::TileUpdate>> pending;
+    std::size_t pendingCount{};
     CameraState camera;
     std::int64_t worldEpoch{}, frequency{};
     std::uint64_t resourceId{}, resourceGeneration{}, tileGeneration{}, spliceCount{}, errors{};
-    std::size_t uploaded{};
+    std::atomic<std::int64_t> requestedEpoch{}, uploadedEpoch{};
+    std::atomic<std::size_t> uploaded{};
     std::optional<RenderMode> lastMode;
     bool active{}, failed{};
     std::unique_ptr<GpuContext> gpu;
+
+    void syncEpoch() {
+        const auto epoch = requestedEpoch.load();
+        if (worldEpoch == epoch) return;
+        worldEpoch = epoch;
+        ++tileGeneration;
+        pending.clear();
+        pendingCount = 0;
+        uploaded = 0;
+        if (camera.worldEpoch != epoch) camera.inLevel = false;
+        queueSpace.notify_all();
+    }
+
+    lod::TileUpdate* pendingSingle(const lod::TileKey& key) {
+        // Cut changes are ordered transactions. Coalesce single-tile edits only
+        // within the suffix after the last cut change.
+        for (auto it = pending.rbegin(); it != pending.rend() && it->size() == 1; ++it) {
+            if (it->front().key == key) return &it->front();
+        }
+        return nullptr;
+    }
+
+    bool queueTiles(std::int64_t epoch, std::vector<lod::TileUpdate> changes) {
+        if (failed || epoch != worldEpoch || epoch != requestedEpoch) return false;
+        if (changes.empty()) return true;
+        if (changes.size() == 1) {
+            if (auto* previous = pendingSingle(changes.front().key)) {
+                *previous = std::move(changes.front());
+                return true;
+            }
+        }
+        if (changes.size() > kPendingTiles - pendingCount) return false;
+        pendingCount += changes.size();
+        pending.push_back(std::move(changes));
+        return true;
+    }
+
+    bool queueTile(std::int64_t epoch, const lod::TileKey& key, std::optional<lod::TileMesh> mesh) {
+        std::vector<lod::TileUpdate> changes;
+        changes.push_back({key, std::move(mesh)});
+        return queueTiles(epoch, std::move(changes));
+    }
 
     void fail(std::string_view message) noexcept {
         ++errors;
         if (std::exchange(failed, true)) return;
         tracking.store(false, std::memory_order_relaxed);
         pending.clear();
+        pendingCount = 0;
+        uploaded = 0;
         queueSpace.notify_all();
         try {
             if (onError) onError(message);
@@ -814,7 +858,7 @@ struct D3d12RenderBridge::Impl {
         std::optional<SplicePlan> plan;
         CameraState cam{};
         BridgeSettings cfg{};
-        std::vector<PendingTile> toUpload;
+        std::vector<lod::TileUpdate> toUpload;
         std::uint64_t resGen{};
         std::uint64_t curTileGen{};
         UINT swapW{}, swapH{};
@@ -828,6 +872,7 @@ struct D3d12RenderBridge::Impl {
                 origin(queue, count, lists);
                 return;
             }
+            state->syncEpoch();
             const auto swapIt = state->swaps.find(state->mainSwap);
             if (swapIt == state->swaps.end() || swapIt->second.queue != queue) {
                 origin(queue, count, lists);
@@ -869,11 +914,6 @@ struct D3d12RenderBridge::Impl {
             resGen = state->resourceGeneration;
             curTileGen = state->tileGeneration;
             needClearTiles = state->gpu && state->gpu->tileGeneration != curTileGen;
-            while (!state->pending.empty() && toUpload.size() < kUploadsPerFrame) {
-                toUpload.push_back(std::move(state->pending.front()));
-                state->pending.pop_front();
-            }
-            if (!toUpload.empty()) state->queueSpace.notify_all();
             shouldSplice = true;
         }
 
@@ -909,10 +949,26 @@ struct D3d12RenderBridge::Impl {
 
             auto& slot = ctx.frames[ctx.nextFrame % kFrameSlots];
             if (slot.fence > completed) {
-                if (!ctx.wait(slot.fence)) {
-                    throw std::runtime_error("Timed out waiting for LOD frame slot");
+                origin(queue, count, lists);
+                return;
+            }
+            {
+                std::lock_guard lock(gate);
+                if (state->requestedEpoch == cam.worldEpoch) {
+                    std::size_t uploads{}, changes{};
+                    while (!state->pending.empty()) {
+                        auto& batch = state->pending.front();
+                        const auto batchUploads = static_cast<std::size_t>(std::ranges::count_if(batch,
+                            [](const auto& item) { return item.mesh.has_value(); }));
+                        if (changes && (uploads + batchUploads > kUploadsPerFrame || changes + batch.size() > 256)) break;
+                        uploads += batchUploads;
+                        changes += batch.size();
+                        state->pendingCount -= batch.size();
+                        std::move(batch.begin(), batch.end(), std::back_inserter(toUpload));
+                        state->pending.pop_front();
+                    }
+                    if (!toUpload.empty()) state->queueSpace.notify_all();
                 }
-                ctx.renderer->collectCompleted(ctx.fence->GetCompletedValue());
             }
 
             nextFenceValue = ctx.lastExecuted + 1;
@@ -921,11 +977,12 @@ struct D3d12RenderBridge::Impl {
             auto* cmd = slot.list.Get();
 
             for (const auto& item : toUpload) {
-                ctx.renderer->uploadTile(cmd, item.key, item.mesh, nextFenceValue);
+                if (item.mesh) ctx.renderer->uploadTile(cmd, item.key, *item.mesh, nextFenceValue);
+                else ctx.renderer->removeTile(item.key);
             }
 
             const auto tileCountNow = ctx.renderer->tileCount();
-            if (tileCountNow > 0) {
+            if (tileCountNow > 0 && cam.drawLod && state->requestedEpoch == cam.worldEpoch) {
                 // Create non-owning host RTV view.
                 D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
                 rtvDesc.Format = plan->colorTarget.viewFormat;
@@ -981,12 +1038,15 @@ struct D3d12RenderBridge::Impl {
                 view.sceneDepthIsReverseZ = false;
                 view.enableDepthCompare = true;
                 view.clearDepthOnly = false;
-                view.depthEpsilon = 0.25F;
+                view.depthEpsilon = 1.25F;
                 view.rightHanded = cam.proj[11] < 0.0F;
                 view.outputSrgbEncode = plan->outputSrgbEncode;
                 view.useHostSkyFog = plan->optionalHostColor.has_value();
                 view.flipHostTexturesY = (plan->mode == RenderMode::ArkeL1Composite);
                 view.outputRadianceScale = (plan->mode == RenderMode::VanillaDeferredHdr) ? cfg.hdrRadianceScale : 1.0F;
+                view.sunDirection = cam.sunDirection;
+                view.skyLightScale = cam.skyLightScale;
+                view.ambientLight = cam.ambientLight;
 
                 ctx.renderer->recordLodPass(cmd, view, att);
 
@@ -1005,6 +1065,7 @@ struct D3d12RenderBridge::Impl {
 
             std::lock_guard lock(gate);
             state->uploaded = tileCountNow;
+            state->uploadedEpoch = cam.worldEpoch;
             state->lastMode = plan->mode;
             ++state->spliceCount;
         } catch (const std::exception& e) {
@@ -1147,6 +1208,7 @@ bool D3d12RenderBridge::stop() noexcept {
             Impl::observer = nullptr;
         }
         state.pending.clear();
+        state.pendingCount = 0;
         state.queueSpace.notify_all();
         if (state.gpu) {
             Impl::InternalScope scope;
@@ -1186,23 +1248,15 @@ void D3d12RenderBridge::setActive(bool active) {
     Impl::tracking.store(state.active, std::memory_order_release);
 }
 
-void D3d12RenderBridge::setWorldEpoch(std::int64_t epoch) {
-    auto& state = *impl_;
-    std::lock_guard lock(Impl::gate);
-    if (state.worldEpoch != epoch) {
-        state.worldEpoch = epoch;
-        ++state.tileGeneration;
-        state.pending.clear();
-        state.uploaded = 0;
-        state.camera.inLevel = false;
-        state.queueSpace.notify_all();
-    }
+void D3d12RenderBridge::setWorldEpoch(std::int64_t epoch) noexcept {
+    impl_->requestedEpoch = epoch;
 }
 
 void D3d12RenderBridge::publishCamera(const CameraState& camera) {
     auto& state = *impl_;
-    std::lock_guard lock(Impl::gate);
-    if (camera.worldEpoch == state.worldEpoch) {
+    std::unique_lock lock(Impl::gate, std::try_to_lock);
+    if (!lock) return;
+    if (camera.worldEpoch == state.requestedEpoch) {
         state.camera = camera;
     }
 }
@@ -1212,15 +1266,40 @@ bool D3d12RenderBridge::enqueueTile(std::int64_t epoch, const lod::TileKey& key,
     auto& state = *impl_;
     std::unique_lock lock(Impl::gate);
     state.queueSpace.wait(lock, stop, [&] {
-        return state.failed || epoch != state.worldEpoch || state.pending.size() < kPendingTiles;
+        state.syncEpoch();
+        return state.failed || epoch != state.worldEpoch || state.pendingCount < kPendingTiles || state.pendingSingle(key);
     });
-    if (state.failed || stop.stop_requested() || epoch != state.worldEpoch) return false;
-    state.pending.push_back({key, std::move(mesh)});
-    return true;
+    return !stop.stop_requested() && state.queueTile(epoch, key, std::move(mesh));
+}
+
+bool D3d12RenderBridge::tryEnqueueTile(std::int64_t epoch, const lod::TileKey& key, lod::TileMesh mesh) {
+    auto& state = *impl_;
+    std::lock_guard lock(Impl::gate);
+    state.syncEpoch();
+    return state.queueTile(epoch, key, std::move(mesh));
+}
+
+bool D3d12RenderBridge::removeTile(std::int64_t epoch, const lod::TileKey& key) {
+    auto& state = *impl_;
+    std::lock_guard lock(Impl::gate);
+    state.syncEpoch();
+    return state.queueTile(epoch, key, std::nullopt);
+}
+
+bool D3d12RenderBridge::enqueueTileUpdates(std::int64_t epoch, std::vector<lod::TileUpdate> changes) {
+    auto& state = *impl_;
+    std::lock_guard lock(Impl::gate);
+    state.syncEpoch();
+    return state.queueTiles(epoch, std::move(changes));
+}
+
+std::size_t D3d12RenderBridge::uploadedTileCount() const noexcept {
+    return impl_->uploadedEpoch == impl_->requestedEpoch ? impl_->uploaded.load() : 0;
 }
 
 std::string D3d12RenderBridge::diagnostics() const {
     const auto& state = *impl_;
+    std::lock_guard submitLock(Impl::submissionGate);
     std::lock_guard lock(Impl::gate);
     HRESULT removed = S_OK;
     if (state.gpu && state.gpu->device) {
@@ -1229,8 +1308,8 @@ std::string D3d12RenderBridge::diagnostics() const {
     }
     return std::format(
         "active={} failed={} mode={} splices={} uploaded={} pending={} swaps={} res={} rtv={} dsv={} hooks={} errs={} devRemoved=0x{:08X}",
-        state.active, state.failed, modeName(state.lastMode), state.spliceCount, state.uploaded,
-        state.pending.size(), state.swaps.size(), state.resources.size(), state.rtvs.size(),
+        state.active, state.failed, modeName(state.lastMode), state.spliceCount, uploadedTileCount(),
+        state.pendingCount, state.swaps.size(), state.resources.size(), state.rtvs.size(),
         state.dsvs.size(), state.hooks.size(), state.errors, static_cast<UINT>(removed));
 }
 

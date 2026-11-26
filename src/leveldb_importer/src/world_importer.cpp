@@ -111,7 +111,7 @@ void applyOfflineSky(std::span<SubChunkSnapshot> snapshots, std::int32_t dimensi
 }
 
 void ingestStagedSubChunks(sqlite3* raw, TileDatabase& tiles, const ImportOptions& opts,
-    std::int64_t epoch, ImportStats& stats) {
+    std::int64_t epoch, ImportStats& stats, std::stop_token stop) {
     const ColorLut colors;
     TileBatch batch(tiles);
     Statement read(raw, "SELECT tile_x, tile_z, chunk_x, chunk_z, section_y, sequence, payload FROM subchunks "
@@ -128,6 +128,7 @@ void ingestStagedSubChunks(sqlite3* raw, TileDatabase& tiles, const ImportOption
         revision = 0;
     };
     while (read.step()) {
+        if (stop.stop_requested()) return;
         const TileKey tileKey{stats.worldHash, opts.dimension, 0,
             static_cast<std::int32_t>(read.integer(0)), static_cast<std::int32_t>(read.integer(1))};
         if (current != tileKey) {
@@ -161,7 +162,7 @@ std::int32_t parentCoordinate(std::int32_t value) {
 }
 
 void buildParents(TileDatabase& tiles, std::uint64_t worldHash, std::int32_t dimension, std::uint8_t maxLod,
-    std::int64_t epoch) {
+    std::int64_t epoch, std::stop_token stop) {
     for (std::uint8_t level = 1; level <= maxLod; ++level) {
         const auto childLevel = static_cast<std::uint8_t>(level - 1);
         std::set<std::pair<std::int32_t, std::int32_t>> parents;
@@ -170,6 +171,7 @@ void buildParents(TileDatabase& tiles, std::uint64_t worldHash, std::int32_t dim
         }
         TileBatch batch(tiles);
         for (const auto& [x, z] : parents) {
+            if (stop.stop_requested()) return;
             const auto baseX = x * 2;
             const auto baseZ = z * 2;
             auto found = tiles.queryRect(worldHash, dimension, childLevel, baseX, baseZ, baseX + 1, baseZ + 1);
@@ -222,8 +224,9 @@ void validateWorldOutputPath(const fs::path& worldDir, const fs::path& output) {
     }
 }
 
-ImportStats importBedrockWorld(const ImportOptions& opts) {
+ImportStats importBedrockWorld(const ImportOptions& opts, std::stop_token stop) {
     const auto start = std::chrono::steady_clock::now();
+    if (stop.stop_requested()) return {};
     if (opts.maxLod > kMaxLod) {
         throw std::invalid_argument("Requested import LOD exceeds the supported range");
     }
@@ -239,7 +242,7 @@ ImportStats importBedrockWorld(const ImportOptions& opts) {
     const auto epoch = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     ImportStats stats;
-    stats.worldHash = hashWorld(world);
+    stats.worldHash = opts.worldHash.value_or(hashWorld(world));
     fs::create_directories(outDb.parent_path());
     const StagingDirectory staging(outDb.parent_path());
     const auto stagingTiles = staging.path / "tiles.sqlite";
@@ -269,15 +272,18 @@ ImportStats importBedrockWorld(const ImportOptions& opts) {
                 return key.dimension == opts.dimension && (opts.maxRadiusChunks == 0 ||
                     (std::abs(static_cast<std::int64_t>(key.chunkX) - opts.centerChunkX) <= opts.maxRadiusChunks &&
                      std::abs(static_cast<std::int64_t>(key.chunkZ) - opts.centerChunkZ) <= opts.maxRadiusChunks));
-            });
+            }, stop);
+            if (stop.stop_requested()) return stats;
             transaction.commit();
         }
         TileDatabase tiles(stagingTiles);
-        ingestStagedSubChunks(raw.get(), tiles, opts, epoch, stats);
-        buildParents(tiles, stats.worldHash, opts.dimension, opts.maxLod, epoch);
+        ingestStagedSubChunks(raw.get(), tiles, opts, epoch, stats, stop);
+        if (stop.stop_requested()) return stats;
+        buildParents(tiles, stats.worldHash, opts.dimension, opts.maxLod, epoch, stop);
+        if (stop.stop_requested()) return stats;
         stats.generated = tiles.stats();
     }
-    if (stats.generated.tileCount != 0) {
+    if (!stop.stop_requested() && stats.generated.tileCount != 0) {
         TileDatabase output(outDb);
         output.replaceWorldFrom(stagingTiles, stats.worldHash, opts.dimension);
     }

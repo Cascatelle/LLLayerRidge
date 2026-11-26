@@ -1250,14 +1250,14 @@ bool D3d12TopologyProbe::stop() noexcept {
 
 bool D3d12TopologyProbe::readyForCapture() const {
     const auto& state = *impl_;
-    std::lock_guard lock(Impl::gate);
-    return state.running && !state.requested && !state.active && !state.completed && !state.writing;
+    std::unique_lock lock(Impl::gate, std::try_to_lock);
+    return lock && state.running && !state.requested && !state.active && !state.completed && !state.writing;
 }
 
 bool D3d12TopologyProbe::requestCapture(std::string_view captureId, const std::filesystem::path& directory) {
     auto& state = *impl_;
-    std::lock_guard lock(Impl::gate);
-    if (!state.running || state.requested || state.active || state.completed || state.writing) return false;
+    std::unique_lock lock(Impl::gate, std::try_to_lock);
+    if (!lock || !state.running || state.requested || state.active || state.completed || state.writing) return false;
     auto job = std::make_unique<Capture>();
     job->id = captureId;
     job->directory = directory;

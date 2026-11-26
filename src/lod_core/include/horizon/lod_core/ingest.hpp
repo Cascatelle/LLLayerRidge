@@ -13,6 +13,7 @@ namespace horizon::lod {
 [[nodiscard]] LodTile ingestTile(
     TileKey key, std::span<const SubChunkSnapshot> snapshots,
     std::int64_t worldEpoch, std::uint64_t revision, const ColorLut& colors,
-    std::optional<SectionRange> sectionRange = std::nullopt);
+    std::optional<SectionRange> sectionRange = std::nullopt,
+    const LodTile* previous = nullptr);
 
 } // namespace horizon::lod

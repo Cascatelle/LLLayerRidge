@@ -119,6 +119,20 @@ target("leveldb_importer")
     add_includedirs("src")
 target_end()
 
+target("lod_engine")
+    set_kind("static")
+    add_deps("lod_core", "lod_storage", "leveldb_importer", {public = true})
+    add_files("src/lod_engine/src/*.cpp")
+    add_headerfiles("src/lod_engine/include/(horizon/lod_engine/*.hpp)")
+    add_includedirs("src/lod_engine/include", {public = true})
+target_end()
+
+target("lod_engine_tests")
+    set_kind("binary")
+    add_deps("lod_engine")
+    add_files("tests/lod_engine/main.cpp")
+target_end()
+
 target("lod_render_d3d12")
     set_kind("static")
     add_rules("hlsl_dxc")
@@ -202,10 +216,10 @@ target("horizon_bedrock")
         add_rules("@levibuildscript/modpacker", {
             modName = "HorizonBedrock",
             modFile = "horizon_bedrock.dll",
-            modVersion = "0.1.0-m0.4"
+            modVersion = "0.1.0-m1.0"
         })
         add_packages("levilamina", "levibuildscript", "glm", "nlohmann_json")
-        add_deps("rd_bridge_probe", "rd_bridge_live", "lod_render_d3d12", "lod_storage")
+        add_deps("rd_bridge_probe", "rd_bridge_live", "lod_engine")
         add_defines("UNICODE", "_UNICODE")
         add_cxxflags("-Wno-microsoft-cast", "-Wno-invalid-offsetof", "-Wno-overloaded-virtual",
             "-Wno-ignored-qualifiers", "-Wno-missing-field-initializers", "-Wno-pragma-system-header-outside-header",

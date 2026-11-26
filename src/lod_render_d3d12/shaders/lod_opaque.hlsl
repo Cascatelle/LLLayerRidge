@@ -2,6 +2,7 @@ cbuffer FrameConstants : register(b0) {
     row_major float4x4 viewProjection;
     float4 fogColorStart;
     float4 fogEndPadding;
+    float4 sunAndSkyLight;
 };
 
 cbuffer TileConstants : register(b1) {
@@ -37,9 +38,10 @@ VertexOutput VSMain(VertexInput input) {
 
 float4 PSMain(VertexOutput input) : SV_Target0 {
     clip(input.color.a - 0.5 / 255.0);
-    const float3 sunDirection = normalize(float3(-0.45, 0.8, -0.35));
+    const float3 sunDirection = normalize(sunAndSkyLight.xyz);
     float sun = saturate(dot(input.normal, sunDirection));
-    float3 lighting = 0.18 + input.light.x * (0.34 + 0.48 * sun)
+    float3 lighting = fogEndPadding.y + input.light.x * sunAndSkyLight.w *
+        (0.34 + 0.48 * sun * step(0.0, sunDirection.y))
         + input.light.y * float3(0.70, 0.48, 0.28);
     float fog = saturate((length(input.relativePosition) - fogColorStart.w) /
                          max(fogEndPadding.x - fogColorStart.w, 0.001));

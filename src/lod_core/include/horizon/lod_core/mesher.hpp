@@ -44,6 +44,11 @@ struct TileMesh {
     MeshStatistics statistics;
 };
 
+struct TileUpdate {
+    TileKey key;
+    std::optional<TileMesh> mesh; // A disengaged mesh removes the tile.
+};
+
 [[nodiscard]] std::array<float, 3> computeTileOriginRelative(
     std::int64_t tileBlockX, std::int64_t tileBlockZ, double camX, double camY, double camZ) noexcept;
 

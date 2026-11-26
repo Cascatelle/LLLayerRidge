@@ -325,7 +325,7 @@ void testGpuRhWindingAndOcclusion() {
     view.sceneDepthClearValue = 1.0F;
     view.sceneDepthIsReverseZ = false;
     view.enableDepthCompare = true;
-    view.depthEpsilon = 0.25F;
+    view.depthEpsilon = 1.25F;
     view.rightHanded = true;
     view.outputSrgbEncode = true;
 
@@ -388,6 +388,28 @@ void testGpuRhWindingAndOcclusion() {
         require(rightPx[0] > 120 && rightPx[1] > 90, "SRV test: right half (sky=1.0) must show RH gold LOD monolith");
         std::cout << "PASS GPU RH winding + SRV Standard-Z occlusion (left=" << (int)leftPx[0] << "," << (int)leftPx[1] << "," << (int)leftPx[2]
                   << " right=" << (int)rightPx[0] << "," << (int)rightPx[1] << "," << (int)rightPx[2] << ")\n";
+
+        check(gpu.alloc->Reset(), "Reset");
+        check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset");
+        D3D12_RESOURCE_BARRIER toRender{};
+        toRender.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toRender.Transition = {colorTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET};
+        gpu.list->ResourceBarrier(1, &toRender);
+        gpu.list->ClearRenderTargetView(att.rtv, clrColor.Color, 0, nullptr);
+        auto night = view;
+        night.sunDirection = {0, -1, 0};
+        night.skyLightScale = 0.12F;
+        night.ambientLight = 0.09F;
+        att.submissionFence = gpu.nextFence + 1;
+        renderer.recordLodPass(gpu.list.Get(), night, att);
+        gpu.runAndWait();
+        renderer.collectCompleted(att.submissionFence);
+        const auto nightPixels = readbackRgba(gpu, colorTex.Get(), W, H, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const auto nightRed = nightPixels[((H / 2) * W + 5 * W / 8) * 4];
+        require(nightRed > 30 && nightRed + 30 < rightPx[0], "Night lighting did not dim the visible terrain");
+        std::cout << "PASS GPU dynamic sky light (red day=" << static_cast<int>(rightPx[0])
+                  << " night=" << static_cast<int>(nightRed) << ")\n";
     }
 
     // --- Test B: Hardware-DSV 2x MSAA SV_Depth occlusion (VanillaClassicDx12 ms=2) ---

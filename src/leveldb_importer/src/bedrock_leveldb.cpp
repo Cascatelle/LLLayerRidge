@@ -118,11 +118,12 @@ struct Fragment {
 };
 
 template <class F>
-bool readLog(InputFiles& files, const Path& path, std::uint64_t size, F&& consume) {
+bool readLog(InputFiles& files, const Path& path, std::uint64_t size, F&& consume, std::stop_token stop = {}) {
     Buffer joined;
     std::vector<Fragment> fragments;
     bool joining = false;
     for (std::uint64_t offset = 0; offset < size;) {
+        if (stop.stop_requested()) return false;
         const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(kLogBlock, size - offset));
         const auto block = files.read(path, offset, length);
         const bool last = size - offset == length;
@@ -398,9 +399,10 @@ public:
         });
     }
 
-    bool advance(const BedrockLevelDb::Filter& filter) {
+    bool advance(const BedrockLevelDb::Filter& filter, std::stop_token stop) {
         return readContext(path_, [&] {
             for (;;) {
+                if (stop.stop_requested()) return false;
                 if (!entries_ || !entries_->next()) {
                     if (nextBlock_ == blocks_.size()) {
                         entries_.reset();
@@ -544,19 +546,24 @@ std::optional<SubChunkKey> parseSubChunkKey(std::span<const std::uint8_t> key) {
 
 BedrockLevelDb::BedrockLevelDb(std::filesystem::path dbDirectory) : directory_(std::move(dbDirectory)) {}
 
-LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter& filter) const {
+LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter& filter, std::stop_token stop) const {
+    LevelDbStats stats;
+    if (stop.stop_requested()) return stats;
     InputFiles files;
     const auto manifestName = currentManifest(files, directory_);
     const auto manifestPath = directory_ / manifestName;
     const auto manifestSize = std::filesystem::file_size(manifestPath);
     Manifest manifest;
     readContext(manifestPath, [&] {
-        require(!readLog(files, manifestPath, manifestSize, [&](Bytes record, auto) { manifest.apply(record); }),
+        require(!readLog(files, manifestPath, manifestSize, [&](Bytes record, auto) { manifest.apply(record); }, stop),
             "Incomplete LevelDB MANIFEST tail");
+        if (stop.stop_requested()) return;
         require(manifest.logNumber.has_value(), "LevelDB MANIFEST has no log number");
     });
+    if (stop.stop_requested()) return stats;
     std::map<std::uint64_t, Path> tables, logs;
     for (const auto& entry : std::filesystem::directory_iterator(directory_)) {
+        if (stop.stop_requested()) return stats;
         if (!entry.is_regular_file()) {
             continue;
         }
@@ -580,16 +587,16 @@ LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter&
         }
     }
 
-    LevelDbStats stats;
     WalIndex wal;
     std::vector<std::pair<const Path*, std::uint64_t>> logSizes;
     for (const auto& [number, path] : logs) {
+        if (stop.stop_requested()) return stats;
         const auto size = std::filesystem::file_size(path);
         logSizes.emplace_back(&path, size);
         readContext(path, [&] {
             stats.incompleteWalTails += readLog(files, path, size, [&](Bytes record, auto fragments) {
                 indexBatch(record, path, fragments, wal, filter, stats);
-            }) ? 1U : 0U;
+            }, stop) ? 1U : 0U;
             ++stats.walFiles;
         });
     }
@@ -599,6 +606,7 @@ LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter&
     std::vector<std::unique_ptr<TableCursor>> cursors;
     std::set<std::uint64_t> opened;
     for (const auto& [tableId, size] : manifest.tables) {
+        if (stop.stop_requested()) return stats;
         const auto number = tableId.second;
         const auto found = tables.find(number);
         if (found == tables.end()) {
@@ -606,7 +614,7 @@ LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter&
         }
         require(opened.insert(number).second, "LevelDB table appears in multiple levels");
         auto table = std::make_unique<TableCursor>(files, found->second, size, stats);
-        if (table->advance(filter)) {
+        if (table->advance(filter, stop)) {
             heap.push(table.get());
             cursors.push_back(std::move(table));
         }
@@ -615,6 +623,7 @@ LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter&
     auto log = wal.begin();
     Buffer winnerBytes;
     while (!heap.empty() || log != wal.end()) {
+        if (stop.stop_requested()) return stats;
         const bool hasLog = log != wal.end() && (heap.empty() || log->first.compare(heap.top()->key) <= 0);
         const std::string key(hasLog ? std::string_view{log->first} : heap.top()->key);
         std::optional<Candidate> winner;
@@ -633,7 +642,7 @@ LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter&
                 winnerBytes.assign(payload.begin(), payload.end());
                 walWinner = nullptr;
             }
-            if (table->advance(filter)) {
+            if (table->advance(filter, stop)) {
                 heap.push(table);
             }
         }
@@ -648,6 +657,7 @@ LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter&
             return stats;
         }
     }
+    if (stop.stop_requested()) return stats;
     InputFiles fresh;
     require(currentManifest(fresh, directory_) == manifestName &&
         std::filesystem::file_size(manifestPath) == manifestSize, "LevelDB changed while reading; use a closed world copy");

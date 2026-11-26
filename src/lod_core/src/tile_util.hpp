@@ -55,7 +55,9 @@ inline void appendColumn(LodTile& tile, std::size_t column, const SurfaceSpans& 
 class PaletteBuilder {
 public:
     explicit PaletteBuilder(std::vector<std::string>& palette) : palette_(palette) {
-        ids_.emplace(palette.front(), 0);
+        for (std::size_t index = 0; index < palette.size(); ++index) {
+            ids_.emplace(palette[index], static_cast<std::uint16_t>(index));
+        }
     }
 
     std::uint16_t intern(const std::string& name) {

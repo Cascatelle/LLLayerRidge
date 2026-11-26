@@ -37,6 +37,12 @@ public:
     explicit SectionPalette(lod::SubChunkSnapshot& snapshot) : snapshot_(snapshot) {}
 
     Material get(const Block& block) {
+        if (&block == previous_) return previousMaterial_;
+        auto& cached = blocks_.try_emplace(&block).first->second;
+        if (cached.has_value()) {
+            previous_ = &block;
+            return previousMaterial_ = *cached;
+        }
         const std::string_view name = block.getTypeName();
         const auto [entry, inserted] = materials_.try_emplace(name);
         if (inserted && name != "minecraft:client_request_placeholder_block") {
@@ -49,11 +55,16 @@ public:
                 snapshot_.materialPalette.emplace_back(name);
             }
         }
-        return entry->second;
+        cached = entry->second;
+        previous_ = &block;
+        return previousMaterial_ = entry->second;
     }
 
 private:
     lod::SubChunkSnapshot& snapshot_;
+    const Block* previous_{};
+    Material previousMaterial_;
+    std::unordered_map<const Block*, std::optional<Material>> blocks_;
     std::unordered_map<std::string_view, Material> materials_;
 };
 

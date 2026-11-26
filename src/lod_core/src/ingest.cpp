@@ -45,7 +45,7 @@ TileKey lod0KeyForChunk(std::uint64_t worldHash, std::int32_t dimension,
 
 LodTile ingestTile(TileKey key, std::span<const SubChunkSnapshot> snapshots,
                    std::int64_t worldEpoch, std::uint64_t revision, const ColorLut& colors,
-                   std::optional<SectionRange> sectionRange) {
+                   std::optional<SectionRange> sectionRange, const LodTile* previous) {
     if (key.lod != 0) {
         throw std::invalid_argument("Sub-chunks can only be ingested into LOD 0");
     }
@@ -82,6 +82,17 @@ LodTile ingestTile(TileKey key, std::span<const SubChunkSnapshot> snapshots,
     if (!sectionRange) {
         return tile;
     }
+    if (previous && previous->key != key) {
+        throw std::invalid_argument("Previous terrain belongs to a different tile");
+    }
+    if (previous && previous->sampledSections) {
+        sectionRange->first = std::min(sectionRange->first, previous->sampledSections->first);
+        sectionRange->last = std::max(sectionRange->last, previous->sampledSections->last);
+        tile.materialPalette = previous->materialPalette;
+        tile.biomePalette = previous->biomePalette;
+    } else {
+        previous = nullptr;
+    }
     validateRange(*sectionRange);
     tile.sampledSections = sectionRange;
     const auto expected = static_cast<std::size_t>(sectionRange->last - sectionRange->first + 1);
@@ -114,10 +125,41 @@ LodTile ingestTile(TileKey key, std::span<const SubChunkSnapshot> snapshots,
             for (auto& layer : spans) {
                 layer.clear();
             }
+            const auto column = z * kTileCols + x;
             const auto& chunk = sections[(z / kSectionSize) * 2 + x / kSectionSize];
-            bool complete = chunk.size() == expected;
+            bool complete = chunk.size() == expected || (previous && previous->sampledSections == sectionRange &&
+                previous->coverage[column] != ColumnCoverage::Unknown);
             const auto localX = x % kSectionSize;
             const auto localZ = z % kSectionSize;
+            if (previous) {
+                // Preserve unobserved blocks, including vertical sections outside the live update.
+                for (auto span : previous->columnSpans(column)) {
+                    const int end = span.y1;
+                    while (span.y0 < end) {
+                        const auto sectionY = static_cast<std::int16_t>(detail::floorDiv(span.y0, 16));
+                        const auto found = chunk.find(sectionY);
+                        const int next = std::min(end, (sectionY + 1) * 16);
+                        if (found == chunk.end() || found->second.snapshot->isPlaceholder) {
+                            span.y1 = static_cast<std::int16_t>(next);
+                            detail::appendSpan(spans[detail::surfaceIndex(span.flags)], span);
+                            span.y0 = span.y1;
+                            continue;
+                        }
+                        const auto& snapshot = *found->second.snapshot;
+                        for (; span.y0 < next; ++span.y0) {
+                            const auto index = SubChunkSnapshot::blockIndex(localX,
+                                static_cast<std::size_t>(span.y0 - sectionY * 16), localZ);
+                            // An unknown block can have an opaque or overlay surface. Its old
+                            // geometry stays in place until both layers can be sampled.
+                            if (snapshot.mainLayer[index] == kUnknownMaterialId ||
+                                (snapshot.extraLayer && (*snapshot.extraLayer)[index] == kUnknownMaterialId)) {
+                                span.y1 = static_cast<std::int16_t>(span.y0 + 1);
+                                detail::appendSpan(spans[detail::surfaceIndex(span.flags)], span);
+                            }
+                        }
+                    }
+                }
+            }
             for (const auto& [sectionY, section] : chunk) {
                 const auto& snapshot = *section.snapshot;
                 if (snapshot.isPlaceholder) {
@@ -131,6 +173,7 @@ LodTile ingestTile(TileKey key, std::span<const SubChunkSnapshot> snapshots,
                     const auto extraId = snapshot.extraLayer ? (*snapshot.extraLayer)[index] : kAirMaterialId;
                     if (mainId == kUnknownMaterialId || extraId == kUnknownMaterialId) {
                         complete = false;
+                        if (previous) continue;
                     }
                     const auto mapped = [&](std::uint16_t id) {
                         return id == kUnknownMaterialId || id == kAirMaterialId
@@ -149,7 +192,21 @@ LodTile ingestTile(TileKey key, std::span<const SubChunkSnapshot> snapshots,
                     }
                 }
             }
-            detail::appendColumn(tile, z * kTileCols + x, spans, complete);
+            if (previous) {
+                for (auto& layer : spans) {
+                    std::ranges::sort(layer, {}, &HeightSpan::y0);
+                    std::size_t count = 0;
+                    for (const auto span : layer) {
+                        if (count && layer[count - 1].y1 == span.y0 && detail::sameSurface(layer[count - 1], span)) {
+                            layer[count - 1].y1 = span.y1;
+                        } else {
+                            layer[count++] = span;
+                        }
+                    }
+                    layer.resize(count);
+                }
+            }
+            detail::appendColumn(tile, column, spans, complete);
         }
     }
     return tile;
