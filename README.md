@@ -8,7 +8,8 @@ WO-01 提供跨版本地形 LOD 核心、独立 D3D12 后端和 Win32 预览器�
 | `lod_render_d3d12` | 在调用方设备上管理瓦片 GPU 缓冲、Reverse-Z 离屏渲染和宿主深度合成。 |
 | `lod_core_tests` | 验证负 Y、含水层、区间拓扑、网格合并、相机相对精度和就绪调度。断言在 Release 同样执行。 |
 | `lod_viewer` | 用独立 D3D12 命令列表渲染合成悬挑地形，支持 GPU 像素回读验证。 |
-| `horizon_bedrock` | 对接 LeviLamina 26.60.9 的 C++23 原生 DLL 生命周期入口。 |
+| `rd_bridge_probe` | 使用 nlohmann_json 在后台保存 CPU 捕获并请求 PIX 单帧，独立于 Minecraft SDK。 |
+| `horizon_bedrock` | 对接 LeviLamina 26.60.9 的 Windows 客户端 M0 探针。 |
 
 ## 构建与运行
 
@@ -29,7 +30,7 @@ xmake run lod_viewer
 
 ## 原生 DLL
 
-`with_bedrock` 默认关闭。启用后，xmake 解析锁定的 LeviLamina、levibuildscript、glm 及 nlohmann_json。客户端为默认平台，服务端可用 `--target_type=server`。
+`with_bedrock` 默认关闭。启用后，xmake 解析该客户端探针使用的 LeviLamina、levibuildscript 和 glm。探针及离线测试使用 nlohmann_json 3.12.0。
 
 ```powershell
 xmake f -p windows -a x64 -m release --vs=2022 --vs_sdkver=10.0.26100.0 --with_bedrock=y --target_type=client
@@ -48,4 +49,4 @@ levibuildscript 0.6.2 读取根目录 `manifest.json`，将 DLL 和替换变量�
 
 ## M0 路线
 
-WO-02 在 `mc_adapter/v26_60_9` 与 `rd_bridge` 中接入只读探针，核对帧时序、宿主资源代际、投影和深度来源。后续 M1 接入真实快照与渲染桥，按探针结果选择合成模式。
+WO-02 提供 Vanilla Classic DX12 和 Arke + Photon 1.4 的只读捕获，记录相机、雾、各 View 与子区块摄取统计。部署、触发和 0A–0F 实机对照步骤见 [M0 双模式捕获手册](docs/M0_CAPTURE_RUNBOOK.md)。

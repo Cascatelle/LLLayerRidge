@@ -2,13 +2,19 @@
 #include "horizon/lod_core/ingest.hpp"
 #include "horizon/lod_core/mesher.hpp"
 #include "horizon/lod_core/scheduler.hpp"
+#include "rd_bridge/probe/frame_probe.hpp"
+
+#include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <fstream>
 #include <iostream>
 #include <numbers>
 #include <source_location>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 
 namespace {
@@ -231,6 +237,115 @@ void testScheduler() {
     check(selection.visible.size() == 2, "merge restores ready parents");
 }
 
+void testFrameProbe() {
+    namespace probe = horizon::rd::probe;
+    using namespace std::chrono_literals;
+
+    const auto now = probe::stamp(0);
+    const auto dir = std::filesystem::temp_directory_path() /
+        ("horizon-m0-test-" + std::to_string(now.qpc) + "-" + std::to_string(now.threadId));
+    check(std::filesystem::create_directory(dir), "create unique probe test directory");
+    struct ScratchDirectory {
+        const std::filesystem::path& path;
+        ~ScratchDirectory() {
+            std::error_code ignored;
+            std::filesystem::remove_all(path, ignored);
+        }
+    } scratch{dir};
+
+    probe::FrameProbe monitor;
+    auto capture = [&](std::string_view reason, bool pix) {
+        std::string id;
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (id.empty() && std::chrono::steady_clock::now() < deadline) {
+            id = monitor.requestCapture(reason, dir, pix);
+            if (id.empty()) {
+                std::this_thread::sleep_for(5ms);
+            }
+        }
+        check(!id.empty(), "capture request accepted");
+        monitor.stop(); // The worker must write an accepted capture before returning from stop().
+        std::ifstream input(dir / (id + "_cpu.json"));
+        nlohmann::json json;
+        input >> json;
+        check(json.at("captureId") == id && json.at("reason").get_ref<const std::string&>() == reason,
+              "JSON capture identity");
+        check(json.at("gpuCaptureStatus") == "gpu_capture_unavailable", "CPU capture works without PIX");
+        return json;
+    };
+
+    monitor.start();
+    const auto empty = capture("clean", false);
+    check(empty.at("captureComplete") == true && empty.at("cameraFrames").empty(), "clean capture");
+
+    const auto triggerFile = dir / "trigger_capture";
+    {
+        std::ofstream trigger(triggerFile);
+        check(trigger.good(), "fixture trigger created");
+    }
+    monitor.start(triggerFile);
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!monitor.fileTriggerPending() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(5ms);
+    }
+    check(monitor.fileTriggerPending() && !std::filesystem::exists(triggerFile), "worker consumed one trigger file");
+    monitor.acknowledgeFileTrigger();
+    check(!monitor.fileTriggerPending(), "render side can acknowledge the file trigger");
+
+    probe::ModEnvironmentSnapshot environment;
+    environment.arkeInstalled = true;
+    environment.arkeEnabled = true;
+    environment.arkeVersion = "1.2.3";
+    monitor.setEnvironment(environment);
+    const auto epoch = monitor.advanceWorldEpoch();
+    for (std::uint64_t i = 1; i <= 64; ++i) {
+        probe::CameraFrameSample frame;
+        frame.frameSeq = i;
+        frame.stamp = {static_cast<std::int64_t>(i), now.threadId, epoch};
+        frame.mainViewIndex = 0;
+        frame.views.push_back({.drawClouds = true});
+        monitor.recordFrame(std::move(frame));
+    }
+    for (std::int64_t i = 256; i != 0; --i) {
+        probe::HookEventSample event;
+        event.stamp = {i, now.threadId, epoch};
+        event.event = probe::HookEvent::SetupFog;
+        event.skyIntensityOverride = 0.25F;
+        monitor.recordEvent(std::move(event));
+    }
+    for (std::int32_t x = 0; x < 18; ++x) {
+        auto sample = std::make_unique<probe::SampledSubChunk>();
+        sample->snapshot = airSection(x, 0, -1);
+        sample->stats.worldEpoch = epoch;
+        sample->stats.revision = 1;
+        sample->stats.knownAir = x != 17;
+        if (x == 17) {
+            sample->snapshot.mainLayer[SubChunkSnapshot::blockIndex(1, 0, 1)] = 1;
+            sample->snapshot.extraLayer.emplace();
+            (*sample->snapshot.extraLayer)[SubChunkSnapshot::blockIndex(3, 0, 1)] = 2;
+            sample->stats.extraWaterBlocks = 1;
+        }
+        monitor.recordSubChunk(std::move(sample));
+    }
+
+    const auto json = capture("trigger_file", true);
+    check(json.at("captureId") > empty.at("captureId"), "IDs increase across capture and restart");
+    check(json.at("captureComplete") == false && json.at("droppedRecords") > 0, "overflow is disclosed");
+    check(json.at("environment").at("arkeVersion") == "1.2.3", "environment snapshot preserved");
+    const auto& frames = json.at("cameraFrames");
+    check(frames.size() == probe::kFrameCapacity && frames.front().at("frameSeq") > 1 &&
+          frames.back().at("views").at(0).at("drawClouds") == true, "latest frame window and view fields");
+    const auto& events = json.at("hookEvents");
+    check(events.size() == probe::kHookEventCapacity && events.front().at("qpc") < events.back().at("qpc") &&
+          events.front().at("skyIntensityOverride") == 0.25F, "hook window sorted by entry QPC");
+    const auto& report = json.at("subChunkProbe");
+    check(report.at("total") == probe::kSubChunkCapacity && report.at("samples").size() == probe::kSubChunkCapacity &&
+          report.at("negativeY") == probe::kSubChunkCapacity && report.at("waterExtraLayer") == 1 &&
+          report.at("knownAir") == probe::kSubChunkCapacity - 1, "bounded terrain report");
+    check(report.at("totalSpans") == 2 && report.at("opaqueQuads") > 0 && report.at("waterQuads") > 0 &&
+          report.at("estimatedVertexBytes") > 0 && report.at("estimatedIndexBytes") > 0, "real ingest and mesh sizes");
+}
+
 } // namespace
 
 int main() {
@@ -240,7 +355,8 @@ int main() {
         testGreedyMeshing();
         testCameraRelative();
         testScheduler();
-        std::cout << "lod_core_tests: 5 suites passed\n";
+        testFrameProbe();
+        std::cout << "lod_core_tests: 6 suites passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

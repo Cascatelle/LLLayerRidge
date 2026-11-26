@@ -4,7 +4,7 @@
     "version": "${modVersion}",
     "type": "native",
     "platform": "${modPlatform}",
-    "description": "HorizonBedrock terrain LOD. WO-01 native lifecycle scaffold.",
+    "description": "HorizonBedrock M0 read-only frame and terrain probe for Vanilla DX12 and Arke.",
     "extraInfo": {
         "requiredLoader": "LeviLamina 26.60.9"
     },

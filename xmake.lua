@@ -22,12 +22,13 @@ option("with_bedrock")
     set_description("Build and package the LeviLamina DLL")
 option_end()
 
+add_requires("nlohmann_json v3.12.0")
+
 if has_config("with_bedrock") then
     add_repositories("levimc-repo https://github.com/LiteLDev/xmake-repo.git")
     add_requires("levilamina 26.60.9", {configs = {target_type = get_config("target_type")}})
     add_requires("levibuildscript 0.6.2")
     add_requires("glm 1.0.1")
-    add_requires("nlohmann_json")
 end
 
 rule("hlsl_dxc")
@@ -105,9 +106,19 @@ target("lod_render_d3d12")
     add_syslinks("d3d12", "dxgi", {public = true})
 target_end()
 
+target("rd_bridge_probe")
+    set_kind("static")
+    add_deps("lod_core", {public = true})
+    add_files("src/rd_bridge/probe/frame_probe.cpp")
+    add_headerfiles("src/(rd_bridge/probe/*.hpp)")
+    add_includedirs("src", {public = true})
+    add_packages("nlohmann_json", {public = true})
+    add_defines("WIN32_LEAN_AND_MEAN", "NOMINMAX")
+target_end()
+
 target("lod_core_tests")
     set_kind("binary")
-    add_deps("lod_core")
+    add_deps("lod_core", "rd_bridge_probe")
     add_files("tests/lod_core/main.cpp")
 target_end()
 
@@ -121,18 +132,28 @@ target_end()
 target("horizon_bedrock")
     set_kind("shared")
     set_enabled(has_config("with_bedrock"))
+    on_load(function (target)
+        import("core.project.config")
+        if config.get("with_bedrock") then
+            assert(config.get("target_type") == "client", "The HorizonBedrock M0 probe requires --target_type=client.")
+        end
+    end)
     if has_config("with_bedrock") then
         set_languages("cxx23")
         add_rules("@levibuildscript/linkrule")
         add_rules("@levibuildscript/modpacker", {
             modName = "HorizonBedrock",
             modFile = "horizon_bedrock.dll",
-            modVersion = "0.1.0-m0"
+            modVersion = "0.1.0-m0.2"
         })
         add_packages("levilamina", "levibuildscript", "glm", "nlohmann_json")
-        add_deps("lod_core", "lod_render_d3d12")
+        add_deps("rd_bridge_probe", "lod_render_d3d12")
         add_defines("UNICODE", "_UNICODE")
-        add_files("src/mc_adapter/v26_60_9/mod_entry.cpp")
+        add_cxxflags("-Wno-microsoft-cast", "-Wno-invalid-offsetof", "-Wno-overloaded-virtual",
+            "-Wno-ignored-qualifiers", "-Wno-missing-field-initializers", "-Wno-pragma-system-header-outside-header",
+            {tools = {"clang_cl"}})
+        add_syslinks("user32")
+        add_files("src/mc_adapter/v26_60_9/*.cpp")
         add_headerfiles("src/mc_adapter/v26_60_9/*.hpp", "src/rd_bridge/**.hpp")
     end
 target_end()
