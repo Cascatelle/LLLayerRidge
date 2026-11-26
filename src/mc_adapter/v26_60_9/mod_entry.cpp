@@ -1,4 +1,5 @@
 #include "snapshot_adapter.hpp"
+#include "rd_bridge/probe/d3d12_topology_probe.hpp"
 
 #define LL_MEMORY_OPERATORS
 #include "ll/api/memory/MemoryOperators.h"
@@ -7,6 +8,9 @@
 #include "ll/api/mod/ModManagerRegistry.h"
 #include "ll/api/mod/NativeMod.h"
 #include "ll/api/mod/RegisterHelper.h"
+#include "mc/client/game/IClientInstance.h"
+#include "mc/client/multiplayer/ClientLevel.h"
+#include "mc/client/player/LocalPlayer.h"
 #include "mc/client/renderer/chunks/RenderChunkCoordinator.h"
 #include "mc/client/renderer/game/LevelRenderer.h"
 #include "mc/client/renderer/game/LevelRendererPlayer.h"
@@ -20,8 +24,11 @@
 #include "mc/world/level/BlockPos.h"
 #include "mc/world/level/BlockSource.h"
 #include "mc/world/level/ChunkPos.h"
+#include "mc/world/level/Level.h"
+#include "mc/world/level/chunk/ChunkSource.h"
 #include "mc/world/level/chunk/LevelChunk.h"
 #include "mc/world/level/chunk/SubChunk.h"
+#include "mc/world/level/dimension/Dimension.h"
 #include "mc/world/level/dimension/DimensionType.h"
 
 #include <Windows.h>
@@ -30,10 +37,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <fstream>
 #include <mutex>
 #include <shared_mutex>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 
 namespace horizon::mc::v26_60_9 {
@@ -48,6 +57,7 @@ struct Config {
     int hotkeyVk = VK_F8;
     bool enableSubChunkProbe = true;
     bool enablePixTrigger = true;
+    bool enableD3d12TopologyProbe = false;
     std::size_t maxSampledSubChunksPerCapture = probe::kSubChunkCapacity;
     std::uint64_t autoCaptureOnceAfterFrames = 0;
 };
@@ -83,6 +93,7 @@ Config loadConfig(const std::filesystem::path& path) {
     config.hotkeyVk = static_cast<int>(std::clamp<std::uint64_t>(readUnsigned(json, "hotkeyVk", VK_F8), 1, 254));
     config.enableSubChunkProbe = json.value("enableSubChunkProbe", config.enableSubChunkProbe);
     config.enablePixTrigger = json.value("enablePixTrigger", config.enablePixTrigger);
+    config.enableD3d12TopologyProbe = json.value("enableD3d12TopologyProbe", config.enableD3d12TopologyProbe);
     config.maxSampledSubChunksPerCapture = static_cast<std::size_t>(std::min<std::uint64_t>(
         readUnsigned(json, "maxSampledSubChunksPerCapture", probe::kSubChunkCapacity), probe::kSubChunkCapacity));
     config.autoCaptureOnceAfterFrames = readUnsigned(json, "autoCaptureOnceAfterFrames", 0);
@@ -91,6 +102,7 @@ Config loadConfig(const std::filesystem::path& path) {
     json["hotkeyVk"] = config.hotkeyVk;
     json["enableSubChunkProbe"] = config.enableSubChunkProbe;
     json["enablePixTrigger"] = config.enablePixTrigger;
+    json["enableD3d12TopologyProbe"] = config.enableD3d12TopologyProbe;
     json["maxSampledSubChunksPerCapture"] = config.maxSampledSubChunksPerCapture;
     json["autoCaptureOnceAfterFrames"] = config.autoCaptureOnceAfterFrames;
     if (!exists || json != original) {
@@ -247,11 +259,13 @@ private:
     }
 
     void refreshEnvironment(std::string_view name, ModEvent event);
-    void pollCapture(std::uint64_t frame);
+    void pollCapture(std::uint64_t frame, const LevelRenderer& renderer, const std::optional<probe::Float3>& camera);
+    void sampleNearby(const LevelRenderer& renderer, const probe::Float3& camera, std::int64_t epoch);
     void sampleArea(BlockSource& source, const BlockPos& min, const BlockPos& max, std::int64_t epoch);
 
     // LeviLamina owns lifecycle calls. Keep worker joins and registrar destruction out of DLL detach.
     probe::FrameProbe* probe_{};
+    probe::D3d12TopologyProbe* d3d12Probe_{};
     HookRegistrations* hooks_{};
     Config config_;
     std::filesystem::path captureDir_;
@@ -272,6 +286,7 @@ private:
     bool keyDown_{};
     bool hotkeyPending_{};
     bool autoCaptured_{};
+    bool liveSampled_{};
 };
 
 LL_TYPE_INSTANCE_HOOK(RenderLevelHook, ll::memory::HookPriority::High, LevelRenderer,
@@ -336,8 +351,20 @@ bool HorizonMod::load() noexcept {
         if (probe_ == nullptr) {
             probe_ = new probe::FrameProbe;
         }
+        if (config_.enableD3d12TopologyProbe) {
+            d3d12Probe_ = new probe::D3d12TopologyProbe;
+            d3d12Probe_->start({
+                .hook = [](void* target, void* detour, void** origin, bool suspendThreads) {
+                    return ll::memory::hook(target, detour, origin, ll::memory::HookPriority::Normal, suspendThreads);
+                },
+                .unhook = [](void* target, void* detour, bool suspendThreads) {
+                    return ll::memory::unhook(target, detour, suspendThreads);
+                },
+            }, [mod](std::string_view message) { mod->getLogger().error("M0 GPU capture: {}", message); });
+        }
         return true;
     } catch (const std::exception& error) {
+        if (d3d12Probe_ && d3d12Probe_->stop()) delete std::exchange(d3d12Probe_, nullptr);
         mod->getLogger().error("M0 configuration failed: {}", error.what());
         return false;
     }
@@ -389,10 +416,13 @@ bool HorizonMod::enable() noexcept {
 
         std::lock_guard lock(environmentMutex_);
         logger.info("HorizonBedrock M0 | LeviLamina 26.60.9 client | Arke installed={} enabled={} DLL={} version={} | "
-                    "hotkey={} | captures={} | trigger={}",
+                    "hotkey={} | topologyProbe={} | captures={} | trigger={}",
                     environment_.arkeInstalled, environment_.arkeEnabled, environment_.arkeDllLoaded,
                     environment_.arkeVersion, config_.hotkeyVk == VK_F8 ? "F8" : std::to_string(config_.hotkeyVk),
-                    utf8Path(captureDir_), utf8Path(triggerFile_));
+                    d3d12Probe_ != nullptr, utf8Path(captureDir_), utf8Path(triggerFile_));
+        if (d3d12Probe_) {
+            logger.info("HorizonBedrock M0 GPU probe enable diag: {}", d3d12Probe_->diagnostics());
+        }
         return true;
     } catch (const std::exception& error) {
         disable();
@@ -422,6 +452,10 @@ bool HorizonMod::disable() noexcept {
 
 bool HorizonMod::unload() noexcept {
     disable();
+    if (d3d12Probe_) {
+        if (!d3d12Probe_->stop()) return false;
+        delete std::exchange(d3d12Probe_, nullptr);
+    }
     delete std::exchange(probe_, nullptr);
     return true;
 }
@@ -460,8 +494,10 @@ void HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRenderO
             }
             sample.views.push_back(copy);
         }
+        const auto camera = sample.mainViewIndex
+            ? std::optional(sample.views[*sample.mainViewIndex].cameraPos) : std::nullopt;
         probe_->recordFrame(std::move(sample));
-        pollCapture(frameSeq);
+        pollCapture(frameSeq, renderer, camera);
     });
 }
 
@@ -487,7 +523,8 @@ void HorizonMod::onWillChangeDimension() noexcept {
     });
 }
 
-void HorizonMod::pollCapture(std::uint64_t frame) {
+void HorizonMod::pollCapture(std::uint64_t frame, const LevelRenderer& renderer,
+                             const std::optional<probe::Float3>& camera) {
     std::unique_lock lock(triggerMutex_, std::try_to_lock);
     if (!lock) {
         return;
@@ -513,6 +550,7 @@ void HorizonMod::pollCapture(std::uint64_t frame) {
             return;
         }
         armedAt_ = frame;
+        liveSampled_ = false;
         if (config_.enableSubChunkProbe && config_.maxSampledSubChunksPerCapture != 0) {
             nextSampleFrame_ = 0;
             return; // Give a subsequent area-change callback a chance to add terrain.
@@ -521,11 +559,28 @@ void HorizonMod::pollCapture(std::uint64_t frame) {
     if (frame < armedAt_) {
         return;
     }
+    if (d3d12Probe_ && !d3d12Probe_->readyForCapture()) return;
+    if (!liveSampled_ && camera && config_.enableSubChunkProbe && config_.maxSampledSubChunksPerCapture != 0) {
+        if (sampling_.test_and_set()) return;
+        struct ReleaseSampling {
+            std::atomic_flag& flag;
+            ~ReleaseSampling() { flag.clear(); }
+        } release{sampling_};
+        liveSampled_ = true;
+        sampleNearby(renderer, *camera, probe_->worldEpoch());
+    }
 
     const auto reason = armed_ == Trigger::File ? "trigger_file" :
                         armed_ == Trigger::Hotkey ? "hotkey" : "auto_after_frames";
-    if (probe_->requestCapture(reason, captureDir_, config_.enablePixTrigger).empty()) {
+    const auto captureId = probe_->requestCapture(reason, captureDir_, config_.enablePixTrigger);
+    if (captureId.empty()) {
         return;
+    }
+    if (d3d12Probe_) {
+        ll::mod::NativeMod::current()->getLogger().info("HorizonBedrock M0 GPU probe capture diag: {}", d3d12Probe_->diagnostics());
+        if (!d3d12Probe_->requestCapture(captureId, captureDir_)) {
+            ll::mod::NativeMod::current()->getLogger().error("M0 GPU capture request rejected: {}", captureId);
+        }
     }
     if (armed_ == Trigger::File) {
         probe_->acknowledgeFileTrigger();
@@ -551,6 +606,85 @@ void HorizonMod::onAreaChanged(BlockSource& source, const BlockPos& min, const B
             sampleArea(source, min, max, probe_->worldEpoch());
         }
     });
+}
+
+void HorizonMod::sampleNearby(const LevelRenderer& renderer, const probe::Float3& camera, std::int64_t epoch) {
+    if (!std::ranges::all_of(camera, [](float coord) { return std::isfinite(coord) && std::abs(coord) < 1.0e9F; })) {
+        return;
+    }
+    const auto* player = renderer.mClientInstance.getLocalPlayer();
+    if (!player) return;
+    auto& level = renderer.mLevel;
+    const auto dimensionId = player->getDimensionId();
+    const auto dimension = level.getDimension(dimensionId).lock();
+    if (!dimension) return;
+    auto& region = dimension->getBlockSourceFromMainChunkSource();
+    const auto sectionOf = [](float coord) { return static_cast<int>(std::floor(coord / 16.0F)); };
+    const auto x = sectionOf(camera[0]);
+    const auto y = sectionOf(camera[1]);
+    const auto z = sectionOf(camera[2]);
+
+    struct Candidate {
+        LevelChunk* chunk;
+        int section;
+        int distanceFromCamera;
+        int radius;
+    };
+    std::vector<std::shared_ptr<LevelChunk>> loaded;
+    loaded.reserve(49);
+    std::array<std::vector<Candidate>, 3> candidates; // extra layer, camera vicinity, negative Y
+    const auto populated = [](const SubChunk& section) {
+        return section.mIsInitialized && section.mBlocksReadPtr[0] != nullptr &&
+            section.mSubChunkState != SubChunk::SubChunkState::NeedsRequest && !section.isPlaceHolderSubChunk();
+    };
+    const auto scan = [&](int dx, int dz, int radius) {
+        const ChunkPos position{x + dx, z + dz};
+        const auto* visible = region.getChunk(position);
+        if (!visible) return;
+        auto chunk = region.mChunkSource.getAvailableChunk(position);
+        if (chunk.get() != visible) return;
+        auto* ptr = chunk.get();
+        loaded.push_back(std::move(chunk)); // Hold the observed chunk through selection and snapshotting.
+        for (auto& section : *ptr->mSubChunks) {
+            std::lock_guard lock(*section.mWriteLock);
+            if (!populated(section)) continue;
+            const int sectionY = section.mAbsoluteIndex;
+            const auto group = section.mBlocksReadPtr[1] != nullptr ? 0 : sectionY < 0 ? 2 : 1;
+            candidates[group].push_back({ptr, sectionY, std::abs(sectionY - y), radius});
+        }
+    };
+    scan(0, 0, 0);
+    for (int radius = 1; radius <= 3; ++radius) {
+        for (int dx = -radius; dx < radius; ++dx) scan(dx, -radius, radius);
+        for (int dz = -radius; dz < radius; ++dz) scan(radius, dz, radius);
+        for (int dx = radius; dx > -radius; --dx) scan(dx, radius, radius);
+        for (int dz = radius; dz > -radius; --dz) scan(-radius, dz, radius);
+    }
+
+    for (auto& group : candidates) {
+        std::stable_sort(group.begin(), group.end(), [](const Candidate& a, const Candidate& b) {
+            return std::tie(a.distanceFromCamera, a.radius) < std::tie(b.distanceFromCamera, b.radius);
+        });
+    }
+    const std::int32_t dimensionValue = dimensionId;
+    const auto limit = config_.maxSampledSubChunksPerCapture;
+    std::size_t copied{};
+    const auto rows = std::max({candidates[0].size(), candidates[1].size(), candidates[2].size()});
+    for (std::size_t row = 0; row < rows && copied < limit; ++row) {
+        for (const auto& group : candidates) {
+            if (epoch != probe_->worldEpoch() || copied == limit) return;
+            if (row >= group.size()) continue;
+            const auto& candidate = group[row];
+            auto* section = candidate.chunk->getSubChunk(static_cast<short>(candidate.section));
+            if (!section) continue;
+            std::lock_guard lock(*section->mWriteLock);
+            if (section->mAbsoluteIndex != candidate.section || !populated(*section)) continue;
+            auto sample = std::make_unique<probe::SampledSubChunk>();
+            captureSubChunkSnapshot(*candidate.chunk, *section, dimensionValue, epoch, ++revision_, sample->snapshot, sample->stats);
+            probe_->recordSubChunk(std::move(sample));
+            ++copied;
+        }
+    }
 }
 
 void HorizonMod::sampleArea(BlockSource& source, const BlockPos& min, const BlockPos& max, std::int64_t epoch) {
@@ -594,9 +728,11 @@ void HorizonMod::sampleArea(BlockSource& source, const BlockPos& min, const Bloc
                 continue;
             }
             auto* subChunk = chunk.getSubChunk(static_cast<short>(section));
-            if (subChunk == nullptr || subChunk->mAbsoluteIndex != section) {
+            if (subChunk == nullptr) {
                 continue;
             }
+            std::lock_guard lock(*subChunk->mWriteLock);
+            if (subChunk->mAbsoluteIndex != section) continue;
             auto sample = std::make_unique<probe::SampledSubChunk>();
             captureSubChunkSnapshot(chunk, *subChunk, dimension, epoch, ++revision_, sample->snapshot, sample->stats);
             probe_->recordSubChunk(std::move(sample));

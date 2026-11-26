@@ -90,7 +90,8 @@ void captureSubChunkSnapshot(const LevelChunk& chunk, const SubChunk& subChunk,
     }
 
     // The game's placeholder query may inspect the standard layer.
-    out.isPlaceholder = stats.initialized && main != nullptr && subChunk.isPlaceHolderSubChunk();
+    out.isPlaceholder = subChunk.mSubChunkState == SubChunk::SubChunkState::NeedsRequest ||
+                        (stats.initialized && main != nullptr && subChunk.isPlaceHolderSubChunk());
     if (!stats.initialized || main == nullptr || out.isPlaceholder) {
         stats.unknownBlocks = static_cast<std::uint32_t>(lod::kSectionBlockCount);
         return;

@@ -291,6 +291,10 @@ void testFrameProbe() {
     check(monitor.fileTriggerPending() && !std::filesystem::exists(triggerFile), "worker consumed one trigger file");
     monitor.acknowledgeFileTrigger();
     check(!monitor.fileTriggerPending(), "render side can acknowledge the file trigger");
+    monitor.stop();
+    monitor.start();
+    // Let the worker enter its indefinite wait so the next records exercise eviction without polling contention.
+    std::this_thread::sleep_for(10ms);
 
     probe::ModEnvironmentSnapshot environment;
     environment.arkeInstalled = true;
@@ -313,13 +317,16 @@ void testFrameProbe() {
         event.skyIntensityOverride = 0.25F;
         monitor.recordEvent(std::move(event));
     }
-    for (std::int32_t x = 0; x < 18; ++x) {
+    constexpr auto lastChunk = static_cast<std::int32_t>(probe::kSubChunkCapacity + 1);
+    for (std::int32_t x = 0; x <= lastChunk; ++x) {
         auto sample = std::make_unique<probe::SampledSubChunk>();
         sample->snapshot = airSection(x, 0, -1);
         sample->stats.worldEpoch = epoch;
         sample->stats.revision = 1;
-        sample->stats.knownAir = x != 17;
-        if (x == 17) {
+        sample->stats.initialized = true;
+        sample->stats.hasMainLayer = true;
+        sample->stats.knownAir = x != lastChunk;
+        if (x == lastChunk) {
             sample->snapshot.mainLayer[SubChunkSnapshot::blockIndex(1, 0, 1)] = 1;
             sample->snapshot.extraLayer.emplace();
             (*sample->snapshot.extraLayer)[SubChunkSnapshot::blockIndex(3, 0, 1)] = 2;
@@ -327,10 +334,18 @@ void testFrameProbe() {
         }
         monitor.recordSubChunk(std::move(sample));
     }
+    for (const auto x : {lastChunk, lastChunk + 1}) {
+        auto placeholder = std::make_unique<probe::SampledSubChunk>();
+        placeholder->snapshot = airSection(x, 0, -1);
+        placeholder->snapshot.isPlaceholder = true;
+        placeholder->stats.worldEpoch = epoch;
+        monitor.recordSubChunk(std::move(placeholder));
+    }
 
     const auto json = capture("trigger_file", true);
     check(json.at("captureId") > empty.at("captureId"), "IDs increase across capture and restart");
-    check(json.at("captureComplete") == false && json.at("droppedRecords") > 0, "overflow is disclosed");
+    check(json.at("captureComplete") == true && json.at("droppedRecords") == 0 &&
+          json.at("evictedRecords") == 32 + 128 + 2, "normal ring rotation is disclosed as eviction");
     check(json.at("environment").at("arkeVersion") == "1.2.3", "environment snapshot preserved");
     const auto& frames = json.at("cameraFrames");
     check(frames.size() == probe::kFrameCapacity && frames.front().at("frameSeq") > 1 &&
@@ -341,9 +356,15 @@ void testFrameProbe() {
     const auto& report = json.at("subChunkProbe");
     check(report.at("total") == probe::kSubChunkCapacity && report.at("samples").size() == probe::kSubChunkCapacity &&
           report.at("negativeY") == probe::kSubChunkCapacity && report.at("waterExtraLayer") == 1 &&
-          report.at("knownAir") == probe::kSubChunkCapacity - 1, "bounded terrain report");
+          report.at("knownAir") == probe::kSubChunkCapacity - 1 && report.at("placeholders") == 0,
+          "bounded terrain report retains populated samples over placeholders");
     check(report.at("totalSpans") == 2 && report.at("opaqueQuads") > 0 && report.at("waterQuads") > 0 &&
           report.at("estimatedVertexBytes") > 0 && report.at("estimatedIndexBytes") > 0, "real ingest and mesh sizes");
+    monitor.start();
+    monitor.recordDrop();
+    const auto dropped = capture("explicit_drop", false);
+    check(dropped.at("captureComplete") == false && dropped.at("droppedRecords") == 1 &&
+          dropped.at("evictedRecords") == 0, "actual recording drops mark a capture incomplete");
 }
 
 } // namespace

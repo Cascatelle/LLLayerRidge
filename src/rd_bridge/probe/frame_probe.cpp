@@ -45,6 +45,13 @@ public:
 
     [[nodiscard]] std::size_t size() const noexcept { return size_; }
 
+    void erase(std::size_t offset) noexcept {
+        for (auto i = offset; i + 1 < size_; ++i) {
+            (*this)[i] = std::move((*this)[i + 1]);
+        }
+        (*this)[--size_] = {};
+    }
+
     T pop() noexcept {
         auto result = std::exchange(records_[head_], T{});
         head_ = (head_ + 1) % Capacity;
@@ -73,6 +80,7 @@ struct Capture {
     SampleStamp requestedAt;
     ModEnvironmentSnapshot environment;
     std::uint64_t droppedRecords{};
+    std::uint64_t evictedRecords{};
     std::vector<CameraFrameSample> frames;
     std::vector<HookEventSample> events;
     std::vector<std::unique_ptr<SampledSubChunk>> subChunks;
@@ -252,6 +260,7 @@ void writeCapture(Capture& capture) {
     Json json{{"schemaVersion", 1}, {"captureId", capture.id}, {"reason", capture.reason},
               {"requestedAt", stampJson(capture.requestedAt)}, {"qpcFrequency", frequency.QuadPart},
               {"captureComplete", capture.droppedRecords == 0}, {"droppedRecords", capture.droppedRecords},
+              {"evictedRecords", capture.evictedRecords},
               {"enablePixTrigger", capture.enablePixTrigger}, {"gpuCaptureStatus", gpuStatus},
               {"pixCalledAt", pixCalledAt ? stampJson(*pixCalledAt) : Json(nullptr)},
               {"pixHresult", nullable(pixResult)}, {"environment", environmentJson(capture.environment)},
@@ -287,6 +296,7 @@ struct FrameProbe::Impl {
     std::atomic_bool triggerPending{};
     std::atomic<std::int64_t> epoch{};
     std::atomic<std::uint64_t> droppedRecords{};
+    std::uint64_t evictedRecords{};
     std::size_t subChunkLimit{};
     ModEnvironmentSnapshot environment;
     Ring<CameraFrameSample, kFrameCapacity> frames;
@@ -299,8 +309,10 @@ struct FrameProbe::Impl {
     template <class T, std::size_t Capacity>
     void record(Ring<T, Capacity>& ring, T sample) noexcept {
         std::unique_lock lock(mutex, std::try_to_lock);
-        if (!lock || (running && ring.push(std::move(sample)))) {
+        if (!lock) {
             ++droppedRecords;
+        } else if (running && ring.push(std::move(sample))) {
+            ++evictedRecords;
         }
     }
 
@@ -396,6 +408,7 @@ void FrameProbe::start(std::filesystem::path triggerFile, std::size_t subChunkLi
     state.onError = std::move(onError);
     state.subChunkLimit = std::min(subChunkLimit, kSubChunkCapacity);
     state.droppedRecords = 0;
+    state.evictedRecords = 0;
     state.triggerPending = false;
     state.worker = std::thread([&state] { state.run(); });
     state.running = true;
@@ -453,18 +466,35 @@ void FrameProbe::recordSubChunk(std::unique_ptr<SampledSubChunk> sample) noexcep
     while (ring.size() != 0 && ring[0]->stats.worldEpoch != sample->stats.worldEpoch) {
         ring.pop();
     }
+    const auto populated = [](const SampledSubChunk& record) {
+        return record.stats.initialized && record.stats.hasMainLayer && !record.snapshot.isPlaceholder;
+    };
+    const bool incomingPopulated = populated(*sample);
+    std::optional<std::size_t> firstUnpopulated;
     for (std::size_t i = 0; i < ring.size(); ++i) {
         auto& existing = ring[i];
+        const bool existingPopulated = populated(*existing);
+        if (!existingPopulated && !firstUnpopulated) {
+            firstUnpopulated = i;
+        }
         if (existing->stats.dimensionId == sample->stats.dimensionId &&
             existing->snapshot.chunkX == sample->snapshot.chunkX &&
             existing->snapshot.chunkZ == sample->snapshot.chunkZ &&
             existing->snapshot.sectionY == sample->snapshot.sectionY) {
-            existing = std::move(sample);
+            if (incomingPopulated || !existingPopulated) {
+                existing = std::move(sample);
+            }
             return;
         }
     }
+    if (ring.size() == state.subChunkLimit && firstUnpopulated) {
+        ring.erase(*firstUnpopulated);
+        ++state.evictedRecords;
+    } else if (ring.size() == state.subChunkLimit && !incomingPopulated) {
+        return; // Prefer populated sections when the sample budget is full.
+    }
     if (ring.push(std::move(sample), state.subChunkLimit)) {
-        recordDrop();
+        ++state.evictedRecords;
     }
 }
 
@@ -495,6 +525,7 @@ std::string FrameProbe::requestCapture(std::string_view reason, const std::files
     drain(state.events, job.events);
     drain(state.subChunks, job.subChunks);
     job.droppedRecords = state.droppedRecords.exchange(0);
+    job.evictedRecords = std::exchange(state.evictedRecords, 0);
     state.pending.emplace(std::move(job));
     lock.unlock();
     state.wake.notify_one();

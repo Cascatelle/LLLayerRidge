@@ -24,10 +24,35 @@ const url = args.url;
 const token = args.token;
 const instanceDir = args['instance-dir'];
 const outDir = args['out-dir'] || path.resolve('build/qa/m0-live');
+const enableGpuProbe = args['enable-gpu-probe'] === true;
+const expectGpu = args['expect-gpu'] === true;
 
-if (!url || !token || !instanceDir) {
-  console.error('Usage: node bedd_m0_driver.mjs --url ws://... --token ... --instance-dir <dir> [--out-dir <dir>]');
+if (!instanceDir || ((!url || !token) && !(enableGpuProbe && !url && !token && !expectGpu))) {
+  console.error('Capture: node bedd_m0_driver.mjs --url ws://... --token ... --instance-dir <dir> [--out-dir <dir>] [--expect-gpu]');
+  console.error('Before launch: node bedd_m0_driver.mjs --instance-dir <dir> --enable-gpu-probe');
   process.exit(2);
+}
+
+const modDir = path.join(instanceDir, 'mods', 'HorizonBedrock');
+if (enableGpuProbe) {
+  const configPath = path.join(modDir, 'config', 'config.json');
+  const config = fs.existsSync(configPath) ? JSON.parse(fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '')) : {};
+  if (!config || typeof config !== 'object' || Array.isArray(config)) {
+    throw new Error(`Expected a JSON object in ${configPath}`);
+  }
+  if (config.enableD3d12TopologyProbe !== true) {
+    config.enableD3d12TopologyProbe = true;
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+    const temporary = `${configPath}.bedd-${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(temporary, JSON.stringify(config, null, 2) + '\n', { flag: 'wx' });
+      fs.renameSync(temporary, configPath);
+    } finally {
+      fs.rmSync(temporary, { force: true });
+    }
+  }
+  console.log(`[config] enabled topology capture in ${configPath}; HorizonBedrock reads it at game launch`);
+  if (!url) process.exit(0);
 }
 
 fs.mkdirSync(outDir, { recursive: true });
@@ -192,7 +217,7 @@ try {
   await sleep(2500);
 
   // Trigger HorizonBedrock M0 capture via trigger_capture file
-  const modDataDir = path.join(instanceDir, 'mods', 'HorizonBedrock', 'data');
+  const modDataDir = path.join(modDir, 'data');
   const capturesDir = path.join(modDataDir, 'captures');
   fs.mkdirSync(modDataDir, { recursive: true });
   const before = new Set(fs.existsSync(capturesDir) ? fs.readdirSync(capturesDir) : []);
@@ -201,25 +226,33 @@ try {
   fs.writeFileSync(triggerPath, 'bedd_m0');
   console.log(`[capture] wrote trigger file: ${triggerPath}`);
 
-  let capturedFile = null;
+  let cpuFile;
+  let gpuFile;
   for (let i = 0; i < 40; ++i) {
     await sleep(500);
     if (fs.existsSync(capturesDir)) {
-      const files = fs.readdirSync(capturesDir).filter((f) => f.endsWith('_cpu.json') && !before.has(f));
-      if (files.length > 0) {
-        capturedFile = path.join(capturesDir, files.sort().at(-1));
-        break;
+      const files = new Set(fs.readdirSync(capturesDir).filter((file) => !before.has(file)));
+      const newCpuFiles = [...files].filter((file) => file.endsWith('_cpu.json')).sort().reverse();
+      const pairedCpu = newCpuFiles.find((file) => files.has(file.replace(/_cpu\.json$/, '_gpu.json')));
+      cpuFile = pairedCpu ?? newCpuFiles[0];
+      if (cpuFile) {
+        const pairedName = cpuFile.replace(/_cpu\.json$/, '_gpu.json');
+        if (pairedCpu) gpuFile = pairedName;
+        if (!expectGpu || gpuFile) break;
       }
     }
   }
 
   await saveScreenshot('ingame.png');
-  if (capturedFile) {
-    const destCopy = path.join(outDir, path.basename(capturedFile));
+  for (const file of [cpuFile, gpuFile].filter(Boolean)) {
+    const capturedFile = path.join(capturesDir, file);
+    const destCopy = path.join(outDir, file);
     fs.copyFileSync(capturedFile, destCopy);
-    console.log(`[capture] SUCCESS: ${capturedFile} -> copied to ${destCopy}`);
-  } else {
-    console.error('[capture] WARNING: no *_cpu.json appeared within 20s');
+    console.log(`[capture] copied ${capturedFile} -> ${destCopy}`);
+  }
+  if (!cpuFile || (expectGpu && !gpuFile)) {
+    console.error(cpuFile ? `[capture] no GPU JSON paired with ${cpuFile} within 20s`
+      : '[capture] no new *_cpu.json appeared within 20s');
     process.exitCode = 1;
   }
 } finally {

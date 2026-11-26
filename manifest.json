@@ -4,7 +4,7 @@
     "version": "${modVersion}",
     "type": "native",
     "platform": "${modPlatform}",
-    "description": "HorizonBedrock M0 read-only frame and terrain probe for Vanilla DX12 and Arke.",
+    "description": "HorizonBedrock M0 read-only CPU, terrain and opt-in D3D12 topology probe for Vanilla DX12 and Arke.",
     "extraInfo": {
         "requiredLoader": "LeviLamina 26.60.9"
     },

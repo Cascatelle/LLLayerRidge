@@ -16,7 +16,7 @@ namespace horizon::rd::probe {
 
 inline constexpr std::size_t kFrameCapacity = 32;
 inline constexpr std::size_t kHookEventCapacity = 128;
-inline constexpr std::size_t kSubChunkCapacity = 16;
+inline constexpr std::size_t kSubChunkCapacity = 64;
 
 using Float3 = std::array<float, 3>;
 using Float4 = std::array<float, 4>;
@@ -165,7 +165,7 @@ public:
     [[nodiscard]] bool fileTriggerPending() const noexcept;
     void acknowledgeFileTrigger() noexcept;
 
-    // Producers never wait for buffer ownership. Overflow and contention are counted.
+    // Producers never wait for buffer ownership. Evictions and recording failures are counted separately.
     void recordFrame(CameraFrameSample sample) noexcept;
     void recordEvent(HookEventSample sample) noexcept;
     void recordSubChunk(std::unique_ptr<SampledSubChunk> sample) noexcept;

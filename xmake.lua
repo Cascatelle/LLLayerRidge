@@ -130,17 +130,26 @@ target_end()
 target("rd_bridge_probe")
     set_kind("static")
     add_deps("lod_core", {public = true})
-    add_files("src/rd_bridge/probe/frame_probe.cpp")
+    add_files("src/rd_bridge/probe/frame_probe.cpp", "src/rd_bridge/probe/d3d12_topology_probe.cpp",
+        "src/rd_bridge/probe/d3d12_capture.cpp")
     add_headerfiles("src/(rd_bridge/probe/*.hpp)")
     add_includedirs("src", {public = true})
     add_packages("nlohmann_json", {public = true})
     add_defines("WIN32_LEAN_AND_MEAN", "NOMINMAX")
+    add_syslinks("d3d12", "dxgi", "user32", {public = true})
 target_end()
 
 target("lod_core_tests")
     set_kind("binary")
     add_deps("lod_core", "rd_bridge_probe")
     add_files("tests/lod_core/main.cpp")
+target_end()
+
+target("d3d12_probe_tests")
+    set_kind("binary")
+    add_deps("rd_bridge_probe")
+    add_defines("WIN32_LEAN_AND_MEAN", "NOMINMAX")
+    add_files("tests/d3d12_probe/main.cpp")
 target_end()
 
 target("lod_storage_tests")
@@ -172,7 +181,7 @@ target("horizon_bedrock")
         add_rules("@levibuildscript/modpacker", {
             modName = "HorizonBedrock",
             modFile = "horizon_bedrock.dll",
-            modVersion = "0.1.0-m0.2"
+            modVersion = "0.1.0-m0.3"
         })
         add_packages("levilamina", "levibuildscript", "glm", "nlohmann_json")
         add_deps("rd_bridge_probe", "lod_render_d3d12")
