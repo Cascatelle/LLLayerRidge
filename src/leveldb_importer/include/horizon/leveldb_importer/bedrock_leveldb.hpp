@@ -1,0 +1,47 @@
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <optional>
+#include <span>
+
+namespace horizon::leveldb_importer {
+
+struct SubChunkKey {
+    std::int32_t chunkX{};
+    std::int32_t chunkZ{};
+    std::int32_t dimension{};
+    std::int8_t subChunkY{};
+
+    bool operator==(const SubChunkKey&) const = default;
+};
+
+struct RawSubChunkRecord {
+    SubChunkKey key;
+    std::uint64_t sequence{};
+    std::span<const std::uint8_t> payload; // Valid for the duration of the callback.
+};
+
+struct LevelDbStats {
+    std::uint64_t sstables{}, walFiles{};
+    std::uint64_t rawBlocks{}, snappyBlocks{}, zlibBlocks{}, zlibRawBlocks{};
+    std::uint64_t records{}, filtered{}, tombstones{}, incompleteWalTails{};
+};
+
+[[nodiscard]] std::optional<SubChunkKey> parseSubChunkKey(std::span<const std::uint8_t> key);
+
+class BedrockLevelDb {
+public:
+    explicit BedrockLevelDb(std::filesystem::path dbDirectory);
+    using Visitor = std::function<bool(const RawSubChunkRecord&)>;
+    using Filter = std::function<bool(const SubChunkKey&)>;
+
+    // Reads a closed world or a consistent snapshot. Returning false stops enumeration.
+    [[nodiscard]] LevelDbStats forEachSubChunk(const Visitor& visit, const Filter& filter = {}) const;
+
+private:
+    std::filesystem::path directory_;
+};
+
+} // namespace horizon::leveldb_importer

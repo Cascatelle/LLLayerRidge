@@ -1,0 +1,660 @@
+#include "horizon/leveldb_importer/bedrock_leveldb.hpp"
+
+#include "offline_io/binary.hpp"
+
+#include <snappy.h>
+#include <zlib.h>
+
+#include <algorithm>
+#include <array>
+#include <charconv>
+#include <cstring>
+#include <fstream>
+#include <list>
+#include <map>
+#include <memory>
+#include <queue>
+#include <set>
+#include <string>
+#include <utility>
+
+namespace horizon::leveldb_importer {
+namespace {
+
+using namespace offline_io;
+using Buffer = std::vector<std::uint8_t>;
+using Path = std::filesystem::path;
+using MutableBytes = std::span<std::uint8_t>;
+
+constexpr std::size_t kLogBlock = 32768;
+constexpr std::size_t kLogHeader = 7;
+constexpr std::size_t kTableFooter = 48;
+constexpr std::size_t kBlockTrailer = 5;
+constexpr std::size_t kMaxBlockBytes = 64 * 1024 * 1024;
+constexpr std::uint64_t kMaxSequence = (std::uint64_t{1} << 56) - 1;
+constexpr std::uint64_t kTableMagic = 0xdb4775248b80fb57ULL;
+
+void require(bool valid, const char* message) {
+    if (!valid) {
+        throw std::runtime_error(message);
+    }
+}
+
+std::string pathName(const Path& path) {
+    const auto name = path.filename().u8string();
+    return {name.begin(), name.end()};
+}
+
+template <class F>
+decltype(auto) readContext(const Path& path, F&& action) {
+    try {
+        return action();
+    } catch (const std::runtime_error& error) {
+        throw std::runtime_error(pathName(path) + ": " + error.what());
+    }
+}
+
+class InputFiles {
+public:
+    void read(const Path& path, std::uint64_t offset, MutableBytes buffer) {
+        auto found = std::ranges::find(files_, path, &Entry::path);
+        if (found == files_.end()) {
+            if (files_.size() == 32) {
+                files_.pop_back();
+            }
+            files_.emplace_front(path);
+        } else {
+            files_.splice(files_.begin(), files_, found);
+        }
+        auto& file = files_.front().file;
+        require(file.is_open(), "Unable to open LevelDB file for reading");
+        require(std::in_range<std::streamoff>(offset), "LevelDB file offset out of range");
+        file.seekg(static_cast<std::streamoff>(offset));
+        file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
+        require(static_cast<bool>(file), "Truncated LevelDB file or read failure");
+    }
+
+    [[nodiscard]] Buffer read(const Path& path, std::uint64_t offset, std::size_t size) {
+        Buffer data(size);
+        read(path, offset, MutableBytes{data});
+        return data;
+    }
+
+private:
+    struct Entry {
+        explicit Entry(const Path& name) : path(name), file(path, std::ios::binary) {}
+        Path path;
+        std::ifstream file;
+    };
+    std::list<Entry> files_;
+};
+
+constexpr auto crcTable() {
+    std::array<std::uint32_t, 256> table{};
+    for (std::uint32_t i = 0; i < table.size(); ++i) {
+        auto crc = i;
+        for (int bit = 0; bit < 8; ++bit) {
+            crc = (crc >> 1) ^ ((crc & 1) != 0 ? 0x82f63b78U : 0U);
+        }
+        table[i] = crc;
+    }
+    return table;
+}
+
+bool matchesCrc(std::uint32_t expected, Bytes first, Bytes second = {}) {
+    static constexpr auto table = crcTable();
+    std::uint32_t crc = 0xffffffffU;
+    for (const auto part : {first, second}) {
+        for (const auto byte : part) {
+            crc = table[(crc ^ byte) & 0xffU] ^ (crc >> 8);
+        }
+    }
+    return std::rotr(~crc, 15) + 0xa282ead8U == expected;
+}
+
+struct Fragment {
+    std::uint64_t fileOffset{};
+    std::size_t logicalOffset{}, size{};
+};
+
+template <class F>
+bool readLog(InputFiles& files, const Path& path, std::uint64_t size, F&& consume) {
+    Buffer joined;
+    std::vector<Fragment> fragments;
+    bool joining = false;
+    for (std::uint64_t offset = 0; offset < size;) {
+        const auto length = static_cast<std::size_t>(std::min<std::uint64_t>(kLogBlock, size - offset));
+        const auto block = files.read(path, offset, length);
+        const bool last = size - offset == length;
+        Cursor cursor(block);
+        while (cursor.remaining() >= kLogHeader) {
+            const auto checksum = cursor.le<std::uint32_t>();
+            const auto payloadSize = cursor.le<std::uint16_t>();
+            const auto type = cursor.le<std::uint8_t>();
+            if (type == 0 && payloadSize == 0 && checksum == 0) {
+                require(std::ranges::all_of(cursor.take(cursor.remaining()), [](auto byte) { return byte == 0; }),
+                    "Invalid zero-padded LevelDB log block");
+                break;
+            }
+            if (last && length < kLogBlock && payloadSize > cursor.remaining()) {
+                return true;
+            }
+            const auto payloadPos = offset + cursor.position();
+            const auto payload = cursor.take(payloadSize);
+            require(matchesCrc(checksum, Bytes{&type, 1}, payload), "LevelDB log CRC32C mismatch");
+            switch (type) {
+            case 1:
+                require(!joining, "Unexpected full LevelDB log record");
+                consume(payload, std::span<const Fragment>{std::array{Fragment{payloadPos, 0, payload.size()}}});
+                break;
+            case 2:
+                require(!joining, "Unexpected first LevelDB log fragment");
+                joining = true;
+                joined.clear();
+                fragments.clear();
+                [[fallthrough]];
+            case 3:
+            case 4:
+                require(joining, "Orphan LevelDB log fragment");
+                require(payload.size() <= kMaxBlockBytes - joined.size(), "LevelDB log record exceeds size limit");
+                fragments.push_back({payloadPos, joined.size(), payload.size()});
+                joined.insert(joined.end(), payload.begin(), payload.end());
+                if (type == 4) {
+                    consume(Bytes{joined}, std::span<const Fragment>{fragments});
+                    joining = false;
+                }
+                break;
+            default: throw std::runtime_error("Unsupported LevelDB log record type");
+            }
+        }
+        const auto trailer = cursor.take(cursor.remaining());
+        const bool zeroTrailer = std::ranges::all_of(trailer, [](auto byte) { return byte == 0; });
+        if (!zeroTrailer && last && length < kLogBlock) {
+            return true;
+        }
+        require(zeroTrailer, "Invalid LevelDB log block trailer");
+        offset += length;
+    }
+    return joining;
+}
+
+std::optional<std::uint64_t> fileNumber(std::string_view name) {
+    std::uint64_t number{};
+    const auto result = std::from_chars(name.data(), name.data() + name.size(), number);
+    if (result.ec == std::errc{} && result.ptr == name.data() + name.size()) {
+        return number;
+    }
+    return std::nullopt;
+}
+
+std::string currentManifest(InputFiles& files, const Path& directory) {
+    const auto path = directory / "CURRENT";
+    const auto size = std::filesystem::file_size(path);
+    require(size > 0 && size <= 128, "Invalid LevelDB CURRENT size");
+    const auto data = files.read(path, 0, static_cast<std::size_t>(size));
+    auto name = stringView(data);
+    require(name.ends_with('\n'), "Invalid LevelDB CURRENT terminator");
+    name.remove_suffix(1);
+    if (name.ends_with('\r')) {
+        name.remove_suffix(1);
+    }
+    constexpr std::string_view prefix = "MANIFEST-";
+    require(name.starts_with(prefix) && fileNumber(name.substr(prefix.size())).has_value(),
+        "Invalid LevelDB CURRENT manifest name");
+    return std::string{name};
+}
+
+struct Manifest {
+    using Table = std::pair<std::uint32_t, std::uint64_t>; // Level and file number.
+    std::map<Table, std::uint64_t> tables;
+    std::optional<std::uint64_t> logNumber;
+    std::uint64_t previousLogNumber{};
+
+    void apply(Bytes record) {
+        Cursor edit(record);
+        std::vector<std::pair<Table, std::uint64_t>> added;
+        while (edit.remaining() != 0) {
+            switch (edit.varint<std::uint32_t>()) {
+            case 1:
+                require(stringView(edit.lengthPrefixed()) == "leveldb.BytewiseComparator",
+                    "Unsupported LevelDB comparator");
+                break;
+            case 2: logNumber = edit.varint<std::uint64_t>(); break;
+            case 3: // Next file number.
+            case 4: static_cast<void>(edit.varint<std::uint64_t>()); break; // Last sequence.
+            case 5: // Compaction pointer.
+                static_cast<void>(edit.varint<std::uint32_t>());
+                static_cast<void>(edit.lengthPrefixed());
+                break;
+            case 6: tables.erase(Table{edit.varint<std::uint32_t>(), edit.varint<std::uint64_t>()}); break;
+            case 7: {
+                const Table table{edit.varint<std::uint32_t>(), edit.varint<std::uint64_t>()};
+                added.emplace_back(table, edit.varint<std::uint64_t>()); // File size.
+                static_cast<void>(edit.lengthPrefixed()); // Smallest internal key.
+                static_cast<void>(edit.lengthPrefixed()); // Largest internal key.
+                break;
+            }
+            case 9: previousLogNumber = edit.varint<std::uint64_t>(); break;
+            default: throw std::runtime_error("Unsupported LevelDB VersionEdit tag");
+            }
+        }
+        for (const auto& [table, size] : added) {
+            tables.insert_or_assign(table, size);
+        }
+    }
+};
+
+struct BlockHandle {
+    std::uint64_t offset{}, size{};
+};
+
+BlockHandle readHandle(Cursor& cursor) {
+    return {cursor.varint<std::uint64_t>(), cursor.varint<std::uint64_t>()};
+}
+
+Buffer inflateBlock(Bytes encoded, bool raw) {
+    z_stream stream{};
+    const auto initialized = raw ? inflateInit2(&stream, -MAX_WBITS) : inflateInit(&stream);
+    require(initialized == Z_OK, "Unable to initialize LevelDB zlib block");
+    const auto end = [](z_stream* value) { inflateEnd(value); };
+    const std::unique_ptr<z_stream, decltype(end)> guard(&stream, end);
+    stream.next_in = const_cast<Bytef*>(encoded.data());
+    stream.avail_in = static_cast<uInt>(encoded.size());
+    std::array<std::uint8_t, 32768> buffer{};
+    Buffer result;
+    int status;
+    do {
+        stream.next_out = buffer.data();
+        stream.avail_out = static_cast<uInt>(buffer.size());
+        status = inflate(&stream, Z_NO_FLUSH);
+        require(status == Z_OK || status == Z_STREAM_END, "Invalid LevelDB zlib block");
+        const auto produced = buffer.size() - stream.avail_out;
+        require(produced <= kMaxBlockBytes - result.size(), "Inflated LevelDB block exceeds size limit");
+        result.insert(result.end(), buffer.data(), buffer.data() + produced);
+    } while (status != Z_STREAM_END);
+    require(stream.avail_in == 0, "Trailing LevelDB zlib block bytes");
+    return result;
+}
+
+Buffer readBlock(InputFiles& files, const Path& path, BlockHandle handle, std::uint64_t end, LevelDbStats& stats) {
+    require(handle.size <= kMaxBlockBytes && handle.offset <= end && end - handle.offset >= kBlockTrailer &&
+        handle.size <= end - handle.offset - kBlockTrailer, "Invalid LevelDB block handle");
+    auto block = files.read(path, handle.offset, static_cast<std::size_t>(handle.size) + kBlockTrailer);
+    const auto size = static_cast<std::size_t>(handle.size);
+    Cursor crc(Bytes{block}.subspan(size + 1));
+    require(matchesCrc(crc.le<std::uint32_t>(), Bytes{block}.first(size + 1)), "LevelDB table block CRC32C mismatch");
+    const auto data = Bytes{block}.first(size);
+    switch (block[size]) {
+    case 0:
+        ++stats.rawBlocks;
+        block.resize(size);
+        return block;
+    case 1: {
+        std::size_t decodedSize{};
+        const auto* input = reinterpret_cast<const char*>(data.data());
+        require(snappy::GetUncompressedLength(input, data.size(), &decodedSize) && decodedSize <= kMaxBlockBytes,
+            "Invalid or oversized LevelDB Snappy block");
+        std::string decoded;
+        require(snappy::Uncompress(input, data.size(), &decoded) && decoded.size() == decodedSize,
+            "Invalid LevelDB Snappy block");
+        const auto decodedBytes = bytes(decoded);
+        ++stats.snappyBlocks;
+        return Buffer(decodedBytes.begin(), decodedBytes.end());
+    }
+    case 2:
+        ++stats.zlibBlocks;
+        return inflateBlock(data, false);
+    case 4:
+        ++stats.zlibRawBlocks;
+        return inflateBlock(data, true);
+    default: throw std::runtime_error("Unsupported LevelDB block compression type");
+    }
+}
+
+class BlockEntries {
+public:
+    explicit BlockEntries(Buffer data) : data_(std::move(data)), entries_(Bytes{}), restarts_(Bytes{}) {
+        const auto block = Bytes{data_};
+        require(block.size() >= 8, "Truncated LevelDB block restart array");
+        Cursor footer(block.last(4));
+        const auto count = footer.le<std::uint32_t>();
+        require(count > 0 && count <= (block.size() - 4) / 4, "Invalid LevelDB block restart count");
+        const auto restartBytes = static_cast<std::size_t>(count) * 4;
+        const auto entriesBytes = block.size() - restartBytes - 4;
+        entries_ = Cursor(block.first(entriesBytes));
+        restarts_ = Cursor(block.subspan(entriesBytes, restartBytes));
+        require(restarts_.le<std::uint32_t>() == 0, "Invalid first LevelDB block restart");
+        if (entriesBytes == 0) {
+            require(count == 1, "Empty LevelDB block has extra restarts");
+        }
+    }
+
+    [[nodiscard]] bool next() {
+        if (entries_.remaining() == 0) {
+            require(restarts_.remaining() == 0 && !nextRestart_, "Unused LevelDB block restart");
+            return false;
+        }
+        const auto position = entries_.position();
+        const auto shared = entries_.varint<std::uint32_t>();
+        const auto nonShared = entries_.varint<std::uint32_t>();
+        const auto valueSize = entries_.varint<std::uint32_t>();
+        const auto suffix = entries_.take(nonShared);
+        value = entries_.take(valueSize);
+        require(shared <= key.size() && (!nextRestart_ || position <= *nextRestart_),
+            "Invalid LevelDB block key prefix or restart");
+        if (position == 0 || nextRestart_ == position) {
+            require(shared == 0, "LevelDB restart has a shared prefix");
+            nextRestart_.reset();
+            if (restarts_.remaining() != 0) {
+                nextRestart_ = restarts_.le<std::uint32_t>();
+                require(*nextRestart_ > position, "LevelDB block restarts are not increasing");
+            }
+        }
+        key.resize(shared);
+        key.append(stringView(suffix));
+        return true;
+    }
+
+    std::string key;
+    Bytes value;
+
+private:
+    Buffer data_;
+    Cursor entries_, restarts_;
+    std::optional<std::size_t> nextRestart_;
+};
+
+struct Candidate {
+    SubChunkKey parsed;
+    std::uint64_t sequence{};
+    bool deleted{};
+};
+
+bool newer(const Candidate& a, const Candidate& b) {
+    return a.sequence > b.sequence || (a.sequence == b.sequence && a.deleted && !b.deleted);
+}
+
+class TableCursor {
+public:
+    TableCursor(InputFiles& files, Path path, std::uint64_t expectedSize, LevelDbStats& stats)
+        : files_(files), path_(std::move(path)), stats_(stats) {
+        readContext(path_, [&] {
+            const auto size = std::filesystem::file_size(path_);
+            require(size == expectedSize, "LevelDB table size differs from MANIFEST");
+            require(size >= kTableFooter, "Truncated LevelDB table footer");
+            end_ = size - kTableFooter;
+            const auto footer = files_.read(path_, end_, kTableFooter);
+            Cursor signature(Bytes{footer}.last(8));
+            require(signature.le<std::uint64_t>() == kTableMagic, "Invalid LevelDB table magic");
+            Cursor handles(Bytes{footer}.first(40));
+            static_cast<void>(readHandle(handles)); // Optional filters in the metaindex are unnecessary for scanning.
+            const auto index = readHandle(handles);
+            BlockEntries entries(readBlock(files_, path_, index, end_, stats_));
+            while (entries.next()) {
+                Cursor dataHandle(entries.value);
+                blocks_.push_back(readHandle(dataHandle));
+            }
+            ++stats_.sstables;
+        });
+    }
+
+    bool advance(const BedrockLevelDb::Filter& filter) {
+        return readContext(path_, [&] {
+            for (;;) {
+                if (!entries_ || !entries_->next()) {
+                    if (nextBlock_ == blocks_.size()) {
+                        entries_.reset();
+                        return false;
+                    }
+                    const auto handle = blocks_[nextBlock_++];
+                    entries_.emplace(readBlock(files_, path_, handle, end_, stats_));
+                    continue;
+                }
+                const std::string_view internal = entries_->key;
+                require(internal.size() >= 8, "Truncated LevelDB internal key");
+                key = internal.substr(0, internal.size() - 8);
+                const auto subChunk = parseSubChunkKey(bytes(key));
+                if (!subChunk) {
+                    continue;
+                }
+                Cursor suffix(bytes(internal.substr(key.size())));
+                const auto sequenceAndType = suffix.le<std::uint64_t>();
+                const auto valueType = static_cast<std::uint8_t>(sequenceAndType);
+                require(valueType <= 1, "Unsupported LevelDB internal value type");
+                ++stats_.records;
+                if (filter && !filter(*subChunk)) {
+                    ++stats_.filtered;
+                    continue;
+                }
+                require(!hasPrevious_ || previous_.compare(key) <= 0, "LevelDB internal keys are not sorted");
+                previous_ = key;
+                hasPrevious_ = true;
+                candidate = {*subChunk, sequenceAndType >> 8, valueType == 0};
+                return true;
+            }
+        });
+    }
+
+    [[nodiscard]] Bytes value() const { return entries_->value; }
+
+    std::string_view key;
+    Candidate candidate;
+
+private:
+    InputFiles& files_;
+    Path path_;
+    LevelDbStats& stats_;
+    std::uint64_t end_{};
+    std::vector<BlockHandle> blocks_;
+    std::size_t nextBlock_{};
+    std::optional<BlockEntries> entries_;
+    std::string previous_;
+    bool hasPrevious_{};
+};
+
+struct WalSource {
+    const Path* path{};
+    std::vector<Fragment> fragments;
+};
+
+struct WalValue {
+    Candidate candidate;
+    std::shared_ptr<const WalSource> source;
+    std::size_t offset{}, size{};
+
+    [[nodiscard]] Buffer load(InputFiles& files) const {
+        Buffer buffer(size);
+        const auto end = offset + size;
+        for (const auto& fragment : source->fragments) {
+            const auto first = std::max(offset, fragment.logicalOffset);
+            const auto last = std::min(end, fragment.logicalOffset + fragment.size);
+            if (first < last) {
+                files.read(*source->path, fragment.fileOffset + (first - fragment.logicalOffset),
+                    MutableBytes{buffer}.subspan(first - offset, last - first));
+            }
+        }
+        return buffer;
+    }
+};
+
+using WalIndex = std::map<std::string, WalValue, std::less<>>;
+
+void indexBatch(Bytes batch, const Path& path, std::span<const Fragment> fragments, WalIndex& index,
+    const BedrockLevelDb::Filter& filter, LevelDbStats& stats) {
+    Cursor cursor(batch);
+    const auto sequence = cursor.le<std::uint64_t>();
+    const auto count = cursor.le<std::uint32_t>();
+    require(sequence <= kMaxSequence && (count == 0 || count - 1 <= kMaxSequence - sequence) &&
+        count <= cursor.remaining() / 2, "Invalid LevelDB WAL batch header");
+    std::shared_ptr<WalSource> source;
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto type = cursor.le<std::uint8_t>();
+        require(type <= 1, "Unsupported LevelDB WAL operation");
+        const auto key = cursor.lengthPrefixed();
+        const auto value = type == 1 ? cursor.lengthPrefixed() : Bytes{};
+        const auto subChunk = parseSubChunkKey(key);
+        if (!subChunk) {
+            continue;
+        }
+        ++stats.records;
+        if (filter && !filter(*subChunk)) {
+            ++stats.filtered;
+            continue;
+        }
+        const Candidate candidate{*subChunk, sequence + i, type == 0};
+        const auto name = stringView(key);
+        const auto found = index.find(name);
+        if (found != index.end() && !newer(candidate, found->second.candidate)) {
+            continue;
+        }
+        if (type == 1 && !source) {
+            source = std::make_shared<WalSource>();
+            source->path = &path;
+            source->fragments.assign(fragments.begin(), fragments.end());
+        }
+        WalValue entry{candidate, type == 1 ? source : nullptr, cursor.position() - value.size(), value.size()};
+        if (found == index.end()) {
+            index.emplace(name, std::move(entry));
+        } else {
+            found->second = std::move(entry);
+        }
+    }
+    require(cursor.remaining() == 0, "Trailing LevelDB WAL batch bytes");
+}
+
+} // namespace
+
+std::optional<SubChunkKey> parseSubChunkKey(std::span<const std::uint8_t> key) {
+    if ((key.size() != 10 && key.size() != 14) || key[key.size() - 2] != 0x2f) {
+        return std::nullopt;
+    }
+    Cursor cursor(key);
+    SubChunkKey parsed;
+    parsed.chunkX = cursor.le<std::int32_t>();
+    parsed.chunkZ = cursor.le<std::int32_t>();
+    if (key.size() == 14) {
+        parsed.dimension = cursor.le<std::int32_t>();
+        if (parsed.dimension == 0) {
+            return std::nullopt;
+        }
+    }
+    parsed.subChunkY = std::bit_cast<std::int8_t>(key.back());
+    return parsed;
+}
+
+BedrockLevelDb::BedrockLevelDb(std::filesystem::path dbDirectory) : directory_(std::move(dbDirectory)) {}
+
+LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter& filter) const {
+    InputFiles files;
+    const auto manifestName = currentManifest(files, directory_);
+    const auto manifestPath = directory_ / manifestName;
+    const auto manifestSize = std::filesystem::file_size(manifestPath);
+    Manifest manifest;
+    readContext(manifestPath, [&] {
+        require(!readLog(files, manifestPath, manifestSize, [&](Bytes record, auto) { manifest.apply(record); }),
+            "Incomplete LevelDB MANIFEST tail");
+        require(manifest.logNumber.has_value(), "LevelDB MANIFEST has no log number");
+    });
+    std::map<std::uint64_t, Path> tables, logs;
+    for (const auto& entry : std::filesystem::directory_iterator(directory_)) {
+        if (!entry.is_regular_file()) {
+            continue;
+        }
+        const auto name = pathName(entry.path());
+        const auto extension = entry.path().extension();
+        if (extension != ".ldb" && extension != ".sst" && extension != ".log") {
+            continue;
+        }
+        const auto number = fileNumber(std::string_view{name}.substr(0, name.size() - 4));
+        if (!number) {
+            continue;
+        }
+        if (extension == ".log") {
+            if (*number >= *manifest.logNumber || *number == manifest.previousLogNumber) {
+                require(logs.try_emplace(*number, entry.path()).second, "Duplicate LevelDB WAL file number");
+            }
+        } else if (extension == ".ldb") {
+            tables.insert_or_assign(*number, entry.path());
+        } else {
+            tables.try_emplace(*number, entry.path());
+        }
+    }
+
+    LevelDbStats stats;
+    WalIndex wal;
+    std::vector<std::pair<const Path*, std::uint64_t>> logSizes;
+    for (const auto& [number, path] : logs) {
+        const auto size = std::filesystem::file_size(path);
+        logSizes.emplace_back(&path, size);
+        readContext(path, [&] {
+            stats.incompleteWalTails += readLog(files, path, size, [&](Bytes record, auto fragments) {
+                indexBatch(record, path, fragments, wal, filter, stats);
+            }) ? 1U : 0U;
+            ++stats.walFiles;
+        });
+    }
+
+    const auto later = [](const TableCursor* a, const TableCursor* b) { return a->key.compare(b->key) > 0; };
+    std::priority_queue<TableCursor*, std::vector<TableCursor*>, decltype(later)> heap(later);
+    std::vector<std::unique_ptr<TableCursor>> cursors;
+    std::set<std::uint64_t> opened;
+    for (const auto& [tableId, size] : manifest.tables) {
+        const auto number = tableId.second;
+        const auto found = tables.find(number);
+        if (found == tables.end()) {
+            throw std::runtime_error("Missing live LevelDB table " + std::to_string(number));
+        }
+        require(opened.insert(number).second, "LevelDB table appears in multiple levels");
+        auto table = std::make_unique<TableCursor>(files, found->second, size, stats);
+        if (table->advance(filter)) {
+            heap.push(table.get());
+            cursors.push_back(std::move(table));
+        }
+    }
+
+    auto log = wal.begin();
+    Buffer winnerBytes;
+    while (!heap.empty() || log != wal.end()) {
+        const bool hasLog = log != wal.end() && (heap.empty() || log->first.compare(heap.top()->key) <= 0);
+        const std::string key(hasLog ? std::string_view{log->first} : heap.top()->key);
+        std::optional<Candidate> winner;
+        winnerBytes.clear();
+        const auto* walWinner = hasLog ? &log->second : nullptr;
+        if (walWinner) {
+            winner = walWinner->candidate;
+            ++log;
+        }
+        while (!heap.empty() && heap.top()->key == key) {
+            auto* table = heap.top();
+            heap.pop();
+            if (!winner || newer(table->candidate, *winner)) {
+                winner = table->candidate;
+                const auto payload = table->value();
+                winnerBytes.assign(payload.begin(), payload.end());
+                walWinner = nullptr;
+            }
+            if (table->advance(filter)) {
+                heap.push(table);
+            }
+        }
+        if (winner->deleted) {
+            ++stats.tombstones;
+            continue;
+        }
+        if (walWinner) {
+            winnerBytes = readContext(*walWinner->source->path, [&] { return walWinner->load(files); });
+        }
+        if (!visit(RawSubChunkRecord{winner->parsed, winner->sequence, winnerBytes})) {
+            return stats;
+        }
+    }
+    InputFiles fresh;
+    require(currentManifest(fresh, directory_) == manifestName &&
+        std::filesystem::file_size(manifestPath) == manifestSize, "LevelDB changed while reading; use a closed world copy");
+    for (const auto& [path, size] : logSizes) {
+        require(std::filesystem::file_size(*path) == size, "LevelDB WAL changed while reading; use a closed world copy");
+    }
+    return stats;
+}
+
+} // namespace horizon::leveldb_importer

@@ -1,14 +1,17 @@
+#include "horizon/leveldb_importer/world_importer.hpp"
 #include "horizon/lod_core/mesher.hpp"
 #include "horizon/lod_render_d3d12/lod_renderer.hpp"
 
 #include <DirectXMath.h>
 #include <d3d12sdklayers.h>
 #include <dxgi1_6.h>
+#include <wincodec.h>
 #include <windows.h>
 #include <wrl/client.h>
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -16,6 +19,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <numbers>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -255,24 +259,24 @@ Matrix4 storeMatrix(const XMMATRIX& matrix) {
     return result;
 }
 
-XMMATRIX projection(UINT width, UINT height, bool reverseZ) {
+XMMATRIX projection(UINT width, UINT height, bool reverseZ, float farPlane = 2048.0F) {
     const auto aspect = static_cast<float>(width) / static_cast<float>(height);
     constexpr float nearPlane = 0.1F;
-    constexpr float farPlane = 2048.0F;
     return XMMatrixPerspectiveFovLH(XMConvertToRadians(64.0F), aspect,
                                     reverseZ ? farPlane : nearPlane, reverseZ ? nearPlane : farPlane);
 }
 
-FrameViewContext frameView(const Camera& camera, UINT width, UINT height, bool sceneReverseZ = false) {
+FrameViewContext frameView(const Camera& camera, UINT width, UINT height, bool sceneReverseZ = false,
+                           float farPlane = 2048.0F) {
     const auto pitchCos = std::cos(camera.pitch);
     const auto direction = XMVectorSet(std::sin(camera.yaw) * pitchCos, std::sin(camera.pitch),
                                        std::cos(camera.yaw) * pitchCos, 0);
-    const auto sceneProj = projection(width, height, sceneReverseZ);
+    const auto sceneProj = projection(width, height, sceneReverseZ, farPlane);
     FrameViewContext view;
     view.view = storeMatrix(XMMatrixLookToLH(XMVectorZero(), direction, XMVectorSet(0, 1, 0, 0)));
     view.proj = storeMatrix(sceneProj);
     view.invProj = storeMatrix(XMMatrixInverse(nullptr, sceneProj));
-    view.lodProjReverseZ = storeMatrix(projection(width, height, true));
+    view.lodProjReverseZ = storeMatrix(projection(width, height, true, farPlane));
     view.cameraPosDouble = camera.position;
     view.viewport = {0, 0, static_cast<float>(width), static_cast<float>(height), 0, 1};
     view.fogColor = {kSky[0], kSky[1], kSky[2]};
@@ -326,6 +330,22 @@ D3D12_TEXTURE_COPY_LOCATION subresource(ID3D12Resource* texture) {
 }
 
 using Pixel = std::array<std::uint8_t, 4>;
+
+std::vector<Pixel> readPixels(ID3D12Resource* readback, const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& footprint,
+                              SIZE_T bytes, UINT width, UINT height) {
+    std::vector<Pixel> pixels(static_cast<std::size_t>(width) * height);
+    void* mapped = nullptr;
+    const D3D12_RANGE readRange{0, bytes};
+    check(readback->Map(0, &readRange, &mapped), "Map LOD color readback");
+    for (UINT y = 0; y < height; ++y) {
+        const auto* src = static_cast<const std::byte*>(mapped) + footprint.Offset +
+                          static_cast<std::size_t>(y) * footprint.Footprint.RowPitch;
+        std::memcpy(pixels.data() + static_cast<std::size_t>(y) * width, src, width * sizeof(Pixel));
+    }
+    const D3D12_RANGE none{0, 0};
+    readback->Unmap(0, &none);
+    return pixels;
+}
 
 int headlessSmoke() {
     Commands commands(true);
@@ -418,18 +438,7 @@ int headlessSmoke() {
         commands.execute();
         renderer.collectCompleted(commands.wait());
 
-        std::vector<Pixel> pixels(static_cast<std::size_t>(width) * height);
-        void* mapped = nullptr;
-        const D3D12_RANGE readRange{0, readbackBytes};
-        check(readback->Map(0, &readRange, &mapped), "Map LOD smoke readback");
-        for (UINT y = 0; y < height; ++y) {
-            const auto* src = static_cast<const std::byte*>(mapped) + colorFootprint.Offset +
-                              static_cast<std::size_t>(y) * colorFootprint.Footprint.RowPitch;
-            std::memcpy(pixels.data() + static_cast<std::size_t>(y) * width, src, width * sizeof(Pixel));
-        }
-        const D3D12_RANGE none{0, 0};
-        readback->Unmap(0, &none);
-        return pixels;
+        return readPixels(readback.Get(), colorFootprint, readbackBytes, width, height);
     };
 
     const auto baseline = render(false, false, 0, false, 1);
@@ -456,6 +465,368 @@ int headlessSmoke() {
     std::wcout << L"lod_viewer smoke passed on " << commands.description << L", "
                << drawn[0] + drawn[1] << L" terrain pixels, " << clearPixels << L" clear pixels. D3D12 debug layer "
                << (validated ? L"clean." : L"unavailable.") << L'\n';
+    return 0;
+}
+
+namespace cache = horizon::lod_storage;
+namespace importer = horizon::leveldb_importer;
+namespace fs = std::filesystem;
+
+void writePng(const fs::path& path, UINT width, UINT height, std::span<Pixel> pixels) {
+    struct ComScope {
+        ComScope() { check(CoInitializeEx(nullptr, COINIT_MULTITHREADED), "Initialize WIC COM"); }
+        ~ComScope() { CoUninitialize(); }
+    } com;
+    if (!path.parent_path().empty()) {
+        fs::create_directories(path.parent_path());
+    }
+    ComPtr<IWICImagingFactory> wic;
+    check(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+        IID_PPV_ARGS(wic.GetAddressOf())), "Create WIC imaging factory");
+    ComPtr<IWICStream> stream;
+    check(wic->CreateStream(stream.GetAddressOf()), "Create PNG output stream");
+    check(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE), "Open PNG output");
+    ComPtr<IWICBitmapEncoder> encoder;
+    check(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.GetAddressOf()), "Create PNG encoder");
+    check(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache), "Initialize PNG encoder");
+    ComPtr<IWICBitmapFrameEncode> frame;
+    check(encoder->CreateNewFrame(frame.GetAddressOf(), nullptr), "Create PNG frame");
+    check(frame->Initialize(nullptr), "Initialize PNG frame");
+    check(frame->SetSize(width, height), "Set PNG dimensions");
+    auto format = GUID_WICPixelFormat32bppBGRA;
+    check(frame->SetPixelFormat(&format), "Set PNG pixel format");
+    require(IsEqualGUID(format, GUID_WICPixelFormat32bppBGRA), "WIC PNG encoder did not accept BGRA");
+    for (auto& pixel : pixels) {
+        std::swap(pixel[0], pixel[2]);
+    }
+    check(frame->WritePixels(height, static_cast<UINT>(width * sizeof(Pixel)), static_cast<UINT>(pixels.size_bytes()),
+        reinterpret_cast<BYTE*>(pixels.data())), "Write PNG pixels");
+    check(frame->Commit(), "Commit PNG frame");
+    check(encoder->Commit(), "Commit PNG file");
+}
+
+struct OfflineOptions {
+    importer::ImportOptions import;
+    fs::path openDb;
+    fs::path png;
+    std::array<std::optional<double>, 3> camera;
+};
+
+std::string argumentAscii(std::wstring_view value) {
+    std::string out;
+    out.reserve(value.size());
+    for (const auto character : value) {
+        require(character <= 127, "Expected an ASCII option or number");
+        out.push_back(static_cast<char>(character));
+    }
+    return out;
+}
+
+std::string utf8(const fs::path& value) {
+    const auto encoded = value.u8string();
+    return {encoded.begin(), encoded.end()};
+}
+
+template <class T>
+T parseNumber(std::wstring_view value, std::wstring_view option) {
+    const auto ascii = argumentAscii(value);
+    T result{};
+    const auto parsed = std::from_chars(ascii.data(), ascii.data() + ascii.size(), result);
+    if (parsed.ec != std::errc{} || parsed.ptr != ascii.data() + ascii.size()) {
+        throw std::invalid_argument("Invalid value for " + argumentAscii(option));
+    }
+    return result;
+}
+
+bool samePath(const fs::path& a, const fs::path& b) {
+    const auto x = fs::weakly_canonical(fs::absolute(a));
+    const auto y = fs::weakly_canonical(fs::absolute(b));
+    return CompareStringOrdinal(x.c_str(), -1, y.c_str(), -1, TRUE) == CSTR_EQUAL ||
+        (fs::exists(x) && fs::exists(y) && fs::equivalent(x, y));
+}
+
+OfflineOptions parseOffline(int argc, wchar_t** argv) {
+    OfflineOptions result;
+    bool importOnly = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::wstring_view option = argv[i];
+        require(i + 1 < argc && !std::wstring_view{argv[i + 1]}.starts_with(L"--"),
+            "Each offline option requires a value");
+        const std::wstring_view value = argv[++i];
+        if (option == L"--import-world") result.import.worldDir = value;
+        else if (option == L"--out-db") result.import.outDb = value;
+        else if (option == L"--open-db") result.openDb = value;
+        else if (option == L"--render-png") result.png = value;
+        else if (option == L"--dim") result.import.dimension = parseNumber<std::int32_t>(value, option);
+        else if (option == L"--cam-x" || option == L"--cam-y" || option == L"--cam-z") {
+            const auto axis = static_cast<std::size_t>(option.back() - L'x');
+            const auto coordinate = parseNumber<double>(value, option);
+            require(std::isfinite(coordinate) && std::abs(coordinate) <= 1e12, "Camera coordinate is out of range");
+            result.camera[axis] = coordinate;
+        } else {
+            importOnly = true;
+            if (option == L"--center-chunk-x") result.import.centerChunkX = parseNumber<std::int32_t>(value, option);
+            else if (option == L"--center-chunk-z") result.import.centerChunkZ = parseNumber<std::int32_t>(value, option);
+            else if (option == L"--max-radius-chunks") {
+                result.import.maxRadiusChunks = parseNumber<std::uint32_t>(value, option);
+            } else if (option == L"--max-lod") {
+                const auto level = parseNumber<unsigned>(value, option);
+                require(level <= kMaxLod, "Requested import LOD exceeds the supported range");
+                result.import.maxLod = static_cast<std::uint8_t>(level);
+            } else {
+                throw std::invalid_argument("Unknown option " + argumentAscii(option));
+            }
+        }
+    }
+    const bool importing = !result.import.worldDir.empty();
+    require(importing != !result.openDb.empty(), "Specify exactly one of --import-world and --open-db");
+    require(importing == !result.import.outDb.empty(), "--out-db is required with --import-world");
+    require(importing || !importOnly, "Radius, center chunk and max LOD are import options");
+    const bool manual = std::ranges::any_of(result.camera, [](const auto& axis) { return axis.has_value(); });
+    require(!manual || !result.png.empty(), "Camera coordinates require --render-png");
+    if (!result.png.empty()) {
+        const auto& db = importing ? result.import.outDb : result.openDb;
+        require(!samePath(db, result.png) && !samePath(db.wstring() + L"-wal", result.png) &&
+            !samePath(db.wstring() + L"-shm", result.png) && !samePath(db.wstring() + L"-journal", result.png),
+            "PNG path collides with the SQLite cache or its sidecar files");
+        if (importing) {
+            importer::validateWorldOutputPath(result.import.worldDir, result.png);
+        }
+    }
+    return result;
+}
+
+void printDatabaseStats(const cache::DatabaseStats& stats) {
+    std::cout << "tiles=" << stats.tileCount;
+    for (std::size_t level = 0; level < stats.tilesPerLod.size(); ++level) {
+        if (stats.tilesPerLod[level] != 0) {
+            std::cout << " lod" << level << '=' << stats.tilesPerLod[level];
+        }
+    }
+    std::cout << " compressed_bytes=" << stats.compressedBytes << " uncompressed_bytes=" << stats.uncompressedBytes
+              << '\n';
+}
+
+void printImportStats(const importer::ImportStats& stats) {
+    const auto& read = stats.levelDb;
+    std::cout << "world_hash=" << stats.worldHash << " sstables=" << read.sstables << " wal_files=" << read.walFiles
+              << " raw=" << read.rawBlocks << " snappy=" << read.snappyBlocks << " zlib=" << read.zlibBlocks
+              << " zlibRaw=" << read.zlibRawBlocks << " subchunk_records=" << read.records
+              << " filtered_records=" << read.filtered << " tombstones=" << read.tombstones
+              << " incomplete_wal_tails=" << read.incompleteWalTails << '\n'
+              << "decoded_subchunks=" << stats.decodedSubChunks << " skipped_subchunks=" << stats.skippedSubChunks
+              << " failed_subchunks=" << stats.failedSubChunks << " negative_y_subchunks=" << stats.negativeYSubChunks
+              << " water_layer_subchunks=" << stats.waterLayerSubChunks
+              << " lighting=" << (stats.offlineLight ? "offline-estimate" : "live") << " elapsed_ms=" << stats.elapsedMs
+              << '\n';
+    printDatabaseStats(stats.generated);
+}
+
+constexpr std::int32_t kRenderRadius = 8;
+
+std::int32_t renderTileCoordinate(double blockCoordinate, double blockSize) {
+    const auto tile = std::floor(blockCoordinate / blockSize);
+    return static_cast<std::int32_t>(std::clamp(tile, static_cast<double>(INT32_MIN), static_cast<double>(INT32_MAX)));
+}
+
+std::vector<LodTile> selectTerrain(const cache::TileDatabase& db, const OfflineOptions& opts,
+                                   std::optional<std::uint64_t> world) {
+    const auto dimension = opts.import.dimension;
+    const auto candidates = db.terrainBounds(dimension);
+    require(!candidates.empty(), "Tile cache has no terrain in the selected dimension");
+    if (!world) {
+        world = std::ranges::max_element(candidates, {}, &cache::TileBounds::tileCount)->worldHash;
+    }
+    const auto widthInTiles = [](const cache::TileBounds& b) {
+        return 1 + std::max(static_cast<std::int64_t>(b.maxX) - b.minX, static_cast<std::int64_t>(b.maxZ) - b.minZ);
+    };
+    const cache::TileBounds* bounds = nullptr;
+    for (const auto& candidate : candidates) {
+        if (candidate.worldHash == world) {
+            bounds = &candidate;
+            if (widthInTiles(candidate) <= 2 * kRenderRadius + 1) {
+                break;
+            }
+        }
+    }
+    require(bounds != nullptr, "Imported world has no terrain in the selected dimension");
+    const auto blockSize = static_cast<double>(tileBlockSize(bounds->lod));
+    const auto preferred = [&](std::size_t axis, std::int32_t low, std::int32_t high) {
+        return opts.camera[axis] ? renderTileCoordinate(*opts.camera[axis], blockSize) :
+            static_cast<std::int32_t>(low + (static_cast<std::int64_t>(high) - low) / 2);
+    };
+    const auto center = db.nearestTerrainTile(*world, dimension, bounds->lod,
+        preferred(0, bounds->minX, bounds->maxX), preferred(2, bounds->minZ, bounds->maxZ));
+    require(center.has_value(), "No terrain tile found near the camera");
+    const auto lower = [](std::int32_t value) {
+        return static_cast<std::int32_t>(std::max<std::int64_t>(INT32_MIN,
+            static_cast<std::int64_t>(value) - kRenderRadius));
+    };
+    const auto upper = [](std::int32_t value) {
+        return static_cast<std::int32_t>(std::min<std::int64_t>(INT32_MAX,
+            static_cast<std::int64_t>(value) + kRenderRadius));
+    };
+    return db.queryRect(*world, dimension, bounds->lod, lower(center->tileX), lower(center->tileZ),
+        upper(center->tileX), upper(center->tileZ));
+}
+
+struct TerrainShot {
+    Camera camera;
+    float farPlane{};
+};
+
+TerrainShot terrainShot(std::span<const LodTile> tiles, const OfflineOptions& opts) {
+    auto minX = std::numeric_limits<double>::infinity();
+    auto minZ = minX;
+    auto maxX = -minX;
+    auto maxZ = maxX;
+    auto maxY = maxX;
+    double topSum = 0;
+    std::size_t columns = 0;
+    for (const auto& tile : tiles) {
+        const auto stride = static_cast<double>(std::int64_t{1} << tile.key.lod);
+        for (std::size_t i = 0; i < kTileColumnCount; ++i) {
+            const auto spans = tile.columnSpans(i);
+            if (spans.empty()) {
+                continue;
+            }
+            const auto x = (static_cast<double>(tile.key.tileX) * kTileCols + static_cast<double>(i % kTileCols)) * stride;
+            const auto z = (static_cast<double>(tile.key.tileZ) * kTileCols + static_cast<double>(i / kTileCols)) * stride;
+            const auto y = static_cast<double>(std::ranges::max(spans, {}, &HeightSpan::y1).y1);
+            minX = std::min(minX, x);
+            minZ = std::min(minZ, z);
+            maxX = std::max(maxX, x + stride);
+            maxZ = std::max(maxZ, z + stride);
+            maxY = std::max(maxY, y);
+            topSum += y;
+            ++columns;
+        }
+    }
+    require(columns != 0, "Selected tiles do not contain terrain geometry");
+    const auto extent = std::max({maxX - minX, maxZ - minZ, 16.0});
+    auto targetX = (minX + maxX) * 0.5;
+    const auto targetY = topSum / static_cast<double>(columns);
+    auto targetZ = (minZ + maxZ) * 0.5;
+    TerrainShot result;
+    auto& camera = result.camera;
+    camera.position = {targetX + extent * 0.32, maxY + extent * 0.72, targetZ - extent * 0.62};
+    for (std::size_t i = 0; i < camera.position.size(); ++i) {
+        camera.position[i] = opts.camera[i].value_or(camera.position[i]);
+    }
+    if (opts.camera[0] || opts.camera[2]) {
+        targetX = std::clamp(camera.position[0], minX, maxX);
+        targetZ = std::clamp(camera.position[2], minZ, maxZ);
+    }
+    const auto dx = targetX - camera.position[0];
+    const auto dy = targetY - camera.position[1];
+    const auto dz = targetZ - camera.position[2];
+    const auto distanceXZ = std::hypot(dx, dz);
+    camera.yaw = distanceXZ > 0 ? static_cast<float>(std::atan2(dx, dz)) : 0.0F;
+    constexpr auto pitchLimit = std::numbers::pi_v<float> / 2 - 0.001F;
+    camera.pitch = std::clamp(static_cast<float>(std::atan2(dy, distanceXZ)), -pitchLimit, pitchLimit);
+    result.farPlane = static_cast<float>(std::max(128.0, std::hypot(distanceXZ, dy) + extent * 2.5));
+    return result;
+}
+
+void renderTerrain(const cache::TileDatabase& db, const OfflineOptions& opts, std::optional<std::uint64_t> world) {
+    const auto tiles = selectTerrain(db, opts, world);
+    const auto shot = terrainShot(tiles, opts);
+    constexpr UINT width = 1280;
+    constexpr UINT height = 720;
+    Commands commands(true);
+    const auto device = commands.device.Get();
+    const auto list = commands.list.Get();
+    LodRendererD3D12 renderer(device);
+    const auto colorDesc = textureDesc(width, height, kViewerRtvFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    D3D12_CLEAR_VALUE clear{};
+    clear.Format = kViewerRtvFormat;
+    std::ranges::copy(kSky, clear.Color);
+    const auto color = makeResource(device, colorDesc, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RENDER_TARGET,
+        &clear);
+    const auto rtvHeap = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    const auto rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    device->CreateRenderTargetView(color.Get(), nullptr, rtv);
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Height = 1;
+    buffer.DepthOrArraySize = 1;
+    buffer.MipLevels = 1;
+    buffer.SampleDesc.Count = 1;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    device->GetCopyableFootprints(&colorDesc, 0, 1, 0, &footprint, nullptr, nullptr, &buffer.Width);
+    const auto readback = makeResource(device, buffer, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    const auto src = subresource(color.Get());
+    const auto dst = placed(readback.Get(), footprint);
+    const ColorLut colors;
+    std::size_t uploaded = 0, vertices = 0, opaqueTriangles = 0, waterTriangles = 0;
+    commands.begin();
+    for (const auto& tile : tiles) {
+        if (tile.spans.empty()) {
+            continue;
+        }
+        const auto mesh = buildTileMesh(tile, colors);
+        require(!mesh.opaqueIndices.empty() || !mesh.waterIndices.empty(), "Terrain tile produced no mesh");
+        vertices += mesh.opaqueVertices.size() + mesh.waterVertices.size();
+        opaqueTriangles += mesh.opaqueIndices.size() / 3;
+        waterTriangles += mesh.waterIndices.size() / 3;
+        renderer.uploadTile(list, tile.key, mesh, commands.nextFence());
+        ++uploaded;
+    }
+    commands.execute();
+    renderer.collectCompleted(commands.wait());
+
+    auto frame = frameView(shot.camera, width, height, false, shot.farPlane);
+    frame.fogStart = shot.farPlane * 0.43F;
+    frame.fogEnd = shot.farPlane * 0.93F;
+    commands.begin();
+    list->ClearRenderTargetView(rtv, kSky.data(), 0, nullptr);
+    HostFrameAttachments attachments;
+    attachments.rtv = rtv;
+    attachments.rtvFormat = kViewerRtvFormat;
+    attachments.resourceGeneration = 1;
+    attachments.submissionFence = commands.nextFence();
+    renderer.recordLodPass(list, frame, attachments);
+    changeState(list, color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    commands.execute();
+    renderer.collectCompleted(commands.wait());
+    auto pixels = readPixels(readback.Get(), footprint, static_cast<SIZE_T>(buffer.Width), width, height);
+    const auto srgbByte = [](float linear) { return std::lround((1.055F * std::pow(linear, 1.0F / 2.4F) - 0.055F) * 255); };
+    const std::array skyBytes{srgbByte(kSky[0]), srgbByte(kSky[1]), srgbByte(kSky[2])};
+    const auto terrain = std::ranges::count_if(pixels, [&](const Pixel& pixel) {
+        return std::abs(pixel[0] - skyBytes[0]) > 1 || std::abs(pixel[1] - skyBytes[1]) > 1 ||
+               std::abs(pixel[2] - skyBytes[2]) > 1;
+    });
+    require(terrain > 0, "Camera did not see any terrain");
+    const auto debugClean = commands.validateDebugMessages();
+    writePng(opts.png, width, height, pixels);
+    std::cout << "adapter=" << utf8(commands.description) << " size=" << width << 'x' << height
+              << " terrain_pixels=" << terrain << " clear_pixels=" << pixels.size() - static_cast<std::size_t>(terrain)
+              << " lod=" << static_cast<unsigned>(tiles.front().key.lod) << " uploaded_tiles=" << uploaded
+              << " vertices=" << vertices << " opaque_triangles=" << opaqueTriangles << " water_triangles="
+              << waterTriangles << " camera=(" << shot.camera.position[0] << ',' << shot.camera.position[1] << ','
+              << shot.camera.position[2] << ") d3d12_debug=" << (debugClean ? "clean" : "unavailable") << '\n'
+              << "png=" << utf8(opts.png) << '\n';
+}
+
+int offlineViewer(const OfflineOptions& opts) {
+    std::optional<std::uint64_t> world;
+    if (!opts.import.worldDir.empty()) {
+        const auto stats = importer::importBedrockWorld(opts.import);
+        printImportStats(stats);
+        require(stats.generated.tileCount != 0, "No supported subchunks in the requested selection");
+        world = stats.worldHash;
+    }
+    if (!opts.openDb.empty() || !opts.png.empty()) {
+        const cache::TileDatabase db(world ? opts.import.outDb : opts.openDb, cache::DatabaseMode::ReadOnly);
+        if (!world) {
+            printDatabaseStats(db.stats(opts.import.dimension));
+        }
+        if (!opts.png.empty()) {
+            renderTerrain(db, opts, world);
+        }
+    }
     return 0;
 }
 
@@ -679,14 +1050,21 @@ int windowedViewer() {
 
 } // namespace
 
-int main(int argc, char** argv) {
+int wmain(int argc, wchar_t** argv) {
     try {
-        if (argc == 2 && std::string_view{argv[1]} == "--headless-smoke") {
+        if (argc == 2 && std::wstring_view{argv[1]} == L"--headless-smoke") {
             return headlessSmoke();
         }
+        if (argc == 2 && std::wstring_view{argv[1]} == L"--help") {
+            std::cout << "lod_viewer [--headless-smoke]\n"
+                "lod_viewer --import-world <directory> --out-db <sqlite> [--dim 0] [--max-radius-chunks 64]\n"
+                "           [--center-chunk-x X --center-chunk-z Z] [--max-lod 4] [--render-png <png>]\n"
+                "lod_viewer --open-db <sqlite> [--dim 0] [--render-png <png>]\n"
+                "PNG modes also accept --cam-x X --cam-y Y --cam-z Z. A radius of 0 imports the whole dimension.\n";
+            return 0;
+        }
         if (argc != 1) {
-            std::cerr << "Usage: lod_viewer [--headless-smoke]\n";
-            return 2;
+            return offlineViewer(parseOffline(argc, argv));
         }
         return windowedViewer();
     } catch (const std::exception& error) {
