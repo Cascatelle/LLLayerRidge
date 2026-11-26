@@ -175,7 +175,7 @@ void testImport(const fs::path& world, const fs::path& output) {
     opts.maxRadiusChunks = 0;
     const auto stats = importBedrockWorld(opts);
     check(stats.decodedSubChunks == 5 && stats.negativeYSubChunks == 5 && stats.waterLayerSubChunks == 1 &&
-        stats.skippedSubChunks == 1 && stats.failedSubChunks == 1 && stats.offlineLight && stats.levelDb.filtered == 1,
+        stats.skippedSubChunks == 1 && stats.failedSubChunks == 1 && stats.offlineLight && stats.levelDb.filtered == 2,
         "Unexpected importer subchunk statistics");
     check(stats.generated.tileCount == 10 && stats.generated.tilesPerLod[0] == 2 && stats.generated.tilesPerLod[4] == 2,
         "Import did not produce all five LODs");
@@ -190,6 +190,14 @@ void testImport(const fs::path& world, const fs::path& output) {
         check(std::ranges::any_of(spans, [&](const HeightSpan& span) {
             return span.y0 == -46 && tile->materialPalette[span.materialId] == "minecraft:grass_block";
         }), "Decoded block did not reach its expected world column");
+        const auto legacy = db.getTile({stats.worldHash,0,0,0,0});
+        const auto modernSpans = tile->columnSpans(19*kTileCols+17);
+        const auto oldSpans = legacy->columnSpans(19*kTileCols+17);
+        check(!modernSpans.empty() && !oldSpans.empty() &&
+            tile->biomePalette.at(modernSpans.back().biomeId) == "minecraft:cherry_grove" &&
+            legacy->biomePalette.at(oldSpans.back().biomeId) == "minecraft:jungle",
+            "3D/repeated biome storage or 2D corruption fallback transposed a column");
+        std::cout << "PASS Data3D packed + repeated section, damaged Data3D -> Data2D, asymmetric X/Z column\n";
         for (const auto* level : {&*tile, &*parent}) {
             const auto mesh = buildTileMesh(*level, ColorLut{});
             check(!mesh.opaqueIndices.empty() && !mesh.waterIndices.empty(), "Stored tile lost solid or water geometry");
@@ -198,6 +206,13 @@ void testImport(const fs::path& world, const fs::path& output) {
     }
     opts.dimension = 1;
     check(importBedrockWorld(opts).decodedSubChunks == 1, "Non-overworld dimension was not selected correctly");
+    {
+        TileDatabase db(output, DatabaseMode::ReadOnly);
+        const auto tile = db.getTile({stats.worldHash, 1, 0, 1, 1});
+        check(tile && !tile->spans.empty() && tile->biomePalette == std::vector<std::string>{"minecraft:unknown"},
+            "Corrupt optional biome record prevented otherwise valid Nether terrain from loading");
+        std::cout << "PASS corrupt Data3D without Data2D preserves terrain with default biome\n";
+    }
     opts.dimension = 0;
     opts.maxRadiusChunks = 1;
     opts.centerChunkX = -1;

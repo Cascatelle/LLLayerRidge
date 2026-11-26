@@ -198,7 +198,7 @@ target_end()
 target("rd_bridge_live_tests")
     set_kind("binary")
     add_deps("rd_bridge_live", "lod_render_d3d12", "lod_core")
-    add_syslinks("d3d12", "dxgi")
+    add_syslinks("d3d12", "dxgi", "d3dcompiler")
     add_files("tests/rd_bridge_live/main.cpp")
 target_end()
 
@@ -209,7 +209,7 @@ target("horizon_bedrock")
     on_load(function (target)
         import("core.project.config")
         if config.get("with_bedrock") then
-            assert(config.get("target_type") == "client", "The HorizonBedrock M0 probe requires --target_type=client.")
+            assert(config.get("target_type") == "client", "HorizonBedrock requires --target_type=client.")
         end
     end)
     if has_config("with_bedrock") then
@@ -218,7 +218,7 @@ target("horizon_bedrock")
         add_rules("@levibuildscript/modpacker", {
             modName = "HorizonBedrock",
             modFile = "horizon_bedrock.dll",
-            modVersion = "0.1.0-m1.0"
+            modVersion = "1.0.0"
         })
         add_packages("levilamina", "levibuildscript", "glm", "nlohmann_json")
         add_deps("rd_bridge_probe", "rd_bridge_live", "lod_engine")

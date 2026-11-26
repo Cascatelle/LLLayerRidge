@@ -3,6 +3,7 @@ cbuffer FrameConstants : register(b0) {
     float4 fogColorStart;
     float4 fogEndPadding;
     float4 sunAndSkyLight;
+    float4 reflectionSky;
 };
 
 cbuffer TileConstants : register(b1) {
@@ -21,6 +22,7 @@ struct VertexOutput {
     float3 normal : TEXCOORD1;
     float2 light : TEXCOORD2;
     float3 voxelPosition : TEXCOORD3;
+    nointerpolation uint isWater : TEXCOORD4;
     float4 color : COLOR;
 };
 
@@ -33,12 +35,18 @@ VertexOutput VSMain(VertexInput input) {
     output.position = mul(float4(output.relativePosition, 1.0), viewProjection);
     output.normal = input.normal.xyz;
     uint packed = uint(input.positionAndLight.w);
+    output.isWater = packed & 256u;
     output.light = float2(packed & 15u, (packed >> 4u) & 15u) / 15.0;
     output.color = input.color;
     return output;
 }
 
-float4 PSMain(VertexOutput input) : SV_Target0 {
+struct TerrainOutput {
+    float4 color : SV_Target0;
+    float reflection : SV_Target1;
+};
+
+TerrainOutput PSMain(VertexOutput input) {
     clip(input.color.a - 0.5 / 255.0);
     const float3 sunDirection = normalize(sunAndSkyLight.xyz);
     float sun = saturate(dot(input.normal, sunDirection));
@@ -62,5 +70,11 @@ float4 PSMain(VertexOutput input) : SV_Target0 {
                          max(fogEndPadding.x - fogColorStart.w, 0.001));
     fog = 1.0 - exp2(-5.5 * fog * fog);
     float3 rgb = lerp(input.color.rgb * lighting, fogColorStart.rgb, fog);
-    return float4(rgb * input.color.a, input.color.a);
+    TerrainOutput output;
+    float cosine = saturate(dot(input.normal, -input.relativePosition / max(length(input.relativePosition),0.001)));
+    float fresnel = input.isWater ? 0.02 + 0.98 * pow(1.0 - cosine, 5.0) : 0.0;
+    rgb = lerp(rgb, reflectionSky.rgb, fresnel * 0.52 * (1.0 - fog));
+    output.color = float4(rgb * input.color.a, input.color.a);
+    output.reflection = fresnel * input.color.a;
+    return output;
 }

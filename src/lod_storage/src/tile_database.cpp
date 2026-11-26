@@ -101,6 +101,10 @@ struct TileDatabase::Impl {
                 "coverage_summary INTEGER NOT NULL, revision INTEGER NOT NULL, world_epoch INTEGER NOT NULL,"
                 "uncompressed_bytes INTEGER NOT NULL, payload BLOB NOT NULL,"
                 "PRIMARY KEY (world_hash, dimension, lod, tile_x, tile_z)) WITHOUT ROWID");
+            // Capture pre-1.0 cache keys exactly once, without touching their terrain.
+            sqlExec(db.get(), "CREATE TABLE IF NOT EXISTS biome_backfill AS SELECT world_hash,dimension,tile_x,tile_z "
+                "FROM tiles WHERE lod=0; CREATE UNIQUE INDEX IF NOT EXISTS pending_biomes "
+                "ON biome_backfill(world_hash,dimension,tile_x,tile_z)");
         }
     }
 
@@ -119,6 +123,30 @@ TileDatabase::TileDatabase(const std::filesystem::path& path, DatabaseMode mode)
     : impl_(std::make_unique<Impl>(path, mode)) {}
 
 TileDatabase::~TileDatabase() = default;
+
+std::vector<TileKey> TileDatabase::pendingBiomeBackfill(std::uint64_t world, std::int32_t dim) const {
+    std::lock_guard lock(impl_->mutex);
+    Statement read(impl_->db.get(), "SELECT tile_x,tile_z FROM biome_backfill WHERE world_hash=? AND dimension=?");
+    bindWorld(read,world,dim);
+    std::vector<TileKey> result;
+    while (read.step()) result.push_back({world, dim, 0, column<std::int32_t>(read,0), column<std::int32_t>(read,1)});
+    return result;
+}
+
+void TileDatabase::finishBiomeBackfill(std::span<const TileKey> keys) {
+    if (keys.empty()) return;
+    std::lock_guard lock(impl_->mutex);
+    Transaction transaction(impl_->db.get());
+    Statement remove(impl_->db.get(), "DELETE FROM biome_backfill WHERE world_hash=? AND dimension=? AND tile_x=? AND tile_z=?");
+    for (const auto& key : keys) {
+        bindWorld(remove,key.worldHash,key.dimension);
+        remove.integer(3,key.tileX);
+        remove.integer(4,key.tileZ);
+        remove.run();
+        remove.reset();
+    }
+    transaction.commit();
+}
 
 void TileDatabase::putBatch(std::span<const LodTile> tiles) {
     if (tiles.empty()) {
@@ -250,6 +278,9 @@ void TileDatabase::replaceWorldFrom(const std::filesystem::path& stagingPath, st
     }
     try {
         Transaction transaction(db);
+        Statement clean(db, "DELETE FROM main.biome_backfill WHERE world_hash=? AND dimension=?");
+        bindWorld(clean, worldHash, dimension);
+        clean.run();
         Statement remove(db, "DELETE FROM main.tiles WHERE world_hash=? AND dimension=?");
         bindWorld(remove, worldHash, dimension);
         remove.run();

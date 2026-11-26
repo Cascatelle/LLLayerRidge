@@ -296,7 +296,23 @@ inline void writeWorld(const fs::path& world) {
     Bytes current;
     append(current, "MANIFEST-000001\n");
     save(db / "CURRENT", current);
+    const auto biomeKey = [](int x, int z, std::uint8_t tag, int dimension = 0) {
+        auto key = chunkKey(x, z, 0, dimension);
+        key.resize(key.size() - 2);
+        key.push_back(tag);
+        return key;
+    };
+    Bytes modern(512);
+    modern.push_back(2); // 1-bit palette. Sample at x=1,z=3,y=8 selects cherry.
+    for (unsigned n=0; n<128; ++n) little(modern, std::uint32_t{n == 9 ? 1U << 24 : 0U});
+    little(modern,std::uint32_t{2}); little(modern,std::uint32_t{6}); little(modern,std::uint32_t{192});
+    modern.push_back(255); modern.push_back(255);
+    Bytes legacy(768,1); legacy[512+3*16+1] = 21;
     saveTable(db / "000003.ldb", {
+        internal(biomeKey(-1,1,43), 1, modern),
+        internal(biomeKey(2,2,43,1), 1, Bytes(513, 32)), // Truncated 16-bit section, no 2D backup.
+        internal(biomeKey(1,1,43), 1, Bytes(513,255)), // damaged modern, use valid 2D
+        internal(biomeKey(1,1,45), 1, legacy),
         // Large non-terrain structure data shares a compressed block with terrain.
         internal(Bytes{'s','t','r'}, 2, Bytes(9*1024*1024,0)),
         internal(chunkKey(-1, 1, -4), 4, uniform(9, -4, "minecraft:deepslate")),

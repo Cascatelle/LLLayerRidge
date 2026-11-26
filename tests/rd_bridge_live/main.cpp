@@ -3,9 +3,11 @@
 #include "horizon/lod_core/mesher.hpp"
 #include "horizon/lod_render_d3d12/lod_renderer.hpp"
 #include "rd_bridge/live/splice_planner.hpp"
+#include "rd_bridge/live/d3d12_render_bridge.hpp"
 
 #include <DirectXMath.h>
 #include <d3d12sdklayers.h>
+#include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
@@ -14,6 +16,7 @@
 #include <cstring>
 #include <format>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -171,14 +174,16 @@ struct GpuHarness {
     HANDLE event{};
     std::uint64_t nextFence{};
 
-    GpuHarness() {
+    explicit GpuHarness(UINT& nextAdapter) {
         ComPtr<ID3D12Debug> dbg;
         if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dbg)))) dbg->EnableDebugLayer();
         ComPtr<IDXGIFactory4> factory;
         check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
-        for (UINT i = 0; ; ++i) {
+        while (nextAdapter != UINT_MAX) {
             ComPtr<IDXGIAdapter1> ad;
-            if (factory->EnumAdapters1(i, &ad) == DXGI_ERROR_NOT_FOUND) break;
+            const auto hr = factory->EnumAdapters1(nextAdapter++, &ad);
+            if (hr == DXGI_ERROR_NOT_FOUND) break;
+            check(hr, "EnumAdapters1");
             DXGI_ADAPTER_DESC1 d{};
             ad->GetDesc1(&d);
             if (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
@@ -187,12 +192,17 @@ struct GpuHarness {
                 D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_0};
                 if (SUCCEEDED(cand->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
                     sm.HighestShaderModel >= D3D_SHADER_MODEL_6_0) {
+                    char adapterName[256]{};
+                    WideCharToMultiByte(CP_UTF8, 0, d.Description, -1, adapterName, sizeof(adapterName), nullptr, nullptr);
+                    std::cout << "Testing adapter: " << adapterName << '\n';
                     device = cand;
                     break;
                 }
             }
         }
         if (!device) {
+            nextAdapter = UINT_MAX;
+            std::cout << "Testing adapter: WARP\n";
             ComPtr<IDXGIAdapter> warp;
             check(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)), "EnumWarpAdapter");
             check(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)), "WARP device");
@@ -223,9 +233,61 @@ struct GpuHarness {
         return v;
     }
 
+    // Draw the near half of the synthetic scene. A second rectangle clear with a
+    // different depth would itself violate the resource's optimized clear value.
+    auto drawOccluder(D3D12_CPU_DESCRIPTOR_HANDLE dsv, UINT w, UINT h, UINT samples,
+                      std::optional<float> recessedDepth = {}) {
+        constexpr char shader[] = R"(float4 main(uint i : SV_VertexID) : SV_Position {
+            float2 uv = float2((i << 1) & 2, i & 2);
+            return float4(uv * float2(2, -2) + float2(-1, 1), 0.5, 1);
+        })";
+        ComPtr<ID3DBlob> vs, serialized;
+        check(D3DCompile(shader, sizeof(shader)-1, nullptr, nullptr, nullptr, "main", "vs_5_0", 0, 0, &vs, nullptr),
+            "Compile test occluder");
+        D3D12_ROOT_SIGNATURE_DESC signature{};
+        check(D3D12SerializeRootSignature(&signature, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr), "Serialize occluder root");
+        ComPtr<ID3D12RootSignature> root;
+        check(device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+            IID_PPV_ARGS(&root)), "Create occluder root");
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = root.Get();
+        desc.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+        desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        desc.RasterizerState.DepthClipEnable = TRUE;
+        desc.DepthStencilState.DepthEnable = TRUE;
+        desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        desc.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        desc.SampleMask = UINT_MAX;
+        desc.SampleDesc.Count = samples;
+        ComPtr<ID3D12PipelineState> pso;
+        check(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso)), "Create occluder pipeline");
+        const D3D12_RECT leftHalf{0, 0, static_cast<LONG>(w / 2), static_cast<LONG>(h)};
+        const D3D12_VIEWPORT viewport{0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1};
+        list->SetGraphicsRootSignature(root.Get());
+        list->SetPipelineState(pso.Get());
+        list->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
+        list->RSSetViewports(1, &viewport);
+        list->RSSetScissorRects(1, &leftHalf);
+        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        list->DrawInstanced(3, 1, 0, 0);
+        if (recessedDepth) {
+            auto recess = leftHalf;
+            recess.top = static_cast<LONG>(h * 3 / 5);
+            auto farViewport = viewport;
+            farViewport.MinDepth = farViewport.MaxDepth = *recessedDepth;
+            list->RSSetViewports(1, &farViewport);
+            list->RSSetScissorRects(1, &recess);
+            list->DrawInstanced(3, 1, 0, 0);
+        }
+        return std::pair{root, pso}; // Retain until the command list finishes.
+    }
+
     void checkDebugClean() const {
         ComPtr<ID3D12InfoQueue> iq;
-        if (FAILED(device.As(&iq))) return;
+        check(device.As(&iq), "D3D12 debug info queue required for acceptance");
         const auto n = iq->GetNumStoredMessagesAllowedByRetrievalFilter();
         bool bad = false;
         for (UINT64 i = 0; i < n; ++i) {
@@ -234,8 +296,7 @@ struct GpuHarness {
             std::vector<std::byte> buf(sz);
             auto* m = reinterpret_cast<D3D12_MESSAGE*>(buf.data());
             iq->GetMessage(i, m, &sz);
-            if (m->Severity <= D3D12_MESSAGE_SEVERITY_WARNING &&
-                m->ID != D3D12_MESSAGE_ID_CLEARDEPTHSTENCILVIEW_MISMATCHINGCLEARVALUE) {
+            if (m->Severity <= D3D12_MESSAGE_SEVERITY_WARNING) {
                 std::cerr << "D3D12 Debug: " << m->pDescription << '\n';
                 bad = true;
             }
@@ -288,6 +349,8 @@ std::vector<std::uint8_t> readbackRgba(GpuHarness& gpu, ID3D12Resource* tex, UIN
     D3D12_TEXTURE_COPY_LOCATION dst{rb.Get(), D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {fp}};
     D3D12_TEXTURE_COPY_LOCATION src{tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
     gpu.list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+    gpu.list->ResourceBarrier(1, &b);
     gpu.runAndWait();
     void* ptr{};
     D3D12_RANGE range{0, static_cast<SIZE_T>(bytes)};
@@ -303,8 +366,8 @@ std::vector<std::uint8_t> readbackRgba(GpuHarness& gpu, ID3D12Resource* tex, UIN
     return out;
 }
 
-void testGpuRhWindingAndOcclusion() {
-    GpuHarness gpu;
+void testGpuRhWindingAndOcclusion(UINT& nextAdapter) {
+    GpuHarness gpu(nextAdapter);
     constexpr UINT W = 128, H = 128;
     const ColorLut colors;
 
@@ -335,6 +398,33 @@ void testGpuRhWindingAndOcclusion() {
     view.rightHanded = true;
     view.outputSrgbEncode = true;
 
+    {
+        for (int shift : {-100000, 0, 100000}) {
+            LodRendererD3D12 renderer(gpu.device.Get());
+            auto camera = view;
+            camera.cameraPosDouble = {double(shift),64.0,double(shift)};
+            camera.lodProjReverseZ = makeRhReverseZ(view.proj, 49, 400);
+            const auto fence = gpu.nextFence+1;
+            HostFrameAttachments offscreen{};
+            offscreen.submissionFence = fence;
+            check(gpu.alloc->Reset(),"reset cull allocator");
+            check(gpu.list->Reset(gpu.alloc.Get(),nullptr),"reset cull list");
+            const auto base = static_cast<int>(std::floor(shift / 32.0));
+            struct Case { int x,z,y; bool visible; };
+            unsigned expected{};
+            for (const auto item : {Case{0,-5,60,true},Case{0,4,60,false},Case{10,-3,60,false},
+                 Case{0,-1,60,false},Case{0,-2,60,true},Case{0,-18,60,false},Case{0,-6,560,false}}) {
+                const TileKey key{1,0,0,base+item.x,base+item.z};
+                renderer.uploadTile(gpu.list.Get(),key,makeMonolithTile(key,0,32,item.y,item.y+8,0,32,colors),fence);
+                renderer.recordLodPass(gpu.list.Get(),camera,offscreen);
+                expected += item.visible;
+                require(renderer.lastVisibleTileCount()==expected,"Reverse-Z frustum classification failed");
+            }
+            gpu.runAndWait();
+            renderer.collectCompleted(fence);
+        }
+        std::cout << "PASS Reverse-Z front/back/side/near/far/height, camera +/-100000\n";
+    }
     // --- Test A: SRV Standard-Z occlusion (ArkeL1Composite) ---
     {
         LodRendererD3D12 renderer(gpu.device.Get(), RenderMode::ArkeL1Composite);
@@ -348,7 +438,7 @@ void testGpuRhWindingAndOcclusion() {
 
         D3D12_DESCRIPTOR_HEAP_DESC rtvHd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
         D3D12_DESCRIPTOR_HEAP_DESC dsvHd{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
-        D3D12_DESCRIPTOR_HEAP_DESC srvHd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
+        D3D12_DESCRIPTOR_HEAP_DESC srvHd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
         ComPtr<ID3D12DescriptorHeap> rtvH, dsvH, srvH;
         check(gpu.device->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&rtvH)), "rtvH");
         check(gpu.device->CreateDescriptorHeap(&dsvHd, IID_PPV_ARGS(&dsvH)), "dsvH");
@@ -365,11 +455,12 @@ void testGpuRhWindingAndOcclusion() {
         const auto fenceVal = gpu.nextFence + 1;
         renderer.uploadTile(gpu.list.Get(), kLeft, meshLeft, fenceVal);
         renderer.uploadTile(gpu.list.Get(), kRight, meshRight, fenceVal);
-        // Clear entire color to dark blue; clear entire depth to 1.0, then clear left half to near depth 0.5 (occluder!)
+        // Draw a half-screen foreground occluder against the clear sky depth.
         gpu.list->ClearRenderTargetView(rtvH->GetCPUDescriptorHandleForHeapStart(), clrColor.Color, 0, nullptr);
         gpu.list->ClearDepthStencilView(dsvH->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, 1.0F, 0, 0, nullptr);
-        const D3D12_RECT leftHalf{0, 0, static_cast<LONG>(W / 2), static_cast<LONG>(H)};
-        gpu.list->ClearDepthStencilView(dsvH->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, 0.5F, 0, 1, &leftHalf);
+        // Model a recessed facade at 320 m behind the monolith. Right half stays clear.
+        const float recessedDepth = XMVectorGetZ(XMVector3TransformCoord(XMVectorSet(0, 0, -320, 1), sceneProjMat));
+        const auto occluder = gpu.drawOccluder(dsvH->GetCPUDescriptorHandleForHeapStart(), W, H, 1, recessedDepth);
         D3D12_RESOURCE_BARRIER toSrv{};
         toSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         toSrv.Transition = {depthTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
@@ -395,13 +486,37 @@ void testGpuRhWindingAndOcclusion() {
         std::cout << "PASS GPU RH winding + SRV Standard-Z occlusion (left=" << (int)leftPx[0] << "," << (int)leftPx[1] << "," << (int)leftPx[2]
                   << " right=" << (int)rightPx[0] << "," << (int)rightPx[1] << "," << (int)rightPx[2] << ")\n";
 
+        check(gpu.alloc->Reset(), "Reset clear-depth-only allocator");
+        check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset clear-depth-only list");
+        gpu.list->ClearRenderTargetView(att.rtv, clrColor.Color, 0, nullptr);
+        auto liveView = view;
+        liveView.clearDepthOnly = true;
+        att.submissionFence = gpu.nextFence + 1;
+        renderer.recordLodPass(gpu.list.Get(), liveView, att);
+        gpu.runAndWait();
+        renderer.collectCompleted(att.submissionFence);
+        const auto livePixels = readbackRgba(gpu, colorTex.Get(), W, H, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        const auto* hostRgba = pixels.data(); // Upper-left pixel behind the near occluder.
+        unsigned protectedPixels = 0, skyLodPixels = 0;
+        for (UINT y = 0; y < H; ++y) {
+            for (UINT x = 0; x < W; ++x) {
+                const auto i = (y * W + x) * 4;
+                const bool hadLod = std::memcmp(pixels.data() + i, hostRgba, 4) != 0;
+                if (x < W / 2) {
+                    require(std::memcmp(livePixels.data() + i, hostRgba, 4) == 0, "LOD covered a non-clear host pixel");
+                    if (y >= H * 3 / 5 && hadLod) ++protectedPixels;
+                } else {
+                    require(std::memcmp(livePixels.data() + i, pixels.data() + i, 4) == 0, "Clear sky composite changed");
+                    if (hadLod) ++skyLodPixels;
+                }
+            }
+        }
+        require(protectedPixels && skyLodPixels, "Fixture must show LOD over recessed geometry and sky in the control");
+        std::cout << "PASS GPU clearDepthOnly: " << protectedPixels << " recessed facade pixels protected, "
+                  << skyLodPixels << " sky LOD pixels preserved\n";
+
         check(gpu.alloc->Reset(), "Reset");
         check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset");
-        D3D12_RESOURCE_BARRIER toRender{};
-        toRender.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        toRender.Transition = {colorTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET};
-        gpu.list->ResourceBarrier(1, &toRender);
         gpu.list->ClearRenderTargetView(att.rtv, clrColor.Color, 0, nullptr);
         auto night = view;
         night.sunDirection = {0, -1, 0};
@@ -416,6 +531,57 @@ void testGpuRhWindingAndOcclusion() {
         require(nightRed > 30 && nightRed + 30 < rightPx[0], "Night lighting did not dim the visible terrain");
         std::cout << "PASS GPU dynamic sky light (red day=" << static_cast<int>(rightPx[0])
                   << " night=" << static_cast<int>(nightRed) << ")\n";
+        D3D12_CLEAR_VALUE redSky{};
+        redSky.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        redSky.Color[0] = redSky.Color[3] = 1;
+        auto sky = makeTex(gpu.device.Get(),W,H,redSky.Format,1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,&redSky);
+        ComPtr<ID3D12DescriptorHeap> skyRtv;
+        check(gpu.device->CreateDescriptorHeap(&rtvHd,IID_PPV_ARGS(&skyRtv)),"sky RTV");
+        gpu.device->CreateRenderTargetView(sky.Get(),nullptr,skyRtv->GetCPUDescriptorHandleForHeapStart());
+        auto skySrv = srvH->GetCPUDescriptorHandleForHeapStart();
+        skySrv.ptr += gpu.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        gpu.device->CreateShaderResourceView(sky.Get(),nullptr,skySrv);
+        check(gpu.alloc->Reset(),"reset sky allocator");
+        check(gpu.list->Reset(gpu.alloc.Get(),nullptr),"reset sky list");
+        gpu.list->ClearRenderTargetView(skyRtv->GetCPUDescriptorHandleForHeapStart(),redSky.Color,0,nullptr);
+        auto barrier = toSrv;
+        barrier.Transition.pResource = sky.Get();
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        gpu.list->ResourceBarrier(1,&barrier);
+        gpu.runAndWait();
+        auto waterView = view;
+        waterView.skyHorizonColor = std::array{0.0F, 0.0F, 1.0F};
+        waterView.ambientLight = 1;
+        const auto sample = [&](bool water,bool grazing,bool host) {
+            auto mesh = meshRight;
+            mesh.waterVertices.swap(mesh.opaqueVertices);
+            mesh.waterIndices.swap(mesh.opaqueIndices);
+            for (auto& vertex : mesh.waterVertices) {
+                vertex.packedLight = water ? 256 : 0;
+                vertex.normal = {0,static_cast<std::int8_t>(grazing ? 127 : 0),static_cast<std::int8_t>(grazing ? 0 : 127),0};
+                vertex.rgba = {6,6,6,166};
+            }
+            waterView.useHostSkyFog = host;
+            att.hostColorSrv = skySrv;
+            att.submissionFence = gpu.nextFence+1;
+            check(gpu.alloc->Reset(),"reset water allocator");
+            check(gpu.list->Reset(gpu.alloc.Get(),nullptr),"reset water list");
+            gpu.list->ClearRenderTargetView(att.rtv,clrColor.Color,0,nullptr);
+            renderer.uploadTile(gpu.list.Get(),kRight,mesh,att.submissionFence);
+            renderer.recordLodPass(gpu.list.Get(),waterView,att);
+            gpu.runAndWait();
+            renderer.collectCompleted(att.submissionFence);
+            const auto px = readbackRgba(gpu,colorTex.Get(),W,H,D3D12_RESOURCE_STATE_RENDER_TARGET);
+            const auto i = ((H/2)*W+5*W/8)*4;
+            return std::array{px[i],px[i+1],px[i+2]};
+        };
+        const auto normal = sample(true,false,false), grazing = sample(true,true,false);
+        const auto reflected = sample(true,true,true), glass = sample(false,true,true);
+        require(grazing[2]>normal[2]+20 && reflected[0]>grazing[0]+20 && reflected[0]>glass[0]+20,
+            "Water Fresnel, host sky or glass exclusion failed");
+        std::cout << "PASS GPU Fresnel blue normal/grazing=" << int(normal[2]) << "/" << int(grazing[2])
+                  << " host red water/glass=" << int(reflected[0]) << "/" << int(glass[0]) << "\n";
     }
 
     // --- Test B: Hardware-DSV 2x MSAA SV_Depth occlusion (VanillaClassicDx12 ms=2) ---
@@ -447,8 +613,7 @@ void testGpuRhWindingAndOcclusion() {
         renderer.uploadTile(gpu.list.Get(), kRight, meshRight, fenceVal);
         gpu.list->ClearRenderTargetView(rtvH->GetCPUDescriptorHandleForHeapStart(), clrColor.Color, 0, nullptr);
         gpu.list->ClearDepthStencilView(dsvH->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, 1.0F, 0, 0, nullptr);
-        const D3D12_RECT leftHalf{0, 0, static_cast<LONG>(W / 2), static_cast<LONG>(H)};
-        gpu.list->ClearDepthStencilView(dsvH->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, 0.5F, 0, 1, &leftHalf);
+        const auto occluder = gpu.drawOccluder(dsvH->GetCPUDescriptorHandleForHeapStart(), W, H, 2);
 
         HostFrameAttachments att{};
         att.rtv = rtvH->GetCPUDescriptorHandleForHeapStart();
@@ -485,7 +650,18 @@ void testGpuRhWindingAndOcclusion() {
 int main() {
     try {
         testSplicePlannerAllModes();
-        testGpuRhWindingAndOcclusion();
+        D3d12RenderBridge bridge;
+        auto settings = bridge.settings();
+        settings.hdrRadianceScale = 0.38F;
+        settings.lodFogEnd = 3100.0F;
+        bridge.updateSettings(settings);
+        require(bridge.settings().hdrRadianceScale == 0.38F && bridge.settings().lodFogEnd == 3100.0F,"Settings not applied");
+        try { settings.lodFogEnd = 0; bridge.updateSettings(settings); } catch (const std::invalid_argument&) {}
+        require(bridge.settings().lodFogEnd == 3100.0F,"Invalid reload replaced previous settings");
+        std::cout << "PASS updateSettings and invalid reload rollback\n";
+        UINT nextAdapter = 0;
+        do { testGpuRhWindingAndOcclusion(nextAdapter); } while (nextAdapter != UINT_MAX);
+        std::cout << "PASS forced WARP fallback\n";
         std::cout << "rd_bridge_live_tests: all suites passed\n";
         return 0;
     } catch (const std::exception& e) {

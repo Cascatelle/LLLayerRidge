@@ -151,7 +151,8 @@ void emitQuad(TileMesh& mesh, const FaceKey& face, const MaterialStyle& material
     };
     const std::array rgba{byte(rgb[0]), byte(rgb[1]), byte(rgb[2]),
                           byte(opaque ? 1.0F : material.alpha)};
-    const auto light = static_cast<std::int16_t>((face.sky & 15U) | ((face.block & 15U) << 4U));
+    const auto light = static_cast<std::int16_t>((face.sky & 15U) | ((face.block & 15U) << 4U) |
+        (face.flags == static_cast<std::uint8_t>(SpanFlags::Water) ? 0x100U : 0U));
     for (const auto position : {point(face, u0, v0), point(face, u1, v0),
                                 point(face, u1, v1), point(face, u0, v1)}) {
         vertices.push_back({static_cast<std::int16_t>(position[0]), static_cast<std::int16_t>(position[1]),

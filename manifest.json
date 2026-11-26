@@ -1,10 +1,10 @@
 {
     "name": "${modName}",
     "entry": "${modFile}",
-    "version": "${modVersion}",
+    "version": "1.0.0",
     "type": "native",
     "platform": "${modPlatform}",
-    "description": "HorizonBedrock M1 live terrain LOD and persistent world cache for Vanilla DX12 and Arke.",
+    "description": "HorizonBedrock live terrain LOD and persistent world cache for Vanilla DX12 and Arke.",
     "extraInfo": {
         "requiredLoader": "LeviLamina 26.60.9"
     },

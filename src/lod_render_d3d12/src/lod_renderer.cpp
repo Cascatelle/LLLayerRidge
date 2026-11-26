@@ -94,6 +94,7 @@ struct GeometryConstants {
     std::array<float, 4> fogColorStart;
     std::array<float, 4> fogEnd;
     std::array<float, 4> sunAndSkyLight;
+    std::array<float, 4> reflectionSky;
 };
 
 struct TileConstants {
@@ -113,14 +114,14 @@ struct CompositeConstants {
     float outputRadianceScale;
 };
 
-static_assert(sizeof(GeometryConstants) == 28 * sizeof(std::uint32_t));
+static_assert(sizeof(GeometryConstants) == 32 * sizeof(std::uint32_t));
 static_assert(sizeof(TileConstants) == 4 * sizeof(std::uint32_t));
 static_assert(sizeof(CompositeConstants) == 61 * sizeof(std::uint32_t));
 
 template <class T>
 constexpr UINT rootDwords = static_cast<UINT>(sizeof(T) / sizeof(std::uint32_t));
 
-constexpr UINT kSrvCount = 4;
+constexpr UINT kSrvCount = 5;
 constexpr UINT kSrvSlots = 16;
 constexpr std::uint32_t kHasSceneDepth = 1;
 constexpr std::uint32_t kSceneReverseZ = 2;
@@ -200,7 +201,13 @@ ComPtr<ID3D12PipelineState> makePipeline(ID3D12Device* device, ID3D12RootSignatu
                                        D3D12_COMPARISON_FUNC_ALWAYS};
     desc.DepthStencilState.BackFace = desc.DepthStencilState.FrontFace;
     desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    desc.NumRenderTargets = 1;
+    desc.NumRenderTargets = composite ? 1 : 2;
+    if (!composite) {
+        desc.RTVFormats[1] = DXGI_FORMAT_R8_UNORM;
+        desc.BlendState.IndependentBlendEnable = TRUE;
+        desc.BlendState.RenderTarget[1] = target;
+        desc.BlendState.RenderTarget[1].BlendEnable = FALSE;
+    }
     desc.RTVFormats[0] = renderTarget;
     desc.DSVFormat = composite ? hostDsv : DXGI_FORMAT_D32_FLOAT;
     desc.SampleDesc = {sampleCount, sampleQuality};
@@ -211,7 +218,7 @@ ComPtr<ID3D12PipelineState> makePipeline(ID3D12Device* device, ID3D12RootSignatu
 }
 
 struct Surfaces {
-    ComPtr<ID3D12Resource> color;
+    ComPtr<ID3D12Resource> color, reflection;
     ComPtr<ID3D12Resource> depth;
     ComPtr<ID3D12DescriptorHeap> rtv;
     ComPtr<ID3D12DescriptorHeap> dsv;
@@ -239,13 +246,18 @@ Surfaces makeSurfaces(ID3D12Device* device, UINT width, UINT height, DXGI_FORMAT
     D3D12_CLEAR_VALUE clearColor{};
     clearColor.Format = colorFormat;
     result.color = makeResource(device, D3D12_HEAP_TYPE_DEFAULT, desc, D3D12_RESOURCE_STATE_RENDER_TARGET, &clearColor);
+    desc.Format = clearColor.Format = DXGI_FORMAT_R8_UNORM;
+    result.reflection = makeResource(device, D3D12_HEAP_TYPE_DEFAULT, desc, D3D12_RESOURCE_STATE_RENDER_TARGET, &clearColor);
     desc.Format = DXGI_FORMAT_R32_TYPELESS;
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
     D3D12_CLEAR_VALUE clearDepth{};
     clearDepth.Format = DXGI_FORMAT_D32_FLOAT;
     clearDepth.DepthStencil.Depth = 0.0F;
     result.depth = makeResource(device, D3D12_HEAP_TYPE_DEFAULT, desc, D3D12_RESOURCE_STATE_DEPTH_WRITE, &clearDepth);
-    result.rtv = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    result.rtv = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2);
+    auto maskRtv = result.rtv->GetCPUDescriptorHandleForHeapStart();
+    maskRtv.ptr += device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    device->CreateRenderTargetView(result.reflection.Get(), nullptr, maskRtv);
     device->CreateRenderTargetView(result.color.Get(), nullptr, result.rtv->GetCPUDescriptorHandleForHeapStart());
     result.dsv = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
     D3D12_DEPTH_STENCIL_VIEW_DESC depthView{};
@@ -389,6 +401,7 @@ struct LodRendererD3D12::Impl {
         }
         auto replacement = makeSurfaces(device.Get(), width, height, colorFormat, generation);
         retire(surfaces.lastUse, surfaces.color.Get());
+        retire(surfaces.lastUse, surfaces.reflection.Get());
         retire(surfaces.lastUse, surfaces.depth.Get());
         retire(surfaces.lastUse, surfaces.rtv.Get());
         retire(surfaces.lastUse, surfaces.dsv.Get());
@@ -444,6 +457,9 @@ struct LodRendererD3D12::Impl {
         } else {
             device->CreateShaderResourceView(nullptr, &colorSrv, handle);
         }
+        handle.ptr += srvStep;
+        const auto mask = textureSrv(DXGI_FORMAT_R8_UNORM);
+        device->CreateShaderResourceView(surfaces.reflection.Get(), &mask, handle);
         auto gpu = srvHeap->GetGPUDescriptorHandleForHeapStart();
         gpu.ptr += offset;
         srvFences[slot] = fence;
@@ -463,6 +479,7 @@ struct LodRendererD3D12::Impl {
     UINT srvStep{};
     UINT nextSrvSlot{};
     Surfaces surfaces;
+    std::size_t visible{};
     std::unordered_map<lod::TileKey, GpuTile> tiles;
     std::vector<DeferredObject> deferred;
     std::uint64_t latestSubmission{};
@@ -542,6 +559,8 @@ void LodRendererD3D12::removeTile(const lod::TileKey& key) {
         impl.tiles.erase(found);
     }
 }
+
+std::size_t LodRendererD3D12::lastVisibleTileCount() const noexcept { return impl_->visible; }
 
 std::size_t LodRendererD3D12::tileCount() const noexcept {
     return impl_->tiles.size();
@@ -625,6 +644,9 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
             std::isfinite(view.outputRadianceScale) && view.outputRadianceScale >= 0.0F ? view.outputRadianceScale : 1.0F;
     }
     const auto viewProjection = storeMatrix(DirectX::XMMatrixMultiply(loadMatrix(view.view), lodProjection));
+    // Row vectors: each clip coordinate is a dot product with a matrix column.
+    // D3D requires -w<=x,y<=w and 0<=z<=w. In reverse-Z, z bounds the far
+    // side and w-z the near side. The inequalities themselves do not reverse.
     std::array<std::array<float, 4>, 6> clipPlanes{};
     for (std::size_t row = 0; row < 4; ++row) {
         const auto* p = viewProjection.data() + row * 4;
@@ -635,11 +657,13 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
         clipPlanes[4][row] = p[2];
         clipPlanes[5][row] = p[3] - p[2];
     }
+    const auto& sky = view.skyHorizonColor && std::ranges::all_of(*view.skyHorizonColor, finite)
+        ? *view.skyHorizonColor : view.fogColor;
     const GeometryConstants geometry{viewProjection,
         {view.fogColor[0], view.fogColor[1], view.fogColor[2], view.fogStart},
         {view.fogEnd, std::clamp(view.ambientLight, 0.0F, 1.0F), 0, 0},
         {view.sunDirection[0], view.sunDirection[1], view.sunDirection[2],
-         std::clamp(view.skyLightScale, 0.12F, 1.0F)}};
+         std::clamp(view.skyLightScale, 0.12F, 1.0F)}, {sky[0], sky[1], sky[2], 0}};
 
     impl.ensureSurfaces(width, height, attachments.resourceGeneration);
     const auto& geometryPsos = impl.geometryFor(rightHanded);
@@ -660,12 +684,13 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
         if (std::ranges::any_of(clipPlanes, [&](const auto& plane) {
             const auto furthest = plane[3] + plane[0] * center[0] + plane[1] * center[1] + plane[2] * center[2] +
                 (std::abs(plane[0]) + std::abs(plane[2])) * half + std::abs(plane[1]) * halfY;
-            return furthest < -0.001F;
+            return furthest < -0.001F * (1.0F + std::abs(plane[0]) + std::abs(plane[1]) + std::abs(plane[2]));
         })) continue;
         const auto distance = std::hypot(static_cast<double>(tile.originX) - camera[0] + half,
                                          static_cast<double>(tile.originZ) - camera[2] + half);
         draws.push_back({&tile, {{origin[0], origin[1], origin[2], tile.scale}}, distance});
     }
+    impl.visible = draws.size();
     std::ranges::sort(draws, std::greater<>{}, &Draw::distance);
     D3D12_GPU_DESCRIPTOR_HANDLE compositeTable{};
     if (composite) {
@@ -688,7 +713,10 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
     }
     list->RSSetViewports(1, &lodViewport);
     list->RSSetScissorRects(1, &lodScissor);
-    list->OMSetRenderTargets(1, &rtv, FALSE, &dsv);
+    list->OMSetRenderTargets(2, &rtv, TRUE, &dsv);
+    auto maskRtv = rtv;
+    maskRtv.ptr += impl.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    list->ClearRenderTargetView(maskRtv, clear.data(), 0, nullptr);
     list->ClearRenderTargetView(rtv, clear.data(), 0, nullptr);
     list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0F, 0, 0, nullptr);
     list->SetGraphicsRootSignature(impl.geometryRoot.Get());
@@ -708,6 +736,7 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
     if (composite) {
         const std::array toSample{
             transition(surfaces.color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+            transition(surfaces.reflection.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
             transition(surfaces.depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)};
         list->ResourceBarrier(static_cast<UINT>(toSample.size()), toSample.data());
         const D3D12_RECT scissor{static_cast<LONG>(view.viewport.TopLeftX), static_cast<LONG>(view.viewport.TopLeftY),
@@ -725,6 +754,7 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
         list->DrawInstanced(3, 1, 0, 0);
         const std::array toWrite{
             transition(surfaces.color.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+            transition(surfaces.reflection.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
             transition(surfaces.depth.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE)};
         list->ResourceBarrier(static_cast<UINT>(toWrite.size()), toWrite.data());
     }

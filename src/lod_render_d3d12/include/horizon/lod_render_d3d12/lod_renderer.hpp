@@ -21,6 +21,7 @@ public:
                     std::uint64_t submissionFence);
     void removeTile(const lod::TileKey& key);
     [[nodiscard]] std::size_t tileCount() const noexcept;
+    [[nodiscard]] std::size_t lastVisibleTileCount() const noexcept;
     void clearTiles();
     void collectCompleted(std::uint64_t completedFence);
 

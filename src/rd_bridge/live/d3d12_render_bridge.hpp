@@ -40,9 +40,12 @@ public:
 
     void start(probe::HookOps ops, BridgeSettings settings, probe::D3d12TopologyProbe::ErrorHandler onError);
     [[nodiscard]] bool stop() noexcept;
+    void updateSettings(BridgeSettings settings);
+    [[nodiscard]] BridgeSettings settings() const;
     void setActive(bool active);
     void setWorldEpoch(std::int64_t epoch) noexcept;
     void publishCamera(const CameraState& camera);
+    void suspendDrawing() noexcept;
     // CPU producers may pass a stop token to wait for queue space. Stale epochs are rejected.
     [[nodiscard]] bool enqueueTile(std::int64_t epoch, const lod::TileKey& key, lod::TileMesh mesh,
                                   std::stop_token stop = {});

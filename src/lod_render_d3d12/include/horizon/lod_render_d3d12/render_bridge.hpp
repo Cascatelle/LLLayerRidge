@@ -36,6 +36,7 @@ struct FrameViewContext {
     std::array<float, 3> sunDirection{-0.45F, 0.8F, -0.35F};
     float skyLightScale{1.0F};
     float ambientLight{0.18F};
+    std::optional<std::array<float, 3>> skyHorizonColor; // Linear RGB, defaults to fogColor.
 };
 
 struct HostFrameAttachments {

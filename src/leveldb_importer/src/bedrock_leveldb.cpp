@@ -36,6 +36,7 @@ constexpr std::size_t kLogBlock = 32768;
 constexpr std::size_t kLogHeader = 7;
 constexpr std::size_t kTableFooter = 48;
 constexpr std::size_t kBlockTrailer = 5;
+constexpr std::size_t kMaxBiomeBytes = 4 * 1024 * 1024;
 constexpr std::size_t kMaxBlockBytes = 64 * 1024 * 1024;
 constexpr std::uint64_t kMaxSequence = (std::uint64_t{1} << 56) - 1;
 constexpr std::uint64_t kTableMagic = 0xdb4775248b80fb57ULL;
@@ -276,6 +277,22 @@ BlockHandle readHandle(Cursor& cursor) {
     return {cursor.varint<std::uint64_t>(), cursor.varint<std::uint64_t>()};
 }
 
+std::optional<SubChunkKey> terrainKey(Bytes key) {
+    if ((key.size() == 9 || key.size() == 13) && (key.back() == 43 || key.back() == 45)) {
+        Cursor input(key);
+        SubChunkKey result;
+        result.chunkX = input.le<std::int32_t>();
+        result.chunkZ = input.le<std::int32_t>();
+        if (key.size() == 13) {
+            result.dimension = input.le<std::int32_t>();
+            if (!result.dimension) return {};
+        }
+        result.tag = key.back();
+        return result;
+    }
+    return parseSubChunkKey(key);
+}
+
 class InflateStream {
   public:
     InflateStream(Bytes encoded, bool raw, std::stop_token stop) : stop_(stop) {
@@ -357,7 +374,7 @@ Buffer inflateBlock(Bytes encoded, bool raw, bool terrain, std::stop_token stop)
     if (result.size() == size) return result;
 
     // Large structure-template values can share a data block with actual terrain.
-    // Replay its compressed stream, retaining only SubChunk keys and payloads.
+    // Replay its compressed stream, retaining terrain and optional biome metadata.
     Cursor footer(tail);
     const std::size_t count = footer.le<std::uint32_t>();
     require(count > 0 && count < size / 4, "Invalid LevelDB block restart count");
@@ -373,15 +390,19 @@ Buffer inflateBlock(Bytes encoded, bool raw, bool terrain, std::stop_token stop)
         key.resize(shared);
         entries.take(suffix, &key);
         require(key.size() >= 8, "Invalid LevelDB internal key");
-        const bool terrainKey = parseSubChunkKey(Bytes(key).first(key.size() - 8)).has_value();
-        if (terrainKey) {
-            require(key.size() + std::size_t(value) + 16 <= kMaxBlockBytes - result.size(), "Oversized terrain data");
+        const auto parsed = terrainKey(Bytes(key).first(key.size() - 8));
+        const bool keepValue = parsed && (parsed->tag == 47 || value <= kMaxBiomeBytes);
+        if (parsed) {
+            // Keep the key and sequence even for an invalid optional value so an
+            // older biome record cannot win the merge or abort a valid terrain import.
+            const auto length = keepValue ? value : 0;
+            require(key.size() + std::size_t(length) + 16 <= kMaxBlockBytes - result.size(), "Oversized terrain data");
             result.push_back(0);
             appendVarint(result, static_cast<std::uint32_t>(key.size()));
-            appendVarint(result, value);
+            appendVarint(result, length);
             result.insert(result.end(), key.begin(), key.end());
         }
-        entries.take(value, terrainKey ? &result : nullptr);
+        entries.take(value, keepValue ? &result : nullptr);
     }
     appendLe(result, std::uint32_t{0});
     appendLe(result, std::uint32_t{1});
@@ -541,7 +562,7 @@ public:
                 const std::string_view internal = entries_->key;
                 require(internal.size() >= 8, "Truncated LevelDB internal key");
                 key = internal.substr(0, internal.size() - 8);
-                const auto subChunk = parseSubChunkKey(bytes(key));
+                const auto subChunk = terrainKey(bytes(key));
                 if (!subChunk) {
                     continue;
                 }
@@ -620,7 +641,7 @@ void indexBatch(Bytes batch, const Path& path, std::span<const Fragment> fragmen
         require(type <= 1, "Unsupported LevelDB WAL operation");
         const auto key = cursor.lengthPrefixed();
         const auto value = type == 1 ? cursor.lengthPrefixed() : Bytes{};
-        const auto subChunk = parseSubChunkKey(key);
+        const auto subChunk = terrainKey(key);
         if (!subChunk) {
             continue;
         }
@@ -672,8 +693,11 @@ std::optional<SubChunkKey> parseSubChunkKey(std::span<const std::uint8_t> key) {
 
 BedrockLevelDb::BedrockLevelDb(std::filesystem::path dbDirectory) : directory_(std::move(dbDirectory)) {}
 
-LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter& filter, std::stop_token stop,
-    std::span<const std::uint64_t> prefixes) const {
+LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter& selection, std::stop_token stop,
+    std::span<const std::uint64_t> prefixes, const Visitor& biomeVisitor) const {
+    const Filter filter = [&](const SubChunkKey& key) {
+        return (key.tag == 47 || biomeVisitor) && (!selection || selection(key));
+    };
     LevelDbStats stats;
     if (stop.stop_requested()) return stats;
     InputFiles files;
@@ -766,7 +790,9 @@ LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter&
             if (!winner || newer(table->candidate, *winner)) {
                 winner = table->candidate;
                 const auto payload = table->value();
-                winnerBytes.assign(payload.begin(), payload.end());
+                winnerBytes.clear();
+                if (winner->parsed.tag == 47 || payload.size() <= kMaxBiomeBytes)
+                    winnerBytes.assign(payload.begin(), payload.end());
                 walWinner = nullptr;
             }
             if (table->advance(filter, stop)) {
@@ -777,10 +803,11 @@ LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter&
             ++stats.tombstones;
             continue;
         }
-        if (walWinner) {
+        if (walWinner && (winner->parsed.tag == 47 || walWinner->size <= kMaxBiomeBytes)) {
             winnerBytes = readContext(*walWinner->source->path, [&] { return walWinner->load(files); });
         }
-        if (!visit(RawSubChunkRecord{winner->parsed, winner->sequence, winnerBytes})) {
+        const auto& consume = winner->parsed.tag == 47 ? visit : biomeVisitor;
+        if (!consume(RawSubChunkRecord{winner->parsed, winner->sequence, winnerBytes})) {
             return stats;
         }
     }

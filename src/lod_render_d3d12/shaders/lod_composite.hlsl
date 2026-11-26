@@ -3,6 +3,8 @@ Texture2D<float> lodDepth : register(t1);
 Texture2D<float> sceneDepth : register(t2);
 Texture2D<float4> hostColor : register(t3);
 
+Texture2D<float> waterReflection : register(t4);
+
 cbuffer CompositeConstants : register(b0) {
     row_major float4x4 inverseSceneProjection;
     row_major float4x4 inverseLodProjection;
@@ -81,7 +83,9 @@ float4 PSMain(float4 position : SV_Position) : SV_Target0 {
             sky = pow(max(sky, 0.0), 2.2);
         }
         color.rgb = max(color.rgb + (sky - fogColorStart.rgb) * (fog * color.a), 0.0);
-        float aerial = 0.16 * smoothstep(0.45 * fogColorStart.w, 1.6 * fogColorStart.w, distance);
+        float aerial = 0.10 * smoothstep(0.8 * fogColorStart.w, 3.2 * fogColorStart.w, distance);
+        float reflection = waterReflection.Load(int3(pixel, 0));
+        aerial += (1.0 - aerial) * reflection * lerp(0.34, 0.72, smoothstep(64.0, 480.0, distance));
         color.rgb = lerp(color.rgb, sky * color.a, aerial);
     }
     return encodeOutput(color);

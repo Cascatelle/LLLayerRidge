@@ -90,6 +90,7 @@ struct Session {
         for (std::uint8_t level = 0; level <= 4; ++level) {
             for (const auto& key : db->keys(config.worldHash, config.dimension, level)) available.insert(key);
         }
+        for (const auto& key : db->pendingBiomeBackfill(config.worldHash,config.dimension)) legacyBiomes.insert(key);
         importEligible = config.enableSingleplayerPreImport && config.singleplayerWorldDir &&
             fs::is_regular_file(*config.singleplayerWorldDir / "db" / "CURRENT");
         if (config.log) {
@@ -155,7 +156,9 @@ struct Session {
                 const auto z = parent.tileZ * 2;
                 auto children = db->queryRect(config.worldHash, config.dimension, level, x, z, x + 1, z + 1);
                 std::array<const lod::LodTile*, 4> refs{};
-                for (const auto& child : children) {
+                for (auto& child : children) {
+                    // The cache is shared across sessions. Adopt each sibling into this rebuild.
+                    child.worldEpoch = config.worldEpoch;
                     refs[static_cast<std::size_t>(child.key.tileX - x + (child.key.tileZ - z) * 2)] = &child;
                 }
                 std::uint64_t revision{};
@@ -255,7 +258,9 @@ struct Session {
             scanned.insert(sector);
             return;
         }
-        options.skipTile = [known = available, cells = std::move(unscanned), stride](const lod::TileKey& key) {
+        auto known = available;
+        for (const auto& key : legacyBiomes) known.erase(key);
+        options.skipTile = [known = std::move(known), cells = std::move(unscanned), stride](const lod::TileKey& key) {
             const auto cell = [stride](int tile) {
                 const auto width = stride / 2;
                 return tile / width - (tile % width < 0);
@@ -297,23 +302,56 @@ struct Session {
     }
 
     void mergeImport() {
-        std::vector<lod::LodTile> batch;
+        std::vector<lod::LodTile> staged, batch;
+        std::vector<lod::TileKey> migrated;
         {
             std::lock_guard lock(importMutex);
-            while (!incoming.empty() && batch.size() < 24) {
-                auto& tile = incoming.front();
-                if (!available.contains(tile.key) && !dirty.contains(tile.key)) {
-                    tile.worldEpoch = config.worldEpoch;
-                    batch.push_back(std::move(tile));
-                }
+            while (!incoming.empty() && staged.size() < 24) {
+                staged.push_back(std::move(incoming.front()));
                 incoming.pop_front();
             }
         }
         importSpace.notify_one();
-        if (!batch.empty()) {
-            imported += batch.size();
-            flush(std::move(batch));
+        for (auto& tile : staged) {
+            if (legacyBiomes.contains(tile.key)) {
+                auto previous = db->getTile(tile.key);
+                if (!previous) continue;
+                // Preserve live geometry and any already sampled biome. Old spans
+                // that cross vertically changing biomes pick the exposed top's tint.
+                bool changed = false;
+                for (std::size_t col=0; col<lod::kTileColumnCount; ++col) {
+                    const auto source = tile.columnSpans(col);
+                    for (auto i=previous->columnSpanOffset[col]; i<previous->columnSpanOffset[col+1]; ++i) {
+                        auto& span = previous->spans[i];
+                        if (span.biomeId != 0) continue;
+                        auto match = std::ranges::find_if(source,[&](const auto& candidate) {
+                            return candidate.biomeId && candidate.y0 < span.y1 && candidate.y1 >= span.y1;
+                        });
+                        if (match == source.end()) continue;
+                        const auto& name = tile.biomePalette.at(match->biomeId);
+                        auto& palette = previous->biomePalette;
+                        const auto it = std::ranges::find(palette,name);
+                        if (it == palette.end() && palette.size() >= UINT16_MAX) continue;
+                        span.biomeId = static_cast<std::uint16_t>(it-palette.begin());
+                        if (it == palette.end()) palette.push_back(name);
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    ++previous->revision;
+                    previous->worldEpoch = config.worldEpoch;
+                    batch.push_back(std::move(*previous));
+                }
+                migrated.push_back(tile.key);
+            } else if (!available.contains(tile.key) && !dirty.contains(tile.key)) {
+                tile.worldEpoch = config.worldEpoch;
+                batch.push_back(std::move(tile));
+                ++imported;
+            }
         }
+        if (!batch.empty()) flush(std::move(batch));
+        db->finishBiomeBackfill(migrated);
+        for (const auto& key : migrated) legacyBiomes.erase(key);
     }
 
     void publish(const LodEngine::TileOutputCallback& output, const std::atomic<std::int64_t>& desiredEpoch) {
@@ -421,6 +459,7 @@ struct Session {
 
     WorldSessionConfig config;
     std::unique_ptr<TileDatabase> db;
+    TileKeys legacyBiomes;
     TileKeys available, active, wanted, refresh;
     std::vector<lod::TileKey> ordered;
     std::list<ChunkCoord> age;

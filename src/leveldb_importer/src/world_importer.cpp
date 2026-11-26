@@ -4,6 +4,7 @@
 #include "horizon/lod_core/downsample.hpp"
 #include "horizon/lod_core/ingest.hpp"
 #include "offline_io/sqlite.hpp"
+#include "biomes.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -120,6 +121,7 @@ void ingestStagedSubChunks(sqlite3* raw, TileDatabase& tiles, const ImportOption
     keys.integer(2,opts.centerChunkZ);
     Statement read(raw, "SELECT chunk_x,chunk_z,section_y,sequence,payload FROM subchunks "
         "WHERE tile_x=? AND tile_z=? ORDER BY chunk_x,chunk_z,section_y DESC");
+    Statement biome(raw,"SELECT tag,data FROM biomes WHERE x=? AND z=? ORDER BY tag");
     while (keys.step() && !stop.stop_requested()) {
         const TileKey current{stats.worldHash,opts.dimension,0,
             static_cast<std::int32_t>(keys.integer(0)),static_cast<std::int32_t>(keys.integer(1))};
@@ -127,6 +129,8 @@ void ingestStagedSubChunks(sqlite3* raw, TileDatabase& tiles, const ImportOption
         std::vector<SubChunkSnapshot> snapshots;
         read.integer(1,current.tileX);
         read.integer(2,current.tileZ);
+        std::optional<std::pair<int,int>> lastChunk;
+        ChunkBiomes biomeGrid;
         while (read.step()) {
             if (stop.stop_requested()) return;
             const SubChunkKey key{static_cast<std::int32_t>(read.integer(0)), static_cast<std::int32_t>(read.integer(1)),
@@ -138,6 +142,17 @@ void ingestStagedSubChunks(sqlite3* raw, TileDatabase& tiles, const ImportOption
                     ++stats.skippedSubChunks;
                     continue;
                 }
+                const std::pair chunk{key.chunkX,key.chunkZ};
+                if (lastChunk != chunk) {
+                    lastChunk = chunk;
+                    biomeGrid = {};
+                    biome.integer(1,key.chunkX);
+                    biome.integer(2,key.chunkZ);
+                    while (biomeGrid.sections.empty() && biome.step())
+                        biomeGrid = decodeBiomes(static_cast<unsigned>(biome.integer(0)),biome.blob(1));
+                    biome.reset();
+                }
+                biomeGrid.apply(decoded->snapshot,opts.dimension);
                 ++stats.decodedSubChunks;
                 stats.negativeYSubChunks += key.subChunkY < 0 ? 1U : 0U;
                 stats.waterLayerSubChunks += decoded->hasWaterOverlay ? 1U : 0U;
@@ -249,11 +264,13 @@ ImportStats importBedrockWorld(const ImportOptions& opts, std::stop_token stop) 
     {
         const auto raw = openSql(staging.path / "subchunks.sqlite", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
         sqlExec(raw.get(), "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;"
+            "CREATE TABLE biomes (x INTEGER,z INTEGER,tag INTEGER,data BLOB,PRIMARY KEY(x,z,tag)) WITHOUT ROWID;"
             "CREATE TABLE subchunks (tile_x INTEGER, tile_z INTEGER, chunk_x INTEGER, chunk_z INTEGER,"
             "section_y INTEGER, sequence INTEGER NOT NULL, payload BLOB NOT NULL,"
             "PRIMARY KEY(tile_x,tile_z,chunk_x,chunk_z,section_y DESC)) WITHOUT ROWID");
         {
             Transaction transaction(raw.get());
+            Statement putBiome(raw.get(),"INSERT INTO biomes VALUES(?,?,?,?)");
             Statement put(raw.get(), "INSERT INTO subchunks VALUES(?,?,?,?,?,?,?)");
             std::vector<std::uint64_t> prefixes;
             if (opts.maxRadiusChunks > 0 && opts.maxRadiusChunks <= 512) {
@@ -287,7 +304,16 @@ ImportStats importBedrockWorld(const ImportOptions& opts, std::stop_token stop) 
                     stats.worldHash, opts.dimension, key.chunkX, key.chunkZ))) && (opts.maxRadiusChunks == 0 ||
                     (std::abs(static_cast<std::int64_t>(key.chunkX) - opts.centerChunkX) <= opts.maxRadiusChunks &&
                      std::abs(static_cast<std::int64_t>(key.chunkZ) - opts.centerChunkZ) <= opts.maxRadiusChunks));
-            }, stop, prefixes);
+            }, stop, prefixes, [&](const RawSubChunkRecord& record) {
+                if (record.payload.empty()) return true;
+                putBiome.integer(1,record.key.chunkX);
+                putBiome.integer(2,record.key.chunkZ);
+                putBiome.integer(3,record.key.tag);
+                putBiome.blob(4,record.payload);
+                putBiome.run();
+                putBiome.reset();
+                return true;
+            });
             if (stop.stop_requested()) return stats;
             transaction.commit();
         }

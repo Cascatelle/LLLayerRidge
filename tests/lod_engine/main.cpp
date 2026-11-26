@@ -3,6 +3,8 @@
 #include "horizon/lod_storage/tile_database.hpp"
 #include "../fixtures/bedrock_world.hpp"
 
+#include <sqlite3.h>
+
 #include <atomic>
 #include <chrono>
 #include <iostream>
@@ -133,6 +135,76 @@ void testLive(const fs::path& path) {
     check(tile->columnSpans(0).front().y0 == -16 && tile->columnSpans(16).size() == 2 &&
         db.getTile({kWorld, 0, 4, 0, 0})->worldEpoch == 2,
         "Dirty regeneration lost unobserved columns or failed to refresh ancestors");
+}
+
+void testEpochReopen(const fs::path& path) {
+    std::mutex mutex;
+    std::string error;
+    std::array<std::pair<std::int64_t, int>, 5> rendered{};
+    const auto output = [&](std::int64_t epoch, const std::vector<TileUpdate>& changes) {
+        std::lock_guard lock(mutex);
+        for (const auto& [key, mesh] : changes) {
+            if (key.tileX == 0 && key.tileZ == 0 && mesh && !mesh->opaqueVertices.empty()) {
+                const auto top = std::ranges::max_element(mesh->opaqueVertices, {}, &LodVertex::y);
+                rendered.at(key.lod) = {epoch, top->y};
+            }
+        }
+        return true;
+    };
+    const auto onError = [&](std::string_view message) {
+        std::lock_guard lock(mutex);
+        error = message;
+    };
+    const auto runSession = [&](LodEngine& engine, std::int64_t epoch, short editSection, int editChunkX) {
+        WorldSessionConfig config;
+        config.worldHash = kWorld;
+        config.worldEpoch = epoch;
+        config.dbPath = path;
+        config.sectionRange = SectionRange{0, 2};
+        until([&] { return engine.openWorld(config); }, "Could not open cross-epoch fixture");
+        if (editSection == 0) {
+            for (int z : {0, 2}) for (int x : {0, 2})
+                submit(engine, epoch, 1, section(x, z, 0, "minecraft:stone"));
+        } else {
+            submit(engine, epoch, 1, section(editChunkX, 0, editSection, "minecraft:stone"));
+        }
+        const int topY = 16 * editSection + 1;
+        for (std::uint8_t level = 1; level <= 4; ++level) {
+            // Each successive camera distance selects the next coarser mesh at the origin.
+            const Camera camera{epoch, 0, -192.0 * (1 << (level - 1)), 64, 0, 0};
+            until([&] { return engine.updateCamera(camera); }, "Camera update rejected");
+            until([&] {
+                std::lock_guard lock(mutex);
+                if (!error.empty()) throw std::runtime_error(error);
+                return engine.stats().storedTiles == 8 && rendered[level] == std::pair{epoch, topY};
+            }, "Edited parent geometry was not uploaded in the current epoch");
+        }
+        TileDatabase db(path, DatabaseMode::ReadOnly);
+        for (std::uint8_t level = 1; level <= 4; ++level) {
+            const auto parent = db.getTile({kWorld, 0, level, 0, 0});
+            check(parent && parent->worldEpoch == epoch && !parent->spans.empty() &&
+                std::ranges::max_element(parent->spans, {}, &HeightSpan::y1)->y1 == topY,
+                "Refreshed parent epoch or geometry was not persisted");
+        }
+        for (int z : {0, 1}) for (int x : {0, 1}) {
+            const auto child = db.getTile({kWorld, 0, 0, x, z});
+            // Only the first edit's leaf is written in epoch 2. It remains so after restart.
+            const auto storedEpoch = editSection > 0 && x == 0 && z == 0 ? 2 : 1;
+            check(child && child->worldEpoch == storedEpoch, "Unexpected persisted sibling epoch");
+        }
+        check(engine.stats().worldEpoch == epoch, "Cross-epoch edit closed the active session");
+        engine.closeWorld();
+        until([&] { return engine.stats().worldEpoch == 0; }, "Cross-epoch session failed to close");
+    };
+    {
+        LodEngine engine(output, onError);
+        runSession(engine, 1, 0, 0);
+        runSession(engine, 2, 1, 0);
+    }
+    LodEngine restarted(output, onError);
+    runSession(restarted, 1, 2, 2);
+    std::lock_guard lock(mutex);
+    check(error.empty(), "Unexpected engine error during cross-epoch reopen");
 }
 
 using Box = std::array<std::int64_t, 4>;
@@ -305,12 +377,28 @@ void testImport(const fs::path& path) {
     config.worldEpoch = 33;
     config.dbPath = path/"partial.sqlite";
     TileDatabase(config.dbPath).putBatch(std::span{&*live,1});
+    // A pre-1.0 cache has terrain rows but no biome migration table.
+    sqlite3* oldCache{};
+    const auto filename = config.dbPath.u8string();
+    check(sqlite3_open(reinterpret_cast<const char*>(filename.c_str()), &oldCache) == SQLITE_OK,
+        "Could not open legacy cache fixture");
+    const auto dropped = sqlite3_exec(oldCache, "DROP TABLE biome_backfill", nullptr, nullptr, nullptr);
+    sqlite3_close(oldCache);
+    check(dropped == SQLITE_OK, "Could not prepare legacy schema");
     until([&] { return engine.openWorld(config); }, "Partial cache reopen failed");
     until([&] { return engine.updateCamera({33,0,5000,64,5000,0}); }, "Distant camera failed");
     until([&] { return engine.stats().scannedSectors == 1; }, "Empty sector never completed");
     until([&] { return engine.updateCamera({33,0,0,64,0,0}); }, "Teleport failed");
     until([&] { return engine.stats().scannedSectors == 2 && engine.stats().importedTiles == 1; },
         "Teleport did not import missing terrain alongside the existing live tile");
+    TileDatabase migrated(config.dbPath, DatabaseMode::ReadOnly);
+    until([&] { return migrated.pendingBiomeBackfill(kWorld, 0).empty(); }, "Old cache biome backfill stalled");
+    const auto upgraded = migrated.getTile(live->key);
+    check(upgraded && upgraded->materialPalette == live->materialPalette &&
+        upgraded->spans.size() == live->spans.size() &&
+        std::ranges::any_of(upgraded->spans, [](const auto& span) { return span.biomeId != 0; }),
+        "Biome migration lost live material or left unknown tint");
+    std::cout << "PASS pre-1.0 cache biome backfill preserves live geometry and material\n";
 }
 
 void testBurst(const fs::path& path) {
@@ -459,6 +547,27 @@ void testInstalledWorld(const fs::path& cache, const fs::path& world, const fs::
                   << " farthest nearest edge=" << (farthest == distant.end() ? 0 : int(farthest->second)) << " blocks"
                   << std::endl;
     }
+    const TileDatabase realDb(cache, DatabaseMode::ReadOnly);
+    std::set<std::string> biomes;
+    std::size_t tinted{};
+    ColorLut actualColors;
+    actualColors.loadResourcePack(pack);
+    for (const auto& key : realDb.keys(kWorld,0,0)) {
+        const auto tile = realDb.getTile(key);
+        for (const auto& span : tile->spans) {
+            const auto& biome = tile->biomePalette.at(span.biomeId);
+            if (biome == "minecraft:unknown") continue;
+            biomes.insert(biome);
+            const auto& name = tile->materialPalette.at(span.materialId);
+            if (name == "minecraft:grass_block" || name.ends_with("_leaves") || name == "minecraft:water")
+                tinted += actualColors.tinted(name,biome).topLinear != actualColors.tinted(name,"minecraft:unknown").topLinear;
+        }
+        if (biomes.size() >= 3 && tinted >= 500) break;
+    }
+    std::cout << "Real offline biome palette:";
+    for (const auto& name : biomes) std::cout << " " << name;
+    std::cout << "; biome-tinted spans=" << tinted << std::endl;
+    check(!biomes.empty() && tinted,"Real save produced no biome-specific terrain tint");
     engine.closeWorld();
 }
 
@@ -497,6 +606,8 @@ int main(int argc, char** argv) {
         const Scratch scratch;
         testLive(scratch.path / "live.sqlite");
         std::cout << "PASS 2x2 live aggregation, persisted LOD0-4, reopen, dirty edit and camera eviction\n";
+        testEpochReopen(scratch.path / "epochs.sqlite");
+        std::cout << "PASS SQLite reopen 1 -> 2 -> 1: four LOD0 siblings, edited LOD1-4 persisted and uploaded, zero engine errors\n";
         testExploredIsland();
         std::cout << "PASS partial 12x12 island at RD5/RD16, loaded center and GPU budget\n";
         testScheduler();

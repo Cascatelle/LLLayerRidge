@@ -83,6 +83,7 @@ struct Config {
     bool enableSingleplayerPreImport = true;
     bool extendVanillaFog = true;
     unsigned lodRadiusChunks = 128;
+    int reloadConfigHotkeyVk = VK_F10;
     int toggleLodHotkeyVk = VK_F9;
     std::string pocMode = "off"; // "off", "occlusion_ring", "sqlite_preview"
     std::string pocWorldDbPath;
@@ -94,6 +95,11 @@ struct Config {
     std::size_t maxSampledSubChunksPerCapture = probe::kSubChunkCapacity;
     std::uint64_t autoCaptureOnceAfterFrames = 0;
 };
+
+bool hasSpecialFog(const LevelRendererPlayer& player) {
+    return player.mFogWasUnderwaterLastCheck || player.mFogWasUnderLavaLastCheck ||
+        player.mFogWasUnderPowderSnowLastCheck || !(player.mMobEffectFogLevel <= 0.001F);
+}
 
 std::uint64_t readUnsigned(const Json& json, const char* key, std::uint64_t fallback) {
     const auto entry = json.find(key);
@@ -112,9 +118,10 @@ std::uint64_t readUnsigned(const Json& json, const char* key, std::uint64_t fall
     throw std::invalid_argument(std::string(key) + " must be a non-negative integer");
 }
 
-Config loadConfig(const std::filesystem::path& path) {
+Config loadConfig(const std::filesystem::path& path, bool reload = false) {
     Json json = Json::object();
     const bool exists = std::filesystem::exists(path);
+    if (reload && !exists) throw std::invalid_argument("config.json missing during reload");
     if (exists) {
         std::ifstream stream(path, std::ios::binary);
         stream >> json;
@@ -134,6 +141,7 @@ Config loadConfig(const std::filesystem::path& path) {
     config.extendVanillaFog = json.value("extendVanillaFog", config.extendVanillaFog);
     config.lodRadiusChunks = static_cast<unsigned>(std::clamp<std::uint64_t>(
         readUnsigned(json, "lodRadiusChunks", config.lodRadiusChunks), 16, 256));
+    config.reloadConfigHotkeyVk = static_cast<int>(std::clamp<std::uint64_t>(readUnsigned(json, "reloadConfigHotkeyVk", VK_F10), 1, 254));
     config.toggleLodHotkeyVk = static_cast<int>(std::clamp<std::uint64_t>(
         readUnsigned(json, "toggleLodHotkeyVk", VK_F9), 1, 254));
     config.pocMode = json.value("pocMode", config.pocMode);
@@ -158,6 +166,7 @@ Config loadConfig(const std::filesystem::path& path) {
     json["enableSingleplayerPreImport"] = config.enableSingleplayerPreImport;
     json["extendVanillaFog"] = config.extendVanillaFog;
     json["lodRadiusChunks"] = config.lodRadiusChunks;
+    json["reloadConfigHotkeyVk"] = config.reloadConfigHotkeyVk;
     json["toggleLodHotkeyVk"] = config.toggleLodHotkeyVk;
     json["pocMode"] = config.pocMode;
     json["pocWorldDbPath"] = config.pocWorldDbPath;
@@ -168,7 +177,7 @@ Config loadConfig(const std::filesystem::path& path) {
     json["hdrRadianceScale"] = config.hdrRadianceScale;
     json["maxSampledSubChunksPerCapture"] = config.maxSampledSubChunksPerCapture;
     json["autoCaptureOnceAfterFrames"] = config.autoCaptureOnceAfterFrames;
-    if (!exists || json != original) {
+    if (!reload && (!exists || json != original)) {
         std::filesystem::create_directories(path.parent_path());
         auto temporary = path;
         temporary += ".tmp";
@@ -387,6 +396,19 @@ private:
     lod_engine::LodEngine* engine_{};
     HookRegistrations* hooks_{};
     Config config_;
+    std::filesystem::path configPath_;
+    std::atomic_bool reloadRequested_{}, liveEnabled_{}, extendFog_{};
+    std::atomic_uint radiusChunks_{128};
+    unsigned openedRadius_{};
+    bool reloadDown_{};
+    std::chrono::steady_clock::time_point nextReload_{};
+    void applyLiveConfig(const Config& config) {
+        if (renderBridge_) renderBridge_->updateSettings({config_.lodNear, config_.lodFar,
+            config.lodFogStart, config.lodFogEnd, config.hdrRadianceScale});
+        radiusChunks_ = config.lodRadiusChunks;
+        extendFog_ = config.extendVanillaFog;
+        liveEnabled_ = config.enableLiveLod;
+    }
     std::filesystem::path captureDir_;
     std::filesystem::path triggerFile_;
     std::filesystem::path worldsDir_;
@@ -510,7 +532,9 @@ bool HorizonMod::load() noexcept {
         return false;
     }
     try {
-        config_ = loadConfig(mod->getConfigDir() / "config.json");
+        configPath_ = mod->getConfigDir() / "config.json";
+        config_ = loadConfig(configPath_);
+        applyLiveConfig(config_);
         const auto dataDir = std::filesystem::absolute(mod->getDataDir());
         captureDir_ = dataDir / "captures";
         triggerFile_ = dataDir / "trigger_capture";
@@ -527,7 +551,7 @@ bool HorizonMod::load() noexcept {
                 .unhook = [](void* target, void* detour, bool suspendThreads) {
                     return ll::memory::unhook(target, detour, suspendThreads);
                 },
-            }, [mod](std::string_view message) { mod->getLogger().error("M0 GPU capture: {}", message); });
+            }, [mod](std::string_view message) { mod->getLogger().error("HorizonBedrock GPU capture: {}", message); });
         }
         if (config_.enableLodBridge) {
             renderBridge_ = new rd::live::D3d12RenderBridge;
@@ -550,7 +574,7 @@ bool HorizonMod::load() noexcept {
     } catch (const std::exception& error) {
         if (renderBridge_ && renderBridge_->stop()) delete std::exchange(renderBridge_, nullptr);
         if (d3d12Probe_ && d3d12Probe_->stop()) delete std::exchange(d3d12Probe_, nullptr);
-        mod->getLogger().error("M0 configuration failed: {}", error.what());
+        mod->getLogger().error("HorizonBedrock configuration failed: {}", error.what());
         return false;
     }
 }
@@ -603,13 +627,13 @@ bool HorizonMod::enable() noexcept {
 
         const auto sampleLimit = config_.maxSampledSubChunksPerCapture;
         probe_->start(triggerFile_, sampleLimit, [&logger](std::string_view message) {
-            logger.error("M0 capture: {}", message);
+            logger.error("HorizonBedrock capture: {}", message);
         });
-        if (renderBridge_ && config_.enableLiveLod && config_.pocMode == "off") {
+        if (renderBridge_ && config_.pocMode == "off") {
             engine_ = new lod_engine::LodEngine(
                 [bridge = renderBridge_](auto epochValue, auto changes) {
                     return bridge->enqueueTileUpdates(epochValue, std::move(changes));
-                }, [&logger](std::string_view error) { logger.error("HorizonBedrock M1: {}", error); },
+                }, [&logger](std::string_view error) { logger.error("HorizonBedrock: {}", error); },
                 [] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); });
         }
         if (engine_ || d3d12Probe_ || renderBridge_) {
@@ -622,14 +646,25 @@ bool HorizonMod::enable() noexcept {
                 while (!stop.stop_requested()) {
                     timer.wait_for(lock, stop, std::chrono::milliseconds(250), [] { return false; });
                     if (stop.stop_requested()) break;
+                    if (reloadRequested_.exchange(false)) {
+                        try {
+                            const auto next = loadConfig(configPath_, true);
+                            applyLiveConfig(next);
+                            logger.info("HorizonBedrock reloaded config: live={} radius={} extendFog={} fog={}/{} hdr={}",
+                                next.enableLiveLod, next.lodRadiusChunks, next.extendVanillaFog,
+                                next.lodFogStart, next.lodFogEnd, next.hdrRadianceScale);
+                        } catch (const std::exception& e) {
+                            logger.error("HorizonBedrock config reload failed: {}", e.what());
+                        }
+                    }
                     if (captureDiagnostics_.exchange(false)) {
-                        if (d3d12Probe_) logger.info("HorizonBedrock M0 GPU probe capture diag: {}", d3d12Probe_->diagnostics());
+                        if (d3d12Probe_) logger.info("HorizonBedrock GPU probe capture diag: {}", d3d12Probe_->diagnostics());
                         if (renderBridge_) {
                             const auto bridge = renderBridge_->diagnostics();
                             logger.info("HorizonBedrock LOD bridge capture diag: pocMode={} | {}", config_.pocMode, bridge);
                             if (engine_) {
                                 const auto stats = engine_->stats();
-                                logger.info("HorizonBedrock M1 capture diag: storedTiles={} importedLod0={} "
+                                logger.info("HorizonBedrock capture diag: storedTiles={} importedLod0={} "
                                     "activeGpuTiles={} loadedChunks={} | {}", stats.storedTiles, stats.importedTiles,
                                     renderBridge_->uploadedTileCount(), stats.loadedChunks, bridge);
                             }
@@ -639,11 +674,11 @@ bool HorizonMod::enable() noexcept {
                     const auto current = showLive_.load();
                     if (current != shown) {
                         shown = current;
-                        logger.info("HorizonBedrock M1 LOD display {}", shown ? "enabled" : "disabled");
+                        logger.info("HorizonBedrock LOD display {}", shown ? "enabled" : "disabled");
                     }
                     const auto stats = engine_->stats();
                     if (++ticks % 40 == 0 && stats.worldEpoch != 0) {
-                        logger.info("HorizonBedrock M1 epoch={} storedTiles={} importedLod0={} queueDepth={} "
+                        logger.info("HorizonBedrock epoch={} storedTiles={} importedLod0={} queueDepth={} "
                             "droppedSnapshots={} activeGpuTiles={}", stats.worldEpoch, stats.storedTiles,
                             stats.importedTiles, stats.queuedSnapshots, stats.droppedSnapshots,
                             renderBridge_->uploadedTileCount());
@@ -658,13 +693,13 @@ bool HorizonMod::enable() noexcept {
         }
 
         std::lock_guard lock(environmentMutex_);
-        logger.info("HorizonBedrock M0 | LeviLamina 26.60.9 client | Arke installed={} enabled={} DLL={} version={} | "
+        logger.info("HorizonBedrock 1.0.0 | LeviLamina 26.60.9 client | Arke installed={} enabled={} DLL={} version={} | "
                     "hotkey={} | topologyProbe={} | captures={} | trigger={}",
                     environment_.arkeInstalled, environment_.arkeEnabled, environment_.arkeDllLoaded,
                     environment_.arkeVersion, config_.hotkeyVk == VK_F8 ? "F8" : std::to_string(config_.hotkeyVk),
                     d3d12Probe_ != nullptr, utf8Path(captureDir_), utf8Path(triggerFile_));
         if (d3d12Probe_) {
-            logger.info("HorizonBedrock M0 GPU probe enable diag: {}", d3d12Probe_->diagnostics());
+            logger.info("HorizonBedrock GPU probe enable diag: {}", d3d12Probe_->diagnostics());
         }
         if (renderBridge_) {
             logger.info("HorizonBedrock LOD bridge enable diag: pocMode={} | {}", config_.pocMode, renderBridge_->diagnostics());
@@ -672,7 +707,7 @@ bool HorizonMod::enable() noexcept {
         return true;
     } catch (const std::exception& error) {
         disable();
-        logger.error("M0 enable failed: {}", error.what());
+        logger.error("HorizonBedrock enable failed: {}", error.what());
         return false;
     }
 }
@@ -736,6 +771,17 @@ std::optional<probe::SampleStamp> HorizonMod::setupCameraStamp() noexcept {
 
 void HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRenderObject& frame) noexcept {
     observe([&] {
+        const bool reloadDown = (GetAsyncKeyState(config_.reloadConfigHotkeyVk) & 0x8000) != 0;
+        const auto now = std::chrono::steady_clock::now();
+        if (reloadDown && !reloadDown_ && now >= nextReload_) {
+            DWORD process{};
+            GetWindowThreadProcessId(GetForegroundWindow(), &process);
+            if (process == GetCurrentProcessId()) {
+                nextReload_ = now + std::chrono::milliseconds(250);
+                reloadRequested_ = true;
+            }
+        }
+        reloadDown_ = reloadDown;
         probe::CameraFrameSample sample;
         sample.stamp = probe::stamp(probe_->worldEpoch());
         const auto frameSeq = ++frameSeq_;
@@ -777,7 +823,10 @@ void HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRenderO
             cs.inLevel = true;
             cs.worldEpoch = sample.stamp.worldEpoch;
             cs.qpc = sample.stamp.qpc;
+            const bool restricted = mainView.cameraUnderLiquid || hasSpecialFog(player);
+            if (restricted) renderBridge_->suspendDrawing();
             if (engine_) updateLiveWorld(renderer, mainView, cs);
+            if (restricted) cs.drawLod = false;
             renderBridge_->publishCamera(cs);
 
             if (config_.pocMode != "off") {
@@ -787,6 +836,8 @@ void HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRenderO
                 }
                 startPocLoaderIfNeeded(sample.stamp.worldEpoch, dimId, mainView.cameraPos, mainView.renderDistance);
             }
+        } else if (renderBridge_) {
+            renderBridge_->publishCamera({.worldEpoch = sample.stamp.worldEpoch, .drawLod = false});
         }
         probe_->recordFrame(std::move(sample));
         pollCapture(frameSeq, renderer, camera);
@@ -815,17 +866,19 @@ void HorizonMod::onSetupFog(LevelRendererPlayer& player, float intensity) noexce
     observe([&] {
         probe_->recordEvent({.stamp = probe::stamp(probe_->worldEpoch()), .event = probe::HookEvent::SetupFog,
                             .skyIntensityOverride = intensity, .underwaterVisionClarity = player.mUnderwaterVisionClarity});
-        if (!config_.extendVanillaFog || !engine_ || !showLive_ || !liveEpoch_ || !renderBridge_->usingVanillaPipeline() ||
-            !renderBridge_->uploadedTileCount() || player.mFogWasUnderwaterLastCheck ||
-            player.mFogWasUnderLavaLastCheck || player.mFogWasUnderPowderSnowLastCheck ||
-            !(player.mMobEffectFogLevel <= 0.001F)) return;
+        if (hasSpecialFog(player)) {
+            if (renderBridge_) renderBridge_->suspendDrawing();
+            return;
+        }
+        if (!extendFog_ || !liveEnabled_ || !engine_ || !showLive_ || !liveEpoch_ || !renderBridge_->usingVanillaPipeline() ||
+            !renderBridge_->uploadedTileCount()) return;
         const float start = player.mBaseFogStart;
         const float end = player.mBaseFogEnd;
         const float renderDistance = player.mRenderDistance;
         const auto control = *player.mFogControl;
         if (!std::isfinite(start) || !std::isfinite(end) || !std::isfinite(control.x) ||
             !std::isfinite(control.y) || end <= start || !(renderDistance > 0.0F)) return;
-        const auto extension = std::clamp(config_.lodRadiusChunks * 16.0F - renderDistance, 0.0F, 96.0F);
+        const auto extension = std::clamp(radiusChunks_.load() * 16.0F - renderDistance, 0.0F, 96.0F);
         if (extension == 0) return;
         const bool normalized = end <= 2.0F && control.y <= 2.0F;
         const auto offset = normalized ? extension / renderDistance : extension;
@@ -867,6 +920,16 @@ void HorizonMod::onLeaveGame(ClientLevel& level) noexcept {
 
 void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::ViewSample& view,
                                  rd::live::CameraState& camera) {
+    if (!liveEnabled_) {
+        if (liveEpoch_) {
+            closeLiveWorld();
+            renderBridge_->setWorldEpoch(probe_->advanceWorldEpoch());
+        }
+        camera.drawLod = false;
+        camera.inLevel = false;
+        return;
+    }
+    const unsigned radius = radiusChunks_.load();
     auto& level = renderer.mLevel;
     const auto* player = renderer.mClientInstance.getLocalPlayer();
     if (!player || leavingLevel_ == &level ||
@@ -884,7 +947,7 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         return;
     }
     auto& region = dimension->getBlockSourceFromMainChunkSource();
-    if (liveLevel_ != &level || liveDimension_ != dim || liveEpoch_ != epoch) {
+    if (liveLevel_ != &level || liveDimension_ != dim || liveEpoch_ != epoch || openedRadius_ != radius) {
         const auto oldEpoch = liveEpoch_.load();
         const auto newEpoch = oldEpoch == epoch ? probe_->advanceWorldEpoch() : epoch;
         closeLiveWorld();
@@ -893,7 +956,7 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         const auto hash = lod_engine::hashWorldIdentity(levelId, level.getLevelSeed64().mValue);
         lod_engine::WorldSessionConfig session;
         session.log = [](std::string_view message) {
-            if (const auto mod = ll::mod::NativeMod::current()) mod->getLogger().info("HorizonBedrock M1 {}", message);
+            if (const auto mod = ll::mod::NativeMod::current()) mod->getLogger().info("HorizonBedrock {}", message);
         };
         session.worldEpoch = newEpoch;
         session.worldHash = hash;
@@ -933,7 +996,7 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         }
         session.vanillaPackDir = worldsDir_.parent_path().parent_path().parent_path().parent_path() /
             "data" / "resource_packs" / "vanilla";
-        session.lodRadiusChunks = config_.lodRadiusChunks;
+        session.lodRadiusChunks = radius;
         session.enableSingleplayerPreImport = config_.enableSingleplayerPreImport;
         const int first = region.getMinHeight() >> 4;
         const int last = (region.getMaxHeight() - 1) >> 4;
@@ -944,6 +1007,7 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
             camera.inLevel = false;
             return;
         }
+        openedRadius_ = radius;
         liveDimension_ = dim;
         liveLevel_ = &level;
         liveEpoch_ = newEpoch;
@@ -964,9 +1028,17 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         }
     }
     toggleDown_ = down;
-    camera.liveRadiusBlocks = config_.lodRadiusChunks * 16.0F;
+    camera.liveRadiusBlocks = radius * 16.0F;
     camera.drawLod = showLive_;
-    if (std::isfinite(view.sunAngleOne)) {
+    if (dim == 1 || dim == 2) {
+        camera.sunDirection = {0.0F, -1.0F, 0.0F};
+        camera.skyLightScale = dim == 1 ? 0.32F : 0.48F;
+        camera.ambientLight = dim == 1 ? 0.48F : 0.43F;
+        // Keep the host biome fog where available. Provide a dimension color for black or invalid sky samples.
+        if (!std::ranges::all_of(camera.fogColor, [](float v) { return std::isfinite(v); }) ||
+            *std::ranges::max_element(camera.fogColor) < 0.002F)
+            camera.fogColor = dim == 1 ? std::array{0.12F,0.026F,0.017F} : std::array{0.044F,0.027F,0.068F};
+    } else if (std::isfinite(view.sunAngleOne)) {
         const auto height = std::cos(view.sunAngleOne);
         const auto horizontal = std::sin(view.sunAngleOne);
         camera.sunDirection = {-0.97F * horizontal, height, -0.24F * horizontal};
@@ -1518,7 +1590,7 @@ void HorizonMod::startPocLoaderIfNeeded(std::int64_t epoch, std::int32_t dimId,
                         ++enqueued;
                     }
                     if (const auto mod = ll::mod::NativeMod::current()) {
-                        mod->getLogger().info("HorizonBedrock M0C occlusion_ring enqueued {} tiles around ({:.1f}, {:.1f}, {:.1f})",
+                        mod->getLogger().info("HorizonBedrock occlusion_ring enqueued {} tiles around ({:.1f}, {:.1f}, {:.1f})",
                                               enqueued, camera[0], camera[1], camera[2]);
                     }
                 } else if (mode == "sqlite_preview" && !dbPath.empty() && std::filesystem::exists(dbPath)) {

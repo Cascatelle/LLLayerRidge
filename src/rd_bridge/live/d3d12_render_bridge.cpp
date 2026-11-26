@@ -329,6 +329,7 @@ struct D3d12RenderBridge::Impl {
     std::int64_t worldEpoch{}, frequency{};
     std::uint64_t resourceId{}, resourceGeneration{}, tileGeneration{}, spliceCount{}, errors{};
     std::atomic<std::int64_t> requestedEpoch{}, uploadedEpoch{};
+    std::atomic_bool drawPermitted{};
     std::atomic<std::size_t> uploaded{};
     std::optional<RenderMode> lastMode;
     std::atomic_bool vanillaMode{};
@@ -984,7 +985,7 @@ struct D3d12RenderBridge::Impl {
             }
 
             const auto tileCountNow = ctx.renderer->tileCount();
-            if (tileCountNow > 0 && cam.drawLod && state->requestedEpoch == cam.worldEpoch) {
+            if (tileCountNow > 0 && cam.drawLod && state->drawPermitted && state->requestedEpoch == cam.worldEpoch) {
                 // Create non-owning host RTV view.
                 D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
                 rtvDesc.Format = plan->colorTarget.viewFormat;
@@ -1034,12 +1035,13 @@ struct D3d12RenderBridge::Impl {
                 view.cameraPosDouble = cam.cameraPosDouble;
                 view.viewport = {0.0F, 0.0F, static_cast<float>(swapW), static_cast<float>(swapH), 0.0F, 1.0F};
                 view.fogColor = cam.fogColor;
-                view.fogStart = cam.liveRadiusBlocks > 0 ? std::max(64.0F, cam.renderDistance * 0.75F) : cfg.lodFogStart;
-                view.fogEnd = cam.liveRadiusBlocks > 0 ? std::max(cam.liveRadiusBlocks * 0.95F, view.fogStart + 512.0F) : cfg.lodFogEnd;
+                view.skyHorizonColor = cam.skyHorizonColor;
+                view.fogStart = cam.liveRadiusBlocks > 0 ? std::max(64.0F, cam.renderDistance * 0.75F) * (cfg.lodFogStart / 280.0F) : cfg.lodFogStart;
+                view.fogEnd = cam.liveRadiusBlocks > 0 ? std::max(std::max(cam.liveRadiusBlocks * 0.95F, view.fogStart + 512.0F) * (cfg.lodFogEnd / 2400.0F), view.fogStart + 64.0F) : cfg.lodFogEnd;
                 view.sceneDepthClearValue = 1.0F;
                 view.sceneDepthIsReverseZ = false;
                 view.enableDepthCompare = true;
-                view.clearDepthOnly = false;
+                view.clearDepthOnly = !plan->useHardwareDepthTest && cam.liveRadiusBlocks > 0.0F;
                 view.depthEpsilon = 1.25F;
                 view.rightHanded = cam.proj[11] < 0.0F;
                 view.outputSrgbEncode = plan->outputSrgbEncode;
@@ -1244,6 +1246,20 @@ bool D3d12RenderBridge::stop() noexcept {
     return ok;
 }
 
+void D3d12RenderBridge::updateSettings(BridgeSettings settings) {
+    if (!(std::isfinite(settings.lodFar) && settings.lodNear > 0 && settings.lodFar > settings.lodNear &&
+        settings.lodFogStart >= 0 && std::isfinite(settings.lodFogEnd) && settings.lodFogEnd > settings.lodFogStart &&
+        std::isfinite(settings.hdrRadianceScale) && settings.hdrRadianceScale > 0))
+        throw std::invalid_argument("Invalid LOD projection, fog or exposure");
+    std::lock_guard lock(Impl::gate);
+    impl_->settings = settings;
+}
+
+BridgeSettings D3d12RenderBridge::settings() const {
+    std::lock_guard lock(Impl::gate);
+    return impl_->settings;
+}
+
 void D3d12RenderBridge::setActive(bool active) {
     auto& state = *impl_;
     std::lock_guard lock(Impl::gate);
@@ -1252,15 +1268,20 @@ void D3d12RenderBridge::setActive(bool active) {
 }
 
 void D3d12RenderBridge::setWorldEpoch(std::int64_t epoch) noexcept {
-    impl_->requestedEpoch = epoch;
+    if (impl_->requestedEpoch.exchange(epoch) != epoch) impl_->drawPermitted = false;
 }
+
+void D3d12RenderBridge::suspendDrawing() noexcept { impl_->drawPermitted = false; }
 
 void D3d12RenderBridge::publishCamera(const CameraState& camera) {
     auto& state = *impl_;
+    if (camera.worldEpoch != state.requestedEpoch) return;
+    if (!camera.inLevel || !camera.drawLod) state.drawPermitted = false;
     std::unique_lock lock(Impl::gate, std::try_to_lock);
     if (!lock) return;
     if (camera.worldEpoch == state.requestedEpoch) {
         state.camera = camera;
+        state.drawPermitted = camera.inLevel && camera.drawLod;
     }
 }
 

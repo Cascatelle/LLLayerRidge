@@ -278,7 +278,7 @@ MaterialStyle ColorLut::tinted(std::string_view material, std::string_view biome
     if (has("swamp")) { vegetation = 0x6a7039; water = 0x617b64; }
     else if (has("jungle")) vegetation = 0x59c93c;
     else if (has("savanna") || has("desert") || has("mesa") || has("badlands")) vegetation = 0xbfb755;
-    else if (has("taiga") || has("snow") || has("frozen")) { vegetation = 0x80a58b; water = 0x435eaf; }
+    else if (has("ice_plains") || has("taiga") || has("snow") || has("frozen")) { vegetation = 0x80a58b; water = 0x435eaf; }
     else if (has("dark_forest") || has("roofed")) vegetation = 0x527a40;
     else if (has("forest")) vegetation = has("birch") ? 0x88bb67 : 0x79b453;
     else if (has("cherry")) { vegetation = 0xb6db61; water = 0x5db7ad; }

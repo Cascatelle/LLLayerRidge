@@ -30,6 +30,8 @@ public:
     TileDatabase(const TileDatabase&) = delete;
     TileDatabase& operator=(const TileDatabase&) = delete;
 
+    std::vector<lod::TileKey> pendingBiomeBackfill(std::uint64_t worldHash, std::int32_t dimension) const;
+    void finishBiomeBackfill(std::span<const lod::TileKey> keys);
     void putBatch(std::span<const lod::LodTile> tiles);
     [[nodiscard]] std::optional<lod::LodTile> getTile(lod::TileKey key) const;
     [[nodiscard]] std::vector<lod::LodTile> queryRect(

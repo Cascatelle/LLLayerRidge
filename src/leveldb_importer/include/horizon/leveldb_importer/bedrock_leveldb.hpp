@@ -15,6 +15,7 @@ struct SubChunkKey {
     std::int32_t dimension{};
     std::int8_t subChunkY{};
 
+    std::uint8_t tag{47};
     bool operator==(const SubChunkKey&) const = default;
 };
 
@@ -41,7 +42,7 @@ public:
     // Reads a closed world or a consistent snapshot. Returning false stops enumeration.
     [[nodiscard]] LevelDbStats forEachSubChunk(
         const Visitor& visit, const Filter& filter = {}, std::stop_token stop = {},
-        std::span<const std::uint64_t> sortedChunkPrefixes = {}) const;
+        std::span<const std::uint64_t> sortedChunkPrefixes = {}, const Visitor& biomeVisitor = {}) const;
 
 private:
     std::filesystem::path directory_;
