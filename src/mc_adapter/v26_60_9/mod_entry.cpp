@@ -1,5 +1,8 @@
 #include "snapshot_adapter.hpp"
 
+#define LL_MEMORY_OPERATORS
+#include "ll/api/memory/MemoryOperators.h"
+
 #include "ll/api/memory/Hook.h"
 #include "ll/api/mod/ModManagerRegistry.h"
 #include "ll/api/mod/NativeMod.h"
