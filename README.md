@@ -1,0 +1,51 @@
+# HorizonBedrock
+
+WO-01 提供跨版本地形 LOD 核心、独立 D3D12 后端和 Win32 预览器。
+
+| 目标 | 职责 |
+| --- | --- |
+| `lod_core` | 处理子区块快照、纵向区间降采样、共面网格合并、颜色查找表和瓦片调度。仅依赖 C++20 标准库。 |
+| `lod_render_d3d12` | 在调用方设备上管理瓦片 GPU 缓冲、Reverse-Z 离屏渲染和宿主深度合成。 |
+| `lod_core_tests` | 验证负 Y、含水层、区间拓扑、网格合并、相机相对精度和就绪调度。断言在 Release 同样执行。 |
+| `lod_viewer` | 用独立 D3D12 命令列表渲染合成悬挑地形，支持 GPU 像素回读验证。 |
+| `horizon_bedrock` | 对接 LeviLamina 26.60.9 的 C++23 原生 DLL 生命周期入口。 |
+
+## 构建与运行
+
+使用 xmake 3.1.1、clang-cl 23.1.2、VS2022 的 MSVC 链接工具和 Windows SDK 10.0.26100.0。以下命令在 PowerShell 中运行。
+
+```powershell
+$env:Path = "C:\Program Files\LLVM\bin;$env:Path"
+xmake f -p windows -a x64 -m debug --vs=2022 --vs_sdkver=10.0.26100.0 --with_bedrock=n
+xmake build
+xmake run lod_core_tests
+xmake run lod_viewer --headless-smoke
+xmake run lod_viewer
+```
+
+`--headless-smoke` 在硬件 D3D12 或系统 WARP 上执行并等待 Fence，逐像素验证 LOD 绘制、正向宿主深度遮挡、Reverse-Z 宿主深度比较和仅背景合成。窗口内左键捕获鼠标，WASD 移动，Shift 加速，Esc 释放鼠标或关闭窗口。
+
+着色器由 SDK 的 x64 DXC 预编译为 Shader Model 6.0，生成的字节数组位于 `build/generated/shaders/` 并嵌入渲染库。自定义 SDK 布局可用 `DXC_PATH` 指定 `dxc.exe` 的完整路径。
+
+## 原生 DLL
+
+`with_bedrock` 默认关闭。启用后，xmake 解析锁定的 LeviLamina、levibuildscript、glm 及 nlohmann_json。客户端为默认平台，服务端可用 `--target_type=server`。
+
+```powershell
+xmake f -p windows -a x64 -m release --vs=2022 --vs_sdkver=10.0.26100.0 --with_bedrock=y --target_type=client
+xmake build horizon_bedrock
+```
+
+levibuildscript 0.6.2 读取根目录 `manifest.json`，将 DLL 和替换变量后的 manifest 写入 `bin/HorizonBedrock/`。加载器版本写在 `extraInfo.requiredLoader`，`dependencies` 留给运行时需要的其它模组。 [modpacker 0.6.2 源码](https://github.com/LiteLDev/LeviBuildScript/blob/6f926372573acbf50bad24755c1bdb067b36938e/rules/modpacker.lua)
+
+## 核心与渲染接口
+
+- 瓦片的高度跨度采用半开区间。摄取时可声明应覆盖的首尾 section 索引。部分数据和占位块保持 `Unknown`，已观测到的实体区间可以继续参与降采样。完整的空列为 `KnownAir`，降采样合并采样窗口后会重新判断覆盖是否完整。
+- 默认降采样保留洞口和悬挑之间的空隙。远距预算至少为每类表面保留最高一段。含水层在瓦片内单独保存，网格按整格实体裁去被包住的水。每次颜色覆盖刷新后重建网格，材料分类改变时从快照重新摄取。
+- 调度器要求起始瓦片构成相邻等级差至多为 1 的无重叠覆盖。调用方继续缓存已就绪祖先，供细分就绪前和合并时回退。
+- 渲染器接受像素对齐的单采样目标、同帧行主序投影及相机相对视图。宿主准备 RTV 和可选深度 SRV 的资源状态，在同一条 Direct Queue 提交后 Signal，并持有宿主资源直到 Fence 完成。独立列表隔离绘制绑定。复用列表时，通过 `restoreBindings` 恢复宿主管线绑定。启用宿主深度比较而 SRV 缺失时，保留宿主颜色。
+- 离屏 D32 深度记录最近的 LOD 表面。透明面按瓦片远近近似混合，当前网格使用瓦片内的相邻列计算遮挡。
+
+## M0 路线
+
+WO-02 在 `mc_adapter/v26_60_9` 与 `rd_bridge` 中接入只读探针，核对帧时序、宿主资源代际、投影和深度来源。后续 M1 接入真实快照与渲染桥，按探针结果选择合成模式。

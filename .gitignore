@@ -1,0 +1,10 @@
+/.xmake/
+/build/
+/bin/
+/.vs/
+/compile_commands.json
+*.pdb
+*.ilk
+*.wpix
+*.db-wal
+*.db-shm

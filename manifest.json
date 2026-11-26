@@ -1,0 +1,12 @@
+{
+    "name": "${modName}",
+    "entry": "${modFile}",
+    "version": "${modVersion}",
+    "type": "native",
+    "platform": "${modPlatform}",
+    "description": "HorizonBedrock terrain LOD. WO-01 native lifecycle scaffold.",
+    "extraInfo": {
+        "requiredLoader": "LeviLamina 26.60.9"
+    },
+    "dependencies": []
+}

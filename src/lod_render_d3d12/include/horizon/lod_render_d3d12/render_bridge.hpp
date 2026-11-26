@@ -1,0 +1,55 @@
+#pragma once
+
+#include <d3d12.h>
+
+#include <array>
+#include <cstdint>
+#include <optional>
+
+namespace horizon::render {
+
+enum class RenderMode { VanillaClassicDx12, ArkeL1Composite, ArkeL2Hdr, StandaloneViewer };
+
+// Row-major storage, row vectors, D3D clip-space Z in [0, 1].
+using Matrix4 = std::array<float, 16>;
+
+struct FrameViewContext {
+    Matrix4 view{}; // View of camera-relative coordinates. Camera translation is subtracted on the CPU.
+    Matrix4 proj{};
+    Matrix4 invProj{};
+    Matrix4 lodProjReverseZ{};
+    std::array<double, 3> cameraPosDouble{};
+    D3D12_VIEWPORT viewport{};
+    std::array<float, 3> fogColor{}; // Linear RGB.
+    float fogStart{};
+    float fogEnd{512.0F};
+    float sceneDepthClearValue{1.0F};
+    bool sceneDepthIsReverseZ{};
+    bool enableDepthCompare{true};
+    bool clearDepthOnly{};
+    float depthEpsilon{0.05F}; // Positive view-space units.
+};
+
+struct HostFrameAttachments {
+    D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
+    DXGI_FORMAT rtvFormat{DXGI_FORMAT_UNKNOWN};
+    // CPU-readable SRV descriptor for a single-sampled, Texture2D<float> depth view.
+    std::optional<D3D12_CPU_DESCRIPTOR_HANDLE> sceneDepthSrv;
+    std::uint64_t resourceGeneration{};
+    std::uint64_t submissionFence{}; // Signal this value after executing the recorded direct list.
+
+    // Use a pass-owned direct list, or supply a callback that restores all host bindings.
+    using RestoreBindings = void (*)(ID3D12GraphicsCommandList*, void*) noexcept;
+    RestoreBindings restoreBindings{};
+    void* restoreContext{};
+};
+
+class IRenderBridge {
+public:
+    virtual ~IRenderBridge() = default;
+    [[nodiscard]] virtual RenderMode mode() const noexcept = 0;
+    [[nodiscard]] virtual ID3D12Device* device() const noexcept = 0;
+    [[nodiscard]] virtual bool tryGetFrame(FrameViewContext& view, HostFrameAttachments& attachments) = 0;
+};
+
+} // namespace horizon::render

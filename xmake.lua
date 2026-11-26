@@ -1,0 +1,138 @@
+set_project("HorizonBedrock")
+set_xmakever("3.1.1")
+set_allowedplats("windows")
+set_allowedarchs("x64")
+set_languages("cxx20")
+set_toolchains("clang-cl")
+set_exceptions("cxx")
+set_runtimes("MD")
+add_cxxflags("/W4", "/utf-8", {tools = {"clang_cl", "cl"}})
+add_rules("mode.debug", "mode.release")
+
+option("target_type")
+    set_default("client")
+    set_values("server", "client")
+    set_showmenu(true)
+    set_description("LeviLamina platform")
+option_end()
+
+option("with_bedrock")
+    set_default(false)
+    set_showmenu(true)
+    set_description("Build and package the LeviLamina DLL")
+option_end()
+
+if has_config("with_bedrock") then
+    add_repositories("levimc-repo https://github.com/LiteLDev/xmake-repo.git")
+    add_requires("levilamina 26.60.9", {configs = {target_type = get_config("target_type")}})
+    add_requires("levibuildscript 0.6.2")
+    add_requires("glm 1.0.1")
+    add_requires("nlohmann_json")
+end
+
+rule("hlsl_dxc")
+    before_build(function (target)
+        import("core.project.config")
+        import("core.project.depend")
+        import("lib.detect.find_tool")
+
+        local dxc = os.getenv("DXC_PATH")
+        if dxc then
+            assert(os.isfile(dxc), "DXC_PATH must point to dxc.exe: " .. dxc)
+        else
+            local kits = os.getenv("WindowsSdkDir") or
+                path.join(os.getenv("ProgramFiles(x86)") or "C:/Program Files (x86)", "Windows Kits", "10")
+            local version = config.get("vs_sdkver") or "10.0.26100.0"
+            dxc = path.join(kits, "bin", version, "x64", "dxc.exe")
+            if not os.isfile(dxc) then
+                local versions = os.dirs(path.join(kits, "bin", "10.*"))
+                table.sort(versions, function (a, b) return a > b end)
+                for _, directory in ipairs(versions) do
+                    local candidate = path.join(directory, "x64", "dxc.exe")
+                    if os.isfile(candidate) then
+                        dxc = candidate
+                        break
+                    end
+                end
+            end
+            if not os.isfile(dxc) then
+                local tool = find_tool("dxc")
+                assert(tool, "Windows SDK x64 dxc.exe is required. Set DXC_PATH to its full path.")
+                dxc = tool.program
+            end
+        end
+
+        local root = os.projectdir()
+        local output = path.join(root, "build", "generated", "shaders")
+        os.mkdir(output)
+        for _, shader in ipairs({"lod_opaque", "lod_composite"}) do
+            local source = path.join(root, "src", "lod_render_d3d12", "shaders", shader .. ".hlsl")
+            for _, stage in ipairs({{"vs", "VSMain"}, {"ps", "PSMain"}}) do
+                local name = shader .. "_" .. stage[1]
+                local header = path.join(output, name .. ".hpp")
+                depend.on_changed(function ()
+                    local dxil = path.join(output, name .. ".dxil")
+                    os.vrunv(dxc, {"-T", stage[1] .. "_6_0", "-E", stage[2], "-HV", "2021",
+                        "-Ges", "-WX", "-O3", "-Qstrip_debug", "-Qstrip_reflect",
+                        "-Fo", dxil, "-Fh", header, "-Vn", "horizon_" .. name, source})
+                end, {
+                    dependfile = target:dependfile(header),
+                    files = {source, dxc, path.join(root, "xmake.lua")},
+                    lastmtime = os.mtime(header),
+                    changed = not os.isfile(header) or target:is_rebuilt()
+                })
+            end
+        end
+    end)
+rule_end()
+
+target("lod_core")
+    set_kind("static")
+    add_files("src/lod_core/src/*.cpp")
+    add_headerfiles("src/lod_core/include/(horizon/lod_core/*.hpp)")
+    add_includedirs("src/lod_core/include", {public = true})
+target_end()
+
+target("lod_render_d3d12")
+    set_kind("static")
+    add_rules("hlsl_dxc")
+    add_deps("lod_core", {public = true})
+    add_files("src/lod_render_d3d12/src/*.cpp")
+    add_headerfiles("src/lod_render_d3d12/include/(horizon/lod_render_d3d12/*.hpp)")
+    add_includedirs("src/lod_render_d3d12/include", {public = true})
+    add_includedirs("build/generated/shaders")
+    add_defines("WIN32_LEAN_AND_MEAN", "NOMINMAX", {public = true})
+    add_syslinks("d3d12", "dxgi", {public = true})
+target_end()
+
+target("lod_core_tests")
+    set_kind("binary")
+    add_deps("lod_core")
+    add_files("tests/lod_core/main.cpp")
+target_end()
+
+target("lod_viewer")
+    set_kind("binary")
+    add_deps("lod_core", "lod_render_d3d12")
+    add_syslinks("d3d12", "dxgi", "user32", "gdi32")
+    add_files("apps/lod_viewer/main.cpp")
+target_end()
+
+target("horizon_bedrock")
+    set_kind("shared")
+    set_enabled(has_config("with_bedrock"))
+    if has_config("with_bedrock") then
+        set_languages("cxx23")
+        add_rules("@levibuildscript/linkrule")
+        add_rules("@levibuildscript/modpacker", {
+            modName = "HorizonBedrock",
+            modFile = "horizon_bedrock.dll",
+            modVersion = "0.1.0-m0"
+        })
+        add_packages("levilamina", "levibuildscript", "glm", "nlohmann_json")
+        add_deps("lod_core", "lod_render_d3d12")
+        add_defines("UNICODE", "_UNICODE")
+        add_files("src/mc_adapter/v26_60_9/mod_entry.cpp")
+        add_headerfiles("src/mc_adapter/v26_60_9/*.hpp", "src/rd_bridge/**.hpp")
+    end
+target_end()

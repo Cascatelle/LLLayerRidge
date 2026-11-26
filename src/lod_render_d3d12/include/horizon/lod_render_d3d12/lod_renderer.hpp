@@ -1,0 +1,35 @@
+#pragma once
+
+#include "horizon/lod_core/mesher.hpp"
+#include "horizon/lod_render_d3d12/render_bridge.hpp"
+
+#include <memory>
+
+namespace horizon::render {
+
+class LodRendererD3D12 {
+public:
+    explicit LodRendererD3D12(ID3D12Device* device, RenderMode mode = RenderMode::StandaloneViewer);
+    ~LodRendererD3D12();
+
+    LodRendererD3D12(const LodRendererD3D12&) = delete;
+    LodRendererD3D12& operator=(const LodRendererD3D12&) = delete;
+
+    // Record, execute and signal in order on one direct queue. Fence values are monotonic.
+    // Wait for the last submission before destroying this renderer.
+    void uploadTile(ID3D12GraphicsCommandList* list, const lod::TileKey& key, const lod::TileMesh& mesh,
+                    std::uint64_t submissionFence);
+    void removeTile(const lod::TileKey& key);
+    void collectCompleted(std::uint64_t completedFence);
+
+    // Host RTV and input depth are already in RENDER_TARGET and PIXEL_SHADER_RESOURCE.
+    // A pass-owned list or a host rebinding callback is required. The caller submits the list.
+    void recordLodPass(ID3D12GraphicsCommandList* list, const FrameViewContext& view,
+                       const HostFrameAttachments& attachments);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace horizon::render
