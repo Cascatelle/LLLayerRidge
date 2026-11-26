@@ -1,0 +1,66 @@
+#pragma once
+
+#include "horizon/lod_render_d3d12/render_bridge.hpp"
+
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+namespace horizon::rd::live {
+
+enum class AttachmentName { Other, Depthtex0, ArkeFinal };
+
+struct Attachment {
+    ID3D12Resource* resource{}; // Identity only in the planner. Never dereferenced here.
+    std::uint64_t identity{};
+    DXGI_FORMAT format{DXGI_FORMAT_UNKNOWN};
+    DXGI_FORMAT viewFormat{DXGI_FORMAT_UNKNOWN};
+    UINT width{}, height{};
+    UINT samples{1}, sampleQuality{};
+    bool shaderReadable{true};
+    bool depthReadOnly{};
+    AttachmentName name{};
+    const void* swapChain{};
+    std::optional<UINT> swapChainIndex;
+};
+
+struct PassSummary {
+    std::array<Attachment, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> colors{};
+    UINT colorCount{};
+    Attachment depth;
+    bool hasDepthBinding{}; // Distinguishes an unknown descriptor from DSV = none.
+    UINT draws{};
+    std::optional<float> clearDepth;
+};
+
+struct CommandListSummary {
+    std::vector<PassSummary> passes;
+    // A null value means a split barrier is pending or the whole-resource state is ambiguous.
+    std::unordered_map<std::uint64_t, std::optional<D3D12_RESOURCE_STATES>> endStates;
+    bool complete{true};
+    bool suspendsRenderPass{};
+    bool resumesRenderPass{};
+};
+
+struct SubmissionSummary {
+    // Positions remain identical to the original ExecuteCommandLists array.
+    std::span<const CommandListSummary* const> lists;
+    const void* swapChain{};
+    std::optional<UINT> backBufferIndex;
+};
+
+struct SplicePlan {
+    render::RenderMode mode{};
+    std::size_t insertBeforeIndex{};
+    Attachment colorTarget, depthTarget;
+    D3D12_RESOURCE_STATES colorState{D3D12_RESOURCE_STATE_RENDER_TARGET};
+    D3D12_RESOURCE_STATES depthState{};
+    std::optional<Attachment> optionalHostColor;
+    bool outputSrgbEncode{};
+    bool useHardwareDepthTest{};
+};
+
+[[nodiscard]] std::optional<SplicePlan> planSplice(
+    const SubmissionSummary& sub, UINT swapW, UINT swapH, bool arkeActive);
+
+} // namespace horizon::rd::live

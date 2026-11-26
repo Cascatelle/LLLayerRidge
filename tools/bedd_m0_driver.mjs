@@ -26,22 +26,38 @@ const instanceDir = args['instance-dir'];
 const outDir = args['out-dir'] || path.resolve('build/qa/m0-live');
 const enableGpuProbe = args['enable-gpu-probe'] === true;
 const expectGpu = args['expect-gpu'] === true;
+const pocMode = typeof args['poc-mode'] === 'string' ? args['poc-mode'] : null;
+const pocDb = typeof args['poc-db'] === 'string' ? args['poc-db'] : null;
+const configureOnly = (enableGpuProbe || pocMode !== null || pocDb !== null) && !url && !token && !expectGpu;
 
-if (!instanceDir || ((!url || !token) && !(enableGpuProbe && !url && !token && !expectGpu))) {
+if (!instanceDir || ((!url || !token) && !configureOnly)) {
   console.error('Capture: node bedd_m0_driver.mjs --url ws://... --token ... --instance-dir <dir> [--out-dir <dir>] [--expect-gpu]');
-  console.error('Before launch: node bedd_m0_driver.mjs --instance-dir <dir> --enable-gpu-probe');
+  console.error('Before launch: node bedd_m0_driver.mjs --instance-dir <dir> [--enable-gpu-probe] [--poc-mode off|occlusion_ring|sqlite_preview] [--poc-db <path>]');
   process.exit(2);
 }
 
 const modDir = path.join(instanceDir, 'mods', 'HorizonBedrock');
-if (enableGpuProbe) {
+if (enableGpuProbe || pocMode !== null || pocDb !== null) {
   const configPath = path.join(modDir, 'config', 'config.json');
   const config = fs.existsSync(configPath) ? JSON.parse(fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '')) : {};
   if (!config || typeof config !== 'object' || Array.isArray(config)) {
     throw new Error(`Expected a JSON object in ${configPath}`);
   }
-  if (config.enableD3d12TopologyProbe !== true) {
+  let dirty = false;
+  if (enableGpuProbe && config.enableD3d12TopologyProbe !== true) {
     config.enableD3d12TopologyProbe = true;
+    dirty = true;
+  }
+  if (pocMode !== null && config.pocMode !== pocMode) {
+    config.pocMode = pocMode;
+    config.enableLodBridge = pocMode !== 'off';
+    dirty = true;
+  }
+  if (pocDb !== null && config.pocWorldDbPath !== pocDb) {
+    config.pocWorldDbPath = pocDb;
+    dirty = true;
+  }
+  if (dirty || !fs.existsSync(configPath)) {
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
     const temporary = `${configPath}.bedd-${process.pid}.tmp`;
     try {
@@ -51,7 +67,7 @@ if (enableGpuProbe) {
       fs.rmSync(temporary, { force: true });
     }
   }
-  console.log(`[config] enabled topology capture in ${configPath}; HorizonBedrock reads it at game launch`);
+  console.log(`[config] updated ${configPath} (gpuProbe=${config.enableD3d12TopologyProbe}, pocMode=${config.pocMode})`);
   if (!url) process.exit(0);
 }
 
@@ -154,9 +170,12 @@ try {
       continue;
     }
 
-    if (screen.includes('settings') || screen.includes('create-new-world') || screen.includes('edit-world')) {
-      console.log(`[subscreen ${screen}] pressing ESC to return`);
+    if (screen.includes('settings') || screen.includes('create-new-world') || screen.includes('edit-world') || screen.includes('disconnected')) {
+      console.log(`[subscreen ${screen}] pressing ESC/ENTER to return`);
       await pressKey('ESC', 80, 1500);
+      if (screen.includes('disconnected')) {
+        await pressKey('ENTER', 100, 1500);
+      }
       continue;
     }
 

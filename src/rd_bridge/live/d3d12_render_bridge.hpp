@@ -1,0 +1,54 @@
+#pragma once
+
+#include "horizon/lod_core/mesher.hpp"
+#include "rd_bridge/probe/d3d12_topology_probe.hpp"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <stop_token>
+#include <string>
+
+namespace horizon::rd::live {
+
+using Matrix4 = std::array<float, 16>;
+
+struct CameraState {
+    Matrix4 view{}, proj{}, invProj{};
+    std::array<double, 3> cameraPosDouble{};
+    std::array<float, 3> fogColor{}, skyHorizonColor{};
+    float renderDistance{};
+    bool inLevel{};
+    bool arkeActive{};
+    std::int64_t worldEpoch{}, qpc{};
+};
+
+struct BridgeSettings {
+    float lodNear{1.0F}, lodFar{8192.0F};
+    float lodFogStart{280.0F}, lodFogEnd{2400.0F};
+    float hdrRadianceScale{0.08F};
+};
+
+class D3d12RenderBridge {
+public:
+    D3d12RenderBridge();
+    ~D3d12RenderBridge();
+    D3d12RenderBridge(const D3d12RenderBridge&) = delete;
+    D3d12RenderBridge& operator=(const D3d12RenderBridge&) = delete;
+
+    void start(probe::HookOps ops, BridgeSettings settings, probe::D3d12TopologyProbe::ErrorHandler onError);
+    [[nodiscard]] bool stop() noexcept;
+    void setActive(bool active);
+    void setWorldEpoch(std::int64_t epoch);
+    void publishCamera(const CameraState& camera);
+    // CPU producers may pass a stop token to wait for queue space. Stale epochs are rejected.
+    [[nodiscard]] bool enqueueTile(std::int64_t epoch, const lod::TileKey& key, lod::TileMesh mesh,
+                                  std::stop_token stop = {});
+    [[nodiscard]] std::string diagnostics() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace horizon::rd::live

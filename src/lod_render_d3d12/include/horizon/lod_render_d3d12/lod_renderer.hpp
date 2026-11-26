@@ -20,9 +20,12 @@ public:
     void uploadTile(ID3D12GraphicsCommandList* list, const lod::TileKey& key, const lod::TileMesh& mesh,
                     std::uint64_t submissionFence);
     void removeTile(const lod::TileKey& key);
+    [[nodiscard]] std::size_t tileCount() const noexcept;
+    void clearTiles();
     void collectCompleted(std::uint64_t completedFence);
 
-    // Host RTV and input depth are already in RENDER_TARGET and PIXEL_SHADER_RESOURCE.
+    // Host RTV is in RENDER_TARGET. Input depth is in PIXEL_SHADER_RESOURCE for an SRV
+    // or DEPTH_WRITE for a Standard-Z hardware DSV. Report completed fences before reusing SRV slots.
     // A pass-owned list or a host rebinding callback is required. The caller submits the list.
     void recordLodPass(ID3D12GraphicsCommandList* list, const FrameViewContext& view,
                        const HostFrameAttachments& attachments);

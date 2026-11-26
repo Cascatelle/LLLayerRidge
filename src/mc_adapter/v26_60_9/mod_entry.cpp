@@ -1,4 +1,8 @@
 #include "snapshot_adapter.hpp"
+#include "horizon/lod_core/color_lut.hpp"
+#include "horizon/lod_core/mesher.hpp"
+#include "horizon/lod_storage/tile_database.hpp"
+#include "rd_bridge/live/d3d12_render_bridge.hpp"
 #include "rd_bridge/probe/d3d12_topology_probe.hpp"
 
 #define LL_MEMORY_OPERATORS
@@ -33,6 +37,7 @@
 
 #include <Windows.h>
 #include <glm/gtc/type_ptr.hpp>
+#include <glm/mat4x4.hpp>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -40,8 +45,10 @@
 #include <cmath>
 #include <fstream>
 #include <mutex>
+#include <numbers>
 #include <shared_mutex>
 #include <stdexcept>
+#include <thread>
 #include <tuple>
 #include <utility>
 
@@ -58,6 +65,14 @@ struct Config {
     bool enableSubChunkProbe = true;
     bool enablePixTrigger = true;
     bool enableD3d12TopologyProbe = false;
+    bool enableLodBridge = true;
+    std::string pocMode = "off"; // "off", "occlusion_ring", "sqlite_preview"
+    std::string pocWorldDbPath;
+    float lodNear = 1.0F;
+    float lodFar = 8192.0F;
+    float lodFogStart = 280.0F;
+    float lodFogEnd = 2400.0F;
+    float hdrRadianceScale = 0.08F;
     std::size_t maxSampledSubChunksPerCapture = probe::kSubChunkCapacity;
     std::uint64_t autoCaptureOnceAfterFrames = 0;
 };
@@ -94,6 +109,14 @@ Config loadConfig(const std::filesystem::path& path) {
     config.enableSubChunkProbe = json.value("enableSubChunkProbe", config.enableSubChunkProbe);
     config.enablePixTrigger = json.value("enablePixTrigger", config.enablePixTrigger);
     config.enableD3d12TopologyProbe = json.value("enableD3d12TopologyProbe", config.enableD3d12TopologyProbe);
+    config.enableLodBridge = json.value("enableLodBridge", config.enableLodBridge);
+    config.pocMode = json.value("pocMode", config.pocMode);
+    config.pocWorldDbPath = json.value("pocWorldDbPath", config.pocWorldDbPath);
+    config.lodNear = std::clamp(json.value("lodNear", config.lodNear), 0.1F, 128.0F);
+    config.lodFar = std::clamp(json.value("lodFar", config.lodFar), 256.0F, 65536.0F);
+    config.lodFogStart = std::max(0.0F, json.value("lodFogStart", config.lodFogStart));
+    config.lodFogEnd = std::max(config.lodFogStart + 64.0F, json.value("lodFogEnd", config.lodFogEnd));
+    config.hdrRadianceScale = std::clamp(json.value("hdrRadianceScale", config.hdrRadianceScale), 0.005F, 4.0F);
     config.maxSampledSubChunksPerCapture = static_cast<std::size_t>(std::min<std::uint64_t>(
         readUnsigned(json, "maxSampledSubChunksPerCapture", probe::kSubChunkCapacity), probe::kSubChunkCapacity));
     config.autoCaptureOnceAfterFrames = readUnsigned(json, "autoCaptureOnceAfterFrames", 0);
@@ -103,6 +126,14 @@ Config loadConfig(const std::filesystem::path& path) {
     json["enableSubChunkProbe"] = config.enableSubChunkProbe;
     json["enablePixTrigger"] = config.enablePixTrigger;
     json["enableD3d12TopologyProbe"] = config.enableD3d12TopologyProbe;
+    json["enableLodBridge"] = config.enableLodBridge;
+    json["pocMode"] = config.pocMode;
+    json["pocWorldDbPath"] = config.pocWorldDbPath;
+    json["lodNear"] = config.lodNear;
+    json["lodFar"] = config.lodFar;
+    json["lodFogStart"] = config.lodFogStart;
+    json["lodFogEnd"] = config.lodFogEnd;
+    json["hdrRadianceScale"] = config.hdrRadianceScale;
     json["maxSampledSubChunksPerCapture"] = config.maxSampledSubChunksPerCapture;
     json["autoCaptureOnceAfterFrames"] = config.autoCaptureOnceAfterFrames;
     if (!exists || json != original) {
@@ -262,10 +293,13 @@ private:
     void pollCapture(std::uint64_t frame, const LevelRenderer& renderer, const std::optional<probe::Float3>& camera);
     void sampleNearby(const LevelRenderer& renderer, const probe::Float3& camera, std::int64_t epoch);
     void sampleArea(BlockSource& source, const BlockPos& min, const BlockPos& max, std::int64_t epoch);
+    void startPocLoaderIfNeeded(std::int64_t epoch, std::int32_t dimId, const probe::Float3& camera, float renderDistance);
+    void stopPocLoader() noexcept;
 
     // LeviLamina owns lifecycle calls. Keep worker joins and registrar destruction out of DLL detach.
     probe::FrameProbe* probe_{};
     probe::D3d12TopologyProbe* d3d12Probe_{};
+    rd::live::D3d12RenderBridge* renderBridge_{};
     HookRegistrations* hooks_{};
     Config config_;
     std::filesystem::path captureDir_;
@@ -279,6 +313,9 @@ private:
     std::atomic<std::uint64_t> nextSampleFrame_{};
     std::atomic_flag sampling_ = ATOMIC_FLAG_INIT;
     std::atomic<std::uint64_t> revision_{};
+    std::mutex pocMutex_;
+    std::int64_t pocStartedEpoch_{};
+    std::jthread pocThread_;
 
     std::mutex triggerMutex_;
     Trigger armed_{Trigger::None};
@@ -362,8 +399,26 @@ bool HorizonMod::load() noexcept {
                 },
             }, [mod](std::string_view message) { mod->getLogger().error("M0 GPU capture: {}", message); });
         }
+        if (config_.enableLodBridge) {
+            renderBridge_ = new rd::live::D3d12RenderBridge;
+            rd::live::BridgeSettings settings{};
+            settings.lodNear = config_.lodNear;
+            settings.lodFar = config_.lodFar;
+            settings.lodFogStart = config_.lodFogStart;
+            settings.lodFogEnd = config_.lodFogEnd;
+            settings.hdrRadianceScale = config_.hdrRadianceScale;
+            renderBridge_->start({
+                .hook = [](void* target, void* detour, void** origin, bool suspendThreads) {
+                    return ll::memory::hook(target, detour, origin, ll::memory::HookPriority::Low, suspendThreads);
+                },
+                .unhook = [](void* target, void* detour, bool suspendThreads) {
+                    return ll::memory::unhook(target, detour, suspendThreads);
+                },
+            }, settings, [mod](std::string_view message) { mod->getLogger().error("LOD bridge: {}", message); });
+        }
         return true;
     } catch (const std::exception& error) {
+        if (renderBridge_ && renderBridge_->stop()) delete std::exchange(renderBridge_, nullptr);
         if (d3d12Probe_ && d3d12Probe_->stop()) delete std::exchange(d3d12Probe_, nullptr);
         mod->getLogger().error("M0 configuration failed: {}", error.what());
         return false;
@@ -382,7 +437,11 @@ bool HorizonMod::enable() noexcept {
         nextSampleFrame_ = 0;
         armed_ = Trigger::None;
         keyDown_ = hotkeyPending_ = autoCaptured_ = false;
-        static_cast<void>(probe_->advanceWorldEpoch());
+        const auto epoch = probe_->advanceWorldEpoch();
+        if (renderBridge_) {
+            renderBridge_->setWorldEpoch(epoch);
+            renderBridge_->setActive(true);
+        }
 
         for (const auto name : {"arke", "Lamium", "YsmBedrock"}) {
             refreshEnvironment(name, ModEvent::All);
@@ -423,6 +482,9 @@ bool HorizonMod::enable() noexcept {
         if (d3d12Probe_) {
             logger.info("HorizonBedrock M0 GPU probe enable diag: {}", d3d12Probe_->diagnostics());
         }
+        if (renderBridge_) {
+            logger.info("HorizonBedrock LOD bridge enable diag: pocMode={} | {}", config_.pocMode, renderBridge_->diagnostics());
+        }
         return true;
     } catch (const std::exception& error) {
         disable();
@@ -432,6 +494,10 @@ bool HorizonMod::enable() noexcept {
 }
 
 bool HorizonMod::disable() noexcept {
+    stopPocLoader();
+    if (renderBridge_) {
+        renderBridge_->setActive(false);
+    }
     {
         std::unique_lock lock(callbackMutex_);
         enabled_ = false;
@@ -452,6 +518,10 @@ bool HorizonMod::disable() noexcept {
 
 bool HorizonMod::unload() noexcept {
     disable();
+    if (renderBridge_) {
+        if (!renderBridge_->stop()) return false;
+        delete std::exchange(renderBridge_, nullptr);
+    }
     if (d3d12Probe_) {
         if (!d3d12Probe_->stop()) return false;
         delete std::exchange(d3d12Probe_, nullptr);
@@ -496,6 +566,41 @@ void HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRenderO
         }
         const auto camera = sample.mainViewIndex
             ? std::optional(sample.views[*sample.mainViewIndex].cameraPos) : std::nullopt;
+        if (renderBridge_ && sample.camera && sample.mainViewIndex) {
+            const auto& mainView = sample.views[*sample.mainViewIndex];
+            const auto& player = *renderer.mLevelRendererPlayer;
+            const auto& rendering = *player.mRenderingParameters;
+            rd::live::CameraState cs{};
+            cs.view = sample.camera->view;
+            cs.proj = sample.camera->proj;
+            cs.invProj = copyMatrix(glm::inverse(*rendering.mProjection));
+            cs.cameraPosDouble = {
+                static_cast<double>(mainView.cameraPos[0]),
+                static_cast<double>(mainView.cameraPos[1]),
+                static_cast<double>(mainView.cameraPos[2]),
+            };
+            // Convert Bedrock sRGB fogColor to linear RGB for LodRendererD3D12
+            const auto toLin = [](float c) { return std::pow(std::clamp(c, 0.0F, 1.0F), 2.2F); };
+            cs.fogColor = {toLin(mainView.fogColor[0]), toLin(mainView.fogColor[1]), toLin(mainView.fogColor[2])};
+            cs.skyHorizonColor = {toLin(mainView.skyHorizonColor[0]), toLin(mainView.skyHorizonColor[1]), toLin(mainView.skyHorizonColor[2])};
+            cs.renderDistance = mainView.renderDistance;
+            cs.inLevel = true;
+            {
+                std::lock_guard envLock(environmentMutex_);
+                cs.arkeActive = environment_.arkeEnabled || environment_.arkeDllLoaded;
+            }
+            cs.worldEpoch = sample.stamp.worldEpoch;
+            cs.qpc = sample.stamp.qpc;
+            renderBridge_->publishCamera(cs);
+
+            if (config_.pocMode != "off") {
+                std::int32_t dimId = 0;
+                if (const auto* lp = renderer.mClientInstance.getLocalPlayer()) {
+                    dimId = lp->getDimensionId();
+                }
+                startPocLoaderIfNeeded(sample.stamp.worldEpoch, dimId, mainView.cameraPos, mainView.renderDistance);
+            }
+        }
         probe_->recordFrame(std::move(sample));
         pollCapture(frameSeq, renderer, camera);
     });
@@ -517,7 +622,11 @@ void HorizonMod::onSetupFog(float intensity, float clarity) noexcept {
 
 void HorizonMod::onWillChangeDimension() noexcept {
     observe([&] {
+        stopPocLoader();
         const auto epoch = probe_->advanceWorldEpoch();
+        if (renderBridge_) {
+            renderBridge_->setWorldEpoch(epoch);
+        }
         nextSampleFrame_ = 0;
         probe_->recordEvent({.stamp = probe::stamp(epoch), .event = probe::HookEvent::WillChangeDimension});
     });
@@ -581,6 +690,9 @@ void HorizonMod::pollCapture(std::uint64_t frame, const LevelRenderer& renderer,
         if (!d3d12Probe_->requestCapture(captureId, captureDir_)) {
             ll::mod::NativeMod::current()->getLogger().error("M0 GPU capture request rejected: {}", captureId);
         }
+    }
+    if (renderBridge_) {
+        ll::mod::NativeMod::current()->getLogger().info("HorizonBedrock LOD bridge capture diag: pocMode={} | {}", config_.pocMode, renderBridge_->diagnostics());
     }
     if (armed_ == Trigger::File) {
         probe_->acknowledgeFileTrigger();
@@ -754,6 +866,165 @@ void HorizonMod::sampleArea(BlockSource& source, const BlockPos& min, const Bloc
         for (int section = affected - 1; section >= firstNonNegative && copied < limit; --section) {
             sampleSection(section, limit);
         }
+    }
+}
+
+void HorizonMod::stopPocLoader() noexcept {
+    std::jthread thread;
+    {
+        std::lock_guard lock(pocMutex_);
+        pocStartedEpoch_ = 0;
+        thread = std::move(pocThread_);
+    }
+    if (thread.joinable()) {
+        thread.request_stop();
+        thread.join();
+    }
+}
+
+void HorizonMod::startPocLoaderIfNeeded(std::int64_t epoch, std::int32_t dimId,
+                                        const probe::Float3& camera, float renderDistance) {
+    if (!renderBridge_ || config_.pocMode == "off") return;
+    std::jthread oldThread;
+    {
+        std::lock_guard lock(pocMutex_);
+        if (pocStartedEpoch_ == epoch) return;
+        pocStartedEpoch_ = epoch;
+        oldThread = std::move(pocThread_);
+        const auto mode = config_.pocMode;
+        const auto dbPath = config_.pocWorldDbPath;
+        auto* bridge = renderBridge_;
+        pocThread_ = std::jthread([mode, dbPath, bridge, epoch, dimId, camera, renderDistance](std::stop_token stop) {
+            try {
+                const lod::ColorLut colors;
+                const auto tintMesh = [](lod::TileMesh& mesh, std::array<std::uint8_t, 3> rgb) {
+                    for (auto& v : mesh.opaqueVertices) {
+                        v.rgba[0] = rgb[0];
+                        v.rgba[1] = rgb[1];
+                        v.rgba[2] = rgb[2];
+                    }
+                };
+                if (mode == "occlusion_ring") {
+                    // Ring 1 (near occlusion proof): 8 pillars at r = 42m, LOD 0 (32m tile), bright orange-magenta
+                    // Ring 2 (beyond far plane): 12 tall towers at r = 360m, LOD 2 (128m tile), bright cyan
+                    // Ring 3 (far horizon monoliths): 16 massive towers at r = 850m, LOD 3 (256m tile), bright gold
+                    struct RingSpec {
+                        float radius;
+                        int count;
+                        std::uint8_t lod;
+                        int halfWidthCells;
+                        int yMinOffset;
+                        int yMaxOffset;
+                        std::array<std::uint8_t, 3> rgb;
+                    };
+                    const std::array<RingSpec, 3> rings{{
+                        {42.0F, 8, 0, 3, -35, 32, {255, 70, 210}},
+                        {360.0F, 12, 2, 4, -60, 145, {40, 235, 255}},
+                        {850.0F, 16, 3, 5, -80, 300, {255, 200, 35}},
+                    }};
+                    const int baseY = static_cast<int>(std::floor(camera[1]));
+                    std::unordered_map<lod::TileKey, std::pair<lod::LodTile, std::array<std::uint8_t, 3>>> tiles;
+                    for (const auto& r : rings) {
+                        const std::int64_t tileSize = lod::tileBlockSize(r.lod);
+                        const std::int64_t cellSize = tileSize / static_cast<std::int64_t>(lod::kTileCols);
+                        for (int i = 0; i < r.count; ++i) {
+                            const double ang = (2.0 * std::numbers::pi * i) / r.count;
+                            const std::int64_t wx = static_cast<std::int64_t>(std::llround(camera[0] + std::cos(ang) * r.radius));
+                            const std::int64_t wz = static_cast<std::int64_t>(std::llround(camera[2] + std::sin(ang) * r.radius));
+                            const auto divFloor = [](std::int64_t a, std::int64_t b) {
+                                return a >= 0 ? a / b : -((-a + b - 1) / b);
+                            };
+                            const std::int32_t tx = static_cast<std::int32_t>(divFloor(wx, tileSize));
+                            const std::int32_t tz = static_cast<std::int32_t>(divFloor(wz, tileSize));
+                            const int cx = static_cast<int>((wx - static_cast<std::int64_t>(tx) * tileSize) / cellSize);
+                            const int cz = static_cast<int>((wz - static_cast<std::int64_t>(tz) * tileSize) / cellSize);
+                            const lod::TileKey key{static_cast<std::uint64_t>(epoch), dimId, r.lod, tx, tz};
+                            auto& [tile, rgb] = tiles[key];
+                            if (tile.materialPalette.size() == 1) {
+                                tile.key = key;
+                                tile.materialPalette.push_back("minecraft:sand");
+                                rgb = r.rgb;
+                            }
+                            // Temporarily pack pillar columns by marking spans in a scratch grid
+                            for (int dz = -r.halfWidthCells; dz <= r.halfWidthCells; ++dz) {
+                                for (int dx = -r.halfWidthCells; dx <= r.halfWidthCells; ++dx) {
+                                    const int lx = cx + dx;
+                                    const int lz = cz + dz;
+                                    if (lx < 0 || lx >= static_cast<int>(lod::kTileCols) ||
+                                        lz < 0 || lz >= static_cast<int>(lod::kTileCols)) continue;
+                                    const std::size_t col = static_cast<std::size_t>(lz) * lod::kTileCols + lx;
+                                    // Store temporary span markers using columnSpanOffset[col] == 1
+                                    tile.columnSpanOffset[col] = 1;
+                                }
+                            }
+                        }
+                    }
+                    std::size_t enqueued = 0;
+                    for (auto& [key, entry] : tiles) {
+                        if (stop.stop_requested()) return;
+                        auto& [tile, rgb] = entry;
+                        // Determine height offsets from LOD tier
+                        int yMin = baseY - 35;
+                        int yMax = baseY + 32;
+                        if (key.lod == 2) { yMin = baseY - 60; yMax = baseY + 145; }
+                        else if (key.lod == 3) { yMin = baseY - 80; yMax = baseY + 300; }
+                        yMin = std::clamp(yMin, -64, 300);
+                        yMax = std::clamp(yMax, yMin + 16, 480);
+                        std::array<std::uint32_t, lod::kTileColumnCount> marks{};
+                        for (std::size_t c = 0; c < lod::kTileColumnCount; ++c) marks[c] = tile.columnSpanOffset[c];
+                        tile.spans.clear();
+                        for (std::size_t c = 0; c < lod::kTileColumnCount; ++c) {
+                            tile.columnSpanOffset[c] = static_cast<std::uint32_t>(tile.spans.size());
+                            if (marks[c] != 0) {
+                                tile.spans.push_back({static_cast<std::int16_t>(yMin), static_cast<std::int16_t>(yMax),
+                                                      1, 0, 15, 0, static_cast<std::uint8_t>(lod::SpanFlags::Opaque)});
+                            }
+                        }
+                        tile.columnSpanOffset[lod::kTileColumnCount] = static_cast<std::uint32_t>(tile.spans.size());
+                        auto mesh = lod::buildTileMesh(tile, colors);
+                        tintMesh(mesh, rgb);
+                        if (!bridge->enqueueTile(epoch, key, std::move(mesh), stop)) return;
+                        ++enqueued;
+                    }
+                    if (const auto mod = ll::mod::NativeMod::current()) {
+                        mod->getLogger().info("HorizonBedrock M0C occlusion_ring enqueued {} tiles around ({:.1f}, {:.1f}, {:.1f})",
+                                              enqueued, camera[0], camera[1], camera[2]);
+                    }
+                } else if (mode == "sqlite_preview" && !dbPath.empty() && std::filesystem::exists(dbPath)) {
+                    lod_storage::TileDatabase db(dbPath, lod_storage::DatabaseMode::ReadOnly);
+                    const auto bounds = db.terrainBounds(dimId);
+                    std::size_t enqueued = 0;
+                    for (const auto& b : bounds) {
+                        if (stop.stop_requested()) return;
+                        // Load LOD 0..4 tiles from the imported DB; skip inner LOD 0 tiles well inside vanilla renderDistance
+                        const auto tileList = db.queryRect(b.worldHash, dimId, b.lod, b.minX, b.minZ, b.maxX, b.maxZ);
+                        for (const auto& tile : tileList) {
+                            if (stop.stop_requested()) return;
+                            const auto size = static_cast<double>(lod::tileBlockSize(tile.key.lod));
+                            const double cx = static_cast<double>(tile.key.tileX) * size + size * 0.5;
+                            const double cz = static_cast<double>(tile.key.tileZ) * size + size * 0.5;
+                            const double dist = std::hypot(cx - camera[0], cz - camera[2]);
+                            if (tile.key.lod == 0 && dist < std::max(0.0, static_cast<double>(renderDistance) - 48.0)) continue;
+                            auto mesh = lod::buildTileMesh(tile, colors);
+                            if (mesh.opaqueIndices.empty() && mesh.waterIndices.empty()) continue;
+                            if (!bridge->enqueueTile(epoch, tile.key, std::move(mesh), stop)) return;
+                            ++enqueued;
+                        }
+                    }
+                    if (const auto mod = ll::mod::NativeMod::current()) {
+                        mod->getLogger().info("HorizonBedrock sqlite_preview enqueued {} tiles from {}", enqueued, dbPath);
+                    }
+                }
+            } catch (const std::exception& e) {
+                if (const auto mod = ll::mod::NativeMod::current()) {
+                    mod->getLogger().error("HorizonBedrock PoC loader failed: {}", e.what());
+                }
+            }
+        });
+    }
+    if (oldThread.joinable()) {
+        oldThread.request_stop();
+        oldThread.join();
     }
 }
 

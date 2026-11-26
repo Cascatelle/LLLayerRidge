@@ -67,23 +67,27 @@ rule("hlsl_dxc")
         local root = os.projectdir()
         local output = path.join(root, "build", "generated", "shaders")
         os.mkdir(output)
-        for _, shader in ipairs({"lod_opaque", "lod_composite"}) do
-            local source = path.join(root, "src", "lod_render_d3d12", "shaders", shader .. ".hlsl")
-            for _, stage in ipairs({{"vs", "VSMain"}, {"ps", "PSMain"}}) do
-                local name = shader .. "_" .. stage[1]
-                local header = path.join(output, name .. ".hpp")
-                depend.on_changed(function ()
-                    local dxil = path.join(output, name .. ".dxil")
-                    os.vrunv(dxc, {"-T", stage[1] .. "_6_0", "-E", stage[2], "-HV", "2021",
-                        "-Ges", "-WX", "-O3", "-Qstrip_debug", "-Qstrip_reflect",
-                        "-Fo", dxil, "-Fh", header, "-Vn", "horizon_" .. name, source})
-                end, {
-                    dependfile = target:dependfile(header),
-                    files = {source, dxc, path.join(root, "xmake.lua")},
-                    lastmtime = os.mtime(header),
-                    changed = not os.isfile(header) or target:is_rebuilt()
-                })
-            end
+        local shaders = {
+            {source = "lod_opaque", stage = "vs", entry = "VSMain", name = "lod_opaque_vs"},
+            {source = "lod_opaque", stage = "ps", entry = "PSMain", name = "lod_opaque_ps"},
+            {source = "lod_composite", stage = "vs", entry = "VSMain", name = "lod_composite_vs"},
+            {source = "lod_composite", stage = "ps", entry = "PSMain", name = "lod_composite_ps"},
+            {source = "lod_composite", stage = "ps", entry = "PSMainHwDepth", name = "lod_composite_hwdepth_ps"},
+        }
+        for _, item in ipairs(shaders) do
+            local source = path.join(root, "src", "lod_render_d3d12", "shaders", item.source .. ".hlsl")
+            local header = path.join(output, item.name .. ".hpp")
+            depend.on_changed(function ()
+                local dxil = path.join(output, item.name .. ".dxil")
+                os.vrunv(dxc, {"-T", item.stage .. "_6_0", "-E", item.entry, "-HV", "2021",
+                    "-Ges", "-WX", "-O3", "-Qstrip_debug", "-Qstrip_reflect",
+                    "-Fo", dxil, "-Fh", header, "-Vn", "horizon_" .. item.name, source})
+            end, {
+                dependfile = target:dependfile(header),
+                files = {source, dxc, path.join(root, "xmake.lua")},
+                lastmtime = os.mtime(header),
+                changed = not os.isfile(header) or target:is_rebuilt()
+            })
         end
     end)
 rule_end()
@@ -165,6 +169,23 @@ target("lod_viewer")
     add_files("apps/lod_viewer/main.cpp")
 target_end()
 
+target("rd_bridge_live")
+    set_kind("static")
+    add_deps("lod_render_d3d12", "rd_bridge_probe", {public = true})
+    add_files("src/rd_bridge/live/*.cpp")
+    add_headerfiles("src/(rd_bridge/live/*.hpp)")
+    add_includedirs("src", {public = true})
+    add_syslinks("d3d12", "dxgi", "user32")
+    add_defines("WIN32_LEAN_AND_MEAN", "NOMINMAX")
+target_end()
+
+target("rd_bridge_live_tests")
+    set_kind("binary")
+    add_deps("rd_bridge_live", "lod_render_d3d12", "lod_core")
+    add_syslinks("d3d12", "dxgi")
+    add_files("tests/rd_bridge_live/main.cpp")
+target_end()
+
 target("horizon_bedrock")
     set_kind("shared")
     set_symbols("debug")
@@ -181,10 +202,10 @@ target("horizon_bedrock")
         add_rules("@levibuildscript/modpacker", {
             modName = "HorizonBedrock",
             modFile = "horizon_bedrock.dll",
-            modVersion = "0.1.0-m0.3"
+            modVersion = "0.1.0-m0.4"
         })
         add_packages("levilamina", "levibuildscript", "glm", "nlohmann_json")
-        add_deps("rd_bridge_probe", "lod_render_d3d12")
+        add_deps("rd_bridge_probe", "rd_bridge_live", "lod_render_d3d12", "lod_storage")
         add_defines("UNICODE", "_UNICODE")
         add_cxxflags("-Wno-microsoft-cast", "-Wno-invalid-offsetof", "-Wno-overloaded-virtual",
             "-Wno-ignored-qualifiers", "-Wno-missing-field-initializers", "-Wno-pragma-system-header-outside-header",

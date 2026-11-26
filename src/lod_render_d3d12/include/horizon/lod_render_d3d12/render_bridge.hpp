@@ -8,7 +8,7 @@
 
 namespace horizon::render {
 
-enum class RenderMode { VanillaClassicDx12, ArkeL1Composite, ArkeL2Hdr, StandaloneViewer };
+enum class RenderMode { VanillaClassicDx12, VanillaDeferredHdr, ArkeL1Composite, ArkeL2Hdr, StandaloneViewer };
 
 // Row-major storage, row vectors, D3D clip-space Z in [0, 1].
 using Matrix4 = std::array<float, 16>;
@@ -28,6 +28,11 @@ struct FrameViewContext {
     bool enableDepthCompare{true};
     bool clearDepthOnly{};
     float depthEpsilon{0.05F}; // Positive view-space units.
+    std::optional<bool> rightHanded; // Defaults to RH in Bedrock modes and LH in StandaloneViewer.
+    bool outputSrgbEncode{};
+    bool useHostSkyFog{};
+    bool flipHostTexturesY{};
+    float outputRadianceScale{1.0F};
 };
 
 struct HostFrameAttachments {
@@ -42,6 +47,11 @@ struct HostFrameAttachments {
     using RestoreBindings = void (*)(ID3D12GraphicsCommandList*, void*) noexcept;
     RestoreBindings restoreBindings{};
     void* restoreContext{};
+    std::optional<D3D12_CPU_DESCRIPTOR_HANDLE> hostDsv;
+    DXGI_FORMAT hostDsvFormat{DXGI_FORMAT_UNKNOWN};
+    UINT hostSampleCount{1};
+    UINT hostSampleQuality{};
+    std::optional<D3D12_CPU_DESCRIPTOR_HANDLE> hostColorSrv;
 };
 
 class IRenderBridge {
