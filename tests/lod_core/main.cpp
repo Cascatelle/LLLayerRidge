@@ -66,6 +66,7 @@ void testIngest() {
         placeholder.isPlaceholder = true;
         sections.push_back(std::move(placeholder));
     }
+    sections.push_back(airSection(-1, -1, 4));
     const auto tile = ingestTile(key, sections, 10, 3, colors, SectionRange{-4, 0});
     const auto spans = tile.columnSpans(column(16, 16));
     check(tile.revision == 3 && tile.worldEpoch == 10, "tile revision and world epoch");
@@ -84,6 +85,12 @@ void testIngest() {
     check(tile.coverage[column(0, 16)] == ColumnCoverage::Unknown &&
           tile.columnSpans(column(0, 16)).empty(), "air-filled placeholder stays unknown");
     check(tile.coverage[column(0, 0)] == ColumnCoverage::Unknown, "missing sub-chunk stays unknown");
+    const auto stored = ingestTile(key,std::span{sections}.first(1),10,4,colors,SectionRange{-4,19},nullptr,8);
+    const auto updated = ingestTile(key,std::span{sections}.subspan(2,1),10,5,colors,SectionRange{-4,19},&stored);
+    check(updated.coverage[column(17,16)] == ColumnCoverage::KnownAir &&
+          updated.coverage[column(0,0)] == ColumnCoverage::Unknown &&
+          updated.coverage[column(18,16)] == ColumnCoverage::Unknown,
+          "Sparse saved terrain must distinguish omitted air, unfamiliar cells and unvisited chunks after a live edit");
     const auto mesh = buildTileMesh(tile, colors);
     check(mesh.statistics.water.top == 1, "open water is rendered and contained water is clipped");
 }
@@ -119,6 +126,9 @@ void testDownsample() {
           tile.materialPalette[spans[1].materialId] == "minecraft:water", "water stays separate");
     check(tile.coverage[column(1, 0)] == ColumnCoverage::KnownAir, "four known-air fine columns");
     check(tile.coverage[column(2, 0)] == ColumnCoverage::Unknown, "one unknown contributor propagates");
+    const auto sparse = downsampleTile({37,0,2,-1,0}, {nullptr,&tile,nullptr,nullptr}, 5, 3);
+    check(sparse.coverage[column(16,0)] == ColumnCoverage::KnownAir,
+        "An isolated silhouette preserved at LOD1 cannot expand into a four-block-wide slab at LOD2");
     const auto otherChild = tile.columnSpans(column(16, 0));
     check(otherChild.size() == 1 && otherChild[0].y0 == 2 &&
           tile.materialPalette[otherChild[0].materialId] == "minecraft:stone", "quadrant and palette remapping");
@@ -177,6 +187,552 @@ void testCameraRelative() {
             check(std::abs(far[axis] - center[axis]) < 1.0e-4F, "camera-relative offset is translation invariant");
         }
     }
+}
+
+void testPackBlockModels() {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / ("horizon-pack-model-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto rp=root/"vanilla", bp=root/"behaviors";
+    const auto unicodePack = root/u8"资源🌲";
+    fs::create_directories(unicodePack/"textures");
+    std::ofstream(unicodePack/"textures"/"terrain_texture.json") << R"({"texture_data":{"test":{"textures":[]}}})";
+    fs::create_directories(rp/"textures"/"blocks");
+    fs::create_directories(rp/"models"/"blocks");
+    fs::create_directories(bp/"blocks");
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() { std::error_code ec; fs::remove_all(dir,ec); }
+    } cleanup{root};
+    std::ofstream(rp/"textures"/"terrain_texture.json") << R"({"texture_data":{"test":{"textures":"textures/blocks/信号🌲"}}})";
+    // Two top-origin TGA texels. The first atlas half must remain red through the last mip.
+    const std::array<unsigned char,26> image{0,0,2,0,0,0,0,0,0,0,0,0,2,0,1,0,32,40,0,0,255,255,255,0,0,64};
+    std::ofstream(rp/"textures"/"blocks"/u8"信号🌲.tga",std::ios::binary).write(reinterpret_cast<const char*>(image.data()),image.size());
+    std::ofstream(rp/"models"/"blocks"/"signal.geo.json") << R"({
+        "minecraft:geometry":[{"description":{"identifier":"geometry.signal","texture_width":16,"texture_height":16},
+          "bones":[{"name":"root","pivot":[0,0,0],"rotation":[0,90,0]},
+                   {"name":"sign","parent":"root","cubes":[{"origin":[0,0,0],"size":[4,8,2],"uv":{
+                     "up":{"uv":[0,0],"uv_size":[8,16],"material_instance":"alias","uv_rotation":90},
+                     "east":{"uv":[8,0],"uv_size":[8,16],"material_instance":"glass"}}}]},
+                   {"name":"hidden","cubes":[{"origin":[0,0,0],"size":[16,16,16],"uv":[0,0]}]}]}]})";
+    std::ofstream(bp/"blocks"/"signal.json") << R"({"minecraft:block":{"description":{"identifier":"qa:signal"},
+        "components":{"minecraft:geometry":{"identifier":"geometry.signal","bone_visibility":{"hidden":false}},
+          "minecraft:transformation":{"translation":[0.25,0,0],"scale":[2,1,1]},
+          "minecraft:material_instances":{"*":{"texture":"test","render_method":"alpha_test"},
+           "alias":"*","glass":{"texture":"test","render_method":"blend"}}}}})";
+    std::ofstream(bp/"blocks"/"invalid.json") << R"({"minecraft:block":{"description":{"identifier":"qa:invalid"},
+        "components":{"minecraft:geometry":"geometry.signal","minecraft:material_instances":{"*":"cycle","cycle":"*"}}}})";
+    std::ofstream(bp/"blocks"/"raised.json") << R"({"minecraft:block":{"description":{"identifier":"qa:raised"},
+        "components":{"minecraft:geometry":"minecraft:geometry.full_block","minecraft:material_instances":{"*":{"texture":"test"}},
+        "minecraft:transformation":{"scale":[1,0.5,1],"scale_pivot":[0,-0.5,0],"translation":[0,0.25,0]}}}})";
+    ColorLut colors;
+    const std::array packs{bp};
+    const std::array layers{unicodePack};
+    check(colors.loadResourcePack(rp,layers,packs)==2 && !colors.model("qa:invalid"),"Bad material cycles must not mask valid definitions");
+    const auto* raised=colors.model("qa:raised");
+    check(raised && raised->size()==6 && std::ranges::all_of(*raised,[](const auto& face) {
+        return std::ranges::all_of(face.corners,[](auto corner){return corner[1]==4 || corner[1]==12;});
+    }),"The built-in full block must respect the behavior pack's scale pivot and translation");
+    const auto* model=colors.model("qa:signal");
+    check(model && model->size()==2 && colors.atlas(),"Visible bones and explicitly assigned model faces");
+    const auto& side=model->front();
+    const auto& top=model->back();
+    check((top.texture & kFaceCutout) && (side.texture & kFaceGlass) && top.doubleSided && side.doubleSided,"Separate cutout and blend materials");
+    check(top.normal[1]==127 && side.normal[2]==-127,"Normals follow the parent pivot and the block transform");
+    check(std::ranges::all_of(top.corners,[](auto p){return p[1]==8 && p[0]>=12 && p[0]<=16 && p[2]>=4 && p[2]<=8;}),
+          "Rotated bone, translated and nonuniformly scaled in block space");
+    const auto& atlas=*colors.atlas();
+    auto texel=[&](auto face){return atlas.faces.at((face.texture&65535)-1).back();};
+    check(texel(top)==0xff0000ffu && texel(side)==0x40ff0000u,"Cropped mip colors and linear alpha must not bleed between model UV rectangles");
+    auto snap=airSection(0,0,-1);
+    snap.materialPalette.push_back("qa:signal");
+    snap.mainLayer[SubChunkSnapshot::blockIndex(2,15,3)]=3;
+    const auto tile=ingestTile({2,0,0,0,0},std::span{&snap,1},1,1,colors);
+    auto legacy = tile;
+    for (auto& span : legacy.spans) span.shape = 0;
+    check(legacy.hasSurfaceDetail(&colors) && !legacy.hasSurfaceDetail(),
+          "A legacy full-shape add-on model needs its active resource pack for detail indexing");
+    const auto mesh=buildTileMesh(tile,colors);
+    check(mesh.opaqueVertices.size()==4 && mesh.waterVertices.size()==4 && mesh.opaqueIndices.size()==12 && mesh.waterIndices.size()==12,
+          "One cutout and one blended quad with explicit back faces");
+    check(std::ranges::all_of(mesh.opaqueVertices,[](auto v){return v.y==-1 && (v.faceTexture&kFaceModelUv);}),
+          "Model vertices keep negative section coordinates and local UVs");
+
+    // A plant can reuse the same cutout pixels as a leaf without changing at distance.
+    std::ofstream(rp/"blocks.json") << R"({"oak_leaves":{"textures":"leaf"},"fern":{"textures":"plain"}})";
+    std::ofstream(rp/"textures"/"terrain_texture.json") << R"({"texture_data":{
+        "leaf":{"textures":["textures/blocks/cut","textures/blocks/dense"]},
+        "plain":{"textures":"textures/blocks/cut"}}})";
+    auto cut = image;
+    cut[25] = 0;
+    auto dense = image;
+    dense[25] = 255;
+    const auto writeImage = [](const fs::path& path, const auto& data) {
+        std::ofstream(path,std::ios::binary).write(reinterpret_cast<const char*>(data.data()),data.size());
+    };
+    writeImage(rp/"textures"/"blocks"/"cut.tga",cut);
+    writeImage(rp/"textures"/"blocks"/"dense.tga",dense);
+    colors.loadResourcePack(rp);
+    const auto leaf = colors.lookup("minecraft:oak_leaves").faces[0] & 65535u;
+    const auto fern = colors.lookup("minecraft:fern").faces[0] & 65535u;
+    const auto& canopy = *colors.atlas();
+    const auto pairedFace = canopy.distantLeaves.at(leaf);
+    check(!canopy.distantLeaves.contains(fern) && (canopy.faces.at(leaf-1)[15] >> 24) == 0 &&
+          canopy.faces.at(pairedFace-1)[15] == 0xffff0000,
+          "Only the leaf pairs its near cutout with the pack's opaque blue texel");
+    fs::create_directories(unicodePack/"textures"/"blocks");
+    writeImage(unicodePack/"textures"/"blocks"/"cut.tga",cut);
+    colors.loadResourcePack(rp,layers,{},false);
+    const auto solid = colors.lookup("minecraft:oak_leaves").faces[0];
+    const auto& fallback = colors.atlas()->faces.at((solid & 65535u)-1);
+    check(!(solid & kFaceCutout) && colors.atlas()->distantLeaves.empty() &&
+          std::ranges::all_of(fallback,[](auto pixel){return (pixel >> 24) == 255;}) &&
+          fallback[15] != 0xffff0000, "A cutout-only overlay supplies its own dense foliage at every mip");
+}
+
+void testPartialBlocks() {
+    ColorLut colors;
+    auto snap = airSection(0, 0, -1);
+    snap.materialPalette.insert(snap.materialPalette.end(), {"minecraft:oak_slab","minecraft:oak_slab","minecraft:snow_layer"});
+    snap.materialShapes = {0,0,0,verticalShape("minecraft:oak_slab",false,0),
+        verticalShape("minecraft:oak_slab",true,0),verticalShape("minecraft:snow_layer",false,2)};
+    for (int x = 0; x < 3; ++x) snap.mainLayer[SubChunkSnapshot::blockIndex(x,15,0)] = std::uint16_t(x + 3);
+    const auto tile = ingestTile({2,0,0,0,0}, std::span{&snap,1}, 1,1,colors);
+    const auto mesh = buildTileMesh(tile,colors);
+    const auto hasPlane = [&](int x, int eighths, int direction) {
+        return std::ranges::any_of(mesh.opaqueVertices, [&](const auto& v) {
+            return v.x == x && v.y * 8 + ((v.packedLight >> 9) & 7) == eighths && v.normal[1] == direction;
+        });
+    };
+    check(hasPlane(0,-4,127) && hasPlane(2,-4,-127) && hasPlane(3,-5,127),
+        "Lower slab, upper slab and three-layer snow retain fractional planes below zero");
+    check(tile.columnSpans(0).front().materialId == tile.columnSpans(1).front().materialId &&
+        tile.columnSpans(0).front().shape != tile.columnSpans(1).front().shape,
+        "Different slab states can share a material without sharing a model");
+    auto west = airSection(-1,0,-1);
+    west.mainLayer[SubChunkSnapshot::blockIndex(15,15,0)] = 1;
+    const auto neighborKey = horizontalNeighbor(tile.key,0);
+    const auto neighbor = ingestTile(neighborKey.value(),std::span{&west,1},1,1,colors);
+    const auto joined = buildTileMesh(tile,colors,{&neighbor,nullptr,nullptr,nullptr});
+    check(std::ranges::none_of(joined.opaqueVertices, [](const auto& v) { return v.x == 0 && v.normal[0] == -127; }),
+        "The mesher emitted a buried wall against the adjacent tile");
+    const auto other = buildTileMesh(neighbor,colors,{nullptr,&tile,nullptr,nullptr});
+    const auto transition = buildTileMesh(neighbor,colors,{nullptr,&tile},true,1u << 1);
+    check(std::ranges::any_of(transition.opaqueVertices, [](const auto& v) {
+        return v.x == 32 && v.normal[0] == 127 && v.y * 8 + ((v.packedLight >> 9) & 7) < -4;
+    }), "The mixed-LOD boundary must close the actual span below its cached same-level neighbor");
+    const auto streaming = buildTileMesh(neighbor,colors,{},true);
+    check(std::ranges::none_of(streaming.opaqueVertices, [](const auto& v) { return v.x == 32 && v.normal[0] == 127; }),
+        "Missing streamed terrain is unknown, not a bedrock-to-surface cliff");
+    for (const auto& v : other.opaqueVertices) {
+        if (v.x == 32 && v.normal[0] == 127)
+            check(v.y * 8 + ((v.packedLight >> 9) & 7) >= -4, "Only the part above the adjacent slab is exposed");
+    }
+}
+
+void testStairsAndFences() {
+    ColorLut colors;
+    const auto position = [](const LodVertex& v) {
+        return std::array{v.x*16 + int((v.faceTexture >> 20) & 15),
+            v.y*16 + 2*((v.packedLight >> 9) & 7) + ((v.packedLight >> 12) & 1),
+            v.z*16 + int((v.faceTexture >> 24) & 15)};
+    };
+    {
+        auto gate = airSection(0,0);
+        gate.materialPalette.push_back("minecraft:spruce_fence_gate");
+        gate.materialShapes.resize(gate.materialPalette.size());
+        gate.mainLayer[SubChunkSnapshot::blockIndex(4,3,5)] = 3;
+        gate.extraLayer.emplace().fill(kAirMaterialId);
+        (*gate.extraLayer)[SubChunkSnapshot::blockIndex(4,3,5)] = 2;
+        for (const bool open : {false,true}) {
+            gate.materialShapes[3] = gateShape("north",0,open,false);
+            const auto tile = ingestTile({2,0,0,0,0},std::span{&gate,1},1,1,colors);
+            const auto mesh = buildTileMesh(tile,colors);
+            check(tile.hasSurfaceDetail() && !mesh.waterVertices.empty(),"Water must survive inside a fence gate");
+            check(!mesh.opaqueVertices.empty() && std::ranges::all_of(mesh.opaqueVertices,[&](const auto& v) {
+                const auto p = position(v);
+                return open ? (p[0]<=66 || p[0]>=78) : (p[2]>=87 && p[2]<=89);
+            }),"The open gate must fold to its posts and the closed gate must stay two texels thick");
+        }
+    }
+    {
+        auto plants = airSection(0,0);
+        plants.materialPalette.insert(plants.materialPalette.end(), {"minecraft:chorus_plant","minecraft:chorus_flower","minecraft:reeds"});
+        plants.materialShapes = {0,0,0,0x4a,kDeadChorusFlower,kReedsShape}; // east and up
+        for (unsigned i=0; i<3; ++i) plants.mainLayer[SubChunkSnapshot::blockIndex(2+i*3,2,2)] = static_cast<std::uint16_t>(3+i);
+        auto stem = colors.lookup("minecraft:chorus_plant"), flower = colors.lookup("minecraft:chorus_flower"), reed = colors.lookup("minecraft:reeds");
+        stem.faces.fill(11); flower.faces.fill(12); flower.faces[1]=13; reed.faces.fill(14 | kFaceCutout);
+        colors.replaceOverrides({{"minecraft:chorus_plant",stem},{"minecraft:chorus_flower",flower},{"minecraft:reeds",reed}});
+        const auto mesh = buildTileMesh(ingestTile({2,0,0,0,0}, std::span{&plants,1},1,1,colors),colors);
+        bool east=false,up=false;
+        unsigned flowers{},reeds{};
+        for (const auto& vertex : mesh.opaqueVertices) {
+            const auto pos=position(vertex);
+            switch (vertex.faceTexture & 65535u) {
+                case 11: east |= pos[0]==48; up |= pos[1]==48;
+                    check(pos[0]>=35 && pos[1]>=35 && pos[2]>=35 && pos[2]<=45, "An unconnected chorus arm protrudes");
+                    break;
+                case 12: throw std::runtime_error("Dead flower received the living flower texture");
+                case 13: ++flowers; break;
+                case 14: check((vertex.faceTexture & kFaceCutout) && vertex.normal[0] && vertex.normal[2], "Reed is a solid wall"); ++reeds; break;
+            }
+        }
+        check(east && up && flowers==24 && reeds==16 && mesh.waterVertices.empty(), "Missing connected stem, flower or crossed reeds");
+    }
+    {
+        auto sample=airSection(0,0);
+        sample.materialPalette.insert(sample.materialPalette.end(),{"minecraft:oak_fence","minecraft:stone","minecraft:wheat"});
+        sample.materialShapes={0,0,0,connectedFenceShape(0),0,wheatShape(7)};
+        sample.mainLayer[SubChunkSnapshot::blockIndex(4,4,4)]=3;
+        sample.mainLayer[SubChunkSnapshot::blockIndex(5,4,4)]=4;
+        sample.mainLayer[SubChunkSnapshot::blockIndex(7,4,4)]=5;
+        const auto tile=ingestTile({2,0,0,0,0},std::span{&sample,1},1,1,colors);
+        check(tile.columnSpans(4*kTileCols+4).front().shape==connectedFenceShape(0) &&
+              tile.columnSpans(4*kTileCols+7).front().shape==wheatShape(7),"Stored fence and wheat state was lost");
+        const auto mesh=buildTileMesh(tile,colors);
+        check(std::ranges::none_of(mesh.opaqueVertices,[&](const auto& v){
+            const auto p=position(v);
+            return p[0]==80 && (p[1]==70 || p[1]==73 || p[1]==76 || p[1]==79) && (p[2]==71 || p[2]==73);
+        }),"A neighboring block overrode the fence's explicit disconnected state");
+    }
+    const auto tread = [&](int direction, bool flipped, int turnOffset) {
+        auto snap = airSection(0,0,-1);
+        snap.materialPalette.insert(snap.materialPalette.end(), {"minecraft:oak_stairs","minecraft:birch_stairs"});
+        snap.materialShapes = {0,0,0,verticalShape("minecraft:oak_stairs",flipped,0,direction),
+            verticalShape("minecraft:birch_stairs",flipped,0,2)};
+        snap.mainLayer[SubChunkSnapshot::blockIndex(4,15,4)] = 3;
+        if (turnOffset) snap.mainLayer[SubChunkSnapshot::blockIndex(4 + turnOffset,15,4)] = 4;
+        const auto tile = ingestTile({2,0,0,0,0},std::span{&snap,1},1,1,colors);
+        const auto mesh = buildTileMesh(tile,colors);
+        unsigned mask{};
+        for (std::size_t i = 0; i < mesh.opaqueVertices.size(); i += 4) {
+            const auto& v = mesh.opaqueVertices[i];
+            const auto p = position(v);
+            if (v.normal[1] != (flipped ? -127 : 127) || p[1] != (flipped ? -16 : 0) ||
+                p[0] < 64 || p[0] >= 80 || p[2] < 64 || p[2] >= 80) continue;
+            mask |= 1u << ((p[0] - 64)/8 + 2*((p[2] - 64)/8));
+        }
+        return mask;
+    };
+    constexpr std::array<unsigned,4> directions{10,5,12,3};
+    for (const bool flipped : {false,true}) {
+        for (int d = 0; d < 4; ++d) check(tread(d,flipped,0) == directions[d],"Rotated stair tread");
+        check(tread(0,flipped,1) == 8 && tread(0,flipped,-1) == 14,"Outer and inner stair corners");
+    }
+    auto snap = airSection(0,0,-1);
+    snap.materialPalette.push_back("minecraft:oak_fence");
+    snap.mainLayer[SubChunkSnapshot::blockIndex(0,15,0)] = 3;
+    auto tile = ingestTile({2,0,0,0,0},std::span{&snap,1},1,1,colors);
+    auto fence = buildTileMesh(tile,colors);
+    check(fence.opaqueVertices.size() == 24 && std::ranges::all_of(fence.opaqueVertices,[&](const auto& v) {
+        const auto p = position(v); return (p[0] == 6 || p[0] == 10) && (p[2] == 6 || p[2] == 10);
+    }),"Isolated fence has the Java four-pixel post");
+    snap.mainLayer[SubChunkSnapshot::blockIndex(1,15,0)] = 3;
+    tile = ingestTile({2,0,0,0,0},std::span{&snap,1},1,1,colors);
+    fence = buildTileMesh(tile,colors);
+    for (int height : {-10,-7,-4,-1})
+        check(std::ranges::any_of(fence.opaqueVertices,[&](const auto& v) {
+            const auto p = position(v); return p[0] == 16 && p[1] == height && (p[2] == 7 || p[2] == 9);
+        }),"Connected fence rails have the correct sixteenth-block width and heights");
+    const auto coarse = downsampleTile({2,0,1,0,0},{&tile,nullptr,nullptr,nullptr},1,1);
+    check(coarse.spans.empty(),"Thin fence rails became solid blocks at a coarser level");
+    check(tile.hasSurfaceDetail() && std::ranges::find(coarse.materialPalette,"minecraft:oak_fence") == coarse.materialPalette.end(),
+          "Refinement follows visible source geometry, not unused coarse palette entries");
+    {
+        auto underRoof = airSection(0,0);
+        underRoof.materialPalette.push_back("minecraft:oak_fence");
+        underRoof.mainLayer[SubChunkSnapshot::blockIndex(4,2,4)] = 3;
+        underRoof.mainLayer[SubChunkSnapshot::blockIndex(4,4,4)] = 1;
+        auto fixture = [&] { return ingestTile({2,0,0,0,0},std::span{&underRoof,1},1,1,colors); };
+        check(fixture().hasSurfaceDetail(),"A skylit railing under an eave needs detail");
+        underRoof.skyLight.fill(0);
+        check(!fixture().hasSurfaceDetail(),"A buried railing must not refine the terrain above it");
+        underRoof.materialPalette.back() = "example:basalt";
+        underRoof.mainLayer[SubChunkSnapshot::blockIndex(4,4,4)] = 0;
+        check(!fixture().hasSurfaceDetail(),"An ordinary add-on terrain block must not force LOD0");
+        underRoof.materialShapes.resize(4);
+        underRoof.materialShapes.back() = kAddonModelShape;
+        check(fixture().hasSurfaceDetail(),"An exposed add-on model must retain its detail marker");
+    }
+    snap = airSection(0,0);
+    snap.materialPalette.push_back("minecraft:bamboo");
+    snap.materialShapes = {0,0,0,bambooShape(true,"no_leaves")};
+    snap.mainLayer[SubChunkSnapshot::blockIndex(4,2,4)] = 3;
+    tile = ingestTile({2,0,0,0,0},std::span{&snap,1},1,1,colors);
+    auto bamboo = buildTileMesh(tile,colors);
+    check(bamboo.opaqueVertices.size() == 24 && bamboo.waterVertices.empty(), "Bamboo stalk must be opaque");
+    const auto [minX,maxX] = std::ranges::minmax(bamboo.opaqueVertices,{},[&](auto v){return position(v)[0];});
+    check(position(maxX)[0]-position(minX)[0] == 4, "A thick stalk occupies four sixteenths of a block");
+    for (int y=2;y<9;++y) snap.mainLayer[SubChunkSnapshot::blockIndex(5,y,4)] = 3;
+    tile = ingestTile({2,0,0,0,0},std::span{&snap,1},1,1,colors);
+    for (std::uint8_t level=1;level<=4;++level) {
+        TileMesh distant;
+        distant.lod = level;
+        appendDistantBamboo(distant,tile,colors);
+        check(distant.opaqueVertices.size() == 24 && distant.waterVertices.empty(),
+            "Two stems in one coarse cell must retain one real stalk");
+        const auto [lo,hi] = std::ranges::minmax(distant.opaqueVertices,{},[&](auto v){return position(v)[0];});
+        check(lo.x == 5 && position(hi)[0]-position(lo)[0] == 4 && lo.normal[3] == -64 &&
+              std::ranges::max(distant.opaqueVertices,{},&LodVertex::y).y == 9,
+              "Coarse bamboo must keep the taller stalk at its block position and width");
+    }
+    snap = airSection(0,0);
+    snap.materialPalette.insert(snap.materialPalette.end(), {"minecraft:gold_block","minecraft:beacon","minecraft:pink_stained_glass_pane"});
+    for (int x=6;x<=8;++x) for (int z=6;z<=8;++z) snap.mainLayer[SubChunkSnapshot::blockIndex(x,0,z)]=3;
+    snap.mainLayer[SubChunkSnapshot::blockIndex(7,1,7)]=4;
+    snap.mainLayer[SubChunkSnapshot::blockIndex(7,2,7)]=5;
+    auto beamHeight = [&] {
+        const auto t = ingestTile({2,0,0,0,0},std::span{&snap,1},1,1,colors);
+        auto m = buildTileMesh(t,colors);
+        return m.waterVertices.empty() ? INT_MIN : int(std::ranges::max_element(m.waterVertices,{},&LodVertex::y)->y);
+    };
+    check(beamHeight() == 320, "A mineral pyramid and dyed glass pane must produce a continuous beam");
+    snap.sectionY=19;
+    std::swap(snap.mainLayer[SubChunkSnapshot::blockIndex(7,1,7)],snap.mainLayer[SubChunkSnapshot::blockIndex(7,15,7)]);
+    for (int x=6; x<=8; ++x) for(int z=6;z<=8;++z)
+        std::swap(snap.mainLayer[SubChunkSnapshot::blockIndex(x,0,z)],snap.mainLayer[SubChunkSnapshot::blockIndex(x,14,z)]);
+    check(beamHeight() >= 575,"A beacon at Y=319 must emit a beam above the dimension ceiling");
+    snap.sectionY=0;
+    std::swap(snap.mainLayer[SubChunkSnapshot::blockIndex(7,1,7)],snap.mainLayer[SubChunkSnapshot::blockIndex(7,15,7)]);
+    for (int x=6; x<=8; ++x) for(int z=6;z<=8;++z)
+        std::swap(snap.mainLayer[SubChunkSnapshot::blockIndex(x,0,z)],snap.mainLayer[SubChunkSnapshot::blockIndex(x,14,z)]);
+    snap.materialPalette.push_back("minecraft:oak_log");
+    snap.materialShapes.resize(snap.materialPalette.size());
+    snap.materialShapes.back()=pillarShape("z");
+    snap.mainLayer[SubChunkSnapshot::blockIndex(7,5,7)]=static_cast<std::uint16_t>(snap.materialPalette.size()-1);
+    check(beamHeight()<10,"A horizontal log must block a beacon");
+    snap.mainLayer[SubChunkSnapshot::blockIndex(7,5,7)]=1;
+    check(beamHeight() < 10, "An opaque block above the beacon stops the beam");
+    snap.mainLayer[SubChunkSnapshot::blockIndex(7,5,7)]=0;
+    snap.mainLayer[SubChunkSnapshot::blockIndex(6,0,6)]=0;
+    check(beamHeight() < 10, "An incomplete beacon pyramid must not emit a beam");
+    auto neighborLamp = airSection(-1,0);
+    neighborLamp.materialPalette.push_back("minecraft:sea_lantern");
+    neighborLamp.mainLayer[SubChunkSnapshot::blockIndex(15,2,3)] = 3;
+    const auto westLamp = ingestTile({2,0,0,-1,0},std::span{&neighborLamp,1},1,1,colors);
+    snap = airSection(0,0);
+    snap.mainLayer[SubChunkSnapshot::blockIndex(0,2,3)] = 1;
+    tile = ingestTile({2,0,0,0,0},std::span{&snap,1},1,1,colors);
+    const auto lit = buildTileMesh(tile,colors,{&westLamp});
+    check(std::ranges::any_of(lit.opaqueVertices,[](const auto& v){return ((v.packedLight>>4)&15)==14;}),
+        "A lamp across the tile edge must light the adjacent surface");
+    neighborLamp.materialPalette.back() = "minecraft:lava";
+    const auto westLava = ingestTile({2,0,0,-1,0},std::span{&neighborLamp,1},1,1,colors);
+    const auto lavaLit = buildTileMesh(tile,colors,{&westLava});
+    check(std::ranges::any_of(lavaLit.opaqueVertices,[](const auto& v){return ((v.packedLight>>4)&15)==14;}),
+        "Lava across the tile edge must light the adjacent surface");
+    snap = airSection(0,0);
+    snap.materialPalette.push_back("minecraft:spruce_trapdoor");
+    snap.materialPalette.push_back("minecraft:portal");
+    snap.materialShapes = {0,0,0,trapdoorShape(true,false,3),0x93};
+    snap.mainLayer[SubChunkSnapshot::blockIndex(1,0,1)] = 3;
+    snap.mainLayer[SubChunkSnapshot::blockIndex(4,0,1)] = 4;
+    const auto thin = buildTileMesh(ingestTile({2,0,0,0,0},std::span{&snap,1},1,1,colors),colors);
+    check(thin.opaqueVertices.size() == 24 && std::ranges::all_of(thin.opaqueVertices,[&](const auto& v) {
+        const auto p = position(v); return p[2] == 29 || p[2] == 32;
+    }),"Open trapdoor must be three sixteenths thick on its hinge side");
+    check(thin.waterIndices.size() == 12 && std::ranges::all_of(thin.waterVertices,[&](const auto& v) {
+        const auto p = position(v); return (p[0] == 70 || p[0] == 74) && v.rgba[3] < 255;
+    }),"Active portal must render both translucent faces along its saved axis");
+    {
+        auto section = airSection(0,0);
+        section.materialPalette.push_back("example:grate");
+        const auto grate = SubChunkSnapshot::blockIndex(1,2,1);
+        section.mainLayer[grate] = 3;
+        section.extraLayer.emplace();
+        (*section.extraLayer)[grate] = 2;
+        section.mainLayer[SubChunkSnapshot::blockIndex(2,2,1)] = 1;
+        auto style = colors.lookup("minecraft:stone");
+        for (bool open : {false,true}) {
+            style.faces.fill(12u | (open ? kFaceCutout : 0u));
+            colors.replaceOverrides({{"example:grate",style}});
+            const auto blockMesh = buildTileMesh(ingestTile({2,0,0,0,0},std::span{&section,1},1,1,colors),colors);
+            const bool hasBackingFace = std::ranges::any_of(blockMesh.opaqueVertices,[&](const auto& v) {
+                return position(v)[0] == 32 && v.normal[0] == -127;
+            });
+            check(hasBackingFace == open && !blockMesh.waterVertices.empty() == open,
+                "A waterlogged cutout must preserve its water layer and the solid face behind it");
+        }
+        section.mainLayer[SubChunkSnapshot::blockIndex(1,3,1)] = 3;
+        section.mainLayer[SubChunkSnapshot::blockIndex(2,3,1)] = 3;
+        const auto sharedMesh = buildTileMesh(ingestTile({2,0,0,0,0},std::span{&section,1},1,1,colors),colors);
+        check(std::ranges::none_of(sharedMesh.opaqueVertices, [&](const auto& v) {
+            const auto p = position(v);
+            return p[0] == 32 && p[1] == 64 && v.normal[0] != 0;
+        }), "Adjacent matching cutouts must cull their shared side");
+    }
+    {
+        auto leaves = colors.lookup("minecraft:oak_leaves");
+        leaves.faces.fill(29 | kFaceCutout);
+        colors.replaceOverrides({{"minecraft:oak_leaves",leaves}});
+        LodTile canopy;
+        canopy.materialPalette.emplace_back("minecraft:oak_leaves");
+        canopy.coverage.fill(ColumnCoverage::Occupied);
+        for (unsigned i=0; i<kTileColumnCount; ++i) {
+            canopy.spans.push_back({4,5,1,0,15,0,static_cast<std::uint8_t>(SpanFlags::Opaque),0});
+            canopy.columnSpanOffset[i+1] = i+1;
+        }
+        for (std::uint8_t level : {0,1,2,3,4}) {
+            canopy.key.lod = level;
+            auto neighbor = canopy;
+            neighbor.key.tileX = 1;
+            neighbor.materialPalette.insert(neighbor.materialPalette.begin()+1,"minecraft:stone");
+            for (auto& span : neighbor.spans) span.materialId = 2;
+            const auto sides = buildTileMesh(canopy,colors).statistics.rawOpaque.side;
+            const auto joined = buildTileMesh(canopy,colors,{nullptr,&neighbor}).statistics.rawOpaque.side;
+            const unsigned layers = level == 0 ? 2 : 1;
+            check(sides == layers*4*kTileCols && joined == layers*3*kTileCols,
+                "Canopy cost scales with its exposed perimeter, including one backed layer at full detail");
+        }
+        auto twig = airSection(0,0);
+        twig.materialPalette.emplace_back("minecraft:oak_leaves");
+        twig.mainLayer[SubChunkSnapshot::blockIndex(5,5,5)] = 3;
+        const auto lone = buildTileMesh(ingestTile({2,0,0,0,0},std::span{&twig,1},1,1,colors),colors);
+        check(lone.statistics.rawOpaque.side == 4 && lone.statistics.rawOpaque.top == 1 &&
+              lone.statistics.rawOpaque.bottom == 1, "A single leaf block retains its six cutout faces without backing");
+        auto shade = airSection(0,0);
+        shade.materialPalette.emplace_back("minecraft:oak_leaves");
+        shade.mainLayer[SubChunkSnapshot::blockIndex(1,1,1)] = 1;
+        shade.mainLayer[SubChunkSnapshot::blockIndex(2,2,1)] = 3;
+        const auto shaded = buildTileMesh(ingestTile({2,0,0,0,0},std::span{&shade,1},1,1,colors),colors);
+        check(std::ranges::any_of(shaded.opaqueVertices,[&](const auto& v) {
+            return v.normal[1]==127 && position(v)[1]==32 && v.normal[3]>0;
+        }),"Leaves must shade the adjacent solid top without hiding it");
+    }
+    auto plantMaterial = colors.lookup("minecraft:tall_grass");
+    plantMaterial.faces[2] = 1 | kFaceTint | kFaceCutout;
+    plantMaterial.faces[3] = 2 | kFaceTint | kFaceCutout;
+    colors.replaceOverrides({{"minecraft:tall_grass", plantMaterial}});
+    snap = airSection(0,0);
+    snap.materialPalette.insert(snap.materialPalette.end(), {"minecraft:tall_grass","minecraft:tall_grass"});
+    snap.materialShapes = {0,0,0,0xc0,0xc1};
+    snap.mainLayer[SubChunkSnapshot::blockIndex(2,1,2)] = 3;
+    snap.mainLayer[SubChunkSnapshot::blockIndex(2,2,2)] = 4;
+    const auto plants = ingestTile({2,0,0,0,0},std::span{&snap,1},1,1,colors);
+    const auto sprites = buildTileMesh(plants,colors);
+    check(sprites.opaqueVertices.size() == 32 && sprites.opaqueIndices.size() == 48 &&
+          std::ranges::count_if(sprites.opaqueVertices, [](const auto& v) {
+              return (v.faceTexture & 0xffffU) == 2 && std::abs(v.normal[0]) == 90 && std::abs(v.normal[2]) == 90;
+          }) == 16, "Tall grass must use two double-sided crossed sprites and the correct texture for each half");
+    check(downsampleTile({2,0,1,0,0},{&plants,nullptr,nullptr,nullptr},1,1).spans.empty(),
+          "Coarse terrain must not turn grass blades into solid cubes");
+    auto kelpMaterial = colors.lookup("minecraft:kelp");
+    kelpMaterial.faces.fill(6u | kFaceCutout);
+    kelpMaterial.faces[1] = 7u | kFaceCutout;
+    colors.replaceOverrides({{"minecraft:kelp",kelpMaterial}});
+    snap = airSection(0,0);
+    snap.materialPalette.push_back("minecraft:kelp");
+    snap.extraLayer.emplace();
+    for (int y : {1,2}) {
+        const auto i = SubChunkSnapshot::blockIndex(2,y,2);
+        snap.mainLayer[i] = 3;
+        (*snap.extraLayer)[i] = 2;
+    }
+    const auto kelp = ingestTile({2,0,0,0,0},std::span{&snap,1},1,1,colors);
+    const auto underwater = buildTileMesh(kelp,colors);
+    check(underwater.opaqueVertices.size() == 32 && !underwater.waterIndices.empty() &&
+          std::ranges::count_if(underwater.opaqueVertices, [](const auto& v) {
+              return (v.faceTexture & 0xffff) == 7 && std::abs(v.normal[0]) == 90;
+          }) == 16, "Waterlogged kelp must draw a cutout stem and crown behind an independent water surface");
+    auto seagrass = colors.lookup("minecraft:seagrass");
+    seagrass.faces[2] = 8 | kFaceCutout;
+    seagrass.faces[4] = 9 | kFaceCutout;
+    colors.replaceOverrides({{"minecraft:seagrass",seagrass}});
+    snap.materialPalette[3] = "minecraft:seagrass";
+    snap.materialPalette.push_back("minecraft:seagrass");
+    snap.materialShapes = {0,0,0,seagrassShape("double_bot"),seagrassShape("double_top")};
+    snap.mainLayer[SubChunkSnapshot::blockIndex(2,2,2)] = 4;
+    const auto blades = buildTileMesh(ingestTile({2,0,0,0,0},std::span{&snap,1},1,1,colors),colors);
+    for (unsigned face : {8u,9u}) {
+        check(std::ranges::count_if(blades.opaqueVertices, [=](const auto& v) {
+            return (v.faceTexture & 0xffff) == face;
+        }) == 16,"Tall seagrass must keep the resource-pack texture assigned to each saved half");
+    }
+    snap = airSection(0,0);
+    snap.materialPalette.insert(snap.materialPalette.end(), {"minecraft:glass_pane","minecraft:red_carpet","minecraft:oak_log"});
+    snap.materialShapes = {0,0,0,0,0,pillarShape("x")};
+    snap.mainLayer[SubChunkSnapshot::blockIndex(5,0,5)] = 3;
+    snap.mainLayer[SubChunkSnapshot::blockIndex(6,0,5)] = 3;
+    snap.mainLayer[SubChunkSnapshot::blockIndex(2,0,2)] = 4;
+    snap.mainLayer[SubChunkSnapshot::blockIndex(8,0,8)] = 5;
+    MaterialStyle log = colors.lookup("minecraft:oak_log");
+    log.faces = {1,2,3,4,5,6};
+    colors.replaceOverrides({{"minecraft:oak_log",log}});
+    const auto shapes = buildTileMesh(ingestTile({2,0,0,0,0},std::span{&snap,1},1,1,colors),colors);
+    check(!shapes.waterVertices.empty() && std::ranges::all_of(shapes.waterVertices, [&](const auto& v) {
+        const auto z = position(v)[2]; return (z == 87 || z == 89) && v.rgba[3] < 255;
+    }), "Adjacent glass panes must join across X, stay two sixteenths wide and retain transparency");
+    check(std::ranges::any_of(shapes.opaqueVertices, [&](const auto& v) {
+        const auto q = position(v); return q[0] == 32 && q[1] == 1 && q[2] == 32;
+    }), "Carpet top must be one sixteenth above its supporting surface");
+    check(std::ranges::any_of(shapes.opaqueVertices, [&](const auto& v) {
+        return v.normal[0] == 127 && (v.faceTexture & 65535u) == 4u && (v.faceTexture >> 29) == 1;
+    }), "Horizontal log must expose its rotated model end face on X");
+
+    {
+        auto west = airSection(1,0), east = airSection(2,0);
+        west.biomePalette = {"minecraft:cold_ocean"};
+        east.biomePalette = {"minecraft:warm_ocean"};
+        for (unsigned x=0; x<16; ++x) for (unsigned z=0; z<16; ++z) {
+            west.mainLayer[SubChunkSnapshot::blockIndex(x,2,z)] = 2;
+            east.mainLayer[SubChunkSnapshot::blockIndex(x,2,z)] = 2;
+        }
+        auto a = ingestTile({2,0,0,0,0},std::span{&west,1},1,1,colors);
+        auto b = ingestTile({2,0,0,1,0},std::span{&east,1},1,1,colors);
+        const auto left = buildTileMesh(a,colors,{nullptr,&b});
+        const auto right = buildTileMesh(b,colors,{&a});
+        const auto edgeColor = [&](const auto& mesh, int x) {
+            const auto found = std::ranges::find_if(mesh.waterVertices,[&](const auto& v) {
+                return v.x==x && v.z==8 && v.normal[1]==127;
+            });
+            if (found==mesh.waterVertices.end()) throw std::runtime_error("Missing water gradient vertex");
+            return found->rgba;
+        };
+        check(edgeColor(left,32)==edgeColor(right,0) && edgeColor(left,29)!=edgeColor(right,3),
+              "Ocean and shore must share a continuous tint at the tile edge");
+    }
+    // A source and a shallow stream meet across a tile boundary below world zero.
+    auto leftSection = airSection(1,0,-1), rightSection = airSection(2,0,-1);
+    rightSection.materialShapes = {0,0,waterShape(6)};
+    for (int z=3; z<7; ++z) {
+        leftSection.mainLayer[SubChunkSnapshot::blockIndex(15,13,z)]=2;
+        rightSection.mainLayer[SubChunkSnapshot::blockIndex(0,13,z)]=2;
+    }
+    const auto leftTile = ingestTile({2,0,0,0,0},std::span{&leftSection,1},1,1,colors);
+    const auto rightTile = ingestTile({2,0,0,1,0},std::span{&rightSection,1},1,1,colors);
+    const auto leftWater = buildTileMesh(leftTile,colors,{nullptr,&rightTile});
+    const auto rightWater = buildTileMesh(rightTile,colors,{&leftTile});
+    const auto edge = [&](const TileMesh& mesh, int localX) {
+        int height = INT_MIN;
+        for (const auto& v : mesh.waterVertices) {
+            if (v.normal[1] != 127 || v.x != localX || v.z < 4 || v.z > 5) continue;
+            const int y = position(v)[1];
+            check(height == INT_MIN || y == height, "Duplicate top vertices disagree at a liquid corner");
+            height = y;
+        }
+        return height;
+    };
+    const int seam = edge(leftWater,32);
+    check(seam == edge(rightWater,0) && seam > -48 && seam < -32 && edge(rightWater,1) < seam,
+          "Flowing water must slope downward and meet the same sixteenth at the shared edge");
+    rightSection.materialShapes[2]=waterShape(8);
+    const auto fall=ingestTile({2,0,0,1,0},std::span{&rightSection,1},1,2,colors);
+    const auto falling=buildTileMesh(fall,colors,{&leftTile});
+    const auto bank=buildTileMesh(leftTile,colors,{nullptr,&fall});
+    const auto fallEdge = [&](const TileMesh& mesh, int localX) {
+        for (std::size_t i=0;i+3<mesh.waterVertices.size();i+=4) {
+            const auto quad = std::span(mesh.waterVertices).subspan(i,4);
+            if (quad.front().normal[1]!=127) continue;
+            int lowZ=INT_MAX,highZ=INT_MIN;
+            for (const auto& v : quad) if (v.x==localX && position(v)[1]==-32) {
+                lowZ=std::min<int>(lowZ,v.z);
+                highZ=std::max<int>(highZ,v.z);
+            }
+            if (lowZ<=4 && highZ>=5) return true;
+        }
+        return false;
+    };
+    check(fallEdge(bank,32) && fallEdge(falling,0),"Falling water must join its neighbor at full height across a tile edge");
+
 }
 
 void testScheduler() {
@@ -374,10 +930,13 @@ int main() {
         testIngest();
         testDownsample();
         testGreedyMeshing();
+        testPartialBlocks();
+        testPackBlockModels();
+        testStairsAndFences();
         testCameraRelative();
         testScheduler();
         testFrameProbe();
-        std::cout << "lod_core_tests: 6 suites passed\n";
+        std::cout << "lod_core_tests: 9 suites passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

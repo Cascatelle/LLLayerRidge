@@ -1,4 +1,5 @@
 #include "snapshot_adapter.hpp"
+#include "section_read_lock.hpp"
 
 #include "mc/world/level/ChunkPos.h"
 #include "mc/world/level/ChunkBlockPos.h"
@@ -6,12 +7,15 @@
 #include "mc/deps/core/string/HashedString.h"
 #include <algorithm>
 #include "mc/world/level/block/Block.h"
+#include "mc/deps/nbt/CompoundTagVariant.h"
 #include "mc/world/level/chunk/LevelChunk.h"
+#include "mc/world/level/chunk/ChunkSource.h"
 #include "mc/world/level/chunk/SubChunk.h"
 #include "mc/world/level/chunk/SubChunkBrightnessStorage.h"
 #include "mc/world/level/chunk/SubChunkStorage.h"
 
 #include <string_view>
+#include <map>
 #include <unordered_map>
 
 namespace horizon::mc::v26_60_9 {
@@ -31,10 +35,151 @@ std::uint8_t lightAt(const SubChunkBrightnessStorage& storage, std::uint16_t ind
     return static_cast<std::uint8_t>((index & 1U) ? value >> 4U : value & 0x0fU);
 }
 
+// A uniform nibble array has the same value on every interior face. Neighbor sections
+// still contribute their own light in the border pass below.
+std::optional<std::uint8_t> uniformLight(const SubChunkBrightnessStorage* storage, std::uint8_t fallback) {
+    if (!storage) return fallback;
+    const auto& bytes = *storage->mLightValues;
+    const auto first = bytes.front();
+    if ((first & 15u) == (first >> 4u) &&
+        std::all_of(bytes.begin() + 1, bytes.end(), [first](auto v){ return v == first; }))
+        return static_cast<std::uint8_t>(first & 15u);
+    return std::nullopt;
+}
+
+std::uint8_t surfaceLight(const SubChunkBrightnessStorage& storage, std::uint16_t index, bool solid) noexcept {
+    auto value = lightAt(storage,index);
+    if (!solid || value == 15) return value;
+    // Opaque blocks can contain zero light even when the air touching their faces is sunlit.
+    for (const unsigned shift : {0u,4u,8u}) {
+        const auto coord = (index >> shift) & 15u;
+        const auto step = 1u << shift;
+        if (coord) value = std::max(value,lightAt(storage,static_cast<std::uint16_t>(index-step)));
+        if (coord < 15) value = std::max(value,lightAt(storage,static_cast<std::uint16_t>(index+step)));
+        if (value == 15) break;
+    }
+    return value;
+}
+
 struct Material {
     std::uint16_t id{lod::kUnknownMaterialId};
     bool water{};
+    std::uint8_t emission{};
 };
+
+std::uint8_t blockShape(const Block& block, std::string_view name) {
+    const bool stairs = name.ends_with("_stairs");
+    if (name != "minecraft:oak_fence" && name != "minecraft:wheat" && !lod::isFenceGate(name) && !lod::isLantern(name) && !lod::isAnvil(name) && !lod::isTorch(name) && name != "minecraft:bamboo" && !lod::isChain(name) && !lod::isChorus(name) && !stairs && !lod::isSingleSlab(name) && name != "minecraft:snow_layer" && name != "minecraft:portal" && !lod::isTrapdoor(name) && name != "minecraft:end_rod" && !lod::isGrassPlant(name) && !lod::isPillar(name) && !lod::isWaterBlock(name) && name != "minecraft:seagrass") return 0;
+    const auto& root = *block.mSerializationId;
+    const auto found = root.mTags.find("states");
+    if (found == root.mTags.end() || found->second.index() != Tag::Compound) return 0;
+    const auto& states = found->second.get<CompoundTag>().mTags;
+    if (name == "minecraft:wheat") {
+        const auto it = states.find("growth");
+        return lod::wheatShape(it != states.end() && it->second.index() == Tag::Int ? it->second.get<IntTag>().data : 0);
+    }
+    if (lod::isFenceGate(name)) {
+        const auto bit = [&](const char* n) {
+            const auto it = states.find(n);
+            return it != states.end() && it->second.index() == Tag::Byte && it->second.get<ByteTag>().data;
+        };
+        const auto cardinal = states.find("minecraft:cardinal_direction"), legacy = states.find("direction");
+        return lod::gateShape(cardinal != states.end() && cardinal->second.index() == Tag::String ?
+            cardinal->second.get_ref<const std::string&>() : std::string_view{},
+            legacy != states.end() && legacy->second.index() == Tag::Int ? legacy->second.get<IntTag>().data : 0,
+            bit("open_bit"),bit("in_wall_bit"));
+    }
+    if (lod::isLantern(name)) {
+        const auto it = states.find("hanging");
+        return it != states.end() && it->second.index() == Tag::Byte && it->second.get<ByteTag>().data ?
+            lod::kHangingLanternShape : lod::kLanternShape;
+    }
+    if (name == "minecraft:bamboo" || lod::isChain(name) || lod::isTorch(name) || lod::isAnvil(name)) {
+        const auto state = [&](const char* key) -> std::string_view {
+            const auto it = states.find(key);
+            if (it == states.end() || it->second.index() != Tag::String) return {};
+            return it->second.get_ref<const std::string&>();
+        };
+        if (lod::isAnvil(name)) {
+            const auto facing = state("minecraft:cardinal_direction");
+            return lod::kAnvilShape + (facing == "east" || facing == "west");
+        }
+        if (lod::isTorch(name)) return lod::torchShape(state("torch_facing_direction"));
+        if (lod::isChain(name)) return lod::kChainShape + (lod::pillarShape(state("pillar_axis")) & 3);
+        return lod::bambooShape(state("bamboo_stalk_thickness") == "thick", state("bamboo_leaf_size"));
+    }
+    if (name=="minecraft:chorus_plant" || name=="minecraft:oak_fence") {
+        std::uint8_t mask{};
+        for (unsigned d=0;d<lod::chorusConnections.size();++d) {
+            const auto it=states.find(std::string(lod::chorusConnections[d]));
+            if (it!=states.end() && it->second.index()==Tag::Byte) {
+                mask|=0x40;
+                if (it->second.get<ByteTag>().data) mask|=std::uint8_t(1u<<d);
+            }
+        }
+        if (name=="minecraft:oak_fence" && (mask&0x40))
+            return lod::connectedFenceShape((mask&3) | ((mask>>2)&12));
+        return mask;
+    }
+    if (name=="minecraft:chorus_flower") {
+        const auto it=states.find("age");
+        return it!=states.end() && it->second.index()==Tag::Int && it->second.get<IntTag>().data>=5 ?
+            lod::kDeadChorusFlower : lod::kChorusFlower;
+    }
+    if (name == "minecraft:seagrass") {
+        const auto it = states.find("sea_grass_type");
+        return it != states.end() && it->second.index() == Tag::String ?
+            lod::seagrassShape(it->second.get_ref<const std::string&>()) : lod::kSeagrassShape;
+    }
+    if (lod::isWaterBlock(name)) {
+        const auto it = states.find("liquid_depth");
+        return it != states.end() && it->second.index() == Tag::Int ? lod::waterShape(it->second.get<IntTag>().data) : 0;
+    }
+    if (lod::isPillar(name)) {
+        const auto it = states.find("pillar_axis");
+        return it != states.end() && it->second.index() == Tag::String ?
+            lod::pillarShape(it->second.get_ref<const std::string&>()) : 0;
+    }
+    if (lod::isGrassPlant(name) || lod::isTallFlower(name)) {
+        const auto it = states.find("upper_block_bit");
+        return 0xc0 | (it != states.end() && it->second.index() == Tag::Byte && it->second.get<ByteTag>().data != 0);
+    }
+    if (name == "minecraft:portal") {
+        const auto axis = states.find("portal_axis");
+        return axis != states.end() && axis->second.index() == Tag::String &&
+            axis->second.get_ref<const std::string&>() == "z" ? 0x93 : 0x92;
+    }
+    bool upper = false;
+    int height = -1;
+    if (const auto it = states.find("minecraft:vertical_half"); it != states.end() && it->second.index() == Tag::String)
+        upper = it->second.get_ref<const std::string&>() == "top";
+    else if (const auto legacy = states.find((stairs || lod::isTrapdoor(name)) ? "upside_down_bit" : "top_slot_bit");
+             legacy != states.end() && legacy->second.index() == Tag::Byte)
+        upper = legacy->second.get<ByteTag>().data != 0;
+    if (const auto it = states.find("height"); it != states.end() && it->second.index() == Tag::Int)
+        height = it->second.get<IntTag>().data;
+    int direction = -1;
+    if (const auto it = states.find("weirdo_direction"); it != states.end() && it->second.index() == Tag::Int)
+        direction = it->second.get<IntTag>().data;
+    if (lod::isTrapdoor(name)) {
+        const auto opened = states.find("open_bit"), facing = states.find("direction");
+        return lod::trapdoorShape(opened != states.end() && opened->second.index() == Tag::Byte &&
+            opened->second.get<ByteTag>().data, upper, facing != states.end() && facing->second.index() == Tag::Int ?
+            facing->second.get<IntTag>().data : 0);
+    }
+    if (name == "minecraft:end_rod") {
+        const auto facing = states.find("facing_direction");
+        return 0xb0 + (facing != states.end() && facing->second.index() == Tag::Int ?
+            std::clamp(facing->second.get<IntTag>().data, 0, 5) : 1);
+    }
+    const auto shape = lod::verticalShape(name, upper, height, direction);
+    if (name == "minecraft:oak_stairs" && lod::isStairShape(shape)) {
+        const auto corner = states.find("minecraft:corner");
+        if (corner != states.end() && corner->second.index() == Tag::String)
+            return lod::stairCornerShape(shape,corner->second.get_ref<const std::string&>());
+    }
+    return shape;
+}
 
 class SectionPalette {
 public:
@@ -48,7 +193,8 @@ public:
             return previousMaterial_ = *cached;
         }
         const std::string_view name = block.getTypeName();
-        const auto [entry, inserted] = materials_.try_emplace(name);
+        const auto shape = blockShape(block, name);
+        const auto [entry, inserted] = materials_.try_emplace(std::pair{name, shape});
         if (inserted && name != "minecraft:client_request_placeholder_block") {
             auto& material = entry->second;
             if (block.isAir()) {
@@ -57,11 +203,14 @@ public:
                 material.id = static_cast<std::uint16_t>(snapshot_.materialPalette.size());
                 material.water = name == "minecraft:water" || name == "minecraft:flowing_water";
                 snapshot_.materialPalette.emplace_back(name);
+                snapshot_.materialShapes.push_back(shape);
             }
         }
         cached = entry->second;
+        // Emission can depend on block state even when the mesh palette is shared.
+        if (!block.isAir()) cached->emission = block.getBlockType().getLightEmission(block).mValue;
         previous_ = &block;
-        return previousMaterial_ = entry->second;
+        return previousMaterial_ = *cached;
     }
 
 private:
@@ -69,14 +218,20 @@ private:
     const Block* previous_{};
     Material previousMaterial_;
     std::unordered_map<const Block*, std::optional<Material>> blocks_;
-    std::unordered_map<std::string_view, Material> materials_;
+    std::map<std::pair<std::string_view,std::uint8_t>, Material> materials_;
 };
 
 } // namespace
 
+LightNeighbors lightNeighbors(ChunkSource& source, const ChunkPos& p) {
+    return {source.getAvailableChunk({p.x-1,p.z}), source.getAvailableChunk({p.x+1,p.z}),
+            source.getAvailableChunk({p.x,p.z-1}), source.getAvailableChunk({p.x,p.z+1})};
+}
+
 void captureSubChunkSnapshot(const LevelChunk& chunk, const SubChunk& subChunk,
                              std::int32_t dimensionId, std::int64_t worldEpoch, std::uint64_t revision,
-                             lod::SubChunkSnapshot& out, SubChunkCopyStats& stats) {
+                             lod::SubChunkSnapshot& out, SubChunkCopyStats& stats, const LightNeighbors& neighbors,
+                             bool readBorderLight) {
     out = {};
     const auto& position = *chunk.mPosition;
     out.chunkX = position.x;
@@ -107,9 +262,63 @@ void captureSubChunkSnapshot(const LevelChunk& chunk, const SubChunk& subChunk,
     // The game's placeholder query may inspect the standard layer.
     out.isPlaceholder = subChunk.mSubChunkState == SubChunk::SubChunkState::NeedsRequest ||
                         (stats.initialized && main != nullptr && subChunk.isPlaceHolderSubChunk());
+    if (stats.initialized && !out.isPlaceholder && !main && !extra &&
+        chunk.mLoadState->load() == ChunkState::Loaded) {
+        out.mainLayer.fill(lod::kAirMaterialId);
+        stats.mainAirBlocks = lod::kSectionBlockCount;
+        stats.knownAir = true;
+        return;
+    }
     if (!stats.initialized || main == nullptr || out.isPlaceholder) {
         stats.unknownBlocks = static_cast<std::uint32_t>(lod::kSectionBlockCount);
         return;
+    }
+
+    SectionPalette palette(out);
+    const auto uniform = [&](const SubChunkStorage<Block>* layer) -> std::optional<Material> {
+        if (layer && layer->getType() == SubChunkStorageUnit::Type::Paletted0)
+            return palette.get(layer->getElement(0));
+        return std::nullopt;
+    };
+    const auto mainUniform = uniform(main);
+    const auto extraUniform = uniform(extra);
+    if (extraUniform && extraUniform->id == lod::kAirMaterialId) extra = nullptr;
+    const bool mainAir = mainUniform && mainUniform->id == lod::kAirMaterialId;
+    if (mainAir && !extra && !skyLight && !blockLight) {
+        out.mainLayer.fill(lod::kAirMaterialId);
+        stats.mainAirBlocks = lod::kSectionBlockCount;
+        stats.knownAir = true;
+        return;
+    }
+
+    // Only solid main-layer cells consume neighboring light. Keep local light in air.
+    // Section storage is resolved through the chunk API while its owner is held.
+    std::array<std::array<std::uint8_t,256>,6> border;
+    std::array<bool,6> hasBorder{};
+    for (unsigned face = 0; readBorderLight && !mainAir && face < 6; ++face) {
+        auto* adjacent = face < 4 ? neighbors[face].get() : const_cast<LevelChunk*>(&chunk);
+        if (!adjacent) continue;
+        const auto state = adjacent->mLoadState->load();
+        if (state != ChunkState::LightingFinished && state != ChunkState::Loaded) continue;
+        const short y = static_cast<short>(int(out.sectionY) + (face == 4 ? -1 : face == 5 ? 1 : 0));
+        auto* next = adjacent->getSubChunk(y);
+        if (!next || next == &subChunk) continue;
+        SectionReadLock lock(*next->mWriteLock);
+        if (!lock) { stats.borderLightContended = true; return; }
+        if (!next->mIsInitialized || next->mAbsoluteIndex != y ||
+            next->mSubChunkState == SubChunk::SubChunkState::NeedsRequest ||
+            (next->mBlocksReadPtr[0] && next->isPlaceHolderSubChunk())) continue;
+        const auto* sky = next->mSkyLight.get();
+        const auto* lamp = next->mBlockLight.get();
+        if (!sky && !lamp && !next->mHasMaxSkyLight) continue;
+        hasBorder[face] = true;
+        const unsigned opposite = (face & 1u) ? 0u : 15u;
+        for (unsigned v = 0; v < 16; ++v) for (unsigned u = 0; u < 16; ++u) {
+            const auto src = face < 2 ? bedrockIndex(opposite,v,u) :
+                face < 4 ? bedrockIndex(u,v,opposite) : bedrockIndex(u,opposite,v);
+            const unsigned skyValue = sky ? lightAt(*sky,src) : (next->mHasMaxSkyLight ? 15u : 0u);
+            border[face][v*16+u] = static_cast<std::uint8_t>((skyValue << 4) | (lamp ? lightAt(*lamp,src) : 0));
+        }
     }
 
     for (int z = 0; z < 16; z += 4) {
@@ -122,35 +331,67 @@ void captureSubChunkSnapshot(const LevelChunk& chunk, const SubChunk& subChunk,
             for (int dz = 0; dz < 4; ++dz) std::fill_n(out.biomeIds.begin() + (z + dz) * 16 + x, 4, id);
         }
     }
-    SectionPalette palette(out);
     if (extra != nullptr) {
         out.extraLayer.emplace();
     }
+    const auto flatSky = uniformLight(skyLight, stats.hasMaxSkyLight ? 15 : 0);
+    const auto flatLamp = uniformLight(blockLight, 0);
+    if (flatSky) out.skyLight.fill(*flatSky);
     bool extraAllAir = true;
-    for (std::size_t x = 0; x < lod::kSectionSize; ++x) {
-        for (std::size_t z = 0; z < lod::kSectionSize; ++z) {
-            for (std::size_t y = 0; y < lod::kSectionSize; ++y) {
-                const auto source = bedrockIndex(x, y, z);
-                const auto dest = lod::SubChunkSnapshot::blockIndex(x, y, z);
-                const auto block = palette.get(main->getElement(source));
-                out.mainLayer[dest] = block.id;
-                stats.mainAirBlocks += block.id == lod::kAirMaterialId;
-                stats.mainWaterBlocks += block.water;
-                bool unknown = block.id == lod::kUnknownMaterialId;
-                if (extra != nullptr) {
-                    const auto overlay = palette.get(extra->getElement(source));
-                    (*out.extraLayer)[dest] = overlay.id;
-                    stats.extraWaterBlocks += overlay.water;
-                    extraAllAir = extraAllAir && overlay.id == lod::kAirMaterialId;
-                    unknown = unknown || overlay.id == lod::kUnknownMaterialId;
+    if (mainUniform && (!extra || extraUniform) && flatSky && flatLamp) {
+        const auto& block = *mainUniform;
+        out.mainLayer.fill(block.id);
+        const auto overlay = extra ? *extraUniform : Material{lod::kAirMaterialId};
+        if (extra) out.extraLayer->fill(overlay.id);
+        out.blockLight.fill(std::max({block.emission, overlay.emission, *flatLamp}));
+        stats.mainAirBlocks = block.id == lod::kAirMaterialId ? lod::kSectionBlockCount : 0;
+        stats.mainWaterBlocks = block.water ? lod::kSectionBlockCount : 0;
+        stats.extraWaterBlocks = overlay.water ? lod::kSectionBlockCount : 0;
+        stats.unknownBlocks = block.id == lod::kUnknownMaterialId || overlay.id == lod::kUnknownMaterialId
+            ? lod::kSectionBlockCount : 0;
+        extraAllAir = overlay.id == lod::kAirMaterialId;
+    } else {
+        for (std::size_t x = 0; x < lod::kSectionSize; ++x) {
+            for (std::size_t z = 0; z < lod::kSectionSize; ++z) {
+                for (std::size_t y = 0; y < lod::kSectionSize; ++y) {
+                    const auto source = bedrockIndex(x, y, z);
+                    const auto dest = lod::SubChunkSnapshot::blockIndex(x, y, z);
+                    const auto block = mainUniform ? *mainUniform : palette.get(main->getElement(source));
+                    out.mainLayer[dest] = block.id;
+                    out.blockLight[dest] = std::max(block.emission, flatLamp.value_or(0));
+                    stats.mainAirBlocks += block.id == lod::kAirMaterialId;
+                    stats.mainWaterBlocks += block.water;
+                    bool unknown = block.id == lod::kUnknownMaterialId;
+                    if (extra != nullptr) {
+                        const auto overlay = extraUniform ? *extraUniform : palette.get(extra->getElement(source));
+                        out.blockLight[dest] = std::max(out.blockLight[dest],overlay.emission);
+                        (*out.extraLayer)[dest] = overlay.id;
+                        stats.extraWaterBlocks += overlay.water;
+                        extraAllAir = extraAllAir && overlay.id == lod::kAirMaterialId;
+                        unknown = unknown || overlay.id == lod::kUnknownMaterialId;
+                    }
+                    stats.unknownBlocks += unknown;
+                    if (!flatSky) {
+                        out.skyLight[dest] = surfaceLight(*skyLight, source, block.id != lod::kAirMaterialId);
+                    }
+                    if (!flatLamp) {
+                        out.blockLight[dest] = std::max(out.blockLight[dest],surfaceLight(*blockLight, source, block.id != lod::kAirMaterialId));
+                    }
                 }
-                stats.unknownBlocks += unknown;
-                if (skyLight != nullptr) {
-                    out.skyLight[dest] = lightAt(*skyLight, source);
-                }
-                if (blockLight != nullptr) {
-                    out.blockLight[dest] = lightAt(*blockLight, source);
-                }
+            }
+        }
+    }
+    for (unsigned face = 0; face < 6; ++face) {
+        if (!hasBorder[face]) continue;
+        const unsigned edge = (face & 1u) ? 15u : 0u;
+        for (unsigned v = 0; v < 16; ++v) {
+            for (unsigned u = 0; u < 16; ++u) {
+                const auto dest = face < 2 ? lod::SubChunkSnapshot::blockIndex(edge,v,u) :
+                    face < 4 ? lod::SubChunkSnapshot::blockIndex(u,v,edge) : lod::SubChunkSnapshot::blockIndex(u,edge,v);
+                if (out.mainLayer[dest] == lod::kAirMaterialId) continue;
+                const auto light = border[face][v*16+u];
+                out.skyLight[dest] = std::max(out.skyLight[dest],static_cast<std::uint8_t>(light >> 4));
+                out.blockLight[dest] = std::max(out.blockLight[dest],static_cast<std::uint8_t>(light & 15));
             }
         }
     }

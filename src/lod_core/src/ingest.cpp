@@ -12,12 +12,14 @@ namespace {
 struct MappedMaterial {
     std::uint16_t id{};
     SpanFlags surface{SpanFlags::None};
+    std::uint8_t shape{};
 };
 
 struct Section {
     const SubChunkSnapshot* snapshot{};
     std::vector<MappedMaterial> materials;
     std::vector<std::uint16_t> biomes;
+    bool knownAir{};
 };
 
 void validateRange(SectionRange range) {
@@ -32,7 +34,7 @@ void appendBlock(detail::SurfaceSpans& spans, MappedMaterial material, std::int1
                  std::uint16_t biome, std::uint8_t sky, std::uint8_t block) {
     const auto flags = static_cast<std::uint8_t>(material.surface);
     detail::appendSpan(spans[detail::surfaceIndex(flags)], {
-        y, static_cast<std::int16_t>(y + 1), material.id, biome, sky, block, flags, 0});
+        y, static_cast<std::int16_t>(y + 1), material.id, biome, sky, block, flags, material.shape});
 }
 
 } // namespace
@@ -45,7 +47,8 @@ TileKey lod0KeyForChunk(std::uint64_t worldHash, std::int32_t dimension,
 
 LodTile ingestTile(TileKey key, std::span<const SubChunkSnapshot> snapshots,
                    std::int64_t worldEpoch, std::uint64_t revision, const ColorLut& colors,
-                   std::optional<SectionRange> sectionRange, const LodTile* previous) {
+                   std::optional<SectionRange> sectionRange, const LodTile* previous,
+                   std::uint8_t fullyReadStoredChunks) {
     if (key.lod != 0) {
         throw std::invalid_argument("Sub-chunks can only be ingested into LOD 0");
     }
@@ -70,7 +73,8 @@ LodTile ingestTile(TileKey key, std::span<const SubChunkSnapshot> snapshots,
             sectionRange->first = std::min(sectionRange->first, y);
             sectionRange->last = std::max(sectionRange->last, y);
         } else if (y < sectionRange->first || y > sectionRange->last) {
-            throw std::invalid_argument("Snapshot is outside the supplied section window");
+            // Discard stale samples outside the requested dimension's vertical window.
+            continue;
         }
         const auto x = static_cast<std::size_t>(snapshot.chunkX - static_cast<std::int64_t>(key.tileX) * 2);
         const auto z = static_cast<std::size_t>(snapshot.chunkZ - static_cast<std::int64_t>(key.tileZ) * 2);
@@ -104,12 +108,22 @@ LodTile ingestTile(TileKey key, std::span<const SubChunkSnapshot> snapshots,
             if (snapshot.isPlaceholder) {
                 continue;
             }
+            section.knownAir = snapshot.materialPalette.size() == 1 && !snapshot.extraLayer &&
+                std::ranges::all_of(snapshot.mainLayer, [](auto id) { return id == kAirMaterialId; });
+            if (section.knownAir) continue;
             section.materials.resize(snapshot.materialPalette.size());
             for (std::size_t index = 1; index < section.materials.size(); ++index) {
                 const auto& name = snapshot.materialPalette[index];
                 const auto surface = colors.lookup(name).surface;
                 if (surface != SpanFlags::None) {
                     section.materials[index] = {materials.intern(name), surface};
+                    if (index < snapshot.materialShapes.size()) section.materials[index].shape = snapshot.materialShapes[index];
+                    if (isGrassPlant(name) && !isPlantShape(section.materials[index].shape))
+                        section.materials[index].shape = 0xc0;
+                    if (!section.materials[index].shape) section.materials[index].shape = staticModelShape(name);
+                    if (auto fence = fenceShape(name); fence && !hasFenceConnections(section.materials[index].shape))
+                        section.materials[index].shape = fence;
+                    if (!name.starts_with("minecraft:") && colors.model(name)) section.materials[index].shape = kAddonModelShape;
                 }
             }
             section.biomes.reserve(snapshot.biomePalette.size());
@@ -126,8 +140,10 @@ LodTile ingestTile(TileKey key, std::span<const SubChunkSnapshot> snapshots,
                 layer.clear();
             }
             const auto column = z * kTileCols + x;
-            const auto& chunk = sections[(z / kSectionSize) * 2 + x / kSectionSize];
-            bool complete = chunk.size() == expected || (previous && previous->sampledSections == sectionRange &&
+            const auto chunkIndex = (z / kSectionSize) * 2 + x / kSectionSize;
+            const auto& chunk = sections[chunkIndex];
+            bool complete = (fullyReadStoredChunks & (1U << chunkIndex)) || chunk.size() == expected ||
+                (previous && previous->sampledSections == sectionRange &&
                 previous->coverage[column] != ColumnCoverage::Unknown);
             const auto localX = x % kSectionSize;
             const auto localZ = z % kSectionSize;
@@ -146,6 +162,7 @@ LodTile ingestTile(TileKey key, std::span<const SubChunkSnapshot> snapshots,
                             continue;
                         }
                         const auto& snapshot = *found->second.snapshot;
+                        if (found->second.knownAir) { span.y0 = static_cast<std::int16_t>(next); continue; }
                         for (; span.y0 < next; ++span.y0) {
                             const auto index = SubChunkSnapshot::blockIndex(localX,
                                 static_cast<std::size_t>(span.y0 - sectionY * 16), localZ);
@@ -166,6 +183,7 @@ LodTile ingestTile(TileKey key, std::span<const SubChunkSnapshot> snapshots,
                     complete = false;
                     continue;
                 }
+                if (section.knownAir) continue;
                 const auto biome = section.biomes.at(snapshot.biomeIds[localZ * kSectionSize + localX]);
                 for (std::size_t localY = 0; localY < kSectionSize; ++localY) {
                     const auto index = SubChunkSnapshot::blockIndex(localX, localY, localZ);

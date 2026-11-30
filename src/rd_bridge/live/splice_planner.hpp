@@ -8,7 +8,7 @@
 
 namespace horizon::rd::live {
 
-enum class AttachmentName { Other, Depthtex0, ArkeFinal };
+enum class AttachmentName { Other, Depthtex0, ArkeFinal, Colortex15Main };
 
 struct Attachment {
     ID3D12Resource* resource{}; // Identity only in the planner. Never dereferenced here.
@@ -37,6 +37,7 @@ struct CommandListSummary {
     std::vector<PassSummary> passes;
     // A null value means a split barrier is pending or the whole-resource state is ambiguous.
     std::unordered_map<std::uint64_t, std::optional<D3D12_RESOURCE_STATES>> endStates;
+    std::optional<Attachment> shaderpackInput; // Full-target clear with the Horizon protocol signature.
     bool complete{true};
     bool suspendsRenderPass{};
     bool resumesRenderPass{};
@@ -58,6 +59,7 @@ struct SplicePlan {
     std::optional<Attachment> optionalHostColor;
     bool outputSrgbEncode{};
     bool useHardwareDepthTest{};
+    bool outputHdr10{};
 };
 
 [[nodiscard]] std::optional<SplicePlan> planSplice(

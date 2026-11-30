@@ -8,15 +8,15 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $instance = Get-Item -LiteralPath $InstanceDir
-if (-not $instance.PSIsContainer) {
+if (-not $instance.PSIsContainer -or ($instance.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
     throw "InstanceDir must be an existing directory: $InstanceDir"
 }
 
 $package = Join-Path (Split-Path -Parent $PSScriptRoot) 'bin\HorizonBedrock'
-$manifest = Get-Content -LiteralPath (Join-Path $package 'manifest.json') -Raw | ConvertFrom-Json
+$manifest = Get-Content -LiteralPath (Join-Path $package 'manifest.json') -Encoding UTF8 -Raw | ConvertFrom-Json
 if ($manifest.name -cne 'HorizonBedrock' -or $manifest.entry -cne 'horizon_bedrock.dll' -or
-    $manifest.type -cne 'native' -or $manifest.platform -cne 'client' -or $manifest.version -eq '0.1.0-m0') {
-    throw "Build and package the HorizonBedrock M0 client before deploying. Package: $package"
+    $manifest.type -cne 'native' -or $manifest.platform -cne 'client' -or $manifest.version -notmatch '^\d+\.\d+\.\d+$') {
+    throw "Build the HorizonBedrock client before deploying. Package: $package"
 }
 
 $names = @('horizon_bedrock.dll', 'manifest.json')

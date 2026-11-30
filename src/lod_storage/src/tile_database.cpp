@@ -17,6 +17,7 @@ using namespace offline_io;
 using namespace lod;
 
 constexpr int kHasGeometry = 8;
+constexpr int kMissingColumns = 16;
 constexpr auto kPayloadColumns =
     "world_hash, dimension, lod, tile_x, tile_z, format_version, coverage_summary, revision, world_epoch, "
     "uncompressed_bytes, payload";
@@ -66,19 +67,29 @@ std::uint8_t levelColumn(const Statement& statement, int index) {
     return level;
 }
 
+class BadPayload : public std::runtime_error { using std::runtime_error::runtime_error; };
+class UnsupportedPayload : public std::runtime_error { using std::runtime_error::runtime_error; };
+
 LodTile readTile(const Statement& statement) {
-    if (statement.integer(5) != kTileFormatVersion) {
-        throw std::runtime_error("Unsupported SQLite tile format version");
+    std::int64_t advertisedVersion{};
+    try {
+        advertisedVersion = statement.integer(5);
+        const auto expectedSize = column<std::size_t>(statement, 9);
+        auto tile = TileCodec::decode(statement.blob(10), expectedSize);
+        const TileKey key{std::bit_cast<std::uint64_t>(statement.integer(0)), column<std::int32_t>(statement, 1),
+            levelColumn(statement, 2), column<std::int32_t>(statement, 3), column<std::int32_t>(statement, 4)};
+        if (tile.key != key || tile.revision != std::bit_cast<std::uint64_t>(statement.integer(7)) ||
+            tile.worldEpoch != statement.integer(8) || coverageSummary(tile) != (statement.integer(6) & ~kMissingColumns)) {
+            throw std::runtime_error("SQLite tile metadata does not match the payload");
+        }
+        return tile;
+    } catch (const std::runtime_error& e) {
+        // A valid current payload carries its own checked version. Preserve data
+        // advertised by a newer writer when this reader cannot decode it.
+        if (advertisedVersion > kTileFormatVersion) throw UnsupportedPayload(e.what());
+        throw BadPayload(e.what());
     }
-    const auto expectedSize = column<std::size_t>(statement, 9);
-    auto tile = TileCodec::decode(statement.blob(10), expectedSize);
-    const TileKey key{std::bit_cast<std::uint64_t>(statement.integer(0)), column<std::int32_t>(statement, 1),
-        levelColumn(statement, 2), column<std::int32_t>(statement, 3), column<std::int32_t>(statement, 4)};
-    if (tile.key != key || tile.revision != std::bit_cast<std::uint64_t>(statement.integer(7)) ||
-        tile.worldEpoch != statement.integer(8) || coverageSummary(tile) != statement.integer(6)) {
-        throw std::runtime_error("SQLite tile metadata does not match the payload");
-    }
-    return tile;
+
 }
 
 } // namespace
@@ -90,7 +101,7 @@ struct TileDatabase::Impl {
         sqlExec(db.get(), "PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY;");
         if (writable) {
             Statement journal(db.get(), "PRAGMA journal_mode=WAL");
-            if (!journal.step() || journal.text(0) != "wal") {
+            if (!journal.step() || journal.text(0) != (path == ":memory:" ? "memory" : "wal")) {
                 throw std::runtime_error("Unable to enable SQLite WAL for the tile cache");
             }
             journal.run();
@@ -101,10 +112,46 @@ struct TileDatabase::Impl {
                 "coverage_summary INTEGER NOT NULL, revision INTEGER NOT NULL, world_epoch INTEGER NOT NULL,"
                 "uncompressed_bytes INTEGER NOT NULL, payload BLOB NOT NULL,"
                 "PRIMARY KEY (world_hash, dimension, lod, tile_x, tile_z)) WITHOUT ROWID");
+            Transaction upgrade(db.get());
             // Capture pre-1.0 cache keys exactly once, without touching their terrain.
             sqlExec(db.get(), "CREATE TABLE IF NOT EXISTS biome_backfill AS SELECT world_hash,dimension,tile_x,tile_z "
                 "FROM tiles WHERE lod=0; CREATE UNIQUE INDEX IF NOT EXISTS pending_biomes "
                 "ON biome_backfill(world_hash,dimension,tile_x,tile_z)");
+            sqlExec(db.get(),"CREATE TABLE IF NOT EXISTS surface_details (world_hash INTEGER,dimension INTEGER,"
+                "tile_x INTEGER,tile_z INTEGER,PRIMARY KEY(world_hash,dimension,tile_x,tile_z)) WITHOUT ROWID");
+            sqlExec(db.get(), "CREATE TABLE IF NOT EXISTS generated_columns (world_hash INTEGER, dimension INTEGER,"
+                "tile_x INTEGER, tile_z INTEGER, mask INTEGER NOT NULL,"
+                "PRIMARY KEY(world_hash,dimension,tile_x,tile_z)) WITHOUT ROWID");
+            Statement version(db.get(), "PRAGMA user_version");
+            if (!version.step()) throw std::runtime_error("Missing SQLite schema version");
+            const auto previous = version.integer(0);
+            version.run();
+            if (previous < 12) {
+                // Backfill block-state metadata and surfaces omitted by earlier mesh formats.
+                sqlExec(db.get(), "INSERT OR IGNORE INTO biome_backfill "
+                    "SELECT world_hash,dimension,tile_x,tile_z FROM tiles WHERE lod=0");
+            }
+            sqlExec(db.get(),"CREATE TABLE IF NOT EXISTS detail_backfill (world_hash INTEGER,dimension INTEGER,"
+                "tile_x INTEGER,tile_z INTEGER,PRIMARY KEY(world_hash,dimension,tile_x,tile_z)) WITHOUT ROWID");
+            sqlExec(db.get(),"CREATE TABLE IF NOT EXISTS beacon_tiles (world_hash INTEGER,dimension INTEGER,"
+                "tile_x INTEGER,tile_z INTEGER,PRIMARY KEY(world_hash,dimension,tile_x,tile_z)) WITHOUT ROWID");
+            if (previous < 15) sqlExec(db.get(),"INSERT OR IGNORE INTO detail_backfill "
+                "SELECT world_hash,dimension,tile_x,tile_z FROM tiles WHERE lod=0; PRAGMA user_version=15");
+            sqlExec(db.get(),"CREATE TABLE IF NOT EXISTS sky_backfill (world_hash INTEGER, dimension INTEGER,"
+                "tile_x INTEGER,tile_z INTEGER,mask INTEGER NOT NULL,"
+                "PRIMARY KEY(world_hash,dimension,tile_x,tile_z)) WITHOUT ROWID");
+            if (previous < 16) sqlExec(db.get(),
+                "INSERT OR IGNORE INTO sky_backfill SELECT * FROM generated_columns WHERE dimension=0;"
+                "DELETE FROM generated_columns WHERE dimension=0; PRAGMA user_version=16");
+            sqlExec(db.get(),"CREATE TABLE IF NOT EXISTS bamboo_tiles (world_hash INTEGER,dimension INTEGER,"
+                "tile_x INTEGER,tile_z INTEGER,PRIMARY KEY(world_hash,dimension,tile_x,tile_z)) WITHOUT ROWID");
+            if (previous < 17) sqlExec(db.get(),
+                "INSERT OR IGNORE INTO detail_backfill SELECT world_hash,dimension,tile_x,tile_z FROM tiles WHERE lod=0;"
+                "PRAGMA user_version=17");
+            if (previous < 18) sqlExec(db.get(),
+                "INSERT OR IGNORE INTO detail_backfill SELECT world_hash,dimension,tile_x,tile_z FROM tiles WHERE lod=0;"
+                "PRAGMA user_version=18");
+            upgrade.commit();
         }
     }
 
@@ -126,6 +173,8 @@ TileDatabase::~TileDatabase() = default;
 
 std::vector<TileKey> TileDatabase::pendingBiomeBackfill(std::uint64_t world, std::int32_t dim) const {
     std::lock_guard lock(impl_->mutex);
+    if (!Statement(impl_->db.get(), "SELECT 1 FROM sqlite_master WHERE type='table' AND name='biome_backfill'").step())
+        return {};
     Statement read(impl_->db.get(), "SELECT tile_x,tile_z FROM biome_backfill WHERE world_hash=? AND dimension=?");
     bindWorld(read,world,dim);
     std::vector<TileKey> result;
@@ -133,8 +182,17 @@ std::vector<TileKey> TileDatabase::pendingBiomeBackfill(std::uint64_t world, std
     return result;
 }
 
-void TileDatabase::finishBiomeBackfill(std::span<const TileKey> keys) {
-    if (keys.empty()) return;
+std::vector<TileKey> TileDatabase::pendingTerrainBackfill(std::uint64_t world, std::int32_t dim) const {
+    std::lock_guard lock(impl_->mutex);
+    Statement read(impl_->db.get(), "SELECT tile_x,tile_z FROM tiles WHERE world_hash=? AND dimension=? AND lod=0 AND (coverage_summary & 16) != 0");
+    bindWorld(read, world, dim);
+    std::vector<TileKey> result;
+    while (read.step()) result.push_back({world, dim, 0, column<std::int32_t>(read,0), column<std::int32_t>(read,1)});
+    return result;
+}
+
+void TileDatabase::finishBiomeBackfill(std::span<const TileKey> keys, std::span<const TileKey> missingTerrain) {
+    if (keys.empty() && missingTerrain.empty()) return;
     std::lock_guard lock(impl_->mutex);
     Transaction transaction(impl_->db.get());
     Statement remove(impl_->db.get(), "DELETE FROM biome_backfill WHERE world_hash=? AND dimension=? AND tile_x=? AND tile_z=?");
@@ -145,11 +203,169 @@ void TileDatabase::finishBiomeBackfill(std::span<const TileKey> keys) {
         remove.run();
         remove.reset();
     }
+    Statement mark(impl_->db.get(), "UPDATE tiles SET coverage_summary = coverage_summary | 16 "
+        "WHERE world_hash=? AND dimension=? AND lod=? AND tile_x=? AND tile_z=? AND (coverage_summary & 16) = 0");
+    for (const auto& key : missingTerrain) {
+        bindKey(mark,key);
+        mark.run();
+        mark.reset();
+    }
     transaction.commit();
 }
 
-void TileDatabase::putBatch(std::span<const LodTile> tiles) {
-    if (tiles.empty()) {
+std::vector<TileDatabase::GeneratedCoverage> TileDatabase::generatedCoverage(std::uint64_t world, std::int32_t dimension) const {
+    std::lock_guard lock(impl_->mutex);
+    if (!Statement(impl_->db.get(), "SELECT 1 FROM sqlite_master WHERE name='generated_columns'").step()) return {};
+    Statement read(impl_->db.get(), "SELECT tile_x,tile_z,mask FROM generated_columns WHERE world_hash=? AND dimension=?");
+    bindWorld(read,world,dimension);
+    std::vector<GeneratedCoverage> result;
+    while (read.step()) result.push_back({{world,dimension,0,column<int>(read,0),column<int>(read,1)},column<unsigned>(read,2)});
+    return result;
+}
+
+static std::vector<TileKey> indexedLeaves(sqlite3* db,std::string_view table,std::uint64_t world,std::int32_t dim) {
+    Statement exists(db,"SELECT 1 FROM sqlite_master WHERE type='table' AND name=?");
+    exists.text(1,table);
+    if (!exists.step()) return {};
+    const auto sql = std::string("SELECT tile_x,tile_z FROM ") + std::string(table) + " WHERE world_hash=? AND dimension=?";
+    Statement read(db,sql.c_str());
+    bindWorld(read,world,dim);
+    std::vector<TileKey> keys;
+    while (read.step()) keys.push_back({world,dim,0,column<std::int32_t>(read,0),column<std::int32_t>(read,1)});
+    return keys;
+}
+
+std::vector<TileKey> TileDatabase::surfaceDetails(std::uint64_t world,std::int32_t dim) const {
+    std::lock_guard lock(impl_->mutex);
+    return indexedLeaves(impl_->db.get(),"surface_details",world,dim);
+}
+
+std::vector<TileKey> TileDatabase::beaconTiles(std::uint64_t world,std::int32_t dim) const {
+    std::lock_guard lock(impl_->mutex);
+    return indexedLeaves(impl_->db.get(),"beacon_tiles",world,dim);
+}
+
+std::vector<TileKey> TileDatabase::bambooTiles(std::uint64_t world,std::int32_t dim) const {
+    std::lock_guard lock(impl_->mutex);
+    return indexedLeaves(impl_->db.get(),"bamboo_tiles",world,dim);
+}
+
+static void bindDetailKey(Statement& stmt,const TileKey& key) {
+    bindWorld(stmt,key.worldHash,key.dimension);
+    stmt.integer(3,key.tileX);
+    stmt.integer(4,key.tileZ);
+}
+
+std::vector<TileDatabase::SurfaceDetail> TileDatabase::backfillSurfaceDetails(std::uint64_t world, std::int32_t dim, unsigned limit,
+                                                                          const lod::ColorLut* resources) {
+    std::lock_guard lock(impl_->mutex);
+    auto* db = impl_->db.get();
+    Transaction batch(db);
+    Statement pending(db,"SELECT tile_x,tile_z FROM detail_backfill WHERE world_hash=? AND dimension=? LIMIT ?");
+    bindWorld(pending,world,dim);
+    pending.integer(3,limit);
+    std::vector<SurfaceDetail> entries;
+    while (pending.step()) entries.push_back({{world,dim,0,column<int>(pending,0),column<int>(pending,1)},false,false,false,false});
+    const auto sql = std::string("SELECT ") + kPayloadColumns +
+        " FROM tiles WHERE world_hash=? AND dimension=? AND lod=? AND tile_x=? AND tile_z=?";
+    Statement read(db,sql.c_str());
+    Statement add(db,"INSERT OR IGNORE INTO surface_details VALUES(?,?,?,?)");
+    Statement erase(db,"DELETE FROM surface_details WHERE world_hash=? AND dimension=? AND tile_x=? AND tile_z=?");
+    Statement done(db,"DELETE FROM detail_backfill WHERE world_hash=? AND dimension=? AND tile_x=? AND tile_z=?");
+    Statement addBeacon(db,"INSERT OR IGNORE INTO beacon_tiles VALUES(?,?,?,?)");
+    Statement removeBeacon(db,"DELETE FROM beacon_tiles WHERE world_hash=? AND dimension=? AND tile_x=? AND tile_z=?");
+    Statement shapes(db,"INSERT OR IGNORE INTO biome_backfill(world_hash,dimension,tile_x,tile_z) VALUES(?,?,?,?)");
+    Statement addBamboo(db,"INSERT OR IGNORE INTO bamboo_tiles VALUES(?,?,?,?)");
+    Statement removeBamboo(db,"DELETE FROM bamboo_tiles WHERE world_hash=? AND dimension=? AND tile_x=? AND tile_z=?");
+    for (auto& [key,detail,beacon,needsShapeImport,bamboo] : entries) {
+        bindKey(read,key);
+        if (read.step()) {
+            try {
+                const auto tile = readTile(read);
+                detail = tile.hasSurfaceDetail(resources);
+                beacon = tile.hasBeacon();
+                bamboo = tile.hasBamboo();
+                if (std::ranges::any_of(tile.materialPalette,lod::isFenceGate)) {
+                    needsShapeImport = std::ranges::any_of(tile.spans,[&](const auto& span) {
+                        return !span.shape && lod::isFenceGate(tile.materialPalette.at(span.materialId));
+                    });
+                }
+                // Earlier readers discarded crops entirely. Their supporting farmland survives in the old tile.
+                needsShapeImport |= std::ranges::find(tile.materialPalette,"minecraft:farmland") != tile.materialPalette.end();
+                needsShapeImport |= std::ranges::any_of(tile.spans,[&](const auto& span) {
+                    const auto& name=tile.materialPalette.at(span.materialId);
+                    return (name=="minecraft:oak_fence" && !lod::hasFenceConnections(span.shape)) ||
+                        (name=="minecraft:oak_stairs" && !lod::hasStairCorner(span.shape));
+                });
+                if (needsShapeImport) { bindDetailKey(shapes,key); shapes.run(); shapes.reset(); }
+            }
+            catch (const BadPayload&) { /* The normal tile read repairs this row on demand. */ }
+            catch (const UnsupportedPayload&) { /* Keep newer payloads intact. */ }
+        }
+        read.reset();
+        auto& beam = beacon ? addBeacon : removeBeacon;
+        bindDetailKey(beam,key); beam.run(); beam.reset();
+        auto& stalks = bamboo ? addBamboo : removeBamboo;
+        bindDetailKey(stalks,key); stalks.run(); stalks.reset();
+        auto& update = detail ? add : erase;
+        bindDetailKey(update,key);
+        update.run();
+        update.reset();
+        bindDetailKey(done,key);
+        done.run();
+        done.reset();
+    }
+    batch.commit();
+    return entries;
+}
+
+// Old generation receipts predate validation of surface skylight. Reuse the
+// healthy chunk bits. The next generation request resamples suspect chunks
+// through Bedrock, so this migration never guesses lighting inside buildings.
+std::vector<TileDatabase::GeneratedCoverage> TileDatabase::backfillGeneratedSky(std::uint64_t world, unsigned limit) {
+    std::lock_guard lock(impl_->mutex);
+    auto* db = impl_->db.get();
+    Transaction batch(db);
+    Statement pending(db,"SELECT tile_x,tile_z,mask FROM sky_backfill WHERE world_hash=? AND dimension=0 LIMIT ?");
+    pending.integer(1,std::bit_cast<std::int64_t>(world));
+    pending.integer(2,limit);
+    std::vector<GeneratedCoverage> rows;
+    while (pending.step()) rows.push_back({{world,0,0,column<int>(pending,0),column<int>(pending,1)},column<unsigned>(pending,2)});
+    Statement read(db,(std::string("SELECT ")+kPayloadColumns+
+        " FROM tiles WHERE world_hash=? AND dimension=? AND lod=? AND tile_x=? AND tile_z=?").c_str());
+    Statement restore(db,"INSERT INTO generated_columns VALUES(?,?,?,?,?) ON CONFLICT DO UPDATE SET mask=mask|excluded.mask");
+    Statement done(db,"DELETE FROM sky_backfill WHERE world_hash=? AND dimension=? AND tile_x=? AND tile_z=?");
+    for (auto& [key,mask] : rows) {
+        bindKey(read,key);
+        if (read.step()) {
+            try {
+                const auto tile = readTile(read);
+                for (std::size_t c=0; c<tile.coverage.size() && mask; ++c) {
+                    const auto x = (c % lod::kTileCols) / lod::kSectionSize;
+                    const auto z = (c / lod::kTileCols) / lod::kSectionSize;
+                    const unsigned bit = 1u << (x + 2*z);
+                    if (!(mask & bit)) continue;
+                    const auto spans = tile.columnSpans(c);
+                    if (tile.coverage[c] == lod::ColumnCoverage::Unknown ||
+                        (!spans.empty() && std::ranges::max_element(spans,{},&lod::HeightSpan::y1)->skyLight == 0))
+                        mask &= ~bit;
+                }
+            } catch (const BadPayload&) { mask = 0; }
+              catch (const UnsupportedPayload&) { mask = 0; }
+        } else mask = 0;
+        read.reset();
+        if (mask) {
+            bindDetailKey(restore,key); restore.integer(5,mask); restore.run(); restore.reset();
+        }
+        bindDetailKey(done,key); done.run(); done.reset();
+    }
+    batch.commit();
+    return rows;
+}
+
+void TileDatabase::putBatch(std::span<const LodTile> tiles, std::span<const GeneratedCoverage> generated,
+                            const lod::ColorLut* resources) {
+    if (tiles.empty() && generated.empty()) {
         return;
     }
     std::vector<EncodedTile> encoded;
@@ -166,17 +382,48 @@ void TileDatabase::putBatch(std::span<const LodTile> tiles) {
         "revision=excluded.revision, world_epoch=excluded.world_epoch,"
         "uncompressed_bytes=excluded.uncompressed_bytes, payload=excluded.payload";
     Statement put(db, sql.c_str());
+    Statement addDetail(db,"INSERT OR IGNORE INTO surface_details VALUES(?,?,?,?)");
+    Statement addBeacon(db,"INSERT OR IGNORE INTO beacon_tiles VALUES(?,?,?,?)");
+    Statement removeBeacon(db,"DELETE FROM beacon_tiles WHERE world_hash=? AND dimension=? AND tile_x=? AND tile_z=?");
+    Statement removeDetail(db,"DELETE FROM surface_details WHERE world_hash=? AND dimension=? AND tile_x=? AND tile_z=?");
+    Statement finishDetail(db,"DELETE FROM detail_backfill WHERE world_hash=? AND dimension=? AND tile_x=? AND tile_z=?");
+    Statement addBamboo(db,"INSERT OR IGNORE INTO bamboo_tiles VALUES(?,?,?,?)");
+    Statement removeBamboo(db,"DELETE FROM bamboo_tiles WHERE world_hash=? AND dimension=? AND tile_x=? AND tile_z=?");
     for (std::size_t i = 0; i < tiles.size(); ++i) {
         const auto& tile = tiles[i];
         bindKey(put, tile.key);
         put.integer(6, kTileFormatVersion);
-        put.integer(7, coverageSummary(tile));
+        put.integer(7, coverageSummary(tile) | (tile.key.lod == 0 && tile.hasMissingColumns() ? kMissingColumns : 0));
         put.integer(8, std::bit_cast<std::int64_t>(tile.revision));
         put.integer(9, tile.worldEpoch);
         put.integer(10, static_cast<std::int64_t>(encoded[i].uncompressedBytes));
         put.blob(11, encoded[i].payload);
         put.run();
         put.reset();
+        if (!tile.key.lod) {
+            auto& beam = tile.hasBeacon() ? addBeacon : removeBeacon;
+            bindDetailKey(beam,tile.key); beam.run(); beam.reset();
+            auto& stalks = tile.hasBamboo() ? addBamboo : removeBamboo;
+            bindDetailKey(stalks,tile.key); stalks.run(); stalks.reset();
+            auto& change = tile.hasSurfaceDetail(resources) ? addDetail : removeDetail;
+            bindDetailKey(change,tile.key);
+            change.run();
+            change.reset();
+            bindDetailKey(finishDetail,tile.key);
+            finishDetail.run();
+            finishDetail.reset();
+        }
+    }
+    if (!generated.empty()) {
+        Statement mark(db, "INSERT INTO generated_columns VALUES(?,?,?,?,?) ON CONFLICT DO UPDATE SET mask=mask|excluded.mask");
+        for (const auto& [key,mask] : generated) {
+            bindWorld(mark,key.worldHash,key.dimension);
+            mark.integer(3,key.tileX);
+            mark.integer(4,key.tileZ);
+            mark.integer(5,mask);
+            mark.run();
+            mark.reset();
+        }
     }
     transaction.commit();
 }
@@ -188,6 +435,41 @@ std::optional<LodTile> TileDatabase::getTile(TileKey key) const {
     Statement read(impl_->db.get(), sql.c_str());
     bindKey(read, key);
     return read.step() ? std::optional{readTile(read)} : std::nullopt;
+}
+
+std::optional<LodTile> TileDatabase::readRecoverableTile(TileKey key, bool& damaged, bool keepForRepair) {
+    damaged = false;
+    try { return getTile(key); }
+    catch (const UnsupportedPayload&) { return {}; }
+    catch (const BadPayload&) { if (!impl_->writable) throw; }
+    std::lock_guard lock(impl_->mutex);
+    auto* db = impl_->db.get();
+    Transaction transaction(db);
+    // Verify the same key under the write transaction. A concurrent repair wins.
+    try {
+        const auto sql = std::string("SELECT ") + kPayloadColumns +
+            " FROM tiles WHERE world_hash=? AND dimension=? AND lod=? AND tile_x=? AND tile_z=?";
+        Statement read(db,sql.c_str());
+        bindKey(read,key);
+        if (read.step()) return readTile(read);
+        return std::nullopt;
+    } catch (const UnsupportedPayload&) {
+        return {};
+    } catch (const BadPayload&) {
+        damaged = true;
+        if (keepForRepair) return {};
+        Statement remove(db,"DELETE FROM tiles WHERE world_hash=? AND dimension=? AND lod=? AND tile_x=? AND tile_z=?");
+        bindKey(remove,key); remove.run();
+        if (!key.lod) {
+            for (const char* table : {"generated_columns","sky_backfill","surface_details","beacon_tiles","bamboo_tiles","biome_backfill","detail_backfill"}) {
+                const auto sql = std::string("DELETE FROM ") + table +
+                    " WHERE world_hash=? AND dimension=? AND tile_x=? AND tile_z=?";
+                Statement clean(db,sql.c_str()); bindDetailKey(clean,key); clean.run();
+            }
+        }
+        transaction.commit();
+        return {};
+    }
 }
 
 std::vector<LodTile> TileDatabase::queryRect(std::uint64_t worldHash, std::int32_t dimension, std::uint8_t level,
@@ -271,6 +553,12 @@ void TileDatabase::replaceWorldFrom(const std::filesystem::path& stagingPath, st
     std::int32_t dimension) {
     std::lock_guard lock(impl_->mutex);
     auto* db = impl_->db.get();
+    if (!std::filesystem::is_regular_file(stagingPath))
+        throw std::invalid_argument("Staging database must be an existing file");
+    const auto* mainName = sqlite3_db_filename(db,"main");
+    if (mainName && *mainName &&
+        std::filesystem::equivalent(stagingPath,std::filesystem::path(reinterpret_cast<const char8_t*>(mainName))))
+        throw std::invalid_argument("Cannot replace a world from its own cache");
     {
         Statement attach(db, "ATTACH DATABASE ? AS incoming");
         attach.text(1, pathUtf8(stagingPath));
@@ -278,6 +566,20 @@ void TileDatabase::replaceWorldFrom(const std::filesystem::path& stagingPath, st
     }
     try {
         Transaction transaction(db);
+        Statement invalidate(db, "DELETE FROM main.generated_columns WHERE world_hash=? AND dimension=?");
+        bindWorld(invalidate,worldHash,dimension);
+        invalidate.run();
+        Statement clearSky(db,"DELETE FROM main.sky_backfill WHERE world_hash=? AND dimension=?");
+        bindWorld(clearSky,worldHash,dimension); clearSky.run();
+        Statement clearDetails(db,"DELETE FROM main.surface_details WHERE world_hash=? AND dimension=?");
+        bindWorld(clearDetails,worldHash,dimension);
+        clearDetails.run();
+        Statement indexed(db,"SELECT 1 FROM incoming.sqlite_master WHERE type='table' AND name='surface_details'");
+        if (indexed.step()) {
+            Statement copy(db,"INSERT INTO main.surface_details SELECT * FROM incoming.surface_details WHERE world_hash=? AND dimension=?");
+            bindWorld(copy,worldHash,dimension);
+            copy.run();
+        }
         Statement clean(db, "DELETE FROM main.biome_backfill WHERE world_hash=? AND dimension=?");
         bindWorld(clean, worldHash, dimension);
         clean.run();
@@ -289,6 +591,36 @@ void TileDatabase::replaceWorldFrom(const std::filesystem::path& stagingPath, st
         Statement insert(db, sql.c_str());
         bindWorld(insert, worldHash, dimension);
         insert.run();
+        Statement clearPending(db,"DELETE FROM main.detail_backfill WHERE world_hash=? AND dimension=?");
+        bindWorld(clearPending,worldHash,dimension);
+        clearPending.run();
+        Statement clearBeacons(db,"DELETE FROM main.beacon_tiles WHERE world_hash=? AND dimension=?");
+        bindWorld(clearBeacons,worldHash,dimension);
+        clearBeacons.run();
+        Statement beacons(db,"SELECT 1 FROM incoming.sqlite_master WHERE name='beacon_tiles'");
+        const bool hasBeacons = beacons.step();
+        if (hasBeacons) {
+            Statement copy(db,"INSERT INTO main.beacon_tiles SELECT * FROM incoming.beacon_tiles WHERE world_hash=? AND dimension=?");
+            bindWorld(copy,worldHash,dimension);
+            copy.run();
+        }
+        Statement migrated(db,"SELECT 1 FROM incoming.sqlite_master WHERE name='detail_backfill'");
+        const bool hasQueue = migrated.step();
+        Statement clearBamboo(db,"DELETE FROM main.bamboo_tiles WHERE world_hash=? AND dimension=?");
+        bindWorld(clearBamboo,worldHash,dimension); clearBamboo.run();
+        Statement bamboo(db,"SELECT 1 FROM incoming.sqlite_master WHERE name='bamboo_tiles'");
+        const bool hasBambooIndex = bamboo.step();
+        if (hasBambooIndex) {
+            Statement copy(db,"INSERT INTO main.bamboo_tiles SELECT * FROM incoming.bamboo_tiles WHERE world_hash=? AND dimension=?");
+            bindWorld(copy,worldHash,dimension); copy.run();
+        }
+        Statement incomingVersion(db,"PRAGMA incoming.user_version");
+        const bool hasCropIndex = incomingVersion.step() && incomingVersion.integer(0) >= 18;
+        Statement queue(db,hasQueue && hasBeacons && hasBambooIndex && hasCropIndex ?
+            "INSERT INTO main.detail_backfill SELECT * FROM incoming.detail_backfill WHERE world_hash=? AND dimension=?" :
+            "INSERT INTO main.detail_backfill SELECT world_hash,dimension,tile_x,tile_z FROM incoming.tiles WHERE world_hash=? AND dimension=? AND lod=0");
+        bindWorld(queue,worldHash,dimension);
+        queue.run();
         transaction.commit();
     } catch (...) {
         sqlite3_exec(db, "DETACH DATABASE incoming", nullptr, nullptr, nullptr);

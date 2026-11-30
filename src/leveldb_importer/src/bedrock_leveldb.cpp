@@ -293,6 +293,8 @@ std::optional<SubChunkKey> terrainKey(Bytes key) {
     return parseSubChunkKey(key);
 }
 
+struct ScanCancelled {};
+
 class InflateStream {
   public:
     InflateStream(Bytes encoded, bool raw, std::stop_token stop) : stop_(stop) {
@@ -304,12 +306,13 @@ class InflateStream {
     ~InflateStream() { inflateEnd(&stream_); }
     Bytes next() {
         if (finished_) return {};
-        if (stop_.stop_requested()) throw std::runtime_error("LevelDB scan cancelled");
+        if (stop_.stop_requested()) throw ScanCancelled{};
         stream_.next_out = buffer_.data();
         stream_.avail_out = static_cast<uInt>(buffer_.size());
         const auto status = inflate(&stream_, Z_NO_FLUSH);
         require(status == Z_OK || status == Z_STREAM_END, "Invalid LevelDB zlib block");
         finished_ = status == Z_STREAM_END;
+        require(finished_ || stream_.avail_out != buffer_.size(), "Incomplete LevelDB zlib stream");
         require(!finished_ || !stream_.avail_in, "Trailing LevelDB zlib block bytes");
         return Bytes(buffer_).first(buffer_.size() - stream_.avail_out);
     }
@@ -362,7 +365,8 @@ Buffer inflateBlock(Bytes encoded, bool raw, bool terrain, std::stop_token stop)
     std::size_t size{};
     for (auto part = stream.next(); !part.empty(); part = stream.next()) {
         size += part.size();
-        require(size <= (terrain ? UINT32_MAX : kMaxBlockBytes), "Inflated LevelDB block exceeds addressable size");
+        constexpr std::size_t maxTerrainBlockBytes = 512ULL * 1024 * 1024;
+        require(size <= (terrain ? maxTerrainBlockBytes : kMaxBlockBytes), "Inflated LevelDB block exceeds the scan budget");
         if (!terrain || size <= 8 * 1024 * 1024) result.insert(result.end(), part.begin(), part.end());
         if (part.size() >= tail.size())
             std::ranges::copy(part.last(4), tail.begin());
@@ -384,7 +388,8 @@ Buffer inflateBlock(Bytes encoded, bool raw, bool terrain, std::stop_token stop)
     result.clear();
     while (entries.position < end) {
         const auto shared = entries.varint(), suffix = entries.varint(), value = entries.varint();
-        require(shared <= key.size() && suffix <= 1024 * 1024 && entries.position <= end &&
+        constexpr auto maxKeyBytes = 1024u * 1024u;
+        require(shared <= key.size() && shared <= maxKeyBytes && suffix <= maxKeyBytes - shared && entries.position <= end &&
                     std::uint64_t(suffix) + value <= end - entries.position,
                 "Invalid oversized LevelDB data entry");
         key.resize(shared);
@@ -546,7 +551,7 @@ public:
         });
     }
 
-    bool advance(const BedrockLevelDb::Filter& filter, std::stop_token stop) {
+    bool advance(const BedrockLevelDb::Filter& filter, std::stop_token stop) try {
         return readContext(path_, [&] {
             for (;;) {
                 if (stop.stop_requested()) return false;
@@ -583,6 +588,8 @@ public:
             }
         });
     }
+
+    catch (const ScanCancelled&) { return false; }
 
     [[nodiscard]] Bytes value() const { return entries_->value; }
 

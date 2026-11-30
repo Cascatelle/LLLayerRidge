@@ -2,6 +2,10 @@
 #include "horizon/leveldb_importer/world_importer.hpp"
 #include "horizon/lod_core/mesher.hpp"
 #include "horizon/lod_storage/tile_codec.hpp"
+#include "horizon/lod_storage/node_store.hpp"
+#include "horizon/lod_core/v2_quad_mesher.hpp"
+#include <map>
+#include "horizon/lod_storage/cache_library.hpp"
 
 #include "../fixtures/bedrock_world.hpp"
 #include <sqlite3.h>
@@ -21,11 +25,11 @@ using namespace horizon::leveldb_importer;
 namespace fs = std::filesystem;
 using namespace horizon::tests;
 
-template <class F>
+template <class Error = std::runtime_error, class F>
 void rejected(F&& action, const char* description) {
     try {
         action();
-    } catch (const std::runtime_error&) {
+    } catch (const Error&) {
         return;
     }
     throw std::runtime_error(description);
@@ -35,6 +39,70 @@ void compareTiles(const LodTile& a, const LodTile& b) {
     check(a.key == b.key && a.revision == b.revision && a.worldEpoch == b.worldEpoch && a.coverage == b.coverage &&
         a.columnSpanOffset == b.columnSpanOffset && a.spans == b.spans && a.materialPalette == b.materialPalette &&
         a.biomePalette == b.biomePalette && a.sampledSections == b.sampledSections, "Tile round-trip changed fields");
+}
+
+void testLegacySkyReceipts(const fs::path& path) {
+    LodTile tile;
+    tile.key = {31,0,0,0,0};
+    tile.sampledSections = SectionRange{-4,19};
+    tile.coverage.fill(ColumnCoverage::KnownAir);
+    tile.coverage[0] = ColumnCoverage::Occupied;
+    tile.materialPalette.emplace_back("minecraft:sand");
+    tile.spans.push_back({63,64,1,0,0,0,static_cast<std::uint8_t>(SpanFlags::Opaque),0});
+    std::fill(tile.columnSpanOffset.begin()+1,tile.columnSpanOffset.end(),1);
+    {
+        TileDatabase db(path);
+        db.putBatch(std::span{&tile,1},std::array{TileDatabase::GeneratedCoverage{tile.key,15}});
+    }
+    sqlite3* raw{};
+    check(sqlite3_open(path.string().c_str(),&raw)==SQLITE_OK,"Open old sky fixture");
+    const std::unique_ptr<sqlite3,decltype(&sqlite3_close)> handle(raw,sqlite3_close);
+    check(sqlite3_exec(raw,"PRAGMA user_version=15",nullptr,nullptr,nullptr)==SQLITE_OK,"Prepare old receipts");
+    {
+        TileDatabase db(path);
+        check(db.generatedCoverage(31,0).empty(),"Unchecked legacy sky must not skip server validation");
+    }
+    {
+        TileDatabase db(path);
+        const auto restored = db.backfillGeneratedSky(31,1);
+        check(restored.size()==1 && restored[0].mask==14 && db.generatedCoverage(31,0).at(0).mask==14,
+              "Only the overworld chunk with a zero-sky surface should be resampled");
+        check(db.getTile(tile.key).has_value() && db.backfillGeneratedSky(31,1).empty(),
+              "Migration must keep existing terrain and finish across reopen");
+    }
+}
+
+void testCacheLibrary(const fs::path& root) {
+    fs::create_directories(root);
+    const std::string source = "000000000000001f-0000000000000001.sqlite";
+    const std::string target = "000000000000001e-0000000000000002.sqlite";
+    const CacheIdentity original{"Origin", "save/a", 54321, 1}, clone{"Clone", "save/b", 54321, 1};
+    LodTile tile;
+    tile.key = {31, 1, 0, -2, 4};
+    tile.coverage.fill(ColumnCoverage::KnownAir);
+    TileDatabase live(root/source);
+    live.putBatch(std::span{&tile,1}, std::array{TileDatabase::GeneratedCoverage{tile.key,7}});
+    { TileDatabase dst(root/target); }
+    identifyCache(root/source,original,31);
+    identifyCache(root/target,clone,30);
+    {
+        CacheLease active(root/target);
+        rejected([&]{copyCache(root,source,target);}, "Overwrote an active target");
+        rejected([&]{deleteCache(root,target);}, "Deleted an active target");
+    }
+    copyCache(root,source,target);
+    {
+        TileDatabase dst(root/target,DatabaseMode::ReadOnly);
+        check(dst.getTile(tile.key).has_value() && dst.generatedCoverage(31,1).size()==1, "Copied cache lost tiles or receipts");
+    }
+    auto entries=listCaches(root);
+    auto entry=std::ranges::find(entries,target,&CacheEntry::file);
+    check(entry!=entries.end() && entry->world==31 && entry->owner && entry->owner->location=="save/b","Copied cache lost its payload identity or target owner");
+    identifyCache(root/target,{"Other","save/c",65432,1},30);
+    rejected([&]{copyCache(root,source,target);}, "Unrelated seeds accepted");
+    rejected([&]{deleteCache(root,"../"+source);}, "Delete accepted path traversal");
+    deleteCache(root,target);
+    check(!fs::exists(root/target) && live.getTile(tile.key).has_value(),"Deleting a copy damaged its source");
 }
 
 void testTileCache(const fs::path& root) {
@@ -65,9 +133,15 @@ void testTileCache(const fs::path& root) {
     const auto path = root / u8"瓦片缓存.sqlite";
     auto other = tile;
     other.key.tileX++;
+    other.materialPalette.at(1) = "minecraft:glass_pane";
     {
         TileDatabase db(path);
         db.putBatch(std::array{tile, other});
+        rejected<std::invalid_argument>([&] { db.replaceWorldFrom(path.parent_path() / "." / path.filename(),tile.key.worldHash,-1); },
+                 "Replacing a world from the same cache must be rejected");
+        const auto missing = root / "missing-input.sqlite";
+        rejected<std::invalid_argument>([&] { db.replaceWorldFrom(missing,tile.key.worldHash,-1); },"Missing staging file was accepted");
+        check(!fs::exists(missing) && db.stats().tileCount == 2,"A rejected import changed the cache or staging path");
         tile.revision++;
         db.putBatch(std::span{&tile, 1});
         const auto stats = db.stats();
@@ -84,6 +158,16 @@ void testTileCache(const fs::path& root) {
         const auto reopened = db.getTile(tile.key);
         check(reopened.has_value(), "Missing tile on reopen");
         compareTiles(tile, *reopened);
+        check(db.surfaceDetails(tile.key.worldHash, -1) == std::vector{other.key},
+            "A surface pane must retain its detail marker after reopening the cache");
+    }
+    {
+        TileDatabase db(path);
+        other.materialPalette.at(1) = "minecraft:stone";
+        ++other.revision;
+        db.putBatch(std::span{&other, 1});
+        check(db.surfaceDetails(tile.key.worldHash, -1).empty(),
+            "Replacing the last visible detail must remove its refinement marker");
     }
     sqlite3* raw = nullptr;
     const auto dbPath = path.u8string();
@@ -91,6 +175,24 @@ void testTileCache(const fs::path& root) {
     const auto open = sqlite3_open(sqlPath.c_str(), &raw);
     const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> direct(raw, sqlite3_close);
     check(open == SQLITE_OK, "Unable to reopen SQLite fixture directly");
+    {
+        TileDatabase cache(path);
+        other.materialPalette.at(1) = "minecraft:glass_pane";
+        cache.putBatch(std::span{&other,1});
+    }
+    check(sqlite3_exec(raw,"PRAGMA user_version=12; DROP TABLE detail_backfill; DELETE FROM surface_details",
+        nullptr,nullptr,nullptr) == SQLITE_OK,"Could not prepare a pre-index cache");
+    {
+        TileDatabase cache(path);
+        check(cache.backfillSurfaceDetails(tile.key.worldHash,-1,1).size()==1,"Detail migration exceeded its budget");
+    }
+    {
+        TileDatabase cache(path);
+        check(cache.backfillSurfaceDetails(tile.key.worldHash,-1,4).size()==1 &&
+              cache.surfaceDetails(tile.key.worldHash,-1)==std::vector{other.key} &&
+              cache.backfillSurfaceDetails(tile.key.worldHash,-1,4).empty(),
+              "Interrupted migration must index remote cached details without rendering those tiles");
+    }
     sqlite3_stmt* statement = nullptr;
     const auto prepare = sqlite3_prepare_v2(raw, "PRAGMA journal_mode", -1, &statement, nullptr);
     const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> journal(statement, sqlite3_finalize);
@@ -103,6 +205,26 @@ void testTileCache(const fs::path& root) {
     const TileDatabase db(path, DatabaseMode::ReadOnly);
     rejected([&] { static_cast<void>(db.getTile(tile.key)); }, "Database accepted damaged tile blob");
 
+    {
+        TileDatabase cache(path);
+        bool discarded{};
+        check(!cache.readRecoverableTile(tile.key,discarded) && discarded,
+            "A damaged cached tile must be recoverable without resetting the world");
+        check(cache.readRecoverableTile(other.key,discarded).has_value() && !discarded && cache.stats().tileCount == 1,
+            "Recovering a damaged tile lost a healthy neighbor");
+        cache.putBatch(std::span{&tile,1});
+        compareTiles(tile,*cache.readRecoverableTile(tile.key,discarded));
+        check(sqlite3_exec(raw,"UPDATE tiles SET format_version='broken' WHERE tile_x=-9",nullptr,nullptr,nullptr)==SQLITE_OK,
+            "Could not prepare malformed version column");
+        check(!cache.readRecoverableTile(tile.key,discarded) && discarded && cache.stats().tileCount == 1,
+            "A malformed version column disabled recovery for the surrounding world");
+        cache.putBatch(std::span{&tile,1});
+    }
+    {
+        TileDatabase first(":memory:"), second(":memory:");
+        first.putBatch(std::span{&tile,1});
+        check(!second.getTile(tile.key), "Two unidentified connections shared a session-local cache");
+    }
     const auto asyncPath = root / "async.sqlite";
     {
         AsyncTileStore async(asyncPath, 1);
@@ -233,18 +355,247 @@ void testImport(const fs::path& world, const fs::path& output) {
     }
 }
 
+void testVoxelWorld(const fs::path& world,const fs::path& file) {
+    using namespace horizon::lod::v2;
+    const NodeKey leaf{19,0,0,-1,-2,0};
+    const NodeKey root{19,0,9,-1,-1,0};
+    {
+        NodeStore store(file);
+        ImportOptions opts;
+        opts.worldDir=world; opts.outDb=file; opts.worldHash=19; opts.maxRadiusChunks=0;
+        opts.sectionRange=SectionRange{-4,2};
+        opts.streamSections=[&](std::vector<SubChunkSnapshot>&& sections, std::stop_token) {
+            std::vector<const SubChunkSnapshot*> refs;
+            for (const auto& s : sections) refs.push_back(&s);
+            store.ingest(19,0,refs);
+        };
+        const auto result=importBedrockWorld(opts);
+        check(result.decodedSubChunks==5 && result.generated.tileCount==0,"v2 decoder used column-span path");
+        auto n=store.get(leaf);
+        check(n.has_value() && n->at(17,18,19).coverage()==Coverage::Occupied,"Negative-Y fixture lost");
+        const auto v=n->at(17,18,19);
+        check(n->materialPalette.at(v.materialId)=="minecraft:grass_block" &&
+              n->biomePalette.at(v.biomeId)=="minecraft:cherry_grove","Voxel palette coordinates disagree");
+        check(store.get(root).has_value() && !store.get({19,1,9,-1,-1,0}),"3D root isolation");
+        NodeNeighbors halo;
+        halo.presentMask=1;
+        check(readVoxel(*n,halo,-1,0,0).state==Coverage::NotResident &&
+              readVoxel(*n,halo,32,0,0).state==Coverage::Unsampled,"Missing/residency distinction");
+        SubChunkSnapshot s;
+        s.chunkX=-1; s.sectionY=-3; s.chunkZ=1;
+        s.materialPalette={"minecraft:air","minecraft:oak_leaves","minecraft:water"};
+        s.materialShapes={0,7,3};
+        s.extraLayer.emplace();
+        auto i=SubChunkSnapshot::blockIndex(1,2,3);
+        s.mainLayer[i]=1; (*s.extraLayer)[i]=2; s.skyLight[i]=11; s.blockLight[i]=6;
+        const std::array<const SubChunkSnapshot*,1> one{&s};
+        const std::array<std::array<int,2>,1> receipt{{{-1,1}}}, badReceipt{{{99,99}}};
+        const auto changed=store.ingest(19,0,one,receipt);
+        check(changed.size()==10 && changed.back()==root,"Changed more than the leaf and its nine ancestors");
+        // One minority material changes the leaf while all coarser representatives stay stone.
+        SubChunkSnapshot stone;
+        stone.materialPalette = {"minecraft:air", "minecraft:stone", "minecraft:dirt"};
+        stone.mainLayer.fill(1);
+        const std::array<const SubChunkSnapshot*, 1> patch{&stone};
+        store.ingest(22, 0, patch);
+        const auto patchKey = leafKey(22, 0, stone);
+        const auto parent = parentKey(patchKey);
+        const auto oldParent = store.get(parent);
+        stone.mainLayer[SubChunkSnapshot::blockIndex(1, 1, 1)] = 2;
+        const auto edited = store.ingest(22, 0, patch);
+        check(edited == std::vector{patchKey} && store.get(parent)->revision == oldParent->revision,
+              "An unchanged LOD representative was rewritten or published");
+        // Adding an octant must still publish the parent's new child mask.
+        stone.chunkX = 2;
+        const auto expanded = store.ingest(22, 0, patch);
+        check(std::ranges::find(expanded, parent) != expanded.end() &&
+              store.get(parent)->childMask != oldParent->childMask, "New octant missing after incremental ingest");
+        // A lagging disk import fills holes while retaining this session's newer live block.
+        SubChunkSnapshot live;
+        live.chunkX=25; live.chunkZ=2; live.sectionY=1;
+        live.materialPalette.push_back("minecraft:glass"); live.mainLayer[0]=1;
+        store.ingest(19,0,std::array<const SubChunkSnapshot*,1>{&live},{},std::array<std::uint64_t,1>{100});
+        auto disk=live;
+        disk.materialPalette[1]="minecraft:stone"; disk.mainLayer.fill(1);
+        store.ingest(19,0,std::array<const SubChunkSnapshot*,1>{&disk},{},{},true);
+        auto late=live;
+        late.materialPalette[1]="minecraft:dirt";
+        store.ingest(19,0,std::array<const SubChunkSnapshot*,1>{&late},{},std::array<std::uint64_t,1>{99});
+        auto combined=store.get(leafKey(19,0,live));
+        check(combined->materialPalette.at(combined->at(16,16,0).materialId)=="minecraft:glass" &&
+              combined->materialPalette.at(combined->at(17,16,0).materialId)=="minecraft:stone",
+              "Late input overwrote live data or failed to fill an unobserved voxel");
+        auto invalid=s;
+        invalid.mainLayer[i]=1234;
+        const std::array<const SubChunkSnapshot*,1> bad{&invalid};
+        rejected<std::out_of_range>([&]{store.ingest(19,0,bad,badReceipt);},"Invalid update committed");
+    }
+    NodeStore reopened(file);
+    const auto n=reopened.get(leaf);
+    const auto v=n->at(17,18,19);
+    check(v.shape==7 && v.extraShape==3 && v.skyLight==11 && v.blockLight==6 &&
+          n->materialPalette.at(v.extraMaterialId)=="minecraft:water" && reopened.generated(19,0,-1,1) &&
+          !reopened.generated(19,0,99,99),"Persistent voxel or atomic receipt lost");
+    std::cout << "PASS v2 LevelDB -> 32^3 -> LMDB/Zstd LOD0-9, overlay, negative Y, halo, rollback and reopen\n";
+}
+
+void testOctants() {
+    using namespace horizon::lod::v2;
+    const NodeKey parent{1,0,1,-1,-1,-1};
+    std::array<VoxelNode,8> owned;
+    std::array<const VoxelNode*,8> children;
+    for (int i=0;i<8;++i) {
+        auto& n=owned[i];
+        n.key={1,0,0,-2+(i&1),-2+((i>>1)&1),-2+(i>>2)};
+        n.materialPalette.push_back("block_"+std::to_string(i));
+        n.palette[0].materialId=1;
+        children[i]=&n;
+    }
+    auto merged=downsample(parent,children,12);
+    check(merged.bits==3 && merged.childMask==255 && !merged.knownEmpty,"Incorrect 8-octant palette");
+    for (unsigned y=0;y<32;++y) for (unsigned z=0;z<32;++z) for (unsigned x=0;x<32;++x) {
+        const auto& v=merged.at(x,y,z);
+        check(merged.materialPalette.at(v.materialId)=="block_"+std::to_string(octant(x/16,y/16,z/16)),
+              "Packed index or XYZ downsampling mismatch");
+    }
+    // Updating disjoint octants must match rebuilding every child, including palette order.
+    auto amended = owned;
+    auto all = children;
+    std::array<const VoxelNode*, 8> patch{};
+    for (unsigned i : {3u, 6u}) {
+        amended[i].biomePalette.push_back("biome_" + std::to_string(i));
+        amended[i].palette[0].biomeId = 1;
+        amended[i].palette[0].skyLight = static_cast<std::uint8_t>(i);
+        all[i] = patch[i] = &amended[i];
+    }
+    const auto incremental = downsample(parent, patch, 13, &merged);
+    const auto full = downsample(parent, all, 13);
+    check(incremental.childMask == full.childMask && incremental.knownEmpty == full.knownEmpty &&
+          incremental.bits == full.bits && incremental.words == full.words && incremental.palette == full.palette &&
+          incremental.biomePalette == full.biomePalette && incremental.materialPalette == full.materialPalette,
+          "Incremental parent differs from full eight-child reduction");
+    for (auto& n : owned) { n.palette[0].materialId=0; n.knownEmpty=true; }
+    auto air=downsample(parent,children,13);
+    check(air.knownEmpty && air.bits==0 && air.words.empty(),"Uniform empty parent retained dense data");
+    children[4]=nullptr;
+    auto sparse=downsample(parent,children,14);
+    check(!sparse.knownEmpty && sparse.childMask==239 && sparse.at(0,0,16).coverage()==Coverage::Unsampled &&
+          sparse.at(0,0,15).coverage()==Coverage::KnownAir,"Unknown octant reported as air");
+    std::cout<<"PASS all eight negative-coordinate octants, voxel bit-word crossings and known-empty coverage\n";
+}
+
+void testJointGeometry(const fs::path& path) {
+    using namespace horizon::lod::v2;
+    ColorLut colors;
+    const auto fixture=makeJointV2FixtureScene(colors);
+    NodeStore db(path);
+    for (const auto& source : fixture.nodes) {
+        std::vector<SubChunkSnapshot> sections(8);
+        for (int i=0;i<8;++i) {
+            auto& s=sections[i];
+            const int xHalf=i&1,yHalf=(i>>1)&1,zHalf=i>>2;
+            s.chunkX=source.key.x*2+xHalf;
+            s.sectionY=static_cast<std::int16_t>(source.key.y*2+yHalf);
+            s.chunkZ=source.key.z*2+zHalf;
+            s.biomePalette=source.biomePalette;
+            s.extraLayer.emplace();
+            std::map<std::pair<unsigned,unsigned>,std::uint16_t> ids{{{0,0},0}};
+            const auto id=[&](unsigned material,unsigned shape) {
+                auto [it,fresh]=ids.try_emplace({material,shape},static_cast<std::uint16_t>(s.materialPalette.size()));
+                if (fresh) { s.materialPalette.push_back(source.materialPalette.at(material)); s.materialShapes.push_back(static_cast<std::uint8_t>(shape)); }
+                return it->second;
+            };
+            for (int y=0;y<16;++y) for (int z=0;z<16;++z) for (int x=0;x<16;++x) {
+                const auto& v=source.voxels.at(voxelIndex(xHalf*16+x,yHalf*16+y,zHalf*16+z));
+                const auto index=SubChunkSnapshot::blockIndex(x,y,z);
+                s.mainLayer[index]=id(v.materialId,v.shape); (*s.extraLayer)[index]=id(v.extraMaterialId,v.extraShape);
+                s.skyLight[index]=v.skyLight; s.blockLight[index]=v.blockLight; s.biomeIds[z*16+x]=v.biomeId;
+            }
+        }
+        std::array<const SubChunkSnapshot*,8> refs;
+        for (int i=0;i<8;++i) refs[i]=&sections[i];
+        db.ingest(source.key.worldHash,source.key.dimension,refs);
+    }
+    QuadStyleTable styles;
+    VoxelNode empty;
+    empty.knownEmpty=true;
+    std::array<std::size_t,4> channelCounts{};
+    for (std::size_t i=0;i<fixture.nodes.size();++i) {
+        const auto n=db.get(fixture.nodes[i].key);
+        NodeNeighbors halo;
+        std::array<std::optional<VoxelNode>,6> adjacent;
+        for (int face=0;face<6;++face) {
+            auto k=n->key; const int step=(face&1)?1:-1;
+            if (face<2) k.x+=step; else if (face<4) k.y+=step; else k.z+=step;
+            adjacent[face]=db.get(k);
+            halo.faces[face]=adjacent[face] ? &*adjacent[face] : &empty;
+        }
+        const auto mesh=buildNodeQuadMesh(*n,halo,colors,styles);
+        check(mesh.channels==fixture.meshes[i].channels,"Persisted fixture produced different 8-byte quads");
+        for (int ch=0;ch<4;++ch) channelCounts[ch]+=mesh.channels[ch].size();
+    }
+    check(std::ranges::all_of(channelCounts,[](auto n){return n>0;}),"Joint fixture lacks a material channel");
+    std::cout<<"PASS persisted A1/B1 joint scene quad-for-quad across opaque/cutout/water/translucent: ";
+    for (auto count : channelCounts) std::cout<<count<<' ';
+    std::cout<<'\n';
+}
+
+void testVoxelLibrary(const fs::path& root) {
+    const std::string src="0000000000000013-0000000000000001.mdb", dst="0000000000000014-0000000000000002.mdb";
+    const CacheIdentity origin{"Origin","save/a",777,1},target{"Copy","save/b",777,1};
+    auto source=NodeStore::openShared(root/src);
+    source->identify(origin,19);
+    SubChunkSnapshot stone;
+    stone.materialPalette.push_back("minecraft:stone");
+    stone.mainLayer.fill(1);
+    source->ingest(19,0,std::array<const SubChunkSnapshot*,1>{&stone});
+    { NodeStore destination(root/dst); destination.identify(target,20); }
+    { CacheLease active(root/dst);
+      rejected([&]{copyCache(root,src,dst);},"Overwrote active v2 cache");
+    }
+    copyCache(root,src,dst);
+    {
+        NodeStore copy(root/dst);
+        std::uint64_t payload{};
+        auto owner=copy.identity(payload);
+        check(copy.count()==10 && owner && owner->location==target.location && payload==19,"Incomplete v2 snapshot copy");
+    }
+    check(listCaches(root).size()==2,"v2 cache panel cannot list caches");
+    deleteCache(root,dst);
+    check(source->count()==10 && !fs::exists(root/dst),"v2 deletion affected source");
+    std::cout << "PASS v2 cache panel list, snapshot copy, identity, lease and deletion\n";
+}
+
 } // namespace
 
-int main() {
+int main(int argc,char** argv) {
     try {
         const Scratch scratch;
         testTileCache(scratch.path);
+        testCacheLibrary(scratch.path / "library");
+        std::cout << "PASS active WAL cache reuse, receipts, source isolation and deletion\n";
+        testLegacySkyReceipts(scratch.path / "legacy-sky.sqlite");
         std::cout << "PASS TileCodec, SQLite WAL and async storage\n";
         const auto world = scratch.path / "bedrock";
         writeWorld(world);
         testReader(world);
         std::cout << "PASS Bedrock SSTable compression, fragmented WAL and tombstones\n";
         testImport(world, scratch.path / "import.sqlite");
+        testVoxelWorld(world, scratch.path / "v2" / "world.mdb");
+        testOctants();
+        testJointGeometry(scratch.path/"v2"/"joint.mdb");
+        testVoxelLibrary(scratch.path/"v2-library");
+        if (argc==5) {
+            ImportOptions opts;
+            opts.worldDir=fs::path(argv[1]); opts.outDb=scratch.path/"v2"/"real.mdb";
+            opts.centerChunkX=std::stoi(argv[2]); opts.centerChunkZ=std::stoi(argv[3]);
+            opts.maxRadiusChunks=static_cast<unsigned>(std::stoul(argv[4]));
+            opts.sectionRange=SectionRange{-4,19};
+            const auto result=importVoxelWorld(opts);
+            check(result.decodedSubChunks && result.generated.tileCount,"Real-world v2 import returned empty");
+            std::cout<<"PASS real v2 import: decoded="<<result.decodedSubChunks<<" nodes="<<result.generated.tileCount
+                     <<" elapsedMs="<<result.elapsedMs<<" fileBytes="<<fs::file_size(opts.outDb)<<"\n";
+        }
         std::cout << "PASS SubChunk v1/v8/v9, LOD0-4 ingestion and persistent import\n";
         return 0;
     } catch (const std::exception& error) {

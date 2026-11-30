@@ -8,7 +8,7 @@
 
 namespace horizon::render {
 
-enum class RenderMode { VanillaClassicDx12, VanillaDeferredHdr, ArkeL1Composite, ArkeL2Hdr, StandaloneViewer };
+enum class RenderMode { VanillaClassicDx12, VanillaDeferredHdr, ArkeL1Composite, ArkeShaderpack, StandaloneViewer };
 
 // Row-major storage, row vectors, D3D clip-space Z in [0, 1].
 using Matrix4 = std::array<float, 16>;
@@ -27,15 +27,23 @@ struct FrameViewContext {
     bool sceneDepthIsReverseZ{};
     bool enableDepthCompare{true};
     bool clearDepthOnly{};
+    float terrainRadius{}; // Horizontal extent of live terrain, zero for unbounded previews.
+    float classicFogDistance{}; // Classic MSAA's native fog band, in blocks. Zero keeps clear samples only.
     float depthEpsilon{0.05F}; // Positive view-space units.
     std::optional<bool> rightHanded; // Defaults to RH in Bedrock modes and LH in StandaloneViewer.
     bool outputSrgbEncode{};
+    bool outputHdr10{};
+    bool hostSkySrgb{true};
     bool useHostSkyFog{};
     bool flipHostTexturesY{};
     float outputRadianceScale{1.0F};
     std::array<float, 3> sunDirection{-0.45F, 0.8F, -0.35F};
     float skyLightScale{1.0F};
     float ambientLight{0.18F};
+    float displayBrightness{0.5F};
+    std::uint32_t animationTick{};
+    float rain{};
+    bool enableTerrainOcclusion{true};
     std::optional<std::array<float, 3>> skyHorizonColor; // Linear RGB, defaults to fogColor.
 };
 
@@ -44,6 +52,7 @@ struct HostFrameAttachments {
     DXGI_FORMAT rtvFormat{DXGI_FORMAT_UNKNOWN};
     // CPU-readable SRV descriptor for a single-sampled, Texture2D<float> depth view.
     std::optional<D3D12_CPU_DESCRIPTOR_HANDLE> sceneDepthSrv;
+    bool sceneDepthComputeReadable{}; // True when host depth is in NON_PIXEL_SHADER_RESOURCE | PIXEL_SHADER_RESOURCE.
     std::uint64_t resourceGeneration{};
     std::uint64_t submissionFence{}; // Signal this value after executing the recorded direct list.
 
@@ -56,6 +65,7 @@ struct HostFrameAttachments {
     UINT hostSampleCount{1};
     UINT hostSampleQuality{};
     std::optional<D3D12_CPU_DESCRIPTOR_HANDLE> hostColorSrv;
+    ID3D12Resource* shaderpackTarget{}; // Optional RGBA32F terrain data destination, in RENDER_TARGET state.
 };
 
 class IRenderBridge {

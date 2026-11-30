@@ -11,6 +11,7 @@ namespace horizon::rd::probe {
 struct HookOps {
     int (*hook)(void* target, void* detour, void** origin, bool suspendThreads);
     bool (*unhook)(void* target, void* detour, bool suspendThreads);
+    bool (*detachWhenIdle)(void* context, void (*detach)(void*)){};
 };
 
 class D3d12TopologyProbe {

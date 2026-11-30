@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -8,9 +9,11 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace horizon::lod {
+class ColorLut;
 
 inline constexpr std::size_t kTileCols = 32;
 inline constexpr std::size_t kTileColumnCount = kTileCols * kTileCols;
@@ -47,6 +50,178 @@ struct TileKeyHash {
 enum class ColumnCoverage : std::uint8_t { Unknown = 0, KnownAir = 1, Occupied = 2 };
 enum class SpanFlags : std::uint8_t { None = 0, Opaque = 1, Water = 2, Translucent = 4 };
 
+inline bool isSingleSlab(std::string_view name) noexcept {
+    return name.ends_with("_slab") && name.find("double") == name.npos;
+}
+
+// Zero is the historical full block. Slabs and snow store their lower/upper
+// planes in eighths. Stairs store the Bedrock direction and upside-down bit.
+inline bool isStairShape(std::uint8_t shape) noexcept { return (shape & 0xf8) == 0x80; }
+// Explicit Bedrock state is optional. Historical snapshots only have facing or a generic fence.
+inline bool hasStairCorner(unsigned shape) noexcept { return (shape >= 0x10 && shape < 0x30) || (shape & 0xf8) == 0xe8; }
+inline std::uint8_t stairCornerShape(unsigned facing, std::string_view corner) noexcept {
+    constexpr std::array<std::string_view,5> names{"inner_left","inner_right","outer_left","outer_right","none"};
+    for (unsigned i=0;i<names.size();++i) {
+        if (names[i]==corner) return static_cast<std::uint8_t>((i==4 ? 0xe8 : 0x10+8*i) | (facing&7));
+    }
+    return static_cast<std::uint8_t>(0x80 | (facing&7));
+}
+inline bool hasFenceConnections(unsigned shape) noexcept { return (shape & 0xf8) == 0xc8 || (shape & 0xf8) == 0xd8; }
+inline std::uint8_t connectedFenceShape(unsigned mask) noexcept { return ((mask & 8) ? 0xd8 : 0xc8) | (mask & 7); }
+inline unsigned fenceConnections(unsigned shape) noexcept { return ((shape & 0x10) >> 1) | (shape & 7); }
+inline bool isFenceShape(std::uint8_t shape) noexcept {
+    return (shape & 0xfe) == 0x90 || shape == 0x94 || hasFenceConnections(shape);
+}
+
+inline bool isPortalShape(std::uint8_t shape) noexcept { return (shape & 0xfe) == 0x92; }
+
+inline bool isGrassPlant(std::string_view name) noexcept {
+    return name == "minecraft:short_grass" || name == "minecraft:tallgrass" || name == "minecraft:fern" ||
+           name == "minecraft:tall_grass" || name == "minecraft:large_fern";
+}
+inline bool isTallFlower(std::string_view name) noexcept {
+    return name == "minecraft:sunflower" || name == "minecraft:lilac" || name == "minecraft:rose_bush" ||
+           name == "minecraft:peony" || name == "minecraft:double_plant";
+}
+inline bool isWaterBlock(std::string_view name) noexcept {
+    return name == "minecraft:water" || name == "minecraft:flowing_water";
+}
+inline std::uint8_t waterShape(int level) noexcept {
+    return level > 0 && level <= 15 ? static_cast<std::uint8_t>(0xf0 | level) : 0;
+}
+
+inline bool isPillar(std::string_view name) noexcept {
+    return name.ends_with("_log") || name == "minecraft:log" || name == "minecraft:log2" ||
+        name == "minecraft:crimson_stem" || name == "minecraft:warped_stem" || name.ends_with("_crimson_stem") ||
+        name.ends_with("_warped_stem") || name == "minecraft:hay_block" || name == "minecraft:bone_block" ||
+        name == "minecraft:basalt" || name == "minecraft:polished_basalt" || name == "minecraft:quartz_pillar" ||
+        name == "minecraft:purpur_pillar" || name == "minecraft:bamboo_block" ||
+        name == "minecraft:stripped_bamboo_block" || name == "minecraft:deepslate";
+}
+inline bool isFullBlockShape(std::uint8_t shape) noexcept {
+    return shape == 0 || shape == 8 || shape == 0xe1 || shape == 0xe2;
+}
+inline std::uint8_t pillarShape(std::string_view axis) noexcept {
+    return axis == "x" ? 0xe1 : axis == "z" ? 0xe2 : 0;
+}
+
+inline bool isSingleFlower(std::string_view name) noexcept {
+    if (!name.starts_with("minecraft:")) return false;
+    name.remove_prefix(10);
+    return name.ends_with("_tulip") || name.ends_with("_sapling") || name == "poppy" ||
+        name == "dandelion" || name == "blue_orchid" || name == "allium" || name == "azure_bluet" ||
+        name == "oxeye_daisy" || name == "cornflower" || name == "lily_of_the_valley" ||
+        name == "wither_rose" || name == "brown_mushroom" || name == "red_mushroom" || name == "torchflower" ||
+        name == "deadbush" || name == "dead_bush" || name == "cactus_flower" || name == "short_dry_grass" || name == "tall_dry_grass" ||
+        name == "crimson_roots" || name == "warped_roots" || name == "nether_sprouts" ||
+        name == "crimson_fungus" || name == "warped_fungus" || name == "open_eyeblossom" ||
+        name == "closed_eyeblossom" || name == "mangrove_propagule" || name == "pitcher_plant" ||
+        name == "weeping_vines" || name == "twisting_vines" || name == "pale_hanging_moss" ||
+        name == "cave_vines" || name.starts_with("cave_vines_") || name == "spore_blossom" ||
+        name == "small_dripleaf_block" || name == "potatoes" || name == "melon_stem";
+}
+
+constexpr std::uint8_t kWheatShape = 0xa8;
+inline std::uint8_t wheatShape(int growth) noexcept { return kWheatShape + std::clamp(growth, 0, 7); }
+inline bool isWheatShape(unsigned shape) noexcept { return shape >= kWheatShape && shape <= kWheatShape + 7; }
+constexpr std::uint8_t kKelpShape = 0xc2, kSeagrassShape = 0xc3;
+constexpr std::uint8_t kLowerSeagrassShape = 0xc4, kUpperSeagrassShape = 0xc5;
+inline std::uint8_t seagrassShape(std::string_view type) noexcept {
+    return type == "double_top" ? kUpperSeagrassShape : type == "double_bot" ? kLowerSeagrassShape : kSeagrassShape;
+}
+constexpr std::uint8_t kReedsShape = 0xc6, kChorusStem = 0xd3, kChorusFlower = 0xd4, kDeadChorusFlower = 0xd5;
+inline bool isChorus(std::string_view name) noexcept {
+    return name == "minecraft:chorus_plant" || name == "minecraft:chorus_flower";
+}
+inline bool isReeds(std::string_view name) noexcept {
+    return name == "minecraft:reeds" || name == "minecraft:sugar_cane";
+}
+constexpr std::array<std::string_view,6> chorusConnections{
+    "minecraft:connection_west","minecraft:connection_east","minecraft:connection_down",
+    "minecraft:connection_up","minecraft:connection_north","minecraft:connection_south"};
+constexpr std::uint8_t kBambooShape = 0x98, kBeaconShape = 0xd6;
+constexpr std::uint8_t kAddonModelShape = 0xd7;
+constexpr std::uint8_t kChainShape = 0xb6, kLanternShape = 0xb9;
+constexpr std::uint8_t kHangingLanternShape = 0xbf;
+inline bool isLantern(std::string_view name) noexcept {
+    return name == "minecraft:lantern" || name == "minecraft:soul_lantern";
+}
+inline std::uint8_t bambooShape(bool thick, std::string_view leaves) noexcept {
+    return kBambooShape + (thick ? 1 : 0) + (leaves == "small_leaves" ? 2 : leaves == "large_leaves" ? 4 : 0);
+}
+inline bool isBambooShape(std::uint8_t s) noexcept { return s >= kBambooShape && s <= kBambooShape + 5; }
+inline bool isChain(std::string_view n) noexcept { return n == "minecraft:chain" || n == "minecraft:iron_chain"; }
+constexpr std::uint8_t kAnvilShape = 0x88, kTorchShape = 0xba;
+inline bool isAnvil(std::string_view n) noexcept {
+    return n == "minecraft:anvil" || n == "minecraft:chipped_anvil" || n == "minecraft:damaged_anvil";
+}
+inline bool isTorch(std::string_view n) noexcept {
+    return n == "minecraft:torch" || n == "minecraft:wall_torch" || n == "minecraft:soul_torch";
+}
+inline std::uint8_t torchShape(std::string_view facing) noexcept {
+    return kTorchShape + (facing == "west" ? 1 : facing == "east" ? 2 : facing == "north" ? 3 : facing == "south" ? 4 : 0);
+}
+inline bool isFenceGate(std::string_view name) noexcept {
+    return name == "minecraft:fence_gate" || name.ends_with("_fence_gate");
+}
+constexpr std::uint8_t kGateShape = 0x30;
+inline bool isGateShape(std::uint8_t shape) noexcept { return (shape & 0xf0) == kGateShape; }
+inline std::uint8_t gateShape(std::string_view facing, int legacy, bool open, bool inWall) noexcept {
+    const int dir = facing == "south" ? 0 : facing == "west" ? 1 : facing == "north" ? 2 :
+                    facing == "east" ? 3 : (legacy & 3);
+    return static_cast<std::uint8_t>(kGateShape | dir | (open ? 4 : 0) | (inWall ? 8 : 0));
+}
+inline std::uint8_t staticModelShape(std::string_view name) noexcept {
+    if (isFenceGate(name)) return kGateShape;
+    if (name == "minecraft:wheat") return kWheatShape;
+    if (name == "minecraft:bamboo") return kBambooShape;
+    if (name == "minecraft:beacon") return kBeaconShape;
+    if (isChain(name)) return kChainShape;
+    if (isTorch(name)) return kTorchShape;
+    if (isAnvil(name)) return kAnvilShape;
+    if (name == "minecraft:lantern" || name == "minecraft:soul_lantern") return kLanternShape;
+    if (isReeds(name)) return kReedsShape;
+    if (name == "minecraft:chorus_plant") return kChorusStem;
+    if (name == "minecraft:chorus_flower") return kChorusFlower;
+    if (name == "minecraft:kelp" || name == "minecraft:kelp_plant") return kKelpShape;
+    if (name == "minecraft:seagrass" || name == "minecraft:tall_seagrass") return kSeagrassShape;
+    if (name == "minecraft:glass_pane" || name.ends_with("_stained_glass_pane")) return 0xd0;
+    if (name == "minecraft:iron_bars") return 0xd1;
+    if (name == "minecraft:carpet" || name.ends_with("_carpet")) return 0xd2;
+    if (isSingleFlower(name)) return 0xc0;
+    return 0;
+}
+
+inline bool isPaneShape(std::uint8_t shape) noexcept { return shape == 0xd0 || shape == 0xd1; }
+inline bool isPlantShape(std::uint8_t shape) noexcept { return isWheatShape(shape) || (shape >= 0xc0 && shape <= kReedsShape); }
+
+inline bool isTrapdoor(std::string_view name) noexcept {
+    return name == "minecraft:trapdoor" || name.ends_with("_trapdoor");
+}
+inline bool isThinBoxShape(std::uint8_t shape) noexcept {
+    return (shape >= 0xa0 && shape <= 0xa5) || (shape >= 0xb0 && shape <= 0xb5);
+}
+inline std::uint8_t trapdoorShape(bool open, bool upper, int direction) noexcept {
+    return open ? static_cast<std::uint8_t>(0xa2 + (direction & 3)) : static_cast<std::uint8_t>(0xa0 + upper);
+}
+
+inline std::uint8_t fenceShape(std::string_view name) noexcept {
+    if (name.ends_with("_wall")) return 0x94;
+    if (name == "minecraft:fence" || name.ends_with("_fence"))
+        return name == "minecraft:nether_brick_fence" ? 0x91 : 0x90;
+    return 0;
+}
+
+inline std::uint8_t verticalShape(std::string_view name, bool upperSlab, int snowHeight,
+                                 int stairDirection = -1) noexcept {
+    if (name.ends_with("_stairs") && stairDirection >= 0 && stairDirection <= 3)
+        return static_cast<std::uint8_t>(0x80 | (upperSlab ? 4 : 0) | stairDirection);
+    if (isSingleSlab(name)) return upperSlab ? 0x48 : 0x04;
+    if (name == "minecraft:snow_layer" && snowHeight >= 0 && snowHeight <= 7)
+        return static_cast<std::uint8_t>(snowHeight + 1);
+    return 0;
+}
+
 struct HeightSpan {
     std::int16_t y0{};
     std::int16_t y1{};
@@ -55,7 +230,7 @@ struct HeightSpan {
     std::uint8_t skyLight{};
     std::uint8_t blockLight{};
     std::uint8_t flags{};
-    std::uint8_t reserved{};
+    std::uint8_t shape{};
 
     bool operator==(const HeightSpan&) const = default;
 };
@@ -89,6 +264,17 @@ struct LodTile {
         }
         return std::span{spans}.subspan(first, last - first);
     }
+    [[nodiscard]] bool missingColumn(std::size_t index) const noexcept {
+        return coverage[index] == ColumnCoverage::Unknown && columnSpanOffset[index] == columnSpanOffset[index + 1];
+    }
+    [[nodiscard]] bool hasMissingColumns() const noexcept {
+        for (std::size_t i = 0; i < coverage.size(); ++i)
+            if (missingColumn(i)) return true;
+        return false;
+    }
+    [[nodiscard]] bool hasSurfaceDetail(const ColorLut* resources = nullptr) const;
+    [[nodiscard]] bool hasBeacon() const;
+    [[nodiscard]] bool hasBamboo() const;
 };
 
 struct SubChunkSnapshot {
@@ -106,6 +292,7 @@ struct SubChunkSnapshot {
     std::array<std::uint8_t, kSectionBlockCount> blockLight{};
     std::array<std::uint16_t, kSectionColumnCount> biomeIds{};
     std::vector<std::string> materialPalette{"minecraft:air"};
+    std::vector<std::uint8_t> materialShapes{0}; // Parallel to the palette when state is available.
     std::vector<std::string> biomePalette{"minecraft:unknown"};
 
     [[nodiscard]] static constexpr std::size_t blockIndex(

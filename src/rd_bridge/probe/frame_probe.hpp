@@ -115,6 +115,7 @@ struct SubChunkCopyStats {
     bool hasSkyLight{};
     bool hasBlockLight{};
     bool hasMaxSkyLight{};
+    bool borderLightContended{};
     bool knownAir{};
 };
 

@@ -3,7 +3,7 @@
 #include "offline_io/binary.hpp"
 
 #include <array>
-#include <unordered_map>
+#include <map>
 
 namespace horizon::leveldb_importer {
 namespace {
@@ -35,15 +35,78 @@ std::size_t readCount(Cursor& input, std::size_t elementSize) {
 
 void skipNbt(Cursor& input, std::uint8_t type, unsigned depth);
 
-void readCompound(Cursor& input, unsigned depth, std::string_view* blockName = nullptr) {
+struct BlockEntry {
+    std::string_view name;
+    bool upperSlab{};
+    int snowHeight{-1}, age{}, growth{};
+    std::string_view stairCorner;
+    std::uint8_t chorusMask{};
+    int stairDirection{-1};
+    bool portalAlongZ{}, open{}, upperPlant{}, inWall{};
+    int facing{};
+    bool thickBamboo{}, hanging{};
+    std::string_view bambooLeaves, torchFacing, cardinal;
+    std::uint8_t pillar{}, liquid{}, seagrass{kSeagrassShape};
+};
+
+void readCompound(Cursor& input, unsigned depth, BlockEntry* block = nullptr, bool states = false) {
     for (;;) {
         const auto type = input.le<std::uint8_t>();
         if (type == 0) {
             return;
         }
         const auto name = readString(input);
-        if (blockName && name == "name" && type == 8) {
-            *blockName = readString(input);
+        if (block && !states && name == "name" && type == 8) {
+            block->name = readString(input);
+        } else if (block && !states && name == "states" && type == 10) {
+            readCompound(input, depth + 1, block, true);
+        } else if (states && name == "minecraft:vertical_half" && type == 8) {
+            block->upperSlab = readString(input) == "top";
+        } else if (states && (name == "top_slot_bit" || name == "upside_down_bit") && type == 1) {
+            block->upperSlab = input.le<std::uint8_t>() != 0;
+        } else if (states && name == "upper_block_bit" && type == 1) {
+            block->upperPlant = input.le<std::uint8_t>() != 0;
+        } else if (states && name.starts_with("minecraft:connection_") && type == 1) {
+            const auto it=std::ranges::find(chorusConnections,name);
+            const auto on=input.le<std::uint8_t>();
+            if (it!=chorusConnections.end()) {
+                block->chorusMask|=0x40u;
+                if (on) block->chorusMask|=std::uint8_t(1u<<(it-chorusConnections.begin()));
+            }
+        } else if (states && name == "minecraft:corner" && type == 8) {
+            block->stairCorner = readString(input);
+        } else if (states && name == "growth" && type == 3) {
+            block->growth = input.le<std::int32_t>();
+        } else if (states && name=="age" && type==3) {
+            block->age=input.le<std::int32_t>();
+        } else if (states && name == "hanging" && type == 1) {
+            block->hanging = input.le<std::uint8_t>() != 0;
+        } else if (states && name == "in_wall_bit" && type == 1) {
+            block->inWall = input.le<std::uint8_t>() != 0;
+        } else if (states && name == "open_bit" && type == 1) {
+            block->open = input.le<std::uint8_t>() != 0;
+        } else if (states && (name == "direction" || name == "facing_direction") && type == 3) {
+            block->facing = input.le<std::int32_t>();
+        } else if (states && name == "liquid_depth" && type == 3) {
+            block->liquid = waterShape(input.le<std::int32_t>());
+        } else if (states && name == "minecraft:cardinal_direction" && type == 8) {
+            block->cardinal = readString(input);
+        } else if (states && name == "torch_facing_direction" && type == 8) {
+            block->torchFacing = readString(input);
+        } else if (states && name == "bamboo_leaf_size" && type == 8) {
+            block->bambooLeaves = readString(input);
+        } else if (states && name == "bamboo_stalk_thickness" && type == 8) {
+            block->thickBamboo = readString(input) == "thick";
+        } else if (states && name == "pillar_axis" && type == 8) {
+            block->pillar = pillarShape(readString(input));
+        } else if (states && name == "sea_grass_type" && type == 8) {
+            block->seagrass = seagrassShape(readString(input));
+        } else if (states && name == "portal_axis" && type == 8) {
+            block->portalAlongZ = readString(input) == "z";
+        } else if (states && name == "weirdo_direction" && type == 3) {
+            block->stairDirection = input.le<std::int32_t>();
+        } else if (states && name == "height" && type == 3) {
+            block->snowHeight = input.le<std::int32_t>();
         } else {
             skipNbt(input, type, depth);
         }
@@ -81,23 +144,24 @@ void skipNbt(Cursor& input, std::uint8_t type, unsigned depth) {
     }
 }
 
-std::string_view blockName(Cursor& input) {
+BlockEntry readBlockEntry(Cursor& input) {
     if (input.le<std::uint8_t>() != 10) {
         invalid("Bedrock block palette entry is not an NBT compound");
     }
     static_cast<void>(readString(input)); // Root tag name is normally empty.
-    std::string_view result;
+    BlockEntry result;
     readCompound(input, 0, &result);
-    if (result.empty()) {
+    if (result.name.empty()) {
         invalid("Missing name in Bedrock block palette");
     }
     return result;
 }
 
 using Layer = std::array<std::uint16_t, kSectionBlockCount>;
+using MaterialIds = std::map<std::pair<std::string_view, std::uint8_t>, std::uint16_t>;
 
 bool readLayer(Cursor& input, std::uint8_t version, Layer* layer, SubChunkSnapshot& snapshot,
-    std::unordered_map<std::string_view, std::uint16_t>& materialIds, bool* hasWater) {
+    MaterialIds& materialIds, bool* hasWater) {
     const auto header = input.le<std::uint8_t>();
     if ((header & 1) != 0) {
         return false;
@@ -120,10 +184,33 @@ bool readLayer(Cursor& input, std::uint8_t version, Layer* layer, SubChunkSnapsh
     std::vector<std::uint16_t> palette;
     palette.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i) {
-        const auto name = blockName(input);
+        const auto entry = readBlockEntry(input);
+        const auto name = entry.name;
         std::uint16_t id = kAirMaterialId;
         if (layer && !isAir(name)) {
-            if (const auto found = materialIds.find(name); found != materialIds.end()) {
+            auto shape = verticalShape(name, entry.upperSlab, entry.snowHeight, entry.stairDirection);
+            if (name == "minecraft:oak_stairs" && isStairShape(shape)) shape = stairCornerShape(shape,entry.stairCorner);
+            if (name == "minecraft:oak_fence" && (entry.chorusMask&0x40))
+                shape = connectedFenceShape((entry.chorusMask&3) | ((entry.chorusMask>>2)&12));
+            if (name == "minecraft:wheat") shape = wheatShape(entry.growth);
+            if (name=="minecraft:chorus_plant") shape=entry.chorusMask;
+            if (name=="minecraft:chorus_flower") shape=entry.age>=5?kDeadChorusFlower:kChorusFlower;
+            if (isWaterBlock(name)) shape = entry.liquid;
+            if (isPillar(name)) shape = entry.pillar;
+            if (isAnvil(name)) shape = kAnvilShape + (entry.cardinal == "east" || entry.cardinal == "west" ||
+                (entry.cardinal.empty() && (entry.facing & 1)));
+            if (isTorch(name)) shape = torchShape(entry.torchFacing);
+            if (name == "minecraft:bamboo") shape = bambooShape(entry.thickBamboo, entry.bambooLeaves);
+            if (isChain(name)) shape = kChainShape + (entry.pillar & 3);
+            if (isLantern(name)) shape = entry.hanging ? kHangingLanternShape : kLanternShape;
+            if (name == "minecraft:seagrass") shape = entry.seagrass;
+            if (isGrassPlant(name) || isTallFlower(name)) shape = 0xc0 | entry.upperPlant;
+            if (name == "minecraft:portal") shape = 0x92 | entry.portalAlongZ;
+            if (isTrapdoor(name)) shape = trapdoorShape(entry.open, entry.upperSlab, entry.facing);
+            if (isFenceGate(name)) shape = gateShape(entry.cardinal,entry.facing,entry.open,entry.inWall);
+            if (name == "minecraft:end_rod") shape = static_cast<std::uint8_t>(0xb0 + std::clamp(entry.facing, 0, 5));
+            const auto key = std::pair{name, shape};
+            if (const auto found = materialIds.find(key); found != materialIds.end()) {
                 id = found->second;
             } else {
                 if (snapshot.materialPalette.size() >= kUnknownMaterialId) {
@@ -131,7 +218,8 @@ bool readLayer(Cursor& input, std::uint8_t version, Layer* layer, SubChunkSnapsh
                 }
                 id = static_cast<std::uint16_t>(snapshot.materialPalette.size());
                 snapshot.materialPalette.emplace_back(name);
-                materialIds.emplace(name, id);
+                snapshot.materialShapes.push_back(shape);
+                materialIds.emplace(key, id);
             }
         }
         palette.push_back(id);
@@ -190,7 +278,7 @@ std::optional<DecodedSubChunk> decodeSubChunk(const RawSubChunkRecord& record) {
         if (layers == 0) {
             snapshot.mainLayer.fill(kAirMaterialId);
         }
-        std::unordered_map<std::string_view, std::uint16_t> materials;
+        MaterialIds materials;
         for (unsigned i = 0; i < layers; ++i) {
             Layer* layer = nullptr;
             if (i == 0) {

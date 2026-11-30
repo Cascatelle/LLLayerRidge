@@ -24,6 +24,7 @@ option_end()
 
 add_requires("nlohmann_json v3.12.0", "stb 2025.03.14")
 add_requires("sqlite3 3.54.0+100", "zstd v1.5.7", "zlib v1.3.2", "snappy 1.2.2")
+add_requires("lmdb 0.9.31")
 
 if has_config("with_bedrock") then
     add_repositories("levimc-repo https://github.com/LiteLDev/xmake-repo.git")
@@ -68,11 +69,26 @@ rule("hlsl_dxc")
         local output = path.join(root, "build", "generated", "shaders")
         os.mkdir(output)
         local shaders = {
+            {source = "lod_bounds", stage = "vs", entry = "VSMain", name = "lod_bounds_vs"},
             {source = "lod_opaque", stage = "vs", entry = "VSMain", name = "lod_opaque_vs"},
-            {source = "lod_opaque", stage = "ps", entry = "PSMain", name = "lod_opaque_ps"},
+            {source = "lod_opaque", stage = "ps", entry = "PSShaderpackWater", name = "lod_shaderpack_water_ps"},
+            {source = "lod_opaque", stage = "ps", entry = "PSShaderpack", name = "lod_shaderpack_ps"},
+            {source = "lod_opaque", stage = "ps", entry = "PSOpaque", name = "lod_opaque_ps"},
+            {source = "lod_opaque", stage = "ps", entry = "PSTransparent", name = "lod_transparent_ps"},
             {source = "lod_composite", stage = "vs", entry = "VSMain", name = "lod_composite_vs"},
             {source = "lod_composite", stage = "ps", entry = "PSMain", name = "lod_composite_ps"},
             {source = "lod_composite", stage = "ps", entry = "PSMainHwDepth", name = "lod_composite_hwdepth_ps"},
+            {source = "v2_hiz", stage = "cs", entry = "CSHiZCopy", name = "v2_hiz_copy_cs"},
+            {source = "v2_hiz", stage = "cs", entry = "CSHiZReduce", name = "v2_hiz_reduce_cs"},
+            {source = "v2_select_cull", stage = "cs", entry = "CSSelectAndCull", name = "v2_select_cull_cs"},
+            {source = "v2_quad_render", stage = "vs", entry = "VSMain", name = "v2_quad_vs"},
+            {source = "v2_quad_render", stage = "ps", entry = "PSOpaque", name = "v2_quad_opaque_ps"},
+            {source = "v2_quad_render", stage = "ps", entry = "PSCutout", name = "v2_quad_cutout_ps"},
+            {source = "v2_quad_render", stage = "ps", entry = "PSWater", name = "v2_quad_water_ps"},
+            {source = "v2_quad_render", stage = "ps", entry = "PSTranslucent", name = "v2_quad_translucent_ps"},
+            {source = "v2_quad_render", stage = "ps", entry = "PSShaderpackOpaque", name = "v2_quad_shaderpack_opaque_ps"},
+            {source = "v2_quad_render", stage = "ps", entry = "PSShaderpackCutout", name = "v2_quad_shaderpack_cutout_ps"},
+            {source = "v2_quad_render", stage = "ps", entry = "PSShaderpackWater", name = "v2_quad_shaderpack_water_ps"},
         }
         for _, item in ipairs(shaders) do
             local source = path.join(root, "src", "lod_render_d3d12", "shaders", item.source .. ".hlsl")
@@ -103,7 +119,7 @@ target_end()
 target("lod_storage")
     set_kind("static")
     add_deps("lod_core", {public = true})
-    add_packages("sqlite3", "zstd", {public = true})
+    add_packages("sqlite3", "zstd", "lmdb", {public = true})
     add_files("src/lod_storage/src/*.cpp")
     add_headerfiles("src/lod_storage/include/(horizon/lod_storage/*.hpp)")
     add_includedirs("src/lod_storage/include", {public = true})
@@ -180,7 +196,7 @@ target_end()
 
 target("lod_viewer")
     set_kind("binary")
-    add_deps("lod_core", "lod_render_d3d12", "leveldb_importer")
+    add_deps("lod_core", "lod_render_d3d12", "leveldb_importer", "lod_engine")
     add_syslinks("d3d12", "dxgi", "user32", "gdi32", "ole32", "windowscodecs")
     add_files("apps/lod_viewer/main.cpp")
 target_end()
@@ -203,6 +219,7 @@ target("rd_bridge_live_tests")
 target_end()
 
 target("horizon_bedrock")
+    local horizon_version = "2.0.5"
     set_kind("shared")
     set_symbols("debug")
     set_enabled(has_config("with_bedrock"))
@@ -218,7 +235,7 @@ target("horizon_bedrock")
         add_rules("@levibuildscript/modpacker", {
             modName = "HorizonBedrock",
             modFile = "horizon_bedrock.dll",
-            modVersion = "1.0.0"
+            modVersion = horizon_version
         })
         add_packages("levilamina", "levibuildscript", "glm", "nlohmann_json")
         add_deps("rd_bridge_probe", "rd_bridge_live", "lod_engine")
@@ -226,7 +243,9 @@ target("horizon_bedrock")
         add_cxxflags("-Wno-microsoft-cast", "-Wno-invalid-offsetof", "-Wno-overloaded-virtual",
             "-Wno-ignored-qualifiers", "-Wno-missing-field-initializers", "-Wno-pragma-system-header-outside-header",
             {tools = {"clang_cl"}})
-        add_syslinks("user32")
+        add_defines('HORIZON_VERSION="' .. horizon_version .. '"')
+        add_shflags("/PDBALTPATH:%_PDB%", {force = true})
+        add_syslinks("user32", "gdi32")
         add_files("src/mc_adapter/v26_60_9/*.cpp")
         add_headerfiles("src/mc_adapter/v26_60_9/*.hpp", "src/rd_bridge/**.hpp")
     end

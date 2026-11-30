@@ -24,7 +24,7 @@ inline std::size_t surfaceIndex(std::uint8_t flags) {
 
 inline bool sameSurface(const HeightSpan& a, const HeightSpan& b) noexcept {
     return a.materialId == b.materialId && a.biomeId == b.biomeId && a.skyLight == b.skyLight
-        && a.blockLight == b.blockLight && a.flags == b.flags && a.reserved == b.reserved;
+        && a.blockLight == b.blockLight && a.flags == b.flags && a.shape == b.shape;
 }
 
 inline void appendSpan(std::vector<HeightSpan>& spans, HeightSpan span) {
@@ -37,15 +37,21 @@ inline void appendSpan(std::vector<HeightSpan>& spans, HeightSpan span) {
 
 inline void appendColumn(LodTile& tile, std::size_t column, const SurfaceSpans& surfaces, bool complete) {
     const auto first = tile.spans.size();
+    unsigned populated = 0;
     for (const auto& spans : surfaces) {
+        if (spans.empty()) continue;
+        ++populated;
         tile.spans.insert(tile.spans.end(), spans.begin(), spans.end());
     }
     if (tile.spans.size() > std::numeric_limits<std::uint32_t>::max()) {
         throw std::length_error("Too many spans for LodTile offsets");
     }
-    std::ranges::sort(std::span{tile.spans}.subspan(first), [](const HeightSpan& a, const HeightSpan& b) {
-        return std::tie(a.y0, a.y1, a.flags) < std::tie(b.y0, b.y1, b.flags);
-    });
+    // Each individual surface is already ordered by height.
+    if (populated > 1) {
+        std::ranges::sort(std::span{tile.spans}.subspan(first), [](const HeightSpan& a, const HeightSpan& b) {
+            return std::tie(a.y0, a.y1, a.flags) < std::tie(b.y0, b.y1, b.flags);
+        });
+    }
     tile.columnSpanOffset[column + 1] = static_cast<std::uint32_t>(tile.spans.size());
     if (complete) {
         tile.coverage[column] = tile.spans.size() == first ? ColumnCoverage::KnownAir : ColumnCoverage::Occupied;

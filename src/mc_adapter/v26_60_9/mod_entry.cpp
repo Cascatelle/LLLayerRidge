@@ -1,4 +1,21 @@
+#include "rd_bridge/probe/hook_activity.hpp"
+#include "ll/api/thread/GlobalThreadPauser.h"
+#include <Windows.h>
+#include <TlHelp32.h>
+
+extern "C" IMAGE_DOS_HEADER __ImageBase;
+#include "mc/world/level/Tick.h"
+#include "mc/world/level/Weather.h"
+#include "mc/world/level/storage/LevelData.h"
+#include "settings_menu.hpp"
+#include "cache_panel.hpp"
+#include "mc/client/options/IOptionRegistry.h"
+#include "pre_generation.hpp"
+#include "mc/server/ServerLevel.h"
+#include "mc/client/gui/GuiData.h"
 #include "snapshot_adapter.hpp"
+#include "native_model_baker.hpp"
+#include "section_read_lock.hpp"
 #include "horizon/lod_core/color_lut.hpp"
 #include "horizon/lod_core/mesher.hpp"
 #include "horizon/lod_engine/lod_engine.hpp"
@@ -15,6 +32,9 @@
 #include "ll/api/mod/RegisterHelper.h"
 #include "ll/api/service/Bedrock.h"
 #include "mc/client/game/IClientInstance.h"
+#include "mc/client/game/IMinecraftGame.h"
+#include "mc/deps/core/utility/FilePathManager.h"
+#include "mc/network/GameConnectionInfo.h"
 #include "mc/client/multiplayer/ClientLevel.h"
 #include "mc/client/player/LocalPlayer.h"
 #include "mc/client/renderer/chunks/RenderChunkCoordinator.h"
@@ -68,6 +88,15 @@ namespace horizon::mc::v26_60_9 {
 namespace {
 
 namespace probe = rd::probe;
+
+void applyVoxelRadius(rd::live::D3d12RenderBridge& bridge,unsigned radius) {
+    auto pass=bridge.v2PassOptions();
+    pass.maxRadiusBlocks=radius*16.0F;
+    bridge.setV2PassOptions(pass);
+    auto settings=bridge.settings();
+    settings.lodFar=std::max(settings.lodFar,pass.maxRadiusBlocks*1.5F);
+    bridge.updateSettings(settings);
+}
 using Json = nlohmann::json;
 using Registry = ll::mod::ModManagerRegistry;
 using ModEvent = Registry::ModCallbackType;
@@ -118,6 +147,27 @@ std::uint64_t readUnsigned(const Json& json, const char* key, std::uint64_t fall
     throw std::invalid_argument(std::string(key) + " must be a non-negative integer");
 }
 
+void saveRadius(const std::filesystem::path& path, unsigned radius) {
+    Json settings = Json::object();
+    if (std::filesystem::exists(path)) {
+        std::ifstream input(path, std::ios::binary);
+        input >> settings;
+        if (!settings.is_object()) throw std::invalid_argument("Expected a config object");
+    }
+    settings["lodRadiusChunks"] = radius;
+    auto temporary = path;
+    temporary += L".radius.tmp";
+    std::filesystem::create_directories(path.parent_path());
+    std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+    output << settings.dump(2) << '\n';
+    output.close();
+    if (!output || !MoveFileExW(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        std::error_code ignored;
+        std::filesystem::remove(temporary,ignored);
+        throw std::runtime_error("Could not save config.json");
+    }
+}
+
 Config loadConfig(const std::filesystem::path& path, bool reload = false) {
     Json json = Json::object();
     const bool exists = std::filesystem::exists(path);
@@ -140,11 +190,13 @@ Config loadConfig(const std::filesystem::path& path, bool reload = false) {
     config.enableSingleplayerPreImport = json.value("enableSingleplayerPreImport", config.enableSingleplayerPreImport);
     config.extendVanillaFog = json.value("extendVanillaFog", config.extendVanillaFog);
     config.lodRadiusChunks = static_cast<unsigned>(std::clamp<std::uint64_t>(
-        readUnsigned(json, "lodRadiusChunks", config.lodRadiusChunks), 16, 256));
+        readUnsigned(json, "lodRadiusChunks", config.lodRadiusChunks), 16, 4096));
     config.reloadConfigHotkeyVk = static_cast<int>(std::clamp<std::uint64_t>(readUnsigned(json, "reloadConfigHotkeyVk", VK_F10), 1, 254));
     config.toggleLodHotkeyVk = static_cast<int>(std::clamp<std::uint64_t>(
         readUnsigned(json, "toggleLodHotkeyVk", VK_F9), 1, 254));
     config.pocMode = json.value("pocMode", config.pocMode);
+    if (config.pocMode != "off" && config.pocMode != "occlusion_ring" && config.pocMode != "sqlite_preview")
+        throw std::invalid_argument("Unknown pocMode in config.json");
     config.pocWorldDbPath = json.value("pocWorldDbPath", config.pocWorldDbPath);
     config.lodNear = std::clamp(json.value("lodNear", config.lodNear), 0.1F, 128.0F);
     config.lodFar = std::clamp(json.value("lodFar", config.lodFar), 256.0F, 65536.0F);
@@ -296,31 +348,6 @@ probe::ViewSample copyView(const ViewRenderObject& object) noexcept {
 
 struct HookRegistrations;
 
-// The 26.60.9 SpinLockImpl only exports blocking lock(). Use its uncontended
-// acquisition and re-entry rules, leaving a section for the next scan on contention.
-class SectionReadLock {
-public:
-    explicit SectionReadLock(SpinLockImpl& lock) : lock_(lock) {
-        static thread_local const auto thread = std::hash<std::thread::id>{}(std::this_thread::get_id());
-        auto expected = static_cast<std::uint64_t>(lock_.mNoThreadId);
-        if (lock_.mOwnerThread->compare_exchange_strong(expected, thread)) {
-            lock_.mOwnerRefCount = 1;
-            owns_ = true;
-        } else if (expected == thread && lock_.mOwnerRefCount != 0xFFFFFFFEu) {
-            lock_.mOwnerRefCount = static_cast<std::uint32_t>(lock_.mOwnerRefCount) + 1;
-            owns_ = true;
-        }
-    }
-    ~SectionReadLock() { if (owns_) lock_.unlock(); }
-    explicit operator bool() const noexcept { return owns_; }
-    SectionReadLock(const SectionReadLock&) = delete;
-    SectionReadLock& operator=(const SectionReadLock&) = delete;
-
-private:
-    SpinLockImpl& lock_;
-    bool owns_{};
-};
-
 struct ScannedChunk {
     const LevelChunk* instance{};
     std::bitset<256> copied;
@@ -355,11 +382,26 @@ public:
     void onRenderLevel(const LevelRenderer& renderer, const FrameRenderObject& frame) noexcept;
     void onSetupCamera(probe::SampleStamp stamp, const LevelRendererPlayer& player, float argument) noexcept;
     void restoreFog(LevelRendererPlayer& player) noexcept;
+    float terrainFogExtension(const LevelRendererPlayer& player, const FrameRenderObject& frame) noexcept;
     void onSetupFog(LevelRendererPlayer& player, float intensity) noexcept;
     void onWillChangeDimension() noexcept;
     void onAreaChanged(BlockSource& source, const BlockPos& min, const BlockPos& max) noexcept;
-    void onSubChunkLoaded(ClientLevel& level, LevelChunk& chunk, short y) noexcept;
+    void onSubChunkLoaded(ClientLevel& level, ChunkSource& source, LevelChunk& chunk, short y) noexcept;
     void onLeaveGame(ClientLevel& level) noexcept;
+    void onServerTick(Level& level, std::chrono::steady_clock::duration hostWork) noexcept {
+        observe([&] {
+            if (!engine_) return;
+            const auto epoch = liveEpoch_.load();
+            {
+                std::lock_guard target(targetMutex_);
+                if (!acceptingGeneration_) { generation_.retire(&level); return; }
+                if (epoch && generationEpoch_ == epoch && !generationServer_ && !generationSavePath_.empty() &&
+                    level.hasLevelStorage() && level.getLevelStorage().getFullPath().value == generationSavePath_)
+                    generationServer_ = &level;
+            }
+            generation_.tick(level,epoch,*engine_,revision_,hostWork);
+        });
+    }
 
 private:
     enum class Trigger { None, Hotkey, File, Automatic };
@@ -385,8 +427,9 @@ private:
     void closeLiveWorld() noexcept;
     void updateLiveWorld(const LevelRenderer& renderer, const probe::ViewSample& view, rd::live::CameraState& camera);
     void scanLiveChunks(BlockSource& source, const lod_engine::Camera& camera);
-    bool submitSection(const LevelChunk& chunk, const SubChunk& section, std::int64_t epoch, std::int32_t dim);
-    void submitChangedSection(LevelChunk& chunk, short y, std::int64_t epoch, std::int32_t dim);
+    bool submitSection(const LevelChunk& chunk, const SubChunk& section, std::int64_t epoch, std::int32_t dim, const LightNeighbors& neighbors, bool& contended);
+    void submitChangedSection(LevelChunk& chunk, short y, std::int64_t epoch, std::int32_t dim, const LightNeighbors& neighbors);
+    void deferSection(std::int64_t epoch, const ChunkPos& pos, short y);
     void retryChangedSections(BlockSource& source, const lod_engine::Camera& camera);
 
     // LeviLamina owns lifecycle calls. Keep worker joins and registrar destruction out of DLL detach.
@@ -401,9 +444,22 @@ private:
     std::atomic_uint radiusChunks_{128};
     unsigned openedRadius_{};
     bool reloadDown_{};
+    std::atomic<std::int64_t> refreshScanEpoch_{};
+    std::atomic<std::int64_t> missedEditEpoch_{};
+    PreGeneration generation_;
+    std::mutex targetMutex_;
+    Level* generationServer_{};
+    bool acceptingGeneration_{true}; // protected by targetMutex_
+    std::string generationSavePath_;
+    ChunkPos generationCenter_{0,0};
+    unsigned generationSide_{};
+    std::int64_t generationEpoch_{};
+    int generationDimension_{};
+    std::chrono::steady_clock::time_point nextGenerationHud_{};
+    ui::GenerationState lastGenerationState_{};
     std::chrono::steady_clock::time_point nextReload_{};
     void applyLiveConfig(const Config& config) {
-        if (renderBridge_) renderBridge_->updateSettings({config_.lodNear, config_.lodFar,
+        if (renderBridge_) renderBridge_->updateSettings({config.lodNear, config.lodFar,
             config.lodFogStart, config.lodFogEnd, config.hdrRadianceScale});
         radiusChunks_ = config.lodRadiusChunks;
         extendFog_ = config.extendVanillaFog;
@@ -417,13 +473,19 @@ private:
     probe::ModEnvironmentSnapshot environment_;
     std::shared_mutex callbackMutex_;
     bool enabled_{};
+    std::chrono::steady_clock::time_point nextEngineRetry_{};
+    std::int64_t deferredOpenEpoch_{};
+    std::int32_t deferredOpenDimension_{};
+    std::chrono::steady_clock::time_point retryOpenAt_{};
     std::atomic<std::uint64_t> frameSeq_{};
     std::atomic<std::uint64_t> nextSampleFrame_{};
     std::atomic_flag sampling_ = ATOMIC_FLAG_INIT;
     std::atomic<std::uint64_t> revision_{};
-    std::atomic<const ClientLevel*> liveLevel_{}, leavingLevel_{};
+    std::atomic<const ClientLevel*> liveLevel_{};
+    std::atomic<std::weak_ptr<Bedrock::EnableNonOwnerReferences::ControlBlock>> leavingWorld_;
     std::atomic<std::int64_t> liveEpoch_{};
     std::atomic<std::int32_t> liveDimension_{};
+    bool liveTransparentLeaves_{true};
     std::atomic_bool showLive_{true};
     bool toggleDown_{};
     std::chrono::steady_clock::time_point nextToggle_{};
@@ -433,6 +495,7 @@ private:
         ChunkPos chunk;
         short y;
         unsigned attempts;
+        std::uint64_t readyFrame;
     };
     std::mutex retryMutex_;
     std::deque<DeferredSection> retrySections_;
@@ -461,12 +524,37 @@ private:
 
 LL_TYPE_INSTANCE_HOOK(RenderLevelHook, ll::memory::HookPriority::High, LevelRenderer,
                       &LevelRenderer::renderLevel, void, ScreenContext& screen, const FrameRenderObject& frame) {
+    probe::HookActivity activity;
     HorizonMod::instance().onRenderLevel(*this, frame);
+    // The prepared terrain pass reads the resolved biome fog, after setupFog has run.
+    // Only its distance is borrowed for this call, including on an exceptional return.
+    struct FogScope {
+        FogDistanceSetting* setting{};
+        float start{}, end{}, offset{};
+        ~FogScope() {
+            if (!setting) return;
+            if (setting->mStart == start + offset) setting->mStart = start;
+            if (setting->mEnd == end + offset) setting->mEnd = end;
+        }
+    } fog;
+    if (auto& player = mLevelRendererPlayer) {
+        const auto offset = HorizonMod::instance().terrainFogExtension(*player, frame);
+        if (offset > 0) {
+            auto& setting = *player->mCurrentDistanceFog;
+            fog.setting = &setting;
+            fog.start = setting.mStart;
+            fog.end = setting.mEnd;
+            fog.offset = offset;
+            setting.mStart += offset;
+            setting.mEnd += offset;
+        }
+    }
     origin(screen, frame);
 }
 
 LL_TYPE_INSTANCE_HOOK(SetupCameraHook, ll::memory::HookPriority::Normal, LevelRendererPlayer,
                       &LevelRendererPlayer::setupCamera, void, mce::Camera& camera, float argument) {
+    probe::HookActivity activity;
     auto& mod = HorizonMod::instance();
     const auto stamp = mod.setupCameraStamp();
     origin(camera, argument);
@@ -477,6 +565,7 @@ LL_TYPE_INSTANCE_HOOK(SetupCameraHook, ll::memory::HookPriority::Normal, LevelRe
 
 LL_TYPE_INSTANCE_HOOK(SetupFogHook, ll::memory::HookPriority::Normal, LevelRendererPlayer,
                       &LevelRendererPlayer::$setupFog, void, ScreenContext& screen, float skyIntensityOverride) {
+    probe::HookActivity activity;
     auto& mod = HorizonMod::instance();
     mod.restoreFog(*this);
     origin(screen, skyIntensityOverride);
@@ -485,6 +574,7 @@ LL_TYPE_INSTANCE_HOOK(SetupFogHook, ll::memory::HookPriority::Normal, LevelRende
 
 LL_TYPE_INSTANCE_HOOK(DimensionHook, ll::memory::HookPriority::Normal, LevelRendererPlayer,
                       &LevelRendererPlayer::$onWillChangeDimension, void, Player& player) {
+    probe::HookActivity activity;
     HorizonMod::instance().onWillChangeDimension();
     origin(player);
 }
@@ -492,6 +582,7 @@ LL_TYPE_INSTANCE_HOOK(DimensionHook, ll::memory::HookPriority::Normal, LevelRend
 LL_TYPE_INSTANCE_HOOK(AreaChangedHook, ll::memory::HookPriority::Normal, RenderChunkCoordinator,
                       &RenderChunkCoordinator::$onAreaChanged, void,
                       BlockSource& source, const BlockPos& min, const BlockPos& max) {
+    probe::HookActivity activity;
     origin(source, min, max);
     HorizonMod::instance().onAreaChanged(source, min, max);
 }
@@ -499,31 +590,92 @@ LL_TYPE_INSTANCE_HOOK(AreaChangedHook, ll::memory::HookPriority::Normal, RenderC
 LL_TYPE_INSTANCE_HOOK(SubChunkLoadedHook, ll::memory::HookPriority::Normal, ClientLevel,
                       &ClientLevel::$onSubChunkLoaded, void,
                       ChunkSource& source, LevelChunk& chunk, short y, bool visibilityChanged) {
+    probe::HookActivity activity;
     origin(source, chunk, y, visibilityChanged);
-    HorizonMod::instance().onSubChunkLoaded(*this, chunk, y);
+    HorizonMod::instance().onSubChunkLoaded(*this, source, chunk, y);
 }
 
 LL_TYPE_INSTANCE_HOOK(LeaveGameHook, ll::memory::HookPriority::Normal, ClientLevel,
                       &ClientLevel::$startLeaveGame, void) {
+    probe::HookActivity activity;
     HorizonMod::instance().onLeaveGame(*this);
     origin();
 }
 
-using CameraHooks = ll::memory::HookRegistrar<RenderLevelHook, SetupCameraHook, SetupFogHook, DimensionHook>;
-using ChunkHook = ll::memory::HookRegistrar<AreaChangedHook>;
-using LiveHooks = ll::memory::HookRegistrar<SubChunkLoadedHook, LeaveGameHook>;
+LL_TYPE_INSTANCE_HOOK(ServerTickHook, ll::memory::HookPriority::Normal, ServerLevel,
+                      &ServerLevel::$_subTick, void) {
+    probe::HookActivity activity;
+    const auto start = std::chrono::steady_clock::now();
+    origin();
+    HorizonMod::instance().onServerTick(*this,std::chrono::steady_clock::now()-start);
+}
+
+// LeviLamina pauses the host while patching. A blocked Present or render callback
+// must finish forwarding before any of its trampolines are retired.
+bool noThreadInModule() noexcept {
+    // Check the entry/return instructions immediately outside the RAII counter,
+    // too. The caller holds the loader's process-wide thread pause.
+    const auto base = reinterpret_cast<std::uintptr_t>(&__ImageBase);
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + __ImageBase.e_lfanew);
+    const auto end = base + nt->OptionalHeader.SizeOfImage;
+    const auto snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD,0);
+    if (snapshot == INVALID_HANDLE_VALUE) return false;
+    THREADENTRY32 entry{sizeof(THREADENTRY32)};
+    bool idle = Thread32First(snapshot,&entry) != FALSE;
+    while (idle) {
+        if (entry.th32OwnerProcessID == GetCurrentProcessId() && entry.th32ThreadID != GetCurrentThreadId()) {
+            const auto thread = OpenThread(THREAD_GET_CONTEXT | SYNCHRONIZE,FALSE,entry.th32ThreadID);
+            if (!thread) { idle = GetLastError() == ERROR_INVALID_PARAMETER; }
+            else {
+                CONTEXT registers{};
+                registers.ContextFlags = CONTEXT_CONTROL;
+                idle = GetThreadContext(thread,&registers) ? (registers.Rip < base || registers.Rip >= end) :
+                    WaitForSingleObject(thread,0) == WAIT_OBJECT_0;
+                CloseHandle(thread);
+            }
+        }
+        if (!idle || !Thread32Next(snapshot,&entry)) break;
+    }
+    idle = idle && GetLastError() == ERROR_NO_MORE_FILES;
+    CloseHandle(snapshot);
+    return idle;
+}
+
+bool detachWhenIdle(void* context, void (*detach)(void*)) {
+    for (unsigned attempt=0; attempt<180; ++attempt) {
+        if (!probe::HookActivity::active.load()) {
+            ll::thread::GlobalThreadPauser pause;
+            if (!probe::HookActivity::active.load() && noThreadInModule()) {
+                detach(context);
+                return true;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return false;
+}
 
 struct HookRegistrations {
-    explicit HookRegistrations(bool sampleChunks, bool live) {
-        if (sampleChunks) {
-            chunk.emplace();
-        }
-        if (live) production.emplace();
+    using Remove = bool (*)(bool);
+    std::vector<Remove> installed;
+    template<class Hook> void add() {
+        if (std::ranges::find(installed,&Hook::unhook) != installed.end()) return;
+        if (Hook::hook(true) != 0) throw std::runtime_error("Could not register game hook");
+        installed.push_back(&Hook::unhook);
     }
-
-    CameraHooks camera;
-    std::optional<ChunkHook> chunk;
-    std::optional<LiveHooks> production;
+    void install(bool sample, bool live) {
+        installed.reserve(8);
+        add<RenderLevelHook>(); add<SetupCameraHook>(); add<SetupFogHook>(); add<DimensionHook>();
+        if (sample) add<AreaChangedHook>();
+        if (live) { add<SubChunkLoadedHook>(); add<LeaveGameHook>(); add<ServerTickHook>(); }
+    }
+    bool stop() {
+        return installed.empty() || (detachWhenIdle(this,[](void* context) {
+            auto& callbacks = static_cast<HookRegistrations*>(context)->installed;
+            for (auto i=callbacks.size(); i>0; --i)
+                if (callbacks[i-1](false)) callbacks.erase(callbacks.begin()+i-1);
+        }) && installed.empty());
+    }
 };
 
 bool HorizonMod::load() noexcept {
@@ -533,7 +685,12 @@ bool HorizonMod::load() noexcept {
     }
     try {
         configPath_ = mod->getConfigDir() / "config.json";
-        config_ = loadConfig(configPath_);
+        try {
+            config_ = loadConfig(configPath_);
+        } catch (const std::exception& e) {
+            mod->getLogger().warn("Using default HorizonBedrock settings for this launch: {}", e.what());
+            config_ = Config{};
+        }
         applyLiveConfig(config_);
         const auto dataDir = std::filesystem::absolute(mod->getDataDir());
         captureDir_ = dataDir / "captures";
@@ -551,6 +708,7 @@ bool HorizonMod::load() noexcept {
                 .unhook = [](void* target, void* detour, bool suspendThreads) {
                     return ll::memory::unhook(target, detour, suspendThreads);
                 },
+                .detachWhenIdle = &detachWhenIdle,
             }, [mod](std::string_view message) { mod->getLogger().error("HorizonBedrock GPU capture: {}", message); });
         }
         if (config_.enableLodBridge) {
@@ -568,6 +726,7 @@ bool HorizonMod::load() noexcept {
                 .unhook = [](void* target, void* detour, bool suspendThreads) {
                     return ll::memory::unhook(target, detour, suspendThreads);
                 },
+                .detachWhenIdle = &detachWhenIdle,
             }, settings, [mod](std::string_view message) { mod->getLogger().error("LOD bridge: {}", message); });
         }
         return true;
@@ -595,7 +754,7 @@ bool HorizonMod::enable() noexcept {
         captureDiagnostics_ = false;
         toggleDown_ = false;
         showLive_ = true;
-        leavingLevel_ = nullptr;
+        leavingWorld_.store({});
         scan_ = {};
         retrySections_.clear();
         fogEdit_.reset();
@@ -630,6 +789,7 @@ bool HorizonMod::enable() noexcept {
             logger.error("HorizonBedrock capture: {}", message);
         });
         if (renderBridge_ && config_.pocMode == "off") {
+            renderBridge_->setV2Enabled(true);
             engine_ = new lod_engine::LodEngine(
                 [bridge = renderBridge_](auto epochValue, auto changes) {
                     return bridge->enqueueTileUpdates(epochValue, std::move(changes));
@@ -641,15 +801,72 @@ bool HorizonMod::enable() noexcept {
                 std::mutex mutex;
                 std::condition_variable_any timer;
                 std::unique_lock lock(mutex);
+                const auto cacheRoot=worldsDir_/"v2";
+                horizon::ui::SettingsMenu menu({cacheRoot,
+                    [this] { return engine_ ? engine_->currentCache() : std::filesystem::path{}; },
+                    [this,cacheRoot](const std::string& source, const std::string& target) {
+                        if (!engine_) throw std::runtime_error("LOD engine unavailable");
+                        return engine_->manageCache(cacheRoot / target, !source.empty(), [root = cacheRoot, source, target] {
+                            if (source.empty()) horizon::lod_storage::deleteCache(root, target);
+                            else horizon::lod_storage::copyCache(root, source, target);
+                        });
+                    }});
                 bool shown = true;
                 unsigned ticks = 0;
+                bool f7Down = false;
+                auto nextStatus = std::chrono::steady_clock::now();
                 while (!stop.stop_requested()) {
-                    timer.wait_for(lock, stop, std::chrono::milliseconds(250), [] { return false; });
+                    timer.wait_for(lock, stop, std::chrono::milliseconds(12), [] { return false; });
                     if (stop.stop_requested()) break;
+                    const auto keys = GetAsyncKeyState(VK_F7);
+                    const bool down = (keys & 0x8000) != 0;
+                    if (engine_ && !f7Down && down) {
+                        const auto owner = GetForegroundWindow();
+                        DWORD process{};
+                        GetWindowThreadProcessId(owner, &process);
+                        if (owner && process == GetCurrentProcessId()) menu.show(owner, radiusChunks_.load(),liveEpoch_.load());
+                    }
+                    f7Down = down;
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now < nextStatus) continue;
+                    nextStatus = now + std::chrono::milliseconds(250);
+                    while (auto action = menu.takeAction()) {
+                        if (action->command != ui::MenuCommand::Save && action->epoch != liveEpoch_.load()) continue;
+                        if (action->command == ui::MenuCommand::Stop) {
+                            generation_.cancel();
+                            continue;
+                        }
+                        if (action->command == ui::MenuCommand::Save || action->radius != radiusChunks_.load()) {
+                            try {
+                                saveRadius(configPath_, action->radius);
+                                radiusChunks_.store(action->radius);
+                                menu.saveResult(action->radius,true);
+                                logger.info("HorizonBedrock menu applied radius={} chunks", action->radius);
+                            } catch (const std::exception& e) {
+                                menu.saveResult(radiusChunks_.load(),false);
+                                logger.error("HorizonBedrock menu save failed: {}", e.what());
+                                continue;
+                            }
+                        }
+                        if (action->command == ui::MenuCommand::Generate && engine_) {
+                            std::lock_guard target(targetMutex_);
+                            if (!acceptingGeneration_) continue;
+                            const auto epoch = liveEpoch_.load();
+                            if (epoch != action->epoch) continue;
+                            if (epoch) {
+                                engine_->refreshNearby(epoch,action->radius);
+                                refreshScanEpoch_.store(epoch);
+                            }
+                            generation_.request(generationEpoch_ == epoch ? generationServer_ : nullptr, epoch,
+                                generationDimension_,generationCenter_,action->radius,generationSide_);
+                        }
+                    }
+                    menu.setProgress(generation_.progress(),liveEpoch_.load());
                     if (reloadRequested_.exchange(false)) {
                         try {
                             const auto next = loadConfig(configPath_, true);
                             applyLiveConfig(next);
+                            menu.syncRadius(next.lodRadiusChunks);
                             logger.info("HorizonBedrock reloaded config: live={} radius={} extendFog={} fog={}/{} hdr={}",
                                 next.enableLiveLod, next.lodRadiusChunks, next.extendVanillaFog,
                                 next.lodFogStart, next.lodFogEnd, next.hdrRadianceScale);
@@ -666,7 +883,7 @@ bool HorizonMod::enable() noexcept {
                                 const auto stats = engine_->stats();
                                 logger.info("HorizonBedrock capture diag: storedTiles={} importedLod0={} "
                                     "activeGpuTiles={} loadedChunks={} | {}", stats.storedTiles, stats.importedTiles,
-                                    renderBridge_->uploadedTileCount(), stats.loadedChunks, bridge);
+                                    renderBridge_->uploadedV2NodeCount(), stats.loadedChunks, bridge);
                             }
                         }
                     }
@@ -681,19 +898,20 @@ bool HorizonMod::enable() noexcept {
                         logger.info("HorizonBedrock epoch={} storedTiles={} importedLod0={} queueDepth={} "
                             "droppedSnapshots={} activeGpuTiles={}", stats.worldEpoch, stats.storedTiles,
                             stats.importedTiles, stats.queuedSnapshots, stats.droppedSnapshots,
-                            renderBridge_->uploadedTileCount());
+                            renderBridge_->uploadedV2NodeCount());
                     }
                 }
             });
         }
         {
             std::unique_lock lock(callbackMutex_);
-            hooks_ = new HookRegistrations(sampleLimit != 0 || engine_, engine_ != nullptr);
+            if (!hooks_) hooks_ = new HookRegistrations;
+            hooks_->install(sampleLimit != 0 || engine_, engine_ != nullptr);
             enabled_ = true;
         }
 
         std::lock_guard lock(environmentMutex_);
-        logger.info("HorizonBedrock 1.0.0 | LeviLamina 26.60.9 client | Arke installed={} enabled={} DLL={} version={} | "
+        logger.info("HorizonBedrock " HORIZON_VERSION " | LeviLamina 26.60.9 client | Arke installed={} enabled={} DLL={} version={} | "
                     "hotkey={} | topologyProbe={} | captures={} | trigger={}",
                     environment_.arkeInstalled, environment_.arkeEnabled, environment_.arkeDllLoaded,
                     environment_.arkeVersion, config_.hotkeyVk == VK_F8 ? "F8" : std::to_string(config_.hotkeyVk),
@@ -713,21 +931,39 @@ bool HorizonMod::enable() noexcept {
 }
 
 bool HorizonMod::disable() noexcept {
+    {
+        std::lock_guard target(targetMutex_);
+        acceptingGeneration_ = false;
+    }
+    for (unsigned tries = 0; ; ++tries) {
+        std::unique_lock lock(callbackMutex_);
+        const auto server = ll::service::getLevel();
+        Level* owner;
+        { std::lock_guard target(targetMutex_); owner = server ? &*server : generationServer_; }
+        if (generation_.retire(owner)) { generation_.clear(); break; }
+        if (tries == 100) {
+            std::lock_guard target(targetMutex_);
+            acceptingGeneration_ = true;
+            return false;
+        }
+        lock.unlock();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (statusThread_.joinable()) {
+        statusThread_.request_stop();
+        statusThread_.join();
+    }
     if (renderBridge_) {
         renderBridge_->setActive(false);
     }
     {
         std::unique_lock lock(callbackMutex_);
         enabled_ = false;
-        delete std::exchange(hooks_, nullptr);
     }
     stopPocLoader();
     closeLiveWorld();
-    if (statusThread_.joinable()) {
-        statusThread_.request_stop();
-        statusThread_.join();
-    }
     delete std::exchange(engine_, nullptr);
+    { std::lock_guard target(targetMutex_); acceptingGeneration_ = true; }
     auto& registry = Registry::getInstance();
     for (auto& id : subscriptions_) {
         if (id != 0) {
@@ -742,7 +978,7 @@ bool HorizonMod::disable() noexcept {
 }
 
 bool HorizonMod::unload() noexcept {
-    disable();
+    if (!disable()) return false;
     if (renderBridge_) {
         if (!renderBridge_->stop()) return false;
         delete std::exchange(renderBridge_, nullptr);
@@ -751,8 +987,10 @@ bool HorizonMod::unload() noexcept {
         if (!d3d12Probe_->stop()) return false;
         delete std::exchange(d3d12Probe_, nullptr);
     }
+    if (hooks_ && !hooks_->stop()) return false;
+    delete std::exchange(hooks_, nullptr);
     delete std::exchange(probe_, nullptr);
-    return true;
+    return detachWhenIdle(nullptr, [](void*) {});
 }
 
 void HorizonMod::refreshEnvironment(std::string_view name, ModEvent event) {
@@ -771,6 +1009,7 @@ std::optional<probe::SampleStamp> HorizonMod::setupCameraStamp() noexcept {
 
 void HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRenderObject& frame) noexcept {
     observe([&] {
+
         const bool reloadDown = (GetAsyncKeyState(config_.reloadConfigHotkeyVk) & 0x8000) != 0;
         const auto now = std::chrono::steady_clock::now();
         if (reloadDown && !reloadDown_ && now >= nextReload_) {
@@ -811,12 +1050,15 @@ void HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRenderO
             cs.proj = sample.camera->proj;
             cs.invProj = copyMatrix(glm::inverse(*rendering.mProjection));
             cs.cameraPosDouble = {
-                static_cast<double>(mainView.cameraPos[0]),
-                static_cast<double>(mainView.cameraPos[1]),
-                static_cast<double>(mainView.cameraPos[2]),
+                -static_cast<double>(sample.camera->worldOrigin[0]),
+                -static_cast<double>(sample.camera->worldOrigin[1]),
+                -static_cast<double>(sample.camera->worldOrigin[2]),
             };
             // Convert Bedrock sRGB fogColor to linear RGB for LodRendererD3D12
-            const auto toLin = [](float c) { return std::pow(std::clamp(c, 0.0F, 1.0F), 2.2F); };
+            const auto toLin = [](float c) {
+                c = std::clamp(c,0.0F,1.0F);
+                return c <= 0.04045F ? c / 12.92F : std::pow((c + 0.055F) / 1.055F,2.4F);
+            };
             cs.fogColor = {toLin(mainView.fogColor[0]), toLin(mainView.fogColor[1]), toLin(mainView.fogColor[2])};
             cs.skyHorizonColor = {toLin(mainView.skyHorizonColor[0]), toLin(mainView.skyHorizonColor[1]), toLin(mainView.skyHorizonColor[2])};
             cs.renderDistance = mainView.renderDistance;
@@ -851,6 +1093,28 @@ void HorizonMod::onSetupCamera(probe::SampleStamp stamp, const LevelRendererPlay
     });
 }
 
+float HorizonMod::terrainFogExtension(const LevelRendererPlayer& player, const FrameRenderObject& frame) noexcept {
+    float offset{};
+    observe([&] {
+        if (!extendFog_ || !liveEnabled_ || !showLive_ || !liveEpoch_ || liveDimension_ != 0 || !renderBridge_ ||
+            !renderBridge_->needsContinuousSurface() || !renderBridge_->usingVanillaPipeline() ||
+            !renderBridge_->uploadedV2NodeCount() || hasSpecialFog(player)) return;
+        const auto& setting = *player.mCurrentDistanceFog;
+        if (!std::isfinite(setting.mStart) || !std::isfinite(setting.mEnd) || setting.mEnd < setting.mStart) return;
+        for (const auto& view : *frame.mViews) {
+            const auto& data = *view.mViewData;
+            if (data.mIsShadowPass) continue;
+            if (!data.mCameraUnderLiquid && std::isfinite(data.mRenderDistance) && data.mRenderDistance > 0) {
+                const auto blocks = std::clamp(radiusChunks_.load() * 16.0F - data.mRenderDistance,
+                                               0.0F, std::min(160.0F, 2.0F * data.mRenderDistance));
+                offset = setting.mType == FogDistanceSetting::DistanceType::Render ? blocks / data.mRenderDistance : blocks;
+            }
+            break;
+        }
+    });
+    return offset;
+}
+
 void HorizonMod::restoreFog(LevelRendererPlayer& player) noexcept {
     observe([&] {
         if (!fogEdit_ || fogEdit_->player != &player) return;
@@ -871,7 +1135,7 @@ void HorizonMod::onSetupFog(LevelRendererPlayer& player, float intensity) noexce
             return;
         }
         if (!extendFog_ || !liveEnabled_ || !engine_ || !showLive_ || !liveEpoch_ || !renderBridge_->usingVanillaPipeline() ||
-            !renderBridge_->uploadedTileCount()) return;
+            !renderBridge_->uploadedV2NodeCount()) return;
         const float start = player.mBaseFogStart;
         const float end = player.mBaseFogEnd;
         const float renderDistance = player.mRenderDistance;
@@ -880,9 +1144,9 @@ void HorizonMod::onSetupFog(LevelRendererPlayer& player, float intensity) noexce
             !std::isfinite(control.y) || end <= start || !(renderDistance > 0.0F)) return;
         const auto extension = std::clamp(radiusChunks_.load() * 16.0F - renderDistance, 0.0F, 96.0F);
         if (extension == 0) return;
-        const bool normalized = end <= 2.0F && control.y <= 2.0F;
-        const auto offset = normalized ? extension / renderDistance : extension;
-        const auto edited = control + glm::vec2(offset);
+        const auto offset = end <= 2.0F ? extension / renderDistance : extension;
+        const auto controlOffset = control.y <= 2.0F ? extension / renderDistance : extension;
+        const auto edited = control + glm::vec2(controlOffset);
         fogEdit_ = FogEdit{&player, start, end, start + offset, end + offset, control, edited};
         player.mBaseFogStart = fogEdit_->editedStart;
         player.mBaseFogEnd = fogEdit_->editedEnd;
@@ -905,13 +1169,14 @@ void HorizonMod::onWillChangeDimension() noexcept {
 
 void HorizonMod::closeLiveWorld() noexcept {
     liveEpoch_ = 0;
+    { std::lock_guard lock(targetMutex_); generationEpoch_ = 0; generationServer_ = nullptr; generationSavePath_.clear(); generation_.clear(); }
     liveLevel_ = nullptr;
     if (engine_) engine_->closeWorld();
 }
 
 void HorizonMod::onLeaveGame(ClientLevel& level) noexcept {
     observe([&] {
-        leavingLevel_ = &level;
+        leavingWorld_.store(static_cast<const ILevel&>(level).mControlBlock);
         closeLiveWorld();
         const auto epoch = probe_->advanceWorldEpoch();
         renderBridge_->setWorldEpoch(epoch);
@@ -932,9 +1197,9 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
     const unsigned radius = radiusChunks_.load();
     auto& level = renderer.mLevel;
     const auto* player = renderer.mClientInstance.getLocalPlayer();
-    if (!player || leavingLevel_ == &level ||
+    const auto leaving = leavingWorld_.load().lock();
+    if (!player || (leaving && leaving == static_cast<const ILevel&>(level).mControlBlock) ||
         !std::ranges::all_of(view.cameraPos, [](float value) { return std::isfinite(value) && std::abs(value) < 1.0e9F; })) {
-        if (!player) leavingLevel_ = nullptr;
         camera.inLevel = false;
         return;
     }
@@ -947,7 +1212,17 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         return;
     }
     auto& region = dimension->getBlockSourceFromMainChunkSource();
-    if (liveLevel_ != &level || liveDimension_ != dim || liveEpoch_ != epoch || openedRadius_ != radius) {
+    const bool failedSession = liveEpoch_ && engine_->stats().failedWorldEpoch == liveEpoch_.load();
+    if (failedSession && liveLevel_ == &level && liveDimension_ == dim) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < nextEngineRetry_) { camera.inLevel = false; return; }
+        nextEngineRetry_ = now + std::chrono::seconds(5);
+    }
+    const bool reusedCache = liveEpoch_ && engine_->cacheReopenEpoch() == liveEpoch_.load();
+    const bool transparentLeaves = renderer.mClientInstance.getOptions().getTransparentLeaves();
+    if (reusedCache || failedSession || liveLevel_ != &level || liveDimension_ != dim || liveEpoch_ != epoch || liveTransparentLeaves_ != transparentLeaves) {
+        if (deferredOpenEpoch_ == epoch && deferredOpenDimension_ == dim &&
+            std::chrono::steady_clock::now() < retryOpenAt_) { camera.inLevel = false; return; }
         const auto oldEpoch = liveEpoch_.load();
         const auto newEpoch = oldEpoch == epoch ? probe_->advanceWorldEpoch() : epoch;
         closeLiveWorld();
@@ -961,8 +1236,8 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         session.worldEpoch = newEpoch;
         session.worldHash = hash;
         session.dimension = dim;
-        // Hexadecimal identity keeps arbitrary world/server names out of filesystem paths.
-        session.dbPath = worldsDir_ / std::format("{:016x}.sqlite", hash);
+        session.transparentLeaves = transparentLeaves;
+
         std::string savePath;
         if (auto dbStorage = ll::service::getDBStorage()) {
             savePath = dbStorage->getFullPath().value;
@@ -994,6 +1269,49 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
             session.singleplayerWorldDir = std::filesystem::path(std::u8string_view{
                 reinterpret_cast<const char8_t*>(savePath.data()), savePath.size()});
         }
+        // A level ID and seed can coincide across cloned saves and unrelated servers.
+        // Legacy caches have no verifiable owner. Keep them intact and build from this source.
+        std::string location;
+        if (session.singleplayerWorldDir) {
+            std::error_code ec;
+            auto folder = std::filesystem::weakly_canonical(*session.singleplayerWorldDir,ec);
+            if (ec) folder = session.singleplayerWorldDir->lexically_normal();
+            if (folder.filename() == L"db") folder = folder.parent_path();
+            auto wide = folder.native();
+            if (!wide.empty()) CharLowerBuffW(wide.data(),static_cast<DWORD>(wide.size()));
+            auto path = std::filesystem::path(wide).generic_u8string();
+            location = "save/" + std::string(path.begin(),path.end());
+        } else if (const auto connection = renderer.mClientInstance.getGameConnectionInfo()) {
+            auto host = *connection->mUnresolvedUrl;
+            if (host.empty()) host = *connection->mHostIpAddress;
+            for (char& ch : host) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+            if (!host.empty() && host != "0.0.0.0" && host != "::")
+                location = std::format("server/{}/{}",connection->mPort,host);
+        }
+        session.dbPath = location.empty() ? std::filesystem::path(":memory:") :
+            worldsDir_ / "v2" / std::format("{:016x}-{:016x}.mdb",hash,lod_engine::hashWorldIdentity(location,hash));
+        session.nodeOutput = [bridge = renderBridge_, initialized = false](
+            std::int64_t epoch, lod::v2::NodeKey key, const lod::v2::VoxelNode* node,
+            const lod::v2::NodeNeighbors& neighbors, const lod::ColorLut& colors) mutable {
+            if (!initialized) {
+                bridge->resetV2StyleTable();
+                bridge->setV2TextureAtlas(colors.atlas());
+                initialized = true;
+            }
+            return bridge->deliverV2VoxelNode(epoch, key, node, neighbors, colors);
+        };
+        session.nodeRequests = [bridge = renderBridge_](std::int64_t epoch) {
+            return bridge->takeV2RequestedChildren(epoch);
+        };
+        if (!location.empty()) {
+            session.cacheIdentity = horizon::lod_storage::CacheIdentity{*level.getLevelData().mLevelName, location,
+                static_cast<std::int64_t>(level.getLevelSeed64().mValue), static_cast<int>(level.getLevelData().getGenerator())};
+        }
+        if (!session.singleplayerWorldDir) {
+            const auto paths = renderer.mClientInstance.getMinecraftGame_DEPRECATED().getFilePathManager();
+            const auto& worlds = paths->mWorlds->value;
+            if (!worlds.empty()) session.clientDataDir = std::filesystem::u8path(worlds).parent_path();
+        }
         session.vanillaPackDir = worldsDir_.parent_path().parent_path().parent_path().parent_path() /
             "data" / "resource_packs" / "vanilla";
         session.lodRadiusChunks = radius;
@@ -1003,14 +1321,59 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         if (first <= last && first >= -128 && last <= 127) {
             session.sectionRange = lod::SectionRange{static_cast<std::int16_t>(first), static_cast<std::int16_t>(last)};
         }
+        session.nativeModels = bakeNativeBlockModels(region,BlockPos{static_cast<int>(std::floor(view.cameraPos[0])),
+            static_cast<int>(std::floor(view.cameraPos[1])),static_cast<int>(std::floor(view.cameraPos[2]))},session.log);
         if (!engine_->openWorld(session)) {
+            deferredOpenEpoch_ = newEpoch;
+            deferredOpenDimension_ = dim;
+            retryOpenAt_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
             camera.inLevel = false;
             return;
         }
+        applyVoxelRadius(*renderBridge_,radius);
         openedRadius_ = radius;
+        deferredOpenEpoch_ = 0;
         liveDimension_ = dim;
+        liveTransparentLeaves_ = transparentLeaves;
         liveLevel_ = &level;
         liveEpoch_ = newEpoch;
+        const auto server = ll::service::getLevel();
+        std::lock_guard target(targetMutex_);
+        generationServer_ = session.singleplayerWorldDir && server ? &*server : nullptr;
+        generationSavePath_ = savePath;
+        generationEpoch_ = newEpoch;
+        generationDimension_ = dim;
+        nextGenerationHud_ = {};
+        lastGenerationState_ = ui::GenerationState::Idle;
+    }
+    {
+        std::lock_guard target(targetMutex_);
+        generationCenter_ = ChunkPos(player->getPosition());
+        const float sign = std::copysign(1.0F,camera.proj[11]);
+        const float x = camera.view[2]*sign, z = camera.view[10]*sign;
+        if (std::max(std::abs(x),std::abs(z)) > 0.05F)
+            generationSide_ = std::abs(x) > std::abs(z) ? (x > 0 ? 1u : 3u) : (z > 0 ? 2u : 0u);
+    }
+    const auto hudTime = std::chrono::steady_clock::now();
+    const auto prog = generation_.progress();
+    if (hudTime >= nextGenerationHud_ || prog.state != lastGenerationState_) {
+        nextGenerationHud_ = hudTime + std::chrono::milliseconds(1500);
+        if (prog.state == ui::GenerationState::Running || (prog.state != lastGenerationState_ &&
+                (prog.state == ui::GenerationState::Complete || prog.state == ui::GenerationState::Failed ||
+                 prog.state == ui::GenerationState::Cancelled))) {
+            const auto label = prog.state == ui::GenerationState::Complete ? "远景生成完成" :
+                prog.state == ui::GenerationState::Failed ? "远景生成停滞" :
+                prog.state == ui::GenerationState::Cancelled ? "已停止生成" : "远景生成";
+            const auto percent = prog.total ? std::uint64_t{prog.completed} * 100 / prog.total : 0;
+            const auto gui = renderer.mClientInstance.getGuiData();
+            if (gui.operator->()) gui->setActionBarMessage(
+                std::format("{}  {} / {} 区块  {}%",label,prog.completed,prog.total,percent),std::nullopt);
+        }
+        lastGenerationState_ = prog.state;
+    }
+    if (openedRadius_ != radius && engine_->setRadius(liveEpoch_, radius)) {
+        applyVoxelRadius(*renderBridge_,radius);
+        openedRadius_ = radius;
     }
     camera.worldEpoch = liveEpoch_;
     if (camera.worldEpoch != probe_->worldEpoch()) {
@@ -1029,7 +1392,9 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
     }
     toggleDown_ = down;
     camera.liveRadiusBlocks = radius * 16.0F;
+    camera.displayBrightness = renderer.mClientInstance.getOptions().getGamma();
     camera.drawLod = showLive_;
+    camera.animationTick = static_cast<std::uint32_t>(level.getCurrentTick().tickID);
     if (dim == 1 || dim == 2) {
         camera.sunDirection = {0.0F, -1.0F, 0.0F};
         camera.skyLightScale = dim == 1 ? 0.32F : 0.48F;
@@ -1038,6 +1403,8 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         if (!std::ranges::all_of(camera.fogColor, [](float v) { return std::isfinite(v); }) ||
             *std::ranges::max_element(camera.fogColor) < 0.002F)
             camera.fogColor = dim == 1 ? std::array{0.12F,0.026F,0.017F} : std::array{0.044F,0.027F,0.068F};
+        if (!std::ranges::all_of(camera.skyHorizonColor, [](float v) { return std::isfinite(v); }) ||
+            *std::ranges::max_element(camera.skyHorizonColor) < 0.002F) camera.skyHorizonColor = camera.fogColor;
     } else if (std::isfinite(view.sunAngleOne)) {
         const auto height = std::cos(view.sunAngleOne);
         const auto horizontal = std::sin(view.sunAngleOne);
@@ -1045,38 +1412,65 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         const auto daylight = std::clamp(height * 1.6F + 0.18F, 0.0F, 1.0F);
         const auto brightness = std::isfinite(view.skyBrightnessScalar) ?
             std::clamp(view.skyBrightnessScalar, 0.0F, 1.0F) : 1.0F;
-        const auto weather = std::isfinite(view.skyDarken) ? std::clamp(view.skyDarken, 0.0F, 1.0F) : 0.0F;
-        camera.skyLightScale = std::clamp(0.12F + 0.88F * daylight * brightness * (1.0F - 0.25F * weather), 0.12F, 1.0F);
-        camera.ambientLight = dim == 0 ? 0.075F + 0.105F * camera.skyLightScale : 0.18F;
+        const auto* weather = dim == 0 ? dimension->mWeather.get() : nullptr;
+        camera.rain = weather && std::isfinite(weather->mRainLevel) ? std::clamp(float(weather->mRainLevel), 0.0F, 1.0F) : 0.0F;
+        if (dim == 0) {
+            camera.rainTarget = weather ? float(weather->mTargetRainLevel) : 0.0F;
+            const auto savedRain = level.getLevelData().mRainLevel;
+            camera.savedRain = std::isfinite(savedRain) ? std::clamp(savedRain, 0.0F, 1.0F) : 0.0F;
+            if (camera.rain == 0.0F) camera.rain = camera.savedRain;
+        }
+        camera.skyLightScale = std::clamp(0.042F + 0.958F * daylight * brightness, 0.042F, 1.0F);
+        camera.ambientLight = dim == 0 ? 0.0085F + 0.1715F * camera.skyLightScale : 0.18F;
     }
+    const auto projectionScale = std::abs(camera.proj[5]);
     const lod_engine::Camera lodCamera{camera.worldEpoch, dim, view.cameraPos[0],
-        view.cameraPos[1], view.cameraPos[2], view.renderDistance};
+        view.cameraPos[1], view.cameraPos[2], view.renderDistance,
+        std::isfinite(projectionScale) ? std::round(projectionScale * 16.0F) / 16.0F : 0.0F, renderBridge_->needsContinuousSurface(),
+        projectionScale > 3.0F ? std::round(camera.view[2] * std::copysign(1.0F, camera.proj[11]) * 128.0F) / 128.0F : 0.0F,
+        projectionScale > 3.0F ? std::round(camera.view[10] * std::copysign(1.0F, camera.proj[11]) * 128.0F) / 128.0F : 0.0F,
+        std::abs(camera.proj[0]) > 0.0001F ? projectionScale / std::abs(camera.proj[0]) : 1.78F,
+        projectionScale > 3.0F ? std::round(camera.view[6] * std::copysign(1.0F, camera.proj[11]) * 128.0F) / 128.0F : 0.0F,
+        region.getMinHeight(), region.getMaxHeight()};
     static_cast<void>(engine_->updateCamera(lodCamera));
+    if (const auto epoch = renderBridge_->takeReuploadEpoch()) engine_->reuploadVisibleTiles(epoch);
     retryChangedSections(region, lodCamera);
     scanLiveChunks(region, lodCamera);
 }
 
-bool HorizonMod::submitSection(const LevelChunk& chunk, const SubChunk& section, std::int64_t epoch, std::int32_t dim) {
-    if (!section.mIsInitialized || !section.mBlocksReadPtr[0] ||
-        section.mSubChunkState == SubChunk::SubChunkState::NeedsRequest || section.isPlaceHolderSubChunk()) return false;
+bool HorizonMod::submitSection(const LevelChunk& chunk, const SubChunk& section, std::int64_t epoch, std::int32_t dim, const LightNeighbors& neighbors, bool& contended) {
+    contended = false;
+    if (!section.mIsInitialized || section.mSubChunkState == SubChunk::SubChunkState::NeedsRequest) return false;
     const auto revision = ++revision_;
     lod::SubChunkSnapshot snapshot;
     SubChunkCopyStats stats;
-    captureSubChunkSnapshot(chunk, section, dim, epoch, revision, snapshot, stats);
+    captureSubChunkSnapshot(chunk, section, dim, epoch, revision, snapshot, stats, neighbors);
+    contended = stats.borderLightContended;
+    if (contended || snapshot.isPlaceholder || stats.unknownBlocks == lod::kSectionBlockCount) return false;
     return engine_->submitSubChunk(epoch, dim, revision, std::move(snapshot));
 }
 
-void HorizonMod::submitChangedSection(LevelChunk& chunk, short y, std::int64_t epoch, std::int32_t dim) {
+void HorizonMod::submitChangedSection(LevelChunk& chunk, short y, std::int64_t epoch, std::int32_t dim, const LightNeighbors& neighbors) {
     auto* section = chunk.getSubChunk(y);
     if (!section) return;
+    bool contended{};
     {
         SectionReadLock lock(*section->mWriteLock);
-        if (lock && (section->mAbsoluteIndex != y || submitSection(chunk, *section, epoch, dim))) return;
+        if (lock && (section->mAbsoluteIndex != y || submitSection(chunk, *section, epoch, dim, neighbors, contended))) return;
     }
-    if (std::unique_lock lock(retryMutex_, std::try_to_lock); lock) {
-        if (retrySections_.size() == 256) retrySections_.pop_front();
-        retrySections_.push_back({epoch, *chunk.mPosition, y, 4});
+    deferSection(epoch,*chunk.mPosition,y);
+}
+
+void HorizonMod::deferSection(std::int64_t epoch, const ChunkPos& pos, short y) {
+    std::lock_guard lock(retryMutex_);
+    if (std::ranges::any_of(retrySections_, [&](const auto& e) {
+        return e.epoch == epoch && e.y == y && e.chunk.x == pos.x && e.chunk.z == pos.z;
+    })) return;
+    if (retrySections_.size() == 256) {
+        missedEditEpoch_ = retrySections_.front().epoch;
+        retrySections_.pop_front();
     }
+    retrySections_.push_back({epoch, pos, y, 12,frameSeq_.load()});
 }
 
 void HorizonMod::retryChangedSections(BlockSource& source, const lod_engine::Camera& camera) {
@@ -1085,9 +1479,11 @@ void HorizonMod::retryChangedSections(BlockSource& source, const lod_engine::Cam
     {
         std::unique_lock lock(retryMutex_, std::try_to_lock);
         if (!lock) return;
-        for (; count < work.size() && !retrySections_.empty(); ++count) {
-            work[count] = retrySections_.front();
-            retrySections_.pop_front();
+        const auto frame = frameSeq_.load();
+        for (auto it = retrySections_.begin(); it != retrySections_.end() && count < work.size();) {
+            if (it->readyFrame > frame) { ++it; continue; }
+            work[count++] = *it;
+            it = retrySections_.erase(it);
         }
     }
     for (std::size_t i = 0; i < count; ++i) {
@@ -1098,26 +1494,32 @@ void HorizonMod::retryChangedSections(BlockSource& source, const lod_engine::Cam
         if (!visible || chunk.get() != visible) continue;
         auto* section = chunk->getSubChunk(entry.y);
         if (!section) continue;
+        const auto neighbors = lightNeighbors(source.mChunkSource,entry.chunk);
+        bool contended{};
         {
             SectionReadLock lock(*section->mWriteLock);
-            if (lock && (section->mAbsoluteIndex != entry.y ||
-                submitSection(*chunk, *section, camera.epoch, camera.dimension))) continue;
+            if (!lock) contended = true;
+            else if (section->mAbsoluteIndex != entry.y || submitSection(*chunk, *section, camera.epoch,
+                         camera.dimension, neighbors, contended)) continue;
         }
         if (--entry.attempts != 0) {
+            entry.readyFrame = frameSeq_.load() + (contended ? std::min(16u,2u*(12-entry.attempts)) : 1u);
             if (std::unique_lock lock(retryMutex_, std::try_to_lock); lock && retrySections_.size() < 256) {
                 retrySections_.push_back(entry);
+                continue;
             }
         }
+        missedEditEpoch_ = entry.epoch;
     }
 }
 
-void HorizonMod::onSubChunkLoaded(ClientLevel& level, LevelChunk& chunk, short y) noexcept {
+void HorizonMod::onSubChunkLoaded(ClientLevel& level, ChunkSource& source, LevelChunk& chunk, short y) noexcept {
     observe([&] {
         const auto epoch = liveEpoch_.load();
         if (!epoch || !engine_ || liveLevel_ != &level) return;
         const std::int32_t dim = chunk.mDimension.getDimensionId();
         if (dim != liveDimension_) return;
-        submitChangedSection(chunk, y, epoch, dim);
+        submitChangedSection(chunk, y, epoch, dim, lightNeighbors(source,*chunk.mPosition));
     });
 }
 
@@ -1128,7 +1530,7 @@ void HorizonMod::scanLiveChunks(BlockSource& source, const lod_engine::Camera& c
         std::clamp(camera.vanillaRenderDistanceBlocks, 32.0F, 1536.0F) : 128.0F;
     const auto radius = static_cast<int>(std::ceil(renderDistance / 16.0F));
     auto& scan = scan_;
-    if (scan.epoch != camera.epoch) {
+    if (refreshScanEpoch_.exchange(0) == camera.epoch || scan.epoch != camera.epoch) {
         scan = {};
         scan.epoch = camera.epoch;
         scan.warmUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -1165,7 +1567,13 @@ void HorizonMod::scanLiveChunks(BlockSource& source, const lod_engine::Camera& c
         }
     }
     unsigned copied{}, inspected{};
-    for (unsigned visited = 0; visited < 16 && copied < 12 && inspected < 64; ++visited) {
+    // Uniform sky/stone sections are cheap. Admit more of them during flight while
+    // keeping snapshot work on the frame thread bounded for dense, lit terrain.
+    const auto sampleUntil = std::chrono::steady_clock::now() + std::chrono::microseconds(1500);
+    const auto hasBudget = [&] {
+        return copied < 48 && inspected < 96 && std::chrono::steady_clock::now() < sampleUntil;
+    };
+    for (unsigned visited = 0; visited < 16 && hasBudget(); ++visited) {
         const auto coord = scan.spiral[scan.cursor];
         const ChunkPos position{coord.x, coord.z};
         const auto* visible = source.getChunk(position);
@@ -1180,20 +1588,37 @@ void HorizonMod::scanLiveChunks(BlockSource& source, const lod_engine::Camera& c
                 history.instance = visible;
                 scan.section = 0;
             }
+            std::optional<LightNeighbors> neighbors;
             auto& sections = *chunk->mSubChunks;
-            while (scan.section < sections.size() && copied < 12 && inspected < 64) {
+            while (scan.section < sections.size() && hasBudget()) {
                 auto& section = sections[scan.section++];
                 ++inspected;
-                SectionReadLock lock(*section.mWriteLock);
-                if (!lock) continue;
-                const auto index = static_cast<std::size_t>(section.mAbsoluteIndex + 128);
-                const auto version = static_cast<std::uint8_t>(section.mRenderChunkTrackingVersionNumber);
-                if (history.copied[index] && history.version[index] == version) continue;
-                if (submitSection(*chunk, section, camera.epoch, camera.dimension)) {
-                    history.copied.set(index);
-                    history.version[index] = version;
-                    ++copied;
+                if (!neighbors) {
+                    {
+                        SectionReadLock lock(*section.mWriteLock);
+                        if (!lock) continue;
+                        const auto index = static_cast<std::size_t>(section.mAbsoluteIndex + 128);
+                        if (history.copied[index] && history.version[index] == section.mRenderChunkTrackingVersionNumber) continue;
+                    }
+                    // ChunkSource can acquire its own mutex. Resolve neighbors outside every section lock.
+                    neighbors = lightNeighbors(source.mChunkSource,position);
                 }
+                bool contended{};
+                short y{};
+                {
+                    SectionReadLock lock(*section.mWriteLock);
+                    if (!lock) continue;
+                    y = section.mAbsoluteIndex;
+                    const auto index = static_cast<std::size_t>(y + 128);
+                    const auto version = static_cast<std::uint8_t>(section.mRenderChunkTrackingVersionNumber);
+                    if (history.copied[index] && history.version[index] == version) continue;
+                    if (submitSection(*chunk,section,camera.epoch,camera.dimension,*neighbors,contended)) {
+                        history.copied.set(index);
+                        history.version[index] = version;
+                        ++copied;
+                    }
+                }
+                if (contended) deferSection(camera.epoch,position,y);
             }
             if (chunk->mLoadState->load() == ChunkState::Loaded || history.copied.any()) scan.loaded.insert(coord);
             else scan.loaded.erase(coord);
@@ -1201,7 +1626,10 @@ void HorizonMod::scanLiveChunks(BlockSource& source, const lod_engine::Camera& c
         }
         scan.section = 0;
         scan.cursor = (scan.cursor + 1) % scan.spiral.size();
-        if (!scan.cursor) break;
+        if (!scan.cursor) {
+            if (missedEditEpoch_.exchange(0) == camera.epoch) scan.sampled.clear();
+            break;
+        }
     }
     if ((warming || frameSeq_.load() % 16 == 0) && scan.lastPublished != scan.loaded) {
         auto next = scan.loaded;
@@ -1292,8 +1720,9 @@ void HorizonMod::onAreaChanged(BlockSource& source, const BlockPos& min, const B
                     for (int x = first.x; x <= last.x && visited < 4 && attempted < 12; ++x) {
                         ++visited;
                         if (auto* chunk = source.getChunk(ChunkPos{x, z})) {
+                            const auto neighbors = lightNeighbors(source.mChunkSource,*chunk->mPosition);
                             for (int y = bottom; y <= top && attempted < 12; ++y) {
-                                submitChangedSection(*chunk, static_cast<short>(y), epoch, dim);
+                                submitChangedSection(*chunk, static_cast<short>(y), epoch, dim, neighbors);
                                 ++attempted;
                             }
                         }

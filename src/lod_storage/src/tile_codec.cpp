@@ -112,7 +112,7 @@ EncodedTile TileCodec::encode(const lod::LodTile& tile) {
         appendLe(data, span.skyLight);
         appendLe(data, span.blockLight);
         appendLe(data, span.flags);
-        appendLe(data, span.reserved);
+        appendLe(data, span.shape);
     }
     writePalette(data, tile.materialPalette);
     writePalette(data, tile.biomePalette);

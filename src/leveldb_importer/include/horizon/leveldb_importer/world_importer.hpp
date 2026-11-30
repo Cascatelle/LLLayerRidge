@@ -1,9 +1,13 @@
 #pragma once
 
 #include "horizon/leveldb_importer/bedrock_leveldb.hpp"
+#include "horizon/lod_core/color_lut.hpp"
 #include "horizon/lod_storage/tile_database.hpp"
 
 namespace horizon::leveldb_importer {
+
+// Supply each column in descending section order.
+void applyOfflineSky(std::span<lod::SubChunkSnapshot> snapshots, int dimension, const lod::ColorLut& colors);
 
 struct ImportOptions {
     std::filesystem::path worldDir;
@@ -16,6 +20,10 @@ struct ImportOptions {
     std::function<bool(const lod::TileKey&)> skipTile{};
     // Streaming consumers own persistence and pyramid generation.
     std::function<void(lod::LodTile&&, std::stop_token)> streamTile{};
+    const lod::ColorLut* resources{}; // Owned by the session until the import worker joins.
+    std::optional<lod::SectionRange> sectionRange{};
+    // Delivers decoded 16³ sections on the importing thread, before any column-span conversion.
+    std::function<void(std::vector<lod::SubChunkSnapshot>&&, std::stop_token)> streamSections{};
 };
 
 struct ImportStats {
@@ -31,5 +39,7 @@ struct ImportStats {
 // Reject outputs located in the source save, including aliases through directory links.
 void validateWorldOutputPath(const std::filesystem::path& worldDir, const std::filesystem::path& output);
 [[nodiscard]] ImportStats importBedrockWorld(const ImportOptions& opts, std::stop_token stop = {});
+// Standalone v2 reimport. Each batch publishes complete, recoverable leaf-to-root transactions.
+[[nodiscard]] ImportStats importVoxelWorld(ImportOptions opts, std::stop_token stop = {});
 
 } // namespace horizon::leveldb_importer

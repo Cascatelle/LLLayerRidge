@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <map>
+#include <unordered_set>
 #include <utility>
 
 namespace horizon::rd::live {
@@ -16,9 +17,23 @@ bool fullSize(const Attachment& a, UINT w, UINT h) {
     return a.resource && a.identity && a.width == w && a.height == h;
 }
 
-bool ldr(const Attachment& a, UINT w, UINT h) {
-    return fullSize(a, w, h) && a.format == DXGI_FORMAT_R8G8B8A8_UNORM &&
-        a.viewFormat == DXGI_FORMAT_R8G8B8A8_UNORM;
+bool hostColor(const Attachment& a, UINT w, UINT h) {
+    if (!fullSize(a,w,h)) return false;
+    switch (a.viewFormat) {
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        return a.format == DXGI_FORMAT_R8G8B8A8_TYPELESS || a.format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+               a.format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        return a.format == DXGI_FORMAT_B8G8R8A8_TYPELESS || a.format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+               a.format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+        return a.format == a.viewFormat || a.format == DXGI_FORMAT_R10G10B10A2_TYPELESS;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        return a.format == a.viewFormat || a.format == DXGI_FORMAT_R16G16B16A16_TYPELESS;
+    default: return false;
+    }
 }
 
 bool hdr(const Attachment& a, UINT w, UINT h) {
@@ -59,7 +74,8 @@ std::optional<SplicePlan> makePlan(const SubmissionSummary& sub, std::size_t bef
         return {};
     }
     return SplicePlan{mode, before, color, depth, *colorState, *depthState, {},
-        color.viewFormat == DXGI_FORMAT_R8G8B8A8_UNORM, hardware};
+        (color.viewFormat == DXGI_FORMAT_R8G8B8A8_UNORM || color.viewFormat == DXGI_FORMAT_B8G8R8A8_UNORM ||
+         color.viewFormat == DXGI_FORMAT_R10G10B10A2_UNORM), hardware};
 }
 
 std::optional<SplicePlan> arkePlan(const SubmissionSummary& sub, UINT w, UINT h) {
@@ -77,15 +93,27 @@ std::optional<SplicePlan> arkePlan(const SubmissionSummary& sub, UINT w, UINT h)
             lastDraw = &pass;
             for (UINT rt = 0; rt < pass.colorCount; ++rt) {
                 const auto& color = pass.colors[rt];
-                if (color.name == AttachmentName::ArkeFinal && ldr(color, w, h) &&
+                if (color.name == AttachmentName::ArkeFinal && hostColor(color, w, h) &&
+                    color.viewFormat != DXGI_FORMAT_R10G10B10A2_UNORM &&
                     color.samples == 1 && color.shaderReadable) final = &color;
             }
         }
         if (!depth || !lastDraw || lastDraw->colorCount != 1) continue;
         const auto& backBuffer = lastDraw->colors[0];
-        if (!ldr(backBuffer, w, h) || backBuffer.samples != 1 || !swapColor(sub, backBuffer)) continue;
+        if (!hostColor(backBuffer, w, h) || backBuffer.samples != 1 || !swapColor(sub, backBuffer)) continue;
         auto plan = makePlan(sub, i + 1, RenderMode::ArkeL1Composite, backBuffer, *depth, false, kDepthWrite);
         if (!plan) continue;
+        if (const auto& input = list->shaderpackInput; input && final &&
+            input->name == AttachmentName::Colortex15Main && fullSize(*input, w, h) &&
+            input->format == DXGI_FORMAT_R32G32B32A32_FLOAT && input->viewFormat == input->format &&
+            input->samples == 1 && input->shaderReadable && !list->resumesRenderPass &&
+            (i == 0 || !sub.lists[i-1] || !sub.lists[i-1]->suspendsRenderPass)) {
+            plan->mode = RenderMode::ArkeShaderpack;
+            plan->insertBeforeIndex = i; // Produce this frame before Arke consumes its marked input.
+            plan->colorTarget = *input;
+            plan->outputSrgbEncode = false;
+            return plan;
+        }
         if (final && (stateAt(sub, i + 1, *final, kRenderTarget).value_or(kRenderTarget) & kPixelResource)) {
             plan->optionalHostColor = *final;
         }
@@ -105,14 +133,19 @@ std::optional<SplicePlan> deferredPlan(const SubmissionSummary& sub, UINT w, UIN
         if (const auto* list = sub.lists[i]) {
             for (const auto& pass : list->passes) {
                 if (!pass.draws) continue;
-                if (srvDepth(pass.depth, w, h) &&
+                const auto rw = pass.depth.width, rh = pass.depth.height;
+                // Deferred passes precede upscaling. Match their internal
+                // extent and allow the few pixels of alignment used by TAA.
+                const bool sceneSize = rw <= w && rh <= h && rw >= (w+3)/4 && rh >= (h+3)/4 &&
+                    std::abs(static_cast<double>(rw)*h-static_cast<double>(rh)*w) <= 16.0*std::max(w,h);
+                if (sceneSize && srvDepth(pass.depth, rw, rh) &&
                     std::ranges::count_if(std::span(pass.colors).first(pass.colorCount),
-                        [&](const Attachment& rt) { return fullSize(rt, w, h) && rt.samples == 1; }) >= 2) {
+                        [&](const Attachment& rt) { return fullSize(rt, rw, rh) && rt.samples == 1; }) >= 2) {
                     gbufferDepths.try_emplace(pass.depth.identity, &pass.depth);
                 }
-                if (pass.colorCount != 1 || !hdr(pass.colors[0], w, h)) continue;
+                if (pass.colorCount != 1) continue;
                 if (const auto gbuffer = gbufferDepths.find(pass.depth.identity); gbuffer != gbufferDepths.end()) {
-                    if (skyEnd) continue;
+                    if (skyEnd || !hdr(pass.colors[0],gbuffer->second->width,gbuffer->second->height)) continue;
                     color = &pass.colors[0];
                     depth = gbuffer->second;
                     if (auto candidate = makePlan(sub, i + 1, RenderMode::VanillaDeferredHdr,
@@ -130,7 +163,9 @@ std::optional<SplicePlan> deferredPlan(const SubmissionSummary& sub, UINT w, UIN
             break;
         }
     }
-    if (skyEnd) return makePlan(sub, *skyEnd, RenderMode::VanillaDeferredHdr, *color, *depth, false, kDepthWrite);
+    if (skyEnd) {
+        if (auto plan = makePlan(sub, *skyEnd, RenderMode::VanillaDeferredHdr, *color, *depth, false, kDepthWrite)) return plan;
+    }
     return fallback;
 }
 
@@ -142,6 +177,7 @@ std::optional<SplicePlan> classicPlan(const SubmissionSummary& sub, UINT w, UINT
         std::size_t lastList{};
     };
     std::map<std::pair<std::uint64_t, std::uint64_t>, SceneDraws> scenes;
+    std::unordered_set<std::uint64_t> sceneStart;
     for (std::size_t i = 0; i < sub.lists.size(); ++i) {
         const auto* list = sub.lists[i];
         if (!list) continue;
@@ -150,21 +186,26 @@ std::optional<SplicePlan> classicPlan(const SubmissionSummary& sub, UINT w, UINT
             if (pass.clearDepth) {
                 if (*pass.clearDepth >= 1.0F - 1e-6F) {
                     for (const auto& [key, scene] : scenes) {
-                        if (key.first != depth.identity || scene.count < 4 || scene.lastList == i) continue;
-                        const bool hardware = depth.samples > 1 || depth.format == DXGI_FORMAT_D24_UNORM_S8_UINT;
+                        if (key.first != depth.identity || scene.lastList == i) continue;
+                        // A sky-only frame can have just one to three scene draws. Its two
+                        // depth clears still bracket a full-size world pass before the hand.
+                        if (scene.count < 4 && !sceneStart.contains(depth.identity)) continue;
+                        const bool hardware = !srvDepth(*scene.depth, w, h);
                         if (hardware || srvDepth(*scene.depth, w, h)) {
                             if (auto plan = makePlan(sub, i, RenderMode::VanillaClassicDx12,
                                     *scene.color, *scene.depth, hardware, kDepthWrite)) return plan;
                         }
                     }
                 }
+                if (*pass.clearDepth >= 1.0F - 1e-6F) sceneStart.insert(depth.identity);
+                else sceneStart.erase(depth.identity);
                 std::erase_if(scenes, [&](const auto& item) { return item.first.first == depth.identity; });
             }
             if (!pass.draws || pass.colorCount != 1 || !fullSize(depth, w, h) || depth.depthReadOnly ||
                 depth.viewFormat != DXGI_FORMAT_D24_UNORM_S8_UINT ||
                 (depth.format != DXGI_FORMAT_D24_UNORM_S8_UINT && depth.format != DXGI_FORMAT_R24G8_TYPELESS)) continue;
             const auto& color = pass.colors[0];
-            if (!ldr(color, w, h) || color.samples != depth.samples || color.sampleQuality != depth.sampleQuality ||
+            if (!hostColor(color, w, h) || color.samples != depth.samples || color.sampleQuality != depth.sampleQuality ||
                 (color.swapChainIndex && !swapColor(sub, color))) continue;
             auto& scene = scenes[{depth.identity, color.identity}];
             scene = {&color, &depth, std::min(4U, scene.count + std::min(pass.draws, 4U)), i};

@@ -1,6 +1,9 @@
 #include "horizon/leveldb_importer/world_importer.hpp"
+#include "horizon/lod_engine/voxel_stream.hpp"
 #include "horizon/lod_core/mesher.hpp"
+#include "horizon/lod_core/v2_quad_mesher.hpp"
 #include "horizon/lod_render_d3d12/lod_renderer.hpp"
+#include "horizon/lod_render_d3d12/v2_gpu_renderer.hpp"
 
 #include <DirectXMath.h>
 #include <d3d12sdklayers.h>
@@ -22,6 +25,8 @@
 #include <numbers>
 #include <stdexcept>
 #include <string_view>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -259,24 +264,28 @@ Matrix4 storeMatrix(const XMMATRIX& matrix) {
     return result;
 }
 
-XMMATRIX projection(UINT width, UINT height, bool reverseZ, float farPlane = 2048.0F) {
+XMMATRIX projection(UINT width, UINT height, bool reverseZ, float farPlane = 2048.0F, bool rightHanded = false) {
     const auto aspect = static_cast<float>(width) / static_cast<float>(height);
     constexpr float nearPlane = 0.1F;
-    return XMMatrixPerspectiveFovLH(XMConvertToRadians(64.0F), aspect,
-                                    reverseZ ? farPlane : nearPlane, reverseZ ? nearPlane : farPlane);
+    const float n = reverseZ ? farPlane : nearPlane, f = reverseZ ? nearPlane : farPlane;
+    return rightHanded ? XMMatrixPerspectiveFovRH(XMConvertToRadians(64.0F), aspect, n, f)
+                       : XMMatrixPerspectiveFovLH(XMConvertToRadians(64.0F), aspect, n, f);
 }
 
 FrameViewContext frameView(const Camera& camera, UINT width, UINT height, bool sceneReverseZ = false,
-                           float farPlane = 2048.0F) {
+                           float farPlane = 2048.0F, bool rightHanded = false) {
     const auto pitchCos = std::cos(camera.pitch);
     const auto direction = XMVectorSet(std::sin(camera.yaw) * pitchCos, std::sin(camera.pitch),
                                        std::cos(camera.yaw) * pitchCos, 0);
-    const auto sceneProj = projection(width, height, sceneReverseZ, farPlane);
+    const auto sceneProj = projection(width, height, sceneReverseZ, farPlane, rightHanded);
     FrameViewContext view;
-    view.view = storeMatrix(XMMatrixLookToLH(XMVectorZero(), direction, XMVectorSet(0, 1, 0, 0)));
+    const auto up = XMVectorSet(0, 1, 0, 0);
+    view.view = storeMatrix(rightHanded ? XMMatrixLookToRH(XMVectorZero(), direction, up)
+                                        : XMMatrixLookToLH(XMVectorZero(), direction, up));
+    view.rightHanded = rightHanded;
     view.proj = storeMatrix(sceneProj);
     view.invProj = storeMatrix(XMMatrixInverse(nullptr, sceneProj));
-    view.lodProjReverseZ = storeMatrix(projection(width, height, true, farPlane));
+    view.lodProjReverseZ = storeMatrix(projection(width, height, true, farPlane, rightHanded));
     view.cameraPosDouble = camera.position;
     view.viewport = {0, 0, static_cast<float>(width), static_cast<float>(height), 0, 1};
     view.fogColor = {kSky[0], kSky[1], kSky[2]};
@@ -346,6 +355,8 @@ std::vector<Pixel> readPixels(ID3D12Resource* readback, const D3D12_PLACED_SUBRE
     readback->Unmap(0, &none);
     return pixels;
 }
+
+void writePng(const std::filesystem::path& path, UINT width, UINT height, std::span<Pixel> pixels);
 
 int headlessSmoke() {
     Commands commands(true);
@@ -468,6 +479,138 @@ int headlessSmoke() {
     return 0;
 }
 
+int v2HeadlessSmoke(const std::optional<std::filesystem::path>& pngOut) {
+    using namespace horizon::lod::v2;
+    using namespace horizon::render::v2;
+
+    Commands commands(true);
+    const auto device = commands.device.Get();
+    const auto list = commands.list.Get();
+    constexpr UINT width = 384;
+    constexpr UINT height = 256;
+
+    const ColorLut colors;
+    const auto fixture = makeJointV2FixtureScene(colors);
+    require(fixture.meshes.size() == 3, "Joint v2 fixture must produce 3 nodes");
+
+    V2GpuRenderer renderer(device, RenderMode::StandaloneViewer, 8ULL * 1024ULL * 1024ULL);
+    renderer.setWorldEpoch(1);
+    renderer.setStyleTable(fixture.styles);
+
+    const auto colorDesc = textureDesc(width, height, kBackBufferFormat, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    D3D12_CLEAR_VALUE optimizedColor{};
+    optimizedColor.Format = kBackBufferFormat;
+    std::ranges::copy(kSky, optimizedColor.Color);
+    const auto color = makeResource(device, colorDesc, D3D12_HEAP_TYPE_DEFAULT,
+                                    D3D12_RESOURCE_STATE_RENDER_TARGET, &optimizedColor);
+    const auto rtvHeap = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+    const auto rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+    device->CreateRenderTargetView(color.Get(), nullptr, rtv);
+
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Height = 1;
+    buffer.DepthOrArraySize = 1;
+    buffer.MipLevels = 1;
+    buffer.SampleDesc.Count = 1;
+    buffer.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT colorFootprint{};
+    device->GetCopyableFootprints(&colorDesc, 0, 1, 0, &colorFootprint, nullptr, nullptr, &buffer.Width);
+    const auto readback = makeResource(device, buffer, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    const auto readbackBytes = static_cast<SIZE_T>(buffer.Width);
+    const auto hostColor = subresource(color.Get());
+    const auto download = placed(readback.Get(), colorFootprint);
+
+    // Upload the 3 joint fixture nodes (neg-Y cave, main terrace/water/leaves/glass, east cross-node wall).
+    commands.begin();
+    const auto uploadFence = commands.nextFence();
+    for (const auto& mesh : fixture.meshes) {
+        require(renderer.upsertNode(list, 1, mesh, uploadFence), "Failed to upload v2 fixture node");
+    }
+    commands.execute();
+    renderer.collectCompleted(commands.wait());
+
+    // Position camera looking across negative-Y cave entrance, grass/water/leaves/glass, and east wall.
+    Camera cam{};
+    cam.position = {16.0, 10.0, -24.0};
+    cam.yaw = 0.08F;
+    cam.pitch = -0.26F;
+
+    auto renderOnce = [&](const Camera& c, bool enableHiZ) {
+        auto frame = frameView(c, width, height, false, 4096.0F);
+        frame.outputSrgbEncode = true;
+        frame.enableDepthCompare = false;
+        V2PassOptions opts{};
+        opts.enableHiZ = enableHiZ;
+        opts.enableLodSelection = true;
+        commands.begin();
+        list->ClearRenderTargetView(rtv, kSky.data(), 0, nullptr);
+        HostFrameAttachments att{};
+        att.rtv = rtv;
+        att.rtvFormat = kBackBufferFormat;
+        att.submissionFence = commands.nextFence();
+        renderer.recordPass(list, frame, att, opts, commands.queue.Get());
+        changeState(list, color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        list->CopyTextureRegion(&download, 0, 0, 0, &hostColor, nullptr);
+        changeState(list, color.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        commands.execute();
+        renderer.collectCompleted(commands.wait());
+        return readPixels(readback.Get(), colorFootprint, readbackBytes, width, height);
+    };
+
+    const auto refPixels = renderOnce(cam, false);
+    const auto refStats = renderer.lastFrameStats();
+    const auto hizPixels = renderOnce(cam, true);
+    const auto hizStats = renderer.lastFrameStats();
+
+    const Pixel clear{59, 107, 166, 255};
+    std::size_t drawnPixels = 0, clearPixels = 0, maxDiff = 0;
+    for (std::size_t i = 0; i < refPixels.size(); ++i) {
+        if (refPixels[i] == clear) ++clearPixels;
+        else ++drawnPixels;
+        for (int c = 0; c < 3; ++c) {
+            const auto d = static_cast<std::size_t>(std::abs(int(refPixels[i][c]) - int(hizPixels[i][c])));
+            maxDiff = std::max(maxDiff, d);
+        }
+    }
+    require(refStats.drawnNodes == 3 && hizStats.drawnNodes == 3, "All 3 joint fixture nodes must draw");
+    require(refStats.indirectDraws[0] > 0 && refStats.indirectDraws[1] > 0 &&
+            refStats.indirectDraws[2] > 0 && refStats.indirectDraws[3] > 0,
+            "Joint v2 fixture must emit indirect draws across all 4 channels (Opaque/Cutout/Water/Translucent)");
+    require(drawnPixels > 5000 && clearPixels > 1000, "V2 smoke readback must show rich terrain and sky");
+    require(maxDiff <= 1, "Hi-Z ON and Hi-Z OFF must match on visible joint fixture");
+
+    // Verify teleport + turn + near-plane straddle never drops visible geometry.
+    Camera nearCam{};
+    nearCam.position = {16.0, 6.0, 1.5}; // Straddling inside node (0,0,0)
+    nearCam.yaw = 0.0F;
+    nearCam.pitch = -0.15F;
+    const auto nearPixels = renderOnce(nearCam, true);
+    std::size_t nearDrawn = 0;
+    for (const auto& px : nearPixels) if (px != clear) ++nearDrawn;
+    require(nearDrawn > 3000 && renderer.lastFrameStats().drawnNodes >= 1,
+            "Near-plane straddle / teleport must preserve visible geometry");
+
+    if (pngOut) {
+        auto copy = hizPixels;
+        writePng(*pngOut, width, height, copy);
+    }
+
+    const auto mb = renderer.megaBufferStats();
+    const bool validated = commands.validateDebugMessages();
+    std::wcout << L"lod_viewer v2-smoke passed on " << commands.description
+               << L" | drawnNodes=" << hizStats.drawnNodes
+               << L" | indirect=[" << hizStats.indirectDraws[0] << L"," << hizStats.indirectDraws[1]
+               << L"," << hizStats.indirectDraws[2] << L"," << hizStats.indirectDraws[3] << L"]"
+               << L" | quads=" << mb.residentQuads
+               << L" | liveBytes=" << mb.liveUsedBytes
+               << L" | drawnPx=" << drawnPixels
+               << L" | maxHiZDiff=" << maxDiff
+               << L" | gpuMs=" << hizStats.gpuTotalMs
+               << L" | debug=" << (validated ? L"clean" : L"unavailable") << L'\n';
+    return 0;
+}
+
 namespace cache = horizon::lod_storage;
 namespace importer = horizon::leveldb_importer;
 namespace fs = std::filesystem;
@@ -509,7 +652,10 @@ struct OfflineOptions {
     importer::ImportOptions import;
     fs::path openDb;
     fs::path png;
+    fs::path resourcePack;
+    fs::path worldPacks;
     std::array<std::optional<double>, 3> camera;
+    std::optional<float> yawDegrees, pitchDegrees;
 };
 
 std::string argumentAscii(std::wstring_view value) {
@@ -547,7 +693,7 @@ bool samePath(const fs::path& a, const fs::path& b) {
 
 OfflineOptions parseOffline(int argc, wchar_t** argv) {
     OfflineOptions result;
-    bool importOnly = false;
+    bool importOnly = false, explicitLod = false;
     for (int i = 1; i < argc; ++i) {
         const std::wstring_view option = argv[i];
         require(i + 1 < argc && !std::wstring_view{argv[i + 1]}.starts_with(L"--"),
@@ -557,8 +703,18 @@ OfflineOptions parseOffline(int argc, wchar_t** argv) {
         else if (option == L"--out-db") result.import.outDb = value;
         else if (option == L"--open-db") result.openDb = value;
         else if (option == L"--render-png") result.png = value;
+        else if (option == L"--world-packs") result.worldPacks = value;
+        else if (option == L"--resource-pack") result.resourcePack = value;
         else if (option == L"--dim") result.import.dimension = parseNumber<std::int32_t>(value, option);
-        else if (option == L"--cam-x" || option == L"--cam-y" || option == L"--cam-z") {
+        else if (option == L"--cam-yaw" || option == L"--cam-pitch") {
+            const auto angle = parseNumber<float>(value, option);
+            require(std::isfinite(angle), "Camera angle must be finite");
+            if (option == L"--cam-yaw") result.yawDegrees = angle;
+            else {
+                require(std::abs(angle) < 90, "Camera pitch must be between -90 and 90 degrees");
+                result.pitchDegrees = angle;
+            }
+        } else if (option == L"--cam-x" || option == L"--cam-y" || option == L"--cam-z") {
             const auto axis = static_cast<std::size_t>(option.back() - L'x');
             const auto coordinate = parseNumber<double>(value, option);
             require(std::isfinite(coordinate) && std::abs(coordinate) <= 1e12, "Camera coordinate is out of range");
@@ -571,7 +727,8 @@ OfflineOptions parseOffline(int argc, wchar_t** argv) {
                 result.import.maxRadiusChunks = parseNumber<std::uint32_t>(value, option);
             } else if (option == L"--max-lod") {
                 const auto level = parseNumber<unsigned>(value, option);
-                require(level <= kMaxLod, "Requested import LOD exceeds the supported range");
+                require(level <= horizon::lod::v2::kMaxNodeLod, "Requested import LOD exceeds the supported range");
+                explicitLod = true;
                 result.import.maxLod = static_cast<std::uint8_t>(level);
             } else {
                 throw std::invalid_argument("Unknown option " + argumentAscii(option));
@@ -579,16 +736,21 @@ OfflineOptions parseOffline(int argc, wchar_t** argv) {
         }
     }
     const bool importing = !result.import.worldDir.empty();
+    if (explicitLod && result.import.outDb.extension() == ".mdb")
+        require(result.import.maxLod == horizon::lod::v2::kMaxNodeLod, "v2 caches build the full LOD 0-9 hierarchy");
     require(importing != !result.openDb.empty(), "Specify exactly one of --import-world and --open-db");
     require(importing == !result.import.outDb.empty(), "--out-db is required with --import-world");
     require(importing || !importOnly, "Radius, center chunk and max LOD are import options");
-    const bool manual = std::ranges::any_of(result.camera, [](const auto& axis) { return axis.has_value(); });
+    const bool manual = result.yawDegrees || result.pitchDegrees ||
+        std::ranges::any_of(result.camera, [](const auto& axis) { return axis.has_value(); });
     require(!manual || !result.png.empty(), "Camera coordinates require --render-png");
+    require(result.worldPacks.empty() || !result.resourcePack.empty(), "--world-packs requires --resource-pack");
     if (!result.png.empty()) {
         const auto& db = importing ? result.import.outDb : result.openDb;
         require(!samePath(db, result.png) && !samePath(db.wstring() + L"-wal", result.png) &&
-            !samePath(db.wstring() + L"-shm", result.png) && !samePath(db.wstring() + L"-journal", result.png),
-            "PNG path collides with the SQLite cache or its sidecar files");
+            !samePath(db.wstring() + L"-shm", result.png) && !samePath(db.wstring() + L"-journal", result.png) &&
+            !samePath(db.wstring() + L"-lock", result.png) && !samePath(db.wstring() + L".lock", result.png),
+            "PNG path collides with the cache or its sidecar files");
         if (importing) {
             importer::validateWorldOutputPath(result.import.worldDir, result.png);
         }
@@ -724,11 +886,13 @@ TerrainShot terrainShot(std::span<const LodTile> tiles, const OfflineOptions& op
     camera.yaw = distanceXZ > 0 ? static_cast<float>(std::atan2(dx, dz)) : 0.0F;
     constexpr auto pitchLimit = std::numbers::pi_v<float> / 2 - 0.001F;
     camera.pitch = std::clamp(static_cast<float>(std::atan2(dy, distanceXZ)), -pitchLimit, pitchLimit);
+    if (opts.yawDegrees) camera.yaw = -XMConvertToRadians(*opts.yawDegrees);
+    if (opts.pitchDegrees) camera.pitch = -XMConvertToRadians(*opts.pitchDegrees);
     result.farPlane = static_cast<float>(std::max(128.0, std::hypot(distanceXZ, dy) + extent * 2.5));
     return result;
 }
 
-void renderTerrain(const cache::TileDatabase& db, const OfflineOptions& opts, std::optional<std::uint64_t> world) {
+void renderTerrain(const cache::TileDatabase& db, const OfflineOptions& opts, std::optional<std::uint64_t> world, const ColorLut& colors) {
     const auto tiles = selectTerrain(db, opts, world);
     const auto shot = terrainShot(tiles, opts);
     constexpr UINT width = 1280;
@@ -758,15 +922,22 @@ void renderTerrain(const cache::TileDatabase& db, const OfflineOptions& opts, st
     const auto readback = makeResource(device, buffer, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
     const auto src = subresource(color.Get());
     const auto dst = placed(readback.Get(), footprint);
-    const ColorLut colors;
     std::size_t uploaded = 0, vertices = 0, opaqueTriangles = 0, waterTriangles = 0;
+    std::unordered_map<TileKey,const LodTile*> neighborhood;
+    for (const auto& tile : tiles) neighborhood.emplace(tile.key,&tile);
     commands.begin();
     for (const auto& tile : tiles) {
         if (tile.spans.empty()) {
             continue;
         }
-        const auto mesh = buildTileMesh(tile, colors);
-        require(!mesh.opaqueIndices.empty() || !mesh.waterIndices.empty(), "Terrain tile produced no mesh");
+        TileNeighbors neighbors{};
+        for (unsigned d = 0; d < neighbors.size(); ++d) {
+            if (const auto key = horizontalNeighbor(tile.key,d)) {
+                if (const auto it = neighborhood.find(*key); it != neighborhood.end()) neighbors[d] = it->second;
+            }
+        }
+        const auto mesh = buildTileMesh(tile, colors, neighbors, true);
+        if (mesh.opaqueIndices.empty() && mesh.waterIndices.empty()) continue;
         vertices += mesh.opaqueVertices.size() + mesh.waterVertices.size();
         opaqueTriangles += mesh.opaqueIndices.size() / 3;
         waterTriangles += mesh.waterIndices.size() / 3;
@@ -776,7 +947,7 @@ void renderTerrain(const cache::TileDatabase& db, const OfflineOptions& opts, st
     commands.execute();
     renderer.collectCompleted(commands.wait());
 
-    auto frame = frameView(shot.camera, width, height, false, shot.farPlane);
+    auto frame = frameView(shot.camera, width, height, false, shot.farPlane, opts.yawDegrees || opts.pitchDegrees);
     frame.fogStart = shot.farPlane * 0.43F;
     frame.fogEnd = shot.farPlane * 0.93F;
     commands.begin();
@@ -810,10 +981,129 @@ void renderTerrain(const cache::TileDatabase& db, const OfflineOptions& opts, st
               << "png=" << utf8(opts.png) << '\n';
 }
 
+void renderVoxelCache(const OfflineOptions& opts, const std::shared_ptr<cache::NodeStore>& store,
+                      horizon::lod::v2::NodeKey leaf, const ColorLut& colors) {
+    namespace engine = horizon::lod_engine;
+    namespace voxel = horizon::lod::v2;
+    namespace gpu = horizon::render::v2;
+    constexpr UINT width=960,height=540;
+    Commands commands(true);
+    const auto device=commands.device.Get();
+    const auto list=commands.list.Get();
+    gpu::V2GpuRenderer renderer(device,RenderMode::StandaloneViewer);
+    renderer.setWorldEpoch(1);
+    renderer.setTextureAtlas(colors.atlas());
+    voxel::QuadStyleTable styles;
+    const auto desc=textureDesc(width,height,kBackBufferFormat,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+    D3D12_CLEAR_VALUE clear{};
+    clear.Format=kBackBufferFormat;
+    std::ranges::copy(kSky,clear.Color);
+    auto surface=makeResource(device,desc,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_RENDER_TARGET,&clear);
+    auto heap=makeHeap(device,D3D12_DESCRIPTOR_HEAP_TYPE_RTV,1);
+    const auto rtv=heap->GetCPUDescriptorHandleForHeapStart();
+    device->CreateRenderTargetView(surface.Get(),nullptr,rtv);
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    D3D12_RESOURCE_DESC buffer{};
+    buffer.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Height=buffer.DepthOrArraySize=buffer.MipLevels=buffer.SampleDesc.Count=1;
+    buffer.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    device->GetCopyableFootprints(&desc,0,1,0,&footprint,nullptr,nullptr,&buffer.Width);
+    auto readback=makeResource(device,buffer,D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST);
+
+    const auto origin=voxel::blockOrigin(leaf);
+    Camera camera;
+    camera.position={opts.camera[0].value_or(origin[0]+16.0),opts.camera[1].value_or(origin[1]+100.0),
+                     opts.camera[2].value_or(origin[2]-90.0)};
+    camera.yaw = -XMConvertToRadians(opts.yawDegrees.value_or(0));
+    camera.pitch = opts.pitchDegrees ? -XMConvertToRadians(*opts.pitchDegrees) : -0.55F;
+    engine::WorldSessionConfig config;
+    config.worldHash=leaf.worldHash; config.dimension=leaf.dimension; config.worldEpoch=1;
+    config.lodRadiusChunks=std::clamp(opts.import.maxRadiusChunks ? opts.import.maxRadiusChunks : 4096u,16u,4096u);
+    config.nodeOutput=[&](auto epoch,auto key,const voxel::VoxelNode* node,const auto& neighbors,const auto& resources) {
+        if (!node) {renderer.removeNode(epoch,key,commands.nextFence());return true;}
+        auto mesh=voxel::buildNodeQuadMesh(*node,neighbors,resources,styles);
+        return renderer.upsertNode(list,epoch,mesh,commands.nextFence());
+    };
+    std::vector<voxel::NodeKey> requests;
+    config.nodeRequests=[&](auto){return std::exchange(requests,{});};
+    engine::VoxelStream stream(store,config);
+    engine::Camera view{.epoch=1,.dimension=leaf.dimension,.x=camera.position[0],.y=camera.position[1],.z=camera.position[2]};
+    view.minY=std::min(view.minY,static_cast<int>(origin[1]));
+    view.maxY=std::max(view.maxY,static_cast<int>(origin[1])+32);
+    auto frame=frameView(camera,width,height,false,config.lodRadiusChunks*16.0F+512.0F,opts.yawDegrees || opts.pitchDegrees);
+    frame.outputSrgbEncode=true;
+    frame.fogEnd=config.lodRadiusChunks*16.0F;
+    frame.fogStart=frame.fogEnd*0.6F;
+    gpu::V2PassOptions options;
+    options.maxRadiusBlocks=config.lodRadiusChunks*16.0F;
+    unsigned frames{};
+    const auto loadStart=std::chrono::steady_clock::now();
+    const auto elapsedMs=[&]{return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-loadStart).count();};
+    double firstDrawMs=-1.0;
+    do {
+        commands.begin();
+        stream.publish(view,colors);
+        renderer.setStyleTable(styles);
+        list->ClearRenderTargetView(rtv,kSky.data(),0,nullptr);
+        HostFrameAttachments attachments;
+        attachments.rtv=rtv; attachments.rtvFormat=kBackBufferFormat; attachments.submissionFence=commands.nextFence();
+        renderer.recordPass(list,frame,attachments,options,commands.queue.Get());
+        commands.execute();
+        renderer.collectCompleted(commands.wait());
+        for (const auto& miss : renderer.takePageRequests())
+            if (miss.worldEpoch==1 && miss.nodeKey.lod) for (unsigned i=0;i<8;++i)
+                if (miss.missingChildMask & (1u<<i)) requests.push_back(voxel::childOf(miss.nodeKey,static_cast<std::uint8_t>(i)));
+        if (firstDrawMs<0 && renderer.lastFrameStats().drawnNodes) firstDrawMs=elapsedMs();
+        ++frames;
+    } while (frames<512 && (stream.hasPendingWork() || !requests.empty()));
+    const auto src=subresource(surface.Get()), dst=placed(readback.Get(),footprint);
+    commands.begin();
+    changeState(list,surface.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+    commands.execute();
+    renderer.collectCompleted(commands.wait());
+    auto pixels=readPixels(readback.Get(),footprint,static_cast<SIZE_T>(buffer.Width),width,height);
+    const auto stats=renderer.lastFrameStats();
+    const auto changed=std::ranges::count_if(pixels,[](const Pixel& pixel){return pixel!=Pixel{59,107,166,255};});
+    const auto debug=commands.validateDebugMessages();
+    writePng(opts.png,width,height,pixels);
+    std::cout<<"v2 firstDrawMs="<<firstDrawMs<<" loadMs="<<elapsedMs()<<" frames="<<frames<<" resident="<<stream.active()<<" drawn="<<stats.drawnNodes
+             <<" pixels="<<changed<<" settled="<<(!stream.hasPendingWork() && requests.empty())
+             <<" camera=("<<camera.position[0]<<','<<camera.position[1]<<','<<camera.position[2]<<") debug="<<debug<<'\n';
+}
+
 int offlineViewer(const OfflineOptions& opts) {
     std::optional<std::uint64_t> world;
-    if (!opts.import.worldDir.empty()) {
-        const auto stats = importer::importBedrockWorld(opts.import);
+    ColorLut colors;
+    auto source = opts.import;
+    if (!opts.resourcePack.empty()) {
+        const auto& packs = opts.worldPacks.empty() ? source.worldDir : opts.worldPacks;
+        std::vector<fs::path> resources, behaviors;
+        if (!packs.empty()) {
+            resources = activeWorldResourcePacks(packs);
+            behaviors = activeWorldBehaviorPacks(packs);
+        }
+        const auto materials = colors.loadResourcePack(opts.resourcePack,resources,behaviors);
+        require(materials != 0, "Resource pack has no usable block textures");
+        std::cout << "textured_materials=" << materials << " face_textures=" << colors.atlas()->faces.size() << '\n';
+        source.resources = &colors;
+    }
+    const auto file=opts.openDb.empty() ? source.outDb : opts.openDb;
+    if (file.extension()==".mdb") {
+        if (!source.worldDir.empty()) {
+            auto result=importer::importVoxelWorld(source);
+            std::cout<<"decoded="<<result.decodedSubChunks<<" nodes="<<result.generated.tileCount<<" elapsedMs="<<result.elapsedMs<<'\n';
+            world=result.worldHash;
+        } else require(fs::is_regular_file(file),"Missing v2 cache");
+        auto store=cache::NodeStore::openShared(file);
+        const auto leaf=store->firstLeaf(source.dimension,world);
+        require(leaf.has_value(),"No cached terrain for the selected dimension");
+        if (!opts.png.empty()) renderVoxelCache(opts,store,*leaf,colors);
+        else std::cout<<"v2 cache nodes="<<store->count()<<'\n';
+        return 0;
+    }
+    if (!source.worldDir.empty()) {
+        const auto stats = importer::importBedrockWorld(source);
         printImportStats(stats);
         require(stats.generated.tileCount != 0, "No supported subchunks in the requested selection");
         world = stats.worldHash;
@@ -824,7 +1114,7 @@ int offlineViewer(const OfflineOptions& opts) {
             printDatabaseStats(db.stats(opts.import.dimension));
         }
         if (!opts.png.empty()) {
-            renderTerrain(db, opts, world);
+            renderTerrain(db, opts, world, colors);
         }
     }
     return 0;
@@ -1055,12 +1345,20 @@ int wmain(int argc, wchar_t** argv) {
         if (argc == 2 && std::wstring_view{argv[1]} == L"--headless-smoke") {
             return headlessSmoke();
         }
+        if (argc == 2 && std::wstring_view{argv[1]} == L"--v2-smoke") {
+            return v2HeadlessSmoke(std::nullopt);
+        }
+        if (argc == 4 && std::wstring_view{argv[1]} == L"--v2-smoke" &&
+            std::wstring_view{argv[2]} == L"--render-png") {
+            return v2HeadlessSmoke(std::filesystem::path{argv[3]});
+        }
         if (argc == 2 && std::wstring_view{argv[1]} == L"--help") {
-            std::cout << "lod_viewer [--headless-smoke]\n"
-                "lod_viewer --import-world <directory> --out-db <sqlite> [--dim 0] [--max-radius-chunks 64]\n"
+            std::cout << "lod_viewer [--headless-smoke | --v2-smoke]\n"
+                "lod_viewer --import-world <directory> --out-db <v2.mdb|legacy.sqlite> [--dim 0] [--max-radius-chunks 64]\n"
                 "           [--center-chunk-x X --center-chunk-z Z] [--max-lod 4] [--render-png <png>]\n"
-                "lod_viewer --open-db <sqlite> [--dim 0] [--render-png <png>]\n"
-                "PNG modes also accept --cam-x X --cam-y Y --cam-z Z. A radius of 0 imports the whole dimension.\n";
+                "lod_viewer --open-db <v2.mdb|legacy.sqlite> [--dim 0] [--render-png <png>]\n"
+                "PNG modes also accept --resource-pack <vanilla> [--world-packs <save>] and --cam-x X --cam-y Y --cam-z Z.\n"
+                "A radius of 0 imports the whole dimension.\n";
             return 0;
         }
         if (argc != 1) {

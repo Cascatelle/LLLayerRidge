@@ -14,6 +14,6 @@ namespace horizon::lod {
     TileKey key, std::span<const SubChunkSnapshot> snapshots,
     std::int64_t worldEpoch, std::uint64_t revision, const ColorLut& colors,
     std::optional<SectionRange> sectionRange = std::nullopt,
-    const LodTile* previous = nullptr);
+    const LodTile* previous = nullptr, std::uint8_t fullyReadStoredChunks = 0);
 
 } // namespace horizon::lod

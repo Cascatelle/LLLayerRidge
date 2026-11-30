@@ -1,3 +1,4 @@
+#include "rd_bridge/probe/hook_activity.hpp"
 #include "d3d12_topology_probe.hpp"
 #include "d3d12_capture.hpp"
 
@@ -154,6 +155,7 @@ struct D3d12TopologyProbe::Impl {
 
             template <std::size_t Index>
             static Result STDMETHODCALLTYPE detour(Interface* self, Args... args) {
+                horizon::rd::probe::HookActivity activity;
                 const auto origin = reinterpret_cast<Function>(origins[Index].function);
                 if constexpr (When == Timing::HotBefore || When == Timing::HotAfter) {
                     if (phase.load(std::memory_order_acquire) == Idle) return origin(self, args...);
@@ -410,7 +412,7 @@ struct D3d12TopologyProbe::Impl {
         if (isAttachment(actualDesc)) {
             HookPlan entries;
             resourceHooks(entries, resource.Get());
-            install(entries, false);
+            install(entries, true);
         }
     }
 
@@ -791,7 +793,7 @@ struct D3d12TopologyProbe::Impl {
         if (SUCCEEDED(static_cast<IUnknown*>(*result)->QueryInterface(IID_PPV_ARGS(&queue)))) {
             HookPlan entries;
             queueHooks(entries, queue.Get());
-            install(entries, false);
+            install(entries, true);
         }
     }
 
@@ -802,7 +804,7 @@ struct D3d12TopologyProbe::Impl {
         if (SUCCEEDED(static_cast<IUnknown*>(*result)->QueryInterface(IID_PPV_ARGS(&list)))) {
             HookPlan entries;
             listHooks(entries, list.Get());
-            install(entries, false);
+            install(entries, true);
             if (active) {
                 // The returned list is already open. This captures its first recording.
                 const auto at = site(caller);
@@ -886,7 +888,7 @@ struct D3d12TopologyProbe::Impl {
         queue->GetDevice(IID_PPV_ARGS(&realDevice));
         deviceHooks(entries, realDevice.Get());
         queueHooks(entries, queue.Get());
-        install(entries, false);
+        install(entries, true);
     }
 
     void createSwap(Address caller, IDXGIFactory*, IUnknown* device, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain** result) {
@@ -930,7 +932,7 @@ struct D3d12TopologyProbe::Impl {
         if (swap->info.height == 0) swap->info.height = desc.Height;
         HookPlan entries;
         resourceHooks(entries, resource.Get());
-        install(entries, false);
+        install(entries, true);
     }
 
     void resizeSwap(IDXGISwapChain* chain) {
@@ -1037,6 +1039,7 @@ struct D3d12TopologyProbe::Impl {
     void present1(PresentSample sample, Address caller, Qpc qpc) { boundary(sample, caller, qpc, "Present1"); }
 
     static HRESULT WINAPI detourD3D12CreateDevice(IUnknown* adapter, D3D_FEATURE_LEVEL level, REFIID riid, void** deviceOut) {
+        horizon::rd::probe::HookActivity activity;
         using Fn = HRESULT(WINAPI*)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
         const auto fn = reinterpret_cast<Fn>(d3d12CreateDeviceOrigin.function);
         if (bootstrapDepth != 0) return fn(adapter, level, riid, deviceOut);
@@ -1049,7 +1052,7 @@ struct D3d12TopologyProbe::Impl {
                 observe([&](Impl& state) {
                     HookPlan entries;
                     state.deviceHooks(entries, dev.Get());
-                    state.install(entries, false);
+                    state.install(entries, true);
                 });
             }
         }
@@ -1073,11 +1076,12 @@ struct D3d12TopologyProbe::Impl {
                 state.plan<&IDXGIFactory2::CreateSwapChainForCoreWindow, &Impl::createSwapCore, Timing::Factory>(entries, "CreateSwapChainForCoreWindow", f2.Get(), 16);
                 state.plan<&IDXGIFactory2::CreateSwapChainForComposition, &Impl::createSwapComposition, Timing::Factory>(entries, "CreateSwapChainForComposition", f2.Get(), 24);
             }
-            state.install(entries, false);
+            state.install(entries, true);
         });
     }
 
     static HRESULT WINAPI detourCreateDXGIFactory(REFIID riid, void** factoryOut) {
+        horizon::rd::probe::HookActivity activity;
         using Fn = HRESULT(WINAPI*)(REFIID, void**);
         const auto fn = reinterpret_cast<Fn>(dxgiCreateFactoryOrigin.function);
         if (bootstrapDepth != 0) return fn(riid, factoryOut);
@@ -1089,6 +1093,7 @@ struct D3d12TopologyProbe::Impl {
     }
 
     static HRESULT WINAPI detourCreateDXGIFactory1(REFIID riid, void** factoryOut) {
+        horizon::rd::probe::HookActivity activity;
         using Fn = HRESULT(WINAPI*)(REFIID, void**);
         const auto fn = reinterpret_cast<Fn>(dxgiCreateFactory1Origin.function);
         if (bootstrapDepth != 0) return fn(riid, factoryOut);
@@ -1100,6 +1105,7 @@ struct D3d12TopologyProbe::Impl {
     }
 
     static HRESULT WINAPI detourCreateDXGIFactory2(UINT flags, REFIID riid, void** factoryOut) {
+        horizon::rd::probe::HookActivity activity;
         using Fn = HRESULT(WINAPI*)(UINT, REFIID, void**);
         const auto fn = reinterpret_cast<Fn>(dxgiCreateFactory2Origin.function);
         if (bootstrapDepth != 0) return fn(flags, riid, factoryOut);
@@ -1205,7 +1211,7 @@ void D3d12TopologyProbe::start(HookOps ops, ErrorHandler onError) {
     state.worker = std::thread([&state] { state.run(); });
     state.running = true;
     Impl::observer = &state;
-    state.install(plan, false);
+    state.install(plan, true);
 }
 
 bool D3d12TopologyProbe::stop() noexcept {
@@ -1218,17 +1224,28 @@ bool D3d12TopologyProbe::stop() noexcept {
         }
         state.running = false;
     }
-    // Never pause threads from inside the observer lock.
-    for (auto i = state.installed.size(); i != 0; --i) {
-        const auto& hook = state.installed[i - 1];
-        if (state.ops.unhook(hook.target, hook.detour, true)) {
-            // An in-flight detour may still have to read its forwarding address.
-            *hook.occupied = false;
-            state.installed.erase(state.installed.begin() + static_cast<std::ptrdiff_t>(i - 1));
-        }
-    }
     state.wake.notify_one();
     if (state.worker.joinable()) state.worker.join();
+    // Never pause threads from inside the observer lock.
+    const auto detach = [](void* context) {
+        auto& st = *static_cast<Impl*>(context);
+        for (auto i = st.installed.size(); i != 0; --i) {
+            const auto& hook = st.installed[i - 1];
+            if (st.ops.unhook(hook.target, hook.detour, st.ops.detachWhenIdle == nullptr)) {
+                // An in-flight detour may still have to read its forwarding address.
+                *hook.occupied = false;
+                st.installed.erase(st.installed.begin() + static_cast<std::ptrdiff_t>(i - 1));
+            }
+        }
+    };
+    if (!state.installed.empty()) {
+        if (state.ops.detachWhenIdle) {
+            if (!state.ops.detachWhenIdle(&state,detach)) return false;
+        } else {
+            if (horizon::rd::probe::HookActivity::active.load()) return false;
+            detach(&state);
+        }
+    }
     state.requested.reset();
     state.active.reset();
     if (!state.installed.empty()) {

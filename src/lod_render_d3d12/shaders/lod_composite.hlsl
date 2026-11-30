@@ -3,12 +3,15 @@ Texture2D<float> lodDepth : register(t1);
 Texture2D<float> sceneDepth : register(t2);
 Texture2D<float4> hostColor : register(t3);
 
-Texture2D<float> waterReflection : register(t4);
+Texture2D<float4> waterReflection : register(t4);
+Texture2D<float4> transparentAccumulation : register(t5);
+Texture2D<float> transparentDepth : register(t6);
 
 cbuffer CompositeConstants : register(b0) {
     row_major float4x4 inverseSceneProjection;
     row_major float4x4 inverseLodProjection;
-    row_major float4x4 sceneProjection;
+    float4 sceneDepthProjection;
+    float4 worldUpInView;
     float4 viewport;
     float sceneClearValue;
     float viewEpsilon;
@@ -16,6 +19,10 @@ cbuffer CompositeConstants : register(b0) {
     float fogEnd;
     float4 fogColorStart;
     float outputRadianceScale;
+    float classicFogDistance;
+    float skyLightScale;
+    float terrainRadius;
+    float4 worldXInView;
 };
 
 static const uint HasSceneDepth = 1u;
@@ -25,6 +32,9 @@ static const uint RightHanded = 8u;
 static const uint OutputSrgbEncode = 16u;
 static const uint UseHostSkyFog = 32u;
 static const uint FlipHostTexturesY = 64u;
+static const uint ClassicSkyRemainder = 128u;
+static const uint OutputHdr10 = 256u;
+static const uint HostSkySrgb = 512u;
 
 float4 VSMain(uint index : SV_VertexID) : SV_Position {
     float2 uv = float2((index << 1u) & 2u, index & 2u);
@@ -38,57 +48,118 @@ float viewSpaceZ(float2 ndc, float depth, float4x4 inverseProjection) {
 
 float4 encodeOutput(float4 color) {
     color.rgb *= outputRadianceScale;
-    if ((depthFlags & OutputSrgbEncode) != 0u && color.a > 0.0) {
-        color.rgb = pow(max(color.rgb / color.a, 0.0), 1.0 / 2.2) * color.a;
+    if ((depthFlags & OutputHdr10) != 0u && color.a > 0.0) {
+        // scRGB (80 nit reference white) to Rec.2020 / ST.2084.
+        float3 linear709 = max(color.rgb / color.a, 0.0);
+        float3 linear2020 = mul(float3x3(0.627404,0.329283,0.043313,
+            0.069097,0.919540,0.011363, 0.016391,0.088013,0.895596), linear709);
+        float3 p = pow(saturate(linear2020 * 0.008), 2610.0/16384.0);
+        color.rgb = pow((3424.0/4096.0 + 2413.0/128.0*p)/(1.0 + 2392.0/128.0*p), 2523.0/32.0) * color.a;
+    } else if ((depthFlags & OutputSrgbEncode) != 0u && color.a > 0.0) {
+        float3 rgb = max(color.rgb / color.a, 0.0);
+        color.rgb = lerp(12.92 * rgb, 1.055 * pow(rgb,1.0/2.4) - 0.055, step(0.0031308,rgb)) * color.a;
     }
     return color;
+}
+
+float4 terrainColor(int2 pixel, float depth) {
+    float4 center = lodColor.Load(int3(pixel, 0));
+    float4 mask = waterReflection.Load(int3(pixel, 0));
+    if (mask.a > 0) {
+        float4 layers = transparentAccumulation.Load(int3(pixel, 0));
+        float3 rgb = layers.rgb / max(layers.a, 1e-6);
+        return float4(rgb * mask.a, mask.a) + center * (1.0 - mask.a);
+    }
+    if (center.a < 0.995) return center;
+    // Retain one-pixel stone and grass detail after mip filtering. Never borrow
+    // contrast from the sky, an object at another depth, or a water silhouette.
+    const float3 luma = float3(0.2126, 0.7152, 0.0722);
+    float value = dot(center.rgb,luma);
+    float strength = smoothstep(0.012,0.08,value);
+    // Moonlit stone lies below the daylight threshold in linear color. Preserve
+    // its texture while fading the filter to zero in complete darkness.
+    float moonlight = 1.0 - smoothstep(0.05, 0.24, skyLightScale);
+    if (classicFogDistance > 0.0) strength *= 1.0 - moonlight;
+    else strength = max(strength, moonlight * smoothstep(0.00045, 0.0028, value));
+    if (strength == 0) return center;
+    const int2 offsets[4] = {int2(-1,0),int2(1,0),int2(0,-1),int2(0,1)};
+    float difference = 0;
+    [unroll] for (uint i=0; i<4; ++i) {
+        int3 at = int3(pixel + offsets[i], 0);
+        float4 neighbor = lodColor.Load(at);
+        float depthGap = abs(lodDepth.Load(at) - depth) / depth;
+        float weight = (neighbor.a >= 0.995 && waterReflection.Load(at).a == 0)
+            ? 1.0 - smoothstep(0.025, 0.07, depthGap) : 0.0;
+        difference += (value - dot(neighbor.rgb,luma)) * weight;
+    }
+    center.rgb *= 1.0 + strength * clamp(0.52 * difference / value, -0.48, 0.60);
+    return center;
+}
+
+float edgeOpacity(float3 pos) {
+    if (terrainRadius <= 0.0) return 1.0;
+    float x = dot(pos,worldXInView.xyz);
+    float z = dot(pos,cross(worldXInView.xyz,worldUpInView.xyz));
+    float extent = max(abs(x),abs(z));
+    return 1.0 - smoothstep(0.86 * terrainRadius, terrainRadius, extent);
+}
+
+float classicCoverage(float3 viewPosition) {
+    // Hold the foreground at native depth, then crossfade before the final fogged samples.
+    return smoothstep(0.72, 0.97, length(viewPosition) / classicFogDistance);
 }
 
 float4 PSMain(float4 position : SV_Position) : SV_Target0 {
     float2 local = position.xy - viewport.xy;
     int2 pixel = int2(local);
-    float lod = lodDepth.Load(int3(pixel, 0));
+    float lod = max(lodDepth.Load(int3(pixel, 0)), transparentDepth.Load(int3(pixel, 0)));
     if (lod <= 0.0) {
         discard;
     }
     bool background = false;
+    float coverage = 1.0;
     float2 ndc = local / viewport.zw * float2(2.0, -2.0) + float2(-1.0, 1.0);
     int2 hostPixel = int2(position.xy);
     if ((depthFlags & FlipHostTexturesY) != 0u) {
-        hostPixel.y = int(viewport.y + viewport.w) - 1 - hostPixel.y;
+        hostPixel.y = int(viewport.y + viewport.w) - 1 - int(local.y);
     }
     if ((depthFlags & HasSceneDepth) != 0u) {
         float scene = sceneDepth.Load(int3(hostPixel, 0));
         background = (depthFlags & SceneReverseZ) != 0u
             ? scene <= sceneClearValue + 1e-6 : scene >= sceneClearValue - 1e-6;
         if (!background) {
-            if ((depthFlags & ClearDepthOnly) != 0u) {
-                discard;
-            }
             float zLod = viewSpaceZ(ndc, lod, inverseLodProjection);
             float zScene = viewSpaceZ(ndc, scene, inverseSceneProjection);
-            if (!(zLod < zScene - viewEpsilon)) {
-                discard;
-            }
+            if ((depthFlags & ClearDepthOnly) != 0u) {
+                if (classicFogDistance <= 0.0 || zLod - min(0.125,viewEpsilon) > zScene) discard;
+                float4 view = mul(float4(ndc,lod,1.0),inverseLodProjection);
+                coverage = classicCoverage(view.xyz / view.w);
+                if (coverage <= 0.0) discard;
+            } else if (!(zLod < zScene - viewEpsilon)) discard;
         }
     }
-    float4 color = lodColor.Load(int3(pixel, 0));
+    float4 color = terrainColor(pixel, lod);
     if (background && (depthFlags & UseHostSkyFog) != 0u) {
         float4 view = mul(float4(ndc, lod, 1.0), inverseLodProjection);
         float distance = length(view.xyz / view.w);
         float fog = saturate((distance - fogColorStart.w) / max(fogEnd - fogColorStart.w, 0.001));
         fog = 1.0 - exp2(-5.5 * fog * fog);
         float3 sky = hostColor.Load(int3(hostPixel, 0)).rgb;
-        if ((depthFlags & OutputSrgbEncode) != 0u) {
-            sky = pow(max(sky, 0.0), 2.2);
+        if ((depthFlags & HostSkySrgb) != 0u) {
+            sky = max(sky,0.0);
+            sky = lerp(sky / 12.92,pow((sky+0.055)/1.055,2.4),step(0.04045,sky));
         }
         color.rgb = max(color.rgb + (sky - fogColorStart.rgb) * (fog * color.a), 0.0);
-        float aerial = 0.10 * smoothstep(0.8 * fogColorStart.w, 3.2 * fogColorStart.w, distance);
-        float reflection = waterReflection.Load(int3(pixel, 0));
+        float aerial = 0.10 * smoothstep(0.8 * fogColorStart.w, max(3.2 * fogColorStart.w,0.8 * fogColorStart.w + 0.001), distance);
+        float reflection = waterReflection.Load(int3(pixel, 0)).r;
         aerial += (1.0 - aerial) * reflection * lerp(0.34, 0.72, smoothstep(64.0, 480.0, distance));
         color.rgb = lerp(color.rgb, sky * color.a, aerial);
     }
-    return encodeOutput(color);
+    if (terrainRadius > 0.0) {
+        float4 v = mul(float4(ndc,lod,1.0),inverseLodProjection);
+        coverage *= edgeOpacity(v.xyz / v.w);
+    }
+    return encodeOutput(color) * coverage;
 }
 
 struct HwDepthOut {
@@ -99,16 +170,37 @@ struct HwDepthOut {
 HwDepthOut PSMainHwDepth(float4 position : SV_Position) {
     float2 local = position.xy - viewport.xy;
     int2 pixel = int2(local);
-    float lod = lodDepth.Load(int3(pixel, 0));
+    float lod = max(lodDepth.Load(int3(pixel, 0)), transparentDepth.Load(int3(pixel, 0)));
     if (lod <= 0.0) {
         discard;
     }
-    float2 ndc = local / viewport.zw * float2(2.0, -2.0) + float2(-1.0, 1.0);
-    float zLod = viewSpaceZ(ndc, lod, inverseLodProjection) + viewEpsilon;
-    float depthSign = (depthFlags & RightHanded) != 0u ? -1.0 : 1.0;
-    float4 clip = mul(float4(0.0, 0.0, depthSign * zLod, 1.0), sceneProjection);
     HwDepthOut output;
-    output.color = encodeOutput(lodColor.Load(int3(pixel, 0)));
-    output.depth = clamp(clip.z / clip.w, 0.0, 0.999998);
+    output.color = encodeOutput(terrainColor(pixel, lod));
+    float2 ndc = local / viewport.zw * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    float4 view = mul(float4(ndc, lod, 1.0), inverseLodProjection);
+    float3 viewPosition = view.xyz / view.w;
+    output.color *= edgeOpacity(viewPosition);
+    if ((depthFlags & ClearDepthOnly) != 0u) {
+        if (classicFogDistance <= 0.0) {
+            output.depth = asfloat(asuint(1.0f) - 1u);
+            return output;
+        }
+        float coverage = classicCoverage(viewPosition);
+        if ((depthFlags & ClassicSkyRemainder) != 0u) {
+            if (coverage >= 1.0) discard;
+            // Over clear samples both passes must sum to the original premultiplied
+            // LOD contribution, including partial water and glass coverage.
+            output.color *= (1.0 - coverage) / (1.0 - output.color.a * coverage);
+            output.depth = asfloat(asuint(1.0f) - 1u);
+            return output;
+        }
+        if (coverage <= 0.0) discard;
+        output.color *= coverage;
+    }
+    float zLod = max(0.01, abs(viewPosition.z) +
+        ((depthFlags & ClearDepthOnly) != 0u ? -min(0.125,viewEpsilon) : viewEpsilon));
+    float depthSign = (depthFlags & RightHanded) != 0u ? -1.0 : 1.0;
+    float2 depthInput = float2(depthSign * zLod, 1.0);
+    output.depth = clamp(dot(depthInput, sceneDepthProjection.xy) / dot(depthInput, sceneDepthProjection.zw), 0.0, asfloat(asuint(1.0f)-1u));
     return output;
 }

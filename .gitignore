@@ -3,6 +3,7 @@
 /bin/
 /.vs/
 /compile_commands.json
+__pycache__/
 *.pdb
 *.ilk
 *.wpix

@@ -7,6 +7,8 @@
 
 namespace horizon::render {
 
+struct OcclusionStats { unsigned tested{}, hidden{}; };
+
 class LodRendererD3D12 {
 public:
     explicit LodRendererD3D12(ID3D12Device* device, RenderMode mode = RenderMode::StandaloneViewer);
@@ -22,7 +24,9 @@ public:
     void removeTile(const lod::TileKey& key);
     [[nodiscard]] std::size_t tileCount() const noexcept;
     [[nodiscard]] std::size_t lastVisibleTileCount() const noexcept;
+    [[nodiscard]] OcclusionStats completedOcclusion() const noexcept;
     void clearTiles();
+    bool releaseWorldResources(std::uint64_t completedFence) noexcept;
     void collectCompleted(std::uint64_t completedFence);
 
     // Host RTV is in RENDER_TARGET. Input depth is in PIXEL_SHADER_RESOURCE for an SRV

@@ -1,0 +1,443 @@
+#include "horizon/lod_storage/node_store.hpp"
+#include "offline_io/binary.hpp"
+#include <lmdb.h>
+#include <zstd.h>
+#include <bit>
+#include <atomic>
+#include <map>
+#include <mutex>
+#include <random>
+#include <set>
+#include <shared_mutex>
+
+namespace horizon::lod_storage {
+using namespace lod::v2;
+using namespace offline_io;
+namespace {
+
+struct DbError : std::runtime_error {
+    int code;
+    explicit DbError(int value) : std::runtime_error(mdb_strerror(value)), code(value) {}
+};
+void check(int rc) {
+    if (rc)
+        throw DbError(rc);
+}
+using Txn = std::unique_ptr<MDB_txn, decltype(&mdb_txn_abort)>;
+Txn begin(MDB_env* env, unsigned flags) {
+    MDB_txn* txn{};
+    check(mdb_txn_begin(env, nullptr, flags, &txn));
+    return {txn, mdb_txn_abort};
+}
+using Buffer = std::vector<std::uint8_t>;
+Buffer keyBytes(NodeKey key) {
+    Buffer out;
+    out.reserve(25);
+    appendLe(out, key.worldHash);
+    appendLe(out, key.dimension);
+    appendLe(out, key.lod);
+    appendLe(out, key.x);
+    appendLe(out, key.y);
+    appendLe(out, key.z);
+    return out;
+}
+MDB_val val(const Buffer& buf) {
+    return {buf.size(), const_cast<std::uint8_t*>(buf.data())};
+}
+constexpr std::size_t maxRecord = 32u << 20;
+void putPalette(Buffer& out, const std::vector<std::string>& names) {
+    appendLe(out, static_cast<std::uint16_t>(names.size()));
+    for (const auto& s : names) {
+        if (s.size() > 65535)
+            throw std::length_error("Oversized node palette name");
+        appendLe(out, static_cast<std::uint16_t>(s.size()));
+        out.insert(out.end(), s.begin(), s.end());
+    }
+}
+std::vector<std::string> getPalette(Cursor& c) {
+    const auto count = c.le<std::uint16_t>();
+    if (!count)
+        throw std::runtime_error("Empty node name table");
+    std::vector<std::string> result;
+    result.reserve(count);
+    for (unsigned i = 0; i < count; ++i)
+        result.emplace_back(stringView(c.take(c.le<std::uint16_t>())));
+    return result;
+}
+bool sameContent(const VoxelNode& a, const VoxelNode& b) {
+    return a.childMask == b.childMask && a.knownEmpty == b.knownEmpty && a.bits == b.bits &&
+           a.palette == b.palette && a.words == b.words && a.materialPalette == b.materialPalette &&
+           a.biomePalette == b.biomePalette;
+}
+
+Buffer encode(const VoxelNode& n) {
+    Buffer raw;
+    appendLe(raw, std::uint32_t{0x314e4248}); // HBN1, node codec within the v2 cache.
+    appendLe(raw, n.revision);
+    appendLe(raw, n.childMask);
+    appendLe(raw, static_cast<std::uint8_t>(n.knownEmpty));
+    putPalette(raw, n.materialPalette);
+    putPalette(raw, n.biomePalette);
+    appendLe(raw, static_cast<std::uint16_t>(n.palette.size()));
+    for (const auto& v : n.palette) {
+        appendLe(raw, v.materialId);
+        appendLe(raw, v.biomeId);
+        appendLe(raw, v.extraMaterialId);
+        appendLe(raw, v.shape);
+        appendLe(raw, v.extraShape);
+        raw.push_back(static_cast<std::uint8_t>(v.skyLight | (v.blockLight << 4)));
+        raw.push_back(v.partial);
+    }
+    for (auto word : n.words)
+        appendLe(raw, word);
+    if (raw.size() > maxRecord)
+        throw std::length_error("Oversized node");
+    Buffer out(ZSTD_compressBound(raw.size()));
+    const auto len = ZSTD_compress(out.data(), out.size(), raw.data(), raw.size(), 1);
+    if (ZSTD_isError(len))
+        throw std::runtime_error(ZSTD_getErrorName(len));
+    out.resize(len);
+    return out;
+}
+VoxelNode decode(NodeKey key, MDB_val value) {
+    const auto size = ZSTD_getFrameContentSize(value.mv_data, value.mv_size);
+    if (size > maxRecord || size < 16)
+        throw std::runtime_error("Invalid compressed node size");
+    Buffer raw(static_cast<std::size_t>(size));
+    if (ZSTD_decompress(raw.data(), raw.size(), value.mv_data, value.mv_size) != size)
+        throw std::runtime_error("Invalid compressed node");
+    Cursor c(raw);
+    if (c.le<std::uint32_t>() != 0x314e4248)
+        throw std::runtime_error("Unknown node format");
+    VoxelNode n;
+    n.key = key;
+    n.revision = c.le<std::uint64_t>();
+    n.childMask = c.le<std::uint8_t>();
+    n.knownEmpty = c.le<std::uint8_t>() != 0;
+    n.materialPalette = getPalette(c);
+    n.biomePalette = getPalette(c);
+    const auto sizePalette = c.le<std::uint16_t>();
+    if (!sizePalette || sizePalette > kVoxelCount)
+        throw std::runtime_error("Invalid voxel palette size");
+    n.palette.resize(sizePalette);
+    for (auto& v : n.palette) {
+        v.materialId = c.le<std::uint16_t>();
+        v.biomeId = c.le<std::uint16_t>();
+        v.extraMaterialId = c.le<std::uint16_t>();
+        v.shape = c.le<std::uint8_t>();
+        v.extraShape = c.le<std::uint8_t>();
+        const auto light = c.le<std::uint8_t>();
+        v.skyLight = light & 15;
+        v.blockLight = light >> 4;
+        v.partial = c.le<std::uint8_t>() != 0;
+        if ((v.materialId != lod::kUnknownMaterialId && v.materialId >= n.materialPalette.size()) ||
+            v.extraMaterialId >= n.materialPalette.size() || v.biomeId >= n.biomePalette.size())
+            throw std::runtime_error("Invalid voxel palette reference");
+    }
+    n.bits = static_cast<std::uint8_t>(std::bit_width(static_cast<unsigned>(sizePalette - 1)));
+    n.words.resize(kVoxelCount * n.bits / 64);
+    for (auto& word : n.words)
+        word = c.le<std::uint64_t>();
+    if (c.remaining())
+        throw std::runtime_error("Trailing node data");
+    return n;
+}
+std::optional<VoxelNode> read(MDB_txn* txn, MDB_dbi db, NodeKey key, std::atomic_uint64_t* bytesRead = nullptr) {
+    const auto encoded = keyBytes(key);
+    auto k = val(encoded);
+    MDB_val value{};
+    const int rc = mdb_get(txn, db, &k, &value);
+    if (rc == MDB_NOTFOUND)
+        return {};
+    check(rc);
+    if (bytesRead)
+        bytesRead->fetch_add(value.mv_size, std::memory_order_relaxed);
+    return decode(key, value);
+}
+bool exists(MDB_txn* txn, MDB_dbi db, NodeKey key) {
+    const auto encoded = keyBytes(key);
+    auto k = val(encoded);
+    MDB_val value{};
+    const int rc = mdb_get(txn, db, &k, &value);
+    if (rc == MDB_NOTFOUND)
+        return false;
+    check(rc);
+    return true;
+}
+void put(MDB_txn* txn, MDB_dbi db, NodeKey key, const Buffer& data) {
+    const auto encoded = keyBytes(key);
+    auto k = val(encoded), v = val(data);
+    check(mdb_put(txn, db, &k, &v, 0));
+}
+} // namespace
+
+struct NodeStore::Impl {
+    struct TempDirectory {
+        std::filesystem::path path;
+        ~TempDirectory() {
+            if (path.empty())
+                return;
+            std::error_code ec;
+            for (const auto* file : {"session.mdb", "session.mdb-lock"})
+                std::filesystem::remove(path / file, ec);
+            std::filesystem::remove(path, ec);
+        }
+    } temp;
+    std::unique_ptr<MDB_env, decltype(&mdb_env_close)> env{nullptr, mdb_env_close};
+    MDB_dbi nodes{}, columns{};
+    std::uint64_t sessionStart{};
+    std::atomic_uint64_t pointReads{}, compressedReadBytes{};
+    mutable std::shared_mutex mapping;
+    std::mutex writer;
+    explicit Impl(std::filesystem::path file) {
+        if (file == ":memory:") {
+            std::random_device random;
+            for (;;) {
+                auto directory =
+                    std::filesystem::temp_directory_path() / ("HorizonBedrock-v2-" + std::to_string(random()));
+                if (std::filesystem::create_directory(directory)) {
+                    temp.path = std::move(directory);
+                    break;
+                }
+            }
+            file = temp.path / "session.mdb";
+        }
+        if (!file.parent_path().empty())
+            std::filesystem::create_directories(file.parent_path());
+        MDB_env* handle{};
+        check(mdb_env_create(&handle));
+        env.reset(handle);
+        check(mdb_env_set_maxdbs(handle, 2));
+        const auto used = std::filesystem::exists(file) ? std::filesystem::file_size(file) : 0;
+        check(mdb_env_set_mapsize(handle, std::max<std::size_t>(8u << 20, used)));
+        const auto path = file.u8string();
+        check(mdb_env_open(handle, reinterpret_cast<const char*>(path.c_str()), MDB_NOSUBDIR | MDB_NOTLS, 0664));
+        auto t = begin(handle, 0);
+        check(mdb_dbi_open(t.get(), "nodes", MDB_CREATE, &nodes));
+        check(mdb_dbi_open(t.get(), "generated", MDB_CREATE, &columns));
+        check(mdb_txn_commit(t.release()));
+        auto snapshot = begin(handle, MDB_RDONLY);
+        sessionStart = mdb_txn_id(snapshot.get());
+    }
+};
+NodeStore::NodeStore(const std::filesystem::path& file) : impl_(std::make_unique<Impl>(file)) {
+}
+NodeStore::~NodeStore() = default;
+std::optional<NodeKey> NodeStore::firstLeaf(int dimension,std::optional<std::uint64_t> world) const {
+    std::shared_lock lock(impl_->mapping);
+    auto t=begin(impl_->env.get(),MDB_RDONLY);
+    MDB_cursor* raw{};
+    check(mdb_cursor_open(t.get(),impl_->nodes,&raw));
+    const std::unique_ptr<MDB_cursor,decltype(&mdb_cursor_close)> cursor(raw,mdb_cursor_close);
+    MDB_val key{},value{};
+    if (!world) {
+        const int rc=mdb_cursor_get(raw,&key,&value,MDB_FIRST);
+        if (rc==MDB_NOTFOUND) return {};
+        check(rc);
+        Cursor c({static_cast<const std::uint8_t*>(key.mv_data),key.mv_size});
+        world=c.le<std::uint64_t>();
+    }
+    auto prefix=keyBytes({*world,dimension,0,0,0,0});
+    prefix.resize(13); // world + dimension + LOD, one indexed seek.
+    key=val(prefix);
+    const int rc=mdb_cursor_get(raw,&key,&value,MDB_SET_RANGE);
+    if (rc==MDB_NOTFOUND) return {};
+    check(rc);
+    const Bytes bytes{static_cast<const std::uint8_t*>(key.mv_data),key.mv_size};
+    if (bytes.size()!=25 || !std::ranges::equal(bytes.first(prefix.size()),prefix)) return {};
+    Cursor c(bytes.subspan(prefix.size()));
+    return NodeKey{*world,dimension,0,c.le<std::int32_t>(),c.le<std::int32_t>(),c.le<std::int32_t>()};
+}
+std::shared_ptr<NodeStore> NodeStore::openShared(const std::filesystem::path& file) {
+    if (file == ":memory:")
+        return std::make_shared<NodeStore>(file);
+    // LMDB requires all users of a file in this process to share its environment.
+    static std::mutex mutex;
+    static std::map<std::filesystem::path, std::weak_ptr<NodeStore>> handles;
+    const auto path = std::filesystem::weakly_canonical(std::filesystem::absolute(file));
+    std::lock_guard lock(mutex);
+    std::erase_if(handles, [](const auto& entry) { return entry.second.expired(); });
+    if (auto existing = handles[path].lock())
+        return existing;
+    auto db = std::make_shared<NodeStore>(path);
+    handles[path] = db;
+    return db;
+}
+namespace {
+const Buffer identityKey{'i', 'd'};
+std::optional<CacheIdentity> readIdentity(MDB_txn* txn, MDB_dbi db, std::uint64_t& payloadWorld) {
+    auto key = val(identityKey);
+    MDB_val data{};
+    const auto rc = mdb_get(txn, db, &key, &data);
+    if (rc == MDB_NOTFOUND)
+        return {};
+    check(rc);
+    Cursor c({static_cast<const std::uint8_t*>(data.mv_data), data.mv_size});
+    payloadWorld = c.le<std::uint64_t>();
+    CacheIdentity info;
+    info.seed = c.le<std::int64_t>();
+    info.generator = c.le<std::int32_t>();
+    auto names = getPalette(c);
+    if (names.size() != 2 || c.remaining())
+        throw std::runtime_error("Invalid world identity");
+    info.label = std::move(names[0]);
+    info.location = std::move(names[1]);
+    return info;
+}
+} // namespace
+std::optional<CacheIdentity> NodeStore::identity(std::uint64_t& world) const {
+    std::shared_lock lock(impl_->mapping);
+    auto t = begin(impl_->env.get(), MDB_RDONLY);
+    return readIdentity(t.get(), impl_->columns, world);
+}
+std::uint64_t NodeStore::identify(const CacheIdentity& identity, std::uint64_t world) {
+    std::lock_guard writer(impl_->writer);
+    std::shared_lock lock(impl_->mapping);
+    auto t = begin(impl_->env.get(), 0);
+    (void)readIdentity(t.get(), impl_->columns, world);
+    Buffer raw;
+    appendLe(raw, world);
+    appendLe(raw, identity.seed);
+    appendLe(raw, identity.generator);
+    putPalette(raw, {identity.label, identity.location});
+    auto key = val(identityKey), data = val(raw);
+    check(mdb_put(t.get(), impl_->columns, &key, &data, 0));
+    check(mdb_txn_commit(t.release()));
+    return world;
+}
+void NodeStore::backupTo(const std::filesystem::path& file) const {
+    std::shared_lock lock(impl_->mapping);
+    const auto name = file.u8string();
+    check(mdb_env_copy2(impl_->env.get(), reinterpret_cast<const char*>(name.c_str()), MDB_CP_COMPACT));
+}
+std::optional<VoxelNode> NodeStore::get(NodeKey key) const {
+    std::shared_lock lock(impl_->mapping);
+    auto t = begin(impl_->env.get(), MDB_RDONLY);
+    impl_->pointReads.fetch_add(1, std::memory_order_relaxed);
+    return read(t.get(), impl_->nodes, key, &impl_->compressedReadBytes);
+}
+NodeStore::ReadStats NodeStore::readStats() const noexcept {
+    return {impl_->pointReads.load(std::memory_order_relaxed),
+            impl_->compressedReadBytes.load(std::memory_order_relaxed)};
+}
+bool NodeStore::contains(NodeKey key) const {
+    std::shared_lock lock(impl_->mapping);
+    auto t = begin(impl_->env.get(), MDB_RDONLY);
+    return exists(t.get(), impl_->nodes, key);
+}
+bool NodeStore::generated(std::uint64_t world, int dim, int x, int z) const {
+    std::shared_lock lock(impl_->mapping);
+    auto t = begin(impl_->env.get(), MDB_RDONLY);
+    return exists(t.get(), impl_->columns, {world, dim, 0, x, 0, z});
+}
+std::uint64_t NodeStore::count() const {
+    std::shared_lock lock(impl_->mapping);
+    auto t = begin(impl_->env.get(), MDB_RDONLY);
+    MDB_stat stat{};
+    check(mdb_stat(t.get(), impl_->nodes, &stat));
+    return stat.ms_entries;
+}
+std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
+                                       std::span<const lod::SubChunkSnapshot* const> sections,
+                                       std::span<const std::array<int, 2>> generatedColumns,
+                                       std::span<const std::uint64_t> sourceRevisions, bool fromDisk) {
+    if (!sourceRevisions.empty() && sourceRevisions.size() != sections.size())
+        throw std::invalid_argument("Expected one source revision per section");
+    if (sections.empty() && generatedColumns.empty())
+        return {};
+    std::lock_guard writer(impl_->writer);
+    for (;;) {
+        try {
+            std::shared_lock lock(impl_->mapping);
+            auto t = begin(impl_->env.get(), 0);
+            const auto revision = mdb_txn_id(t.get());
+            struct LeafInput {
+                std::vector<const lod::SubChunkSnapshot*> updates, fill;
+            };
+            std::map<NodeKey, LeafInput> leaves;
+            for (std::size_t i = 0; i < sections.size(); ++i) {
+                const auto* s = sections[i];
+                if (!s || s->isPlaceholder)
+                    continue;
+                const NodeKey stamp{world, dim, 1, s->chunkX, s->sectionY, s->chunkZ};
+                const auto bytes = keyBytes(stamp);
+                auto k = val(bytes);
+                MDB_val stampValue{};
+                const int rc = mdb_get(t.get(), impl_->columns, &k, &stampValue);
+                const auto seq = sourceRevisions.empty() ? revision : sourceRevisions[i];
+                if (rc == MDB_SUCCESS) {
+                    Cursor prior({static_cast<const std::uint8_t*>(stampValue.mv_data), stampValue.mv_size});
+                    if (prior.le<std::uint64_t>() > impl_->sessionStart &&
+                        (fromDisk || prior.le<std::uint64_t>() > seq)) {
+                        if (fromDisk)
+                            leaves[leafKey(world, dim, *s)].fill.push_back(s);
+                        continue;
+                    }
+                } else if (rc != MDB_NOTFOUND)
+                    check(rc);
+                if (!fromDisk) {
+                    Buffer mark;
+                    appendLe(mark, static_cast<std::uint64_t>(revision));
+                    appendLe(mark, seq);
+                    put(t.get(), impl_->columns, stamp, mark);
+                }
+                leaves[leafKey(world, dim, *s)].updates.push_back(s);
+            }
+            std::map<NodeKey, unsigned> parents;
+            std::vector<NodeKey> changed;
+            for (const auto& [key, batch] : leaves) {
+                auto old = read(t.get(), impl_->nodes, key);
+                auto node = batch.updates.empty() && old
+                                ? *old
+                                : ingestSections(key, batch.updates, revision, old ? &*old : nullptr);
+                if (!batch.fill.empty())
+                    node = ingestSections(key, batch.fill, revision, &node, true);
+                if (old && sameContent(*old, node))
+                    continue;
+                put(t.get(), impl_->nodes, key, encode(node));
+                changed.push_back(key);
+                parents[parentKey(key)] |= 1u << octant(key.x, key.y, key.z);
+            }
+            while (!parents.empty()) {
+                std::map<NodeKey, unsigned> next;
+                for (const auto& [key, dirty] : parents) {
+                    auto prior = read(t.get(), impl_->nodes, key);
+                    std::array<std::optional<VoxelNode>, 8> owned;
+                    std::array<const VoxelNode*, 8> children{};
+                    for (int i = 0; i < 8; ++i) {
+                        if (prior && !(dirty & (1u << i))) continue;
+                        const NodeKey child{world,
+                                            dim,
+                                            static_cast<std::uint8_t>(key.lod - 1),
+                                            key.x * 2 + (i & 1),
+                                            key.y * 2 + ((i >> 1) & 1),
+                                            key.z * 2 + (i >> 2)};
+                        owned[i] = read(t.get(), impl_->nodes, child);
+                        if (owned[i])
+                            children[i] = &*owned[i];
+                    }
+                    auto parent = downsample(key, children, revision, prior ? &*prior : nullptr);
+                    if (prior && sameContent(*prior, parent)) continue;
+                    put(t.get(), impl_->nodes, key, encode(parent));
+                    changed.push_back(key);
+                    if (key.lod < kMaxNodeLod)
+                        next[parentKey(key)] |= 1u << octant(key.x, key.y, key.z);
+                }
+                parents = std::move(next);
+            }
+            for (auto column : generatedColumns)
+                put(t.get(), impl_->columns, {world, dim, 0, column[0], 0, column[1]}, {1});
+            check(mdb_txn_commit(t.release()));
+            return changed;
+        } catch (const DbError& e) {
+            if (e.code != MDB_MAP_FULL)
+                throw;
+            std::unique_lock lock(impl_->mapping);
+            MDB_envinfo info{};
+            check(mdb_env_info(impl_->env.get(), &info));
+            check(mdb_env_set_mapsize(impl_->env.get(),
+                                      info.me_mapsize + std::min<std::size_t>(info.me_mapsize, 512u << 20)));
+        }
+    }
+}
+} // namespace horizon::lod_storage

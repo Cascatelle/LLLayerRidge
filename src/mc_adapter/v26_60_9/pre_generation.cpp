@@ -1,0 +1,247 @@
+#include "pre_generation.hpp"
+#include "section_read_lock.hpp"
+#include "snapshot_adapter.hpp"
+#include "ll/api/mod/NativeMod.h"
+#include "mc/world/level/Level.h"
+#include "mc/world/level/BlockSource.h"
+#include "mc/world/level/chunk/ChunkSource.h"
+#include "mc/world/level/chunk/LevelChunk.h"
+#include "mc/world/level/chunk/SubChunk.h"
+#include "mc/world/level/dimension/Dimension.h"
+#include "mc/world/level/ticking/TickingAreasManager.h"
+#include <algorithm>
+
+namespace horizon::mc::v26_60_9 {
+namespace {
+using Clock = std::chrono::steady_clock;
+using State = ui::GenerationState;
+
+// Walk the square rings used by the LOD selector. Each corner belongs to exactly one side.
+ChunkPos targetAt(ChunkPos center, unsigned index, unsigned firstSide) {
+    if (!index) return center;
+    const int r = (static_cast<int>(std::sqrt(index)) + 1) / 2;
+    const int side = 2 * r;
+    const int offset = static_cast<int>(index) - (side - 1) * (side - 1);
+    const int t = offset % side;
+    switch ((offset / side + firstSide) % 4) {
+    case 0: return {center.x - r + t, center.z - r};
+    case 1: return {center.x + r, center.z - r + t};
+    case 2: return {center.x + r - t, center.z + r};
+    default: return {center.x - r, center.z + r - t};
+    }
+}
+
+Bounds chunkBounds(ChunkPos a, ChunkPos b) {
+    Bounds bounds{};
+    const int x0 = std::min(a.x,b.x)-3, z0 = std::min(a.z,b.z)-3;
+    const int x1 = std::max(a.x,b.x)+3, z1 = std::max(a.z,b.z)+3;
+    bounds.mMin = Pos{x0,0,z0};
+    bounds.mMax = Pos{x1,0,z1};
+    bounds.mDim = Pos{x1-x0+1,1,z1-z0+1};
+    bounds.mArea = bounds.mVolume = (x1-x0+1)*(z1-z0+1);
+    bounds.mSide = std::max(x1-x0+1,z1-z0+1);
+    return bounds;
+}
+}
+
+struct PreGeneration::Job {
+    Level* server;
+    std::int64_t epoch;
+    int dimension;
+    ChunkPos center;
+    unsigned radius, total, firstSide;
+    ChunkPos target(unsigned i) const { return targetAt(center,i,firstSide); }
+    std::shared_ptr<std::atomic_uint> committed{std::make_shared<std::atomic_uint>(0)};
+    std::atomic<State> state{State::Running};
+    unsigned loggedPercent{};
+};
+
+void PreGeneration::request(Level* server, std::int64_t epoch, int dimension, ChunkPos center, unsigned radius, unsigned firstSide) {
+    std::lock_guard lock(mutex_);
+    if (job_ && job_->epoch == epoch && job_->state == State::Running) return;
+    radius = std::clamp(radius,ui::SettingsMenu::kMinRadiusChunks,ui::SettingsMenu::kMaxRadiusChunks);
+    const unsigned width = radius * 2 + 1;
+    job_.reset(new Job{server, epoch, dimension, center, radius, width * width, firstSide});
+    if (!epoch) job_->state = State::NoWorld;
+    else if (!server) job_->state = State::Unavailable;
+    else if (auto mod = ll::mod::NativeMod::current())
+        mod->getLogger().info("Terrain generation started center=({}, {}) radius={} total={} epoch={}",
+            center.x, center.z, radius, job_->total, epoch);
+}
+
+void PreGeneration::cancel() {
+    std::lock_guard lock(mutex_);
+    auto running = State::Running;
+    if (job_) job_->state.compare_exchange_strong(running,State::Cancelled);
+}
+void PreGeneration::clear() {
+    std::lock_guard lock(mutex_);
+    if (job_) job_->state = State::Cancelled;
+    job_.reset();
+}
+ui::GenerationProgress PreGeneration::progress() {
+    std::lock_guard lock(mutex_);
+    if (!job_) return {};
+    return {job_->state.load(),job_->committed->load(),job_->total,job_->radius};
+}
+
+void PreGeneration::release(Level* level) {
+    if (level && level == owner_ && area_) level->getTickingAreasMgr().removeScopedAreas({*area_});
+    area_.reset();
+    sections_.clear();
+    neighbors_.reset();
+    samplingChunk_.reset();
+    active_.reset();
+    owner_ = nullptr;
+}
+
+bool PreGeneration::retire(Level* currentServer) {
+    if (currentServer && currentServer == owner_ && area_ && serverThread_ != std::this_thread::get_id()) return false;
+    release(currentServer);
+    return true;
+}
+
+void PreGeneration::ensureArea(Level& level, ChunkPos pos) {
+    // The native manager can return a valid pending ticket before activation.
+    // Retry only after 10 seconds of server ticks without terrain or commit progress.
+    if (area_ && (!idleTicks_ || idleTicks_ % 200 != 0)) return;
+    auto& manager = level.getTickingAreasMgr();
+    if (area_) {
+        manager.removeScopedAreas({*area_});
+        area_.reset();
+    }
+    if (idleTicks_ > 1 && idleTicks_ % 20 != 0) return;
+    areaEnd_ = next_ + 1;
+    ChunkPos previous = pos;
+    for (; areaEnd_ < std::min(active_->total,next_+20); ++areaEnd_) {
+        const auto p = active_->target(areaEnd_);
+        if ((p.x != pos.x && p.z != pos.z) || std::abs(p.x-previous.x)+std::abs(p.z-previous.z) != 1) break;
+        previous = p;
+    }
+    const auto bounds = chunkBounds(pos,previous);
+    const auto id = mce::UUID::random();
+    const auto ticket = manager.addTransientScopedArea(active_->dimension,"HorizonBedrock",id.a,id,bounds);
+    if (static_cast<bool>(*ticket.mUuid)) area_ = *ticket.mUuid;
+}
+
+void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine& engine, std::atomic_uint64_t& revision,
+                         Clock::duration hostWork) {
+    std::shared_ptr<Job> job;
+    { std::lock_guard lock(mutex_); job = job_; }
+    if (active_ && (owner_ != &level || job != active_ || !job || job->state != State::Running || job->epoch != epoch))
+        release(&level);
+    if (!job || job->server != &level || job->epoch != epoch || job->state != State::Running) return;
+    if (engine.stats().failedWorldEpoch == epoch) {
+        auto running = State::Running;
+        job->state.compare_exchange_strong(running,State::Failed);
+        release(&level);
+        return;
+    }
+    if (!active_) {
+        if (auto mod = ll::mod::NativeMod::current()) mod->getLogger().info("Terrain generation attached to integrated server");
+        active_ = job;
+        owner_ = &level;
+        serverThread_ = std::this_thread::get_id();
+        next_ = areaEnd_ = 0;
+        idleTicks_ = lastCommitted_ = 0;
+    }
+    const unsigned done = job->committed->load();
+    const unsigned pct = static_cast<unsigned>(std::uint64_t{done} * 100 / job->total);
+    if (pct / 10 > job->loggedPercent / 10) {
+        job->loggedPercent = pct;
+        if (auto mod = ll::mod::NativeMod::current()) mod->getLogger().info("Terrain generation committed {}/{} ({}%)", done,job->total,pct);
+    }
+    if (done != lastCommitted_) { lastCommitted_ = done; idleTicks_ = 0; }
+    auto running = State::Running;
+    if (done == job->total) {
+        job->state.compare_exchange_strong(running,State::Complete);
+        release(&level);
+        return;
+    }
+    if (++idleTicks_ > 2400) {
+        job->state.compare_exchange_strong(running,State::Failed);
+        if (auto mod = ll::mod::NativeMod::current()) mod->getLogger().error("Terrain generation stalled chunk=({}, {}) submitted={} committed={} sections={}",
+            job->target(next_).x,job->target(next_).z,next_,done,sections_.size());
+        release(&level);
+        return;
+    }
+    auto dimension = level.getDimension(job->dimension).lock();
+    if (!dimension) return;
+    auto& region = dimension->getBlockSourceFromMainChunkSource();
+    auto& source = region.mChunkSource;
+    const int ymin = region.getMinHeight() >> 4, ymax = (region.getMaxHeight()-1) >> 4;
+    using namespace std::chrono_literals;
+    const auto budget = std::clamp(35ms - std::chrono::duration_cast<std::chrono::milliseconds>(hostWork),2ms,12ms);
+    const auto until = Clock::now() + budget;
+    while (next_ < job->total && next_ - job->committed->load() < 48 && Clock::now() < until) {
+        const ChunkPos pos = job->target(next_);
+        if (area_ && next_ >= areaEnd_) {
+            level.getTickingAreasMgr().removeScopedAreas({*area_});
+            area_.reset();
+        }
+        if (sections_.empty() && engine.wasGenerated(epoch,job->dimension,{pos.x,pos.z})) {
+            ++next_;
+            ++*job->committed;
+            idleTicks_ = 0;
+            continue;
+        }
+        // Integrated servers can leave distant, fully decorated terrain at NeedsLighting until
+        // a player requests it. Avoid sampling the lighting worker while it owns the column.
+        auto chunk = source.getExistingChunk(pos);
+        const auto state = chunk ? chunk->mLoadState->load() : ChunkState::Unloaded;
+        if (samplingChunk_ && (samplingChunk_ != chunk || (state != ChunkState::Loaded &&
+                state != ChunkState::LightingFinished && state != ChunkState::NeedsLighting))) {
+            sections_.clear();
+            neighbors_.reset();
+            samplingChunk_.reset();
+        }
+        if (state != ChunkState::NeedsLighting && state != ChunkState::LightingFinished && state != ChunkState::Loaded) {
+            ensureArea(level,pos);
+            return;
+        }
+        if (!sections_.empty() && !provisionalLight_ && state == ChunkState::NeedsLighting) {
+            sections_.clear();
+            neighbors_.reset();
+        }
+        if (sections_.empty()) {
+            samplingChunk_ = chunk;
+            columnRevision_ = ++revision;
+            provisionalLight_ = state == ChunkState::NeedsLighting;
+            sections_.reserve(ymax-ymin+1);
+        }
+        const bool lit = !provisionalLight_;
+        if (lit && !neighbors_) neighbors_ = lightNeighbors(source,pos);
+        const LightNeighbors emptyNeighbors{};
+        for (int y = ymin + static_cast<int>(sections_.size()); y <= ymax; ++y) {
+            if (Clock::now() >= until) return;
+            auto& out = sections_.emplace_back();
+            auto* sub = chunk->getSubChunk(static_cast<short>(y));
+            if (sub) {
+                bool incomplete = false;
+                {
+                  SectionReadLock guard(*sub->mWriteLock);
+                  if (!guard) { sections_.pop_back(); return; }
+                  if (sub->mBlocksReadPtr[0]) {
+                    SubChunkCopyStats stats;
+                    captureSubChunkSnapshot(*chunk,*sub,job->dimension,epoch,columnRevision_,out,stats,
+                        neighbors_ ? *neighbors_ : emptyNeighbors,lit);
+                    if (stats.borderLightContended) { sections_.pop_back(); return; }
+                    incomplete = !stats.initialized || out.isPlaceholder || stats.unknownBlocks;
+                    if (!incomplete) { idleTicks_ = 0; continue; }
+                  }
+                }
+                if (incomplete) { sections_.pop_back(); ensureArea(level,pos); return; }
+            }
+            // Fully loaded server columns may omit uniform empty sections.
+            out.chunkX = pos.x; out.chunkZ = pos.z; out.sectionY = static_cast<std::int16_t>(y);
+            out.mainLayer.fill(lod::kAirMaterialId);
+        }
+        if (!engine.submitGeneratedColumn(epoch,job->dimension,columnRevision_,sections_,job->committed,provisionalLight_)) return;
+        sections_.clear();
+        neighbors_.reset();
+        samplingChunk_.reset();
+        ++next_;
+        idleTicks_ = 0;
+    }
+}
+}

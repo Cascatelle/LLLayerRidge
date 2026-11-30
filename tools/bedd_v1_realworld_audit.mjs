@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 function sendOsVirtualKeyToMinecraft(vkHex) {
   const ps = `
@@ -45,6 +46,9 @@ const token = args.token;
 const instanceDir = args['instance-dir'];
 const outDir = args['out-dir'] || path.resolve('build/qa/v1-realworld');
 fs.mkdirSync(outDir, { recursive: true });
+const displayCheck = fileURLToPath(new URL('./check_comparison_sdr.py', import.meta.url));
+const initialDisplay = execFileSync('py', ['-3', displayCheck, '--disable-hdr'], { windowsHide: true });
+fs.writeFileSync(path.join(outDir, 'display-sdr.json'), initialDisplay);
 
 const modDir = path.join(instanceDir, 'mods', 'HorizonBedrock');
 const cfgPath = path.join(modDir, 'config', 'config.json');
@@ -70,6 +74,7 @@ async function pressKey(key, holdMs = 80, afterMs = 300) {
   await sleep(afterMs);
 }
 async function saveScreenshot(filename) {
+  execFileSync('py', ['-3', displayCheck], { windowsHide: true });
   const shot = await call('screenshot', { format: 'png', maxWidth: 1280 }, 30000);
   if (shot.ok && shot.data) {
     const outPath = path.join(outDir, filename);

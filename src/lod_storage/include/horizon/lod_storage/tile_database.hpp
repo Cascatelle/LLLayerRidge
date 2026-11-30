@@ -31,8 +31,20 @@ public:
     TileDatabase& operator=(const TileDatabase&) = delete;
 
     std::vector<lod::TileKey> pendingBiomeBackfill(std::uint64_t worldHash, std::int32_t dimension) const;
-    void finishBiomeBackfill(std::span<const lod::TileKey> keys);
-    void putBatch(std::span<const lod::LodTile> tiles);
+    std::vector<lod::TileKey> pendingTerrainBackfill(std::uint64_t worldHash, std::int32_t dimension) const;
+    void finishBiomeBackfill(std::span<const lod::TileKey> keys, std::span<const lod::TileKey> missingTerrain = {});
+    struct GeneratedCoverage { lod::TileKey key; unsigned mask; };
+    std::vector<GeneratedCoverage> generatedCoverage(std::uint64_t world, std::int32_t dimension) const;
+    std::vector<GeneratedCoverage> backfillGeneratedSky(std::uint64_t world, unsigned limit);
+    std::vector<lod::TileKey> surfaceDetails(std::uint64_t world, std::int32_t dimension) const;
+    std::vector<lod::TileKey> beaconTiles(std::uint64_t world,std::int32_t dimension) const;
+    std::vector<lod::TileKey> bambooTiles(std::uint64_t world,std::int32_t dimension) const;
+    struct SurfaceDetail { lod::TileKey key; bool detail; bool beacon; bool needsShapeImport; bool bamboo; };
+    std::vector<SurfaceDetail> backfillSurfaceDetails(std::uint64_t world, std::int32_t dimension, unsigned limit,
+                                                                     const lod::ColorLut* resources = nullptr);
+    void putBatch(std::span<const lod::LodTile> tiles, std::span<const GeneratedCoverage> generated = {},
+                  const lod::ColorLut* resources = nullptr);
+    std::optional<lod::LodTile> readRecoverableTile(lod::TileKey key, bool& damaged, bool keepForRepair = false);
     [[nodiscard]] std::optional<lod::LodTile> getTile(lod::TileKey key) const;
     [[nodiscard]] std::vector<lod::LodTile> queryRect(
         std::uint64_t worldHash, std::int32_t dimension, std::uint8_t lod,
