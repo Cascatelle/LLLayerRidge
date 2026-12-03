@@ -1,13 +1,18 @@
-#include "horizon/lod_engine/voxel_stream.hpp"
+#include "stream_mesh_workers.hpp"
+
 #include <algorithm>
 #include <cmath>
-#include <limits>
+#include <format>
+#include <iterator>
 
 namespace horizon::lod_engine {
 using namespace lod::v2;
 namespace {
 constexpr std::array<std::array<int, 3>, 6> delta{
     {{-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}}};
+constexpr std::size_t maxAbsent = 65536;
+constexpr std::size_t batchCapacity = 12;
+
 NodeKey neighbor(NodeKey key, unsigned face) {
     key.x += delta[face][0];
     key.y += delta[face][1];
@@ -15,8 +20,12 @@ NodeKey neighbor(NodeKey key, unsigned face) {
     return key;
 }
 NodeKey rootOf(NodeKey key) {
-    while (key.lod < kMaxNodeLod)
-        key = parentKey(key);
+    const auto shift = kMaxNodeLod - key.lod;
+    // C++20 的有符号右移向下取整，与逐层 parentKey 的负坐标规则一致。
+    key.x >>= shift;
+    key.y >>= shift;
+    key.z >>= shift;
+    key.lod = kMaxNodeLod;
     return key;
 }
 std::size_t nodeBytes(const VoxelNode& node) {
@@ -26,27 +35,238 @@ std::size_t nodeBytes(const VoxelNode& node) {
             bytes += sizeof(s) + s.size();
     return bytes;
 }
+
+bool priorityChanged(const Camera& old, const Camera& camera) {
+    const bool oldScoped = old.verticalProjectionScale > 3.0F;
+    const bool scoped = camera.verticalProjectionScale > 3.0F;
+    return oldScoped != scoped ||
+        std::hypot(camera.x - old.x, camera.y - old.y, camera.z - old.z) > 8 ||
+        (scoped && (std::abs(camera.verticalProjectionScale - old.verticalProjectionScale) > 0.1 ||
+                    std::abs(camera.aspectRatio - old.aspectRatio) > 0.01 ||
+                    std::hypot(camera.forwardX - old.forwardX, camera.forwardY - old.forwardY,
+                               camera.forwardZ - old.forwardZ) > 0.015));
+}
+
+// 留给新请求和编辑修补各自的槽位，空余容量可以借用。
+std::size_t refreshQuota(std::size_t capacity, std::size_t missing, std::size_t refresh) {
+    const auto reserve = capacity > 1 ? std::max<std::size_t>(1, capacity / 3) : 0;
+    return std::min(refresh, std::max(reserve, capacity - std::min(missing, capacity)));
+}
 } // namespace
+
 VoxelStream::VoxelStream(std::shared_ptr<lod_storage::NodeStore> store, const WorldSessionConfig& config)
     : store_(std::move(store)), config_(config) {
 }
-void VoxelStream::reset() {
-    deferred_.clear();
-    for (const auto& [k, _] : resident_)
-        pending_.insert(k);
+VoxelStream::~VoxelStream() = default;
+
+void VoxelStream::startMeshWorkers(const lod::ColorLut& colors, std::function<void()> wake) {
+    if (config_.meshOutput && !meshWorkers_) {
+        meshWorkers_ = std::make_unique<MeshWorkers>(store_, config_, colors, std::move(wake));
+    }
 }
-void VoxelStream::changed(std::span<const Key> keys) {
-    for (auto k : keys) {
-        deferred_.erase(k);
-        if (resident_.contains(k) || roots_.contains(k))
-            pending_.insert(k);
-        for (unsigned f = 0; f < 6; ++f) {
-            auto adjacent = neighbor(k, f);
-            if (resident_.contains(adjacent))
-                pending_.insert(adjacent);
+
+bool VoxelStream::meshResultsReady() const {
+    return meshWorkers_ && meshWorkers_->ready();
+}
+
+VoxelStream::RankingView::RankingView(const Camera& view)
+    : camera(view), forward(std::hypot(camera.forwardX, camera.forwardY, camera.forwardZ)),
+      coneScale(camera.verticalProjectionScale > 3.0F && forward > 0.01
+                    ? std::hypot(1.0, double(camera.aspectRatio)) / camera.verticalProjectionScale : 0) {}
+
+VoxelStream::Candidate VoxelStream::RankingView::rank(Key key) const {
+    const auto group = key.lod == kMaxNodeLod ? key : parentKey(key);
+    const auto start = blockOrigin(group);
+    const double width = 32u << group.lod;
+    const auto gap = [width](double eye, double lo) { return eye - std::clamp(eye, lo, lo + width); };
+    const double dx = gap(camera.x, start[0]), dy = gap(camera.y, start[1]), dz = gap(camera.z, start[2]);
+    Candidate candidate{key, false, dx*dx + dy*dy + dz*dz};
+    if (coneScale > 0) {
+        const double x = start[0] + width*0.5 - camera.x, y = start[1] + width*0.5 - camera.y;
+        const double z = start[2] + width*0.5 - camera.z;
+        const double depth = (x*camera.forwardX + y*camera.forwardY + z*camera.forwardZ) / forward;
+        const double sphere = 0.8660254038 * width;
+        const double cone = std::max(0.0, depth + sphere) * coneScale + sphere;
+        candidate.outsideView = depth < -sphere || x*x + y*y + z*z - depth*depth > cone*cone;
+    }
+    return candidate;
+}
+
+bool VoxelStream::CandidateOrder::operator()(const Candidate& a, const Candidate& b) const {
+    const bool aRoot = a.key.lod == kMaxNodeLod, bRoot = b.key.lod == kMaxNodeLod;
+    // 有界的显式补列不能一直排在反复刷新的根页之后。
+    if (a.committedDemand != b.committedDemand) return a.committedDemand;
+    if (aRoot != bRoot) return aRoot;
+    if (a.requested != b.requested) return a.requested;
+    if (a.outsideView != b.outsideView) return !a.outsideView;
+    if (a.distance != b.distance) return a.distance < b.distance;
+    if (a.key.lod != b.key.lod) return a.key.lod > b.key.lod;
+    // 同优先级的邻区先按父页成组，让工作线程合力完成一次接管。
+    if (a.requested && !aRoot) {
+        const auto aParent = parentKey(a.key), bParent = parentKey(b.key);
+        if (aParent != bParent) return aParent < bParent;
+    }
+    return a.key < b.key;
+}
+
+bool VoxelStream::watches(Key key) const noexcept {
+    if (!config_.traceLodStreaming || !config_.log || !config_.watchedLodNode) return false;
+    const auto& w = *config_.watchedLodNode;
+    if (w[0] != key.dimension || w[1] < 0 || w[1] > kMaxNodeLod) return false;
+    Key target{key.worldHash, key.dimension, static_cast<std::uint8_t>(w[1]), w[2], w[3], w[4]};
+    if (key.lod > 2) return key == target;
+    while (target.lod < key.lod) target = parentKey(target);
+    while (key.lod < target.lod) key = parentKey(key);
+    return key == target;
+}
+
+void VoxelStream::traceWatched(Key key, std::string_view stage) const {
+    if (watches(key)) config_.log(std::format("watched page epoch={} lod={} x={} y={} z={} stage={}",
+        config_.worldEpoch, key.lod, key.x, key.y, key.z, stage));
+}
+
+void VoxelStream::queue(Key key) {
+    if (!pending_.insert(key).second) return;
+    traceWatched(key, "queued");
+    if (!meshWorkers_ || (!meshWorkers_->inFlight.contains(key) && !meshWorkers_->completed.contains(key)))
+        unranked_.insert(key);
+}
+
+VoxelStream::Candidate VoxelStream::rankPending(const RankingView& view, Key key) const {
+    auto result = view.rank(key);
+    result.requested = requested_.contains(key);
+    result.committedDemand = committedDemand_.contains(key);
+    return result;
+}
+
+void VoxelStream::prioritize(Key key, bool committedDemand) {
+    queue(key);
+    const auto old = rankingView_ ? std::optional{rankPending(*rankingView_, key)} : std::nullopt;
+    const bool boosted = committedDemand && committedDemand_.size() < 32 && committedDemand_.insert(key).second;
+    if (!requested_.insert(key).second && !boosted) return;
+    // 用旧排序键移除等待项，避免已请求页提权后留下重复项。
+    auto& waiting = resident_.contains(key) ? waitingRefresh_ : waitingMissing_;
+    if (old && waiting.erase(*old)) waiting.insert(rankPending(*rankingView_, key));
+}
+
+void VoxelStream::rankWaiting(const Camera& camera) {
+    // 只在视角越过阈值时重排已有等待项；完成和回压不改变其优先级。
+    if (!rankingView_ || priorityChanged(rankingView_->camera, camera)) {
+        for (const auto& candidate : waitingMissing_) unranked_.insert(candidate.key);
+        for (const auto& candidate : waitingRefresh_) unranked_.insert(candidate.key);
+        waitingMissing_.clear();
+        waitingRefresh_.clear();
+        rankingView_.emplace(camera);
+    }
+    for (const auto key : unranked_)
+        (resident_.contains(key) ? waitingRefresh_ : waitingMissing_).insert(rankPending(*rankingView_, key));
+    unranked_.clear();
+}
+
+void VoxelStream::forgetWaiting(const Candidate& candidate) {
+    (resident_.contains(candidate.key) ? waitingRefresh_ : waitingMissing_).erase(candidate);
+}
+
+bool VoxelStream::hasSavedSourceDetailMiss() const {
+    return std::ranges::any_of(savedSourceMisses_, [](Key key) { return key.lod != kMaxNodeLod; });
+}
+
+bool VoxelStream::savedMissBefore(const RankingView& view, Key a, Key b) const {
+    const bool aDetail = a.lod != kMaxNodeLod, bDetail = b.lod != kMaxNodeLod;
+    if (aDetail != bDetail) return aDetail;
+    return CandidateOrder{}(rankPending(view, a), rankPending(view, b));
+}
+
+void VoxelStream::offerSavedMiss(const RankingView& view, Key key) {
+    constexpr std::size_t maxSourceMisses = 64;
+    if (savedSourceMisses_.size() < maxSourceMisses) {
+        savedSourceMisses_.insert(key);
+    } else if (!savedSourceMisses_.contains(key)) {
+        // 只替换当前优先级最低的缺页，不扩大队列。
+        const auto before = [&](Key a, Key b) { return savedMissBefore(view, a, b); };
+        const auto worst = std::ranges::max_element(savedSourceMisses_, before);
+        if (before(key, *worst)) {
+            savedSourceMisses_.erase(worst);
+            savedSourceMisses_.insert(key);
         }
     }
 }
+
+std::vector<lod::v2::NodeKey> VoxelStream::takeSavedSourceMisses(const Camera& camera, std::vector<Key>* directLeafMisses) {
+    const RankingView view(camera);
+    std::vector<Key> keys(savedSourceMisses_.begin(), savedSourceMisses_.end());
+    savedSourceMisses_.clear();
+    std::ranges::sort(keys, [&](Key a, Key b) { return savedMissBefore(view, a, b); });
+    if (directLeafMisses) {
+        directLeafMisses->clear();
+        std::ranges::copy_if(keys, std::back_inserter(*directLeafMisses),
+            [&](Key key) { return directLeafRequests_.contains(key); });
+    }
+    return keys;
+}
+
+void VoxelStream::restoreSavedSourceMisses(const Camera& camera, std::span<const Key> keys) {
+    const RankingView view(camera);
+    for (const auto key : keys) offerSavedMiss(view, key);
+}
+
+void VoxelStream::reset() {
+    deferred_.clear();
+    savedSourceMisses_.clear();
+    directLeafRequests_.clear();
+    for (const auto key : absent_) queue(key);
+    absent_.clear();
+    for (const auto& [key, _] : resident_)
+        if (!retiring_.contains(key)) queue(key);
+}
+
+void VoxelStream::changed(std::span<const Key> keys, const Camera* generatedNear,
+                          std::span<const std::array<int, 2>> requestedColumns) {
+    const auto refresh = [&](Key key) {
+        deferred_.erase(key);
+        if (resident_.contains(key) && roots_.contains(rootOf(key))) queue(key);
+        if (!meshWorkers_) return;
+        if (meshWorkers_->inFlight.contains(key)) invalidatedMeshes_.insert(key);
+        if (meshWorkers_->completed.erase(key) && pending_.contains(key)) unranked_.insert(key);
+    };
+    const double radius = config_.lodRadiusChunks * 16.0;
+    const double reach = std::min(128.0, radius);
+    unsigned requestedBudget = 32;
+    for (auto key : keys) {
+        // 提交后唤醒缺键请求；槽满时未记录的请求也不能漏掉提交通知。
+        const bool absent = absent_.erase(key) != 0;
+        savedSourceMisses_.erase(key);
+        if (roots_.contains(rootOf(key))) {
+            if (key.lod == kMaxNodeLod || absent || absenceOverflow_) queue(key);
+            // 单列请求只提权本次提交涉及的低阶页，不扩大常规预取半径。
+            if (generatedNear && requestedBudget && key.lod <= 2 && !requestedColumns.empty()) {
+                const auto lo = blockOrigin(key);
+                const double side = 32u << key.lod;
+                const double dx = generatedNear->x - std::clamp(generatedNear->x, double(lo[0]), lo[0] + side);
+                const double dz = generatedNear->z - std::clamp(generatedNear->z, double(lo[2]), lo[2] + side);
+                if (dx*dx + dz*dz <= radius*radius && std::ranges::any_of(requestedColumns, [&](const auto& column) {
+                    const auto x = std::int64_t{column[0]} * 16, z = std::int64_t{column[1]} * 16;
+                    return x >= lo[0] && x < lo[0] + side && z >= lo[2] && z < lo[2] + side;
+                })) {
+                    prioritize(key, true);
+                    traceWatched(key, committedDemand_.contains(key) ? "commit-priority" : "commit-priority-cap");
+                    --requestedBudget;
+                }
+            }
+            // 预生成事务完成后直接准备有变化的近端细页，不等绘制端发现缺页。
+            if (generatedNear && key.lod <= 2 && pending_.size() < 256 && !resident_.contains(key)) {
+                const auto lo = blockOrigin(key);
+                const double side = 32u << key.lod;
+                const auto gap = [side](double eye, double low) { return eye - std::clamp(eye, low, low + side); };
+                const double x = gap(generatedNear->x, lo[0]), z = gap(generatedNear->z, lo[2]);
+                if (x*x + z*z <= reach*reach) prioritize(key);
+            }
+        }
+        refresh(key);
+        for (unsigned face = 0; face < 6; ++face) refresh(neighbor(key, face));
+    }
+}
+
 bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
     constexpr double side = 32u << kMaxNodeLod;
     const double radius = config_.lodRadiusChunks * 16.0;
@@ -64,165 +284,280 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
             for (int z = bounds[4]; z <= bounds[5]; ++z)
                 for (int x = bounds[0]; x <= bounds[1]; ++x)
                     roots.insert({config_.worldHash, config_.dimension, kMaxNodeLod, x, y, z});
-        for (auto k : roots)
-            if (!roots_.contains(k))
-                pending_.insert(k);
+        for (auto key : roots)
+            if (!roots_.contains(key)) queue(key);
+        // 回到范围内时，尚未成功撤下的页可能错过了范围外的编辑。
+        for (const auto key : retiring_)
+            if (roots.contains(rootOf(key)) && !roots_.contains(rootOf(key))) queue(key);
         roots_ = std::move(roots);
-        for (const auto& [k, _] : resident_)
-            if (!roots_.contains(rootOf(k)))
-                retiring_.insert(k);
-        std::erase_if(retiring_, [&](auto k) { return roots_.contains(rootOf(k)); });
-        std::erase_if(pending_, [&](auto k) { return !roots_.contains(rootOf(k)); });
+        const auto outside = [&](Key key) { return !roots_.contains(rootOf(key)); };
+        for (const auto& [key, _] : resident_)
+            if (outside(key)) retiring_.insert(key);
+        std::erase_if(retiring_, [&](Key key) { return !outside(key); });
+        std::erase_if(pending_, outside);
+        std::erase_if(absent_, outside);
+        std::erase_if(savedSourceMisses_, outside);
+        std::erase_if(deferred_, outside);
+        std::erase_if(unranked_, outside);
+        std::erase_if(requested_, outside);
+        std::erase_if(directLeafRequests_, outside);
+        std::erase_if(committedDemand_, outside);
+        for (auto* waiting : {&waitingMissing_, &waitingRefresh_})
+            std::erase_if(*waiting, [&](const Candidate& candidate) { return outside(candidate.key); });
+        if (meshWorkers_) meshWorkers_->discardQueuedOutside(roots_);
     }
     const auto now = std::chrono::steady_clock::now();
-    // The GPU repeats unsatisfied misses every frame. Retry promptly on re-aim or movement,
-    // otherwise periodically recheck denials without re-reading the same disk page every frame.
-    if (now >= nextAdmission_ || std::abs(admissionView_.verticalProjectionScale-camera.verticalProjectionScale)>0.1 ||
-        std::hypot(camera.x-admissionView_.x,camera.y-admissionView_.y,camera.z-admissionView_.z)>8 ||
-        std::hypot(camera.forwardX-admissionView_.forwardX,camera.forwardY-admissionView_.forwardY,
-                   camera.forwardZ-admissionView_.forwardZ)>0.015) {
+    if (now >= nextAdmission_ || priorityChanged(admissionView_, camera)) {
         deferred_.clear();
-        admissionView_=camera;
-        nextAdmission_=now+std::chrono::milliseconds(500);
+        admissionView_ = camera;
+        nextAdmission_ = now + std::chrono::milliseconds(500);
     }
     if (config_.nodeRequests)
-        for (auto k : config_.nodeRequests(config_.worldEpoch)) {
-            if (k.lod > kMaxNodeLod || !roots_.contains(rootOf(k)) || resident_.contains(k) || deferred_.contains(k))
-                continue;
-            while (!resident_.contains(k)) {
-                pending_.insert(k);
-                if (k.lod == kMaxNodeLod)
-                    break;
-                k = parentKey(k);
+        for (auto key : config_.nodeRequests(config_.worldEpoch)) {
+            if (key.lod > kMaxNodeLod || !roots_.contains(rootOf(key))) continue;
+            // 只记直接细页反馈；祖先与预取页仍可补读，但不能触发宿主生成。
+            const bool newDirectLeaf = config_.savedColumnsWithoutRecords && savedSourceDemand_ && key.lod == 0 &&
+                !resident_.contains(key) && !deferred_.contains(key) && directLeafRequests_.size() < maxAbsent &&
+                directLeafRequests_.insert(key).second;
+            if (newDirectLeaf && absent_.contains(key)) offerSavedMiss(RankingView(camera), key);
+            while (!resident_.contains(key)) {
+                if (absent_.contains(key)) {
+                    // 首次 GPU 需求可提升已确认的预取缺键，但重复反馈不重开存档补读。
+                    if (savedSourceDemand_ && requested_.insert(key).second)
+                        offerSavedMiss(RankingView(camera), key);
+                } else if (!deferred_.contains(key)) prioritize(key);
+                if (key.lod == kMaxNodeLod) break;
+                key = parentKey(key);
             }
         }
-    const auto retire = [&](Key k) {
-        if (!config_.nodeOutput(config_.worldEpoch, k, nullptr, {}, colors))
-            return false;
-        if (auto entry = resident_.extract(k); entry)
+    if (meshWorkers_) {
+        meshWorkers_->collect();
+        for (auto it = meshWorkers_->completed.begin(); it != meshWorkers_->completed.end();) {
+            const auto key = it->first;
+            const bool invalid = invalidatedMeshes_.erase(key) != 0;
+            const bool pending = pending_.contains(key);
+            if (invalid && pending) {
+                traceWatched(key, "build-invalidated");
+                unranked_.insert(key);
+            } else if (pending) traceWatched(key, "build-complete");
+            if (invalid || !pending) it = meshWorkers_->completed.erase(it);
+            else ++it;
+        }
+        std::erase_if(invalidatedMeshes_, [&](Key key) { return !meshWorkers_->inFlight.contains(key); });
+    }
+
+    const auto retire = [&](Key key) {
+        const bool accepted = meshWorkers_ ? config_.meshOutput(config_.worldEpoch, key, nullptr, {}, colors)
+                                           : config_.nodeOutput(config_.worldEpoch, key, nullptr, {}, colors);
+        if (!accepted) return false;
+        if (auto entry = resident_.extract(key); entry) {
             bytes_ -= entry.mapped();
+            if (rankingView_) {
+                if (auto rank = waitingRefresh_.extract(rankPending(*rankingView_, key)); rank)
+                    waitingMissing_.insert(std::move(rank));
+            }
+        }
         return true;
     };
+    bool deliveryBlocked = false;
     for (unsigned i = 0; i < 24 && !retiring_.empty(); ++i) {
-        const auto k = *retiring_.begin();
-        if (!retire(k))
-            return false;
-        retiring_.erase(k);
-    }
-    // Prioritize whole sibling groups. While scoping, a distant group intersecting the
-    // view cone must be able to displace equally fine detail behind the player.
-    const double forward = std::hypot(camera.forwardX, camera.forwardY, camera.forwardZ);
-    const bool scoped = camera.verticalProjectionScale > 3.0F && forward > 0.01;
-    const auto distanceToGroup = [&](Key k) {
-        if (k.lod == kMaxNodeLod) return -1.0;
-        const auto group = parentKey(k);
-        const auto start = blockOrigin(group);
-        const double width = 32u << group.lod;
-        const auto gap = [width](double eye, double lo) {return eye - std::clamp(eye,lo,lo+width);};
-        const double dx = gap(camera.x,start[0]), dy = gap(camera.y,start[1]), dz = gap(camera.z,start[2]);
-        double distance = dx*dx + dy*dy + dz*dz;
-        if (scoped) {
-            const double x = start[0] + width*0.5 - camera.x, y = start[1] + width*0.5 - camera.y;
-            const double z = start[2] + width*0.5 - camera.z;
-            const double depth = (x*camera.forwardX + y*camera.forwardY + z*camera.forwardZ) / forward;
-            const double sphere = 0.8660254038 * width;
-            const double cone = std::max(0.0, depth + sphere) * std::hypot(1.0, double(camera.aspectRatio)) /
-                                camera.verticalProjectionScale + sphere;
-            if (depth < -sphere || x*x + y*y + z*z - depth*depth > cone*cone)
-                distance += 16.0 * radius * radius;
+        const auto key = *retiring_.begin();
+        if (!retire(key)) {
+            if (!meshWorkers_) return false;
+            // 保持退役与交付顺序，但允许空闲网格槽继续准备新页。
+            deliveryBlocked = true;
+            break;
         }
-        return distance;
+        retiring_.erase(key);
+    }
+
+    const auto hasWaiting = [&] { return !unranked_.empty() || !waitingMissing_.empty() || !waitingRefresh_.empty(); };
+    if ((!meshWorkers_ || meshWorkers_->completed.empty()) &&
+        (!hasWaiting() || (meshWorkers_ && !meshWorkers_->jobSlots())))
+        return (!deliveryBlocked && !retiring_.empty()) || (meshWorkers_ && meshWorkers_->ready());
+
+    const RankingView view(camera);
+    // 同一视区优先保留粗覆盖；瞄准时，视锥外的细分不能挤掉视锥内的细节。
+    const auto evictionPriority = [](const Candidate& a, const Candidate& b) {
+        if (a.outsideView != b.outsideView) return !a.outsideView;
+        if (a.key.lod != b.key.lod) return a.key.lod > b.key.lod;
+        return a.distance < b.distance;
     };
-    // Reserve capacity for both newly requested terrain and repairs. An import can keep
-    // dirtying the same coarse ancestors for seconds while their visible children wait.
-    struct Candidate { Key key; double distance; };
-    std::vector<Candidate> missing, refresh;
-    for (auto key : pending_)
-        (resident_.contains(key) ? refresh : missing).push_back({key, distanceToGroup(key)});
-    constexpr std::size_t capacity = 12;
-    const auto refreshCount = std::min(refresh.size(), std::max(capacity / 3, capacity - std::min(missing.size(), capacity)));
-    const auto missingCount = std::min(missing.size(), capacity - refreshCount);
-    std::array<Key, capacity> batch;
-    auto out = batch.begin();
-    const auto select = [&](auto& candidates, std::size_t count) {
-        const auto end = candidates.begin() + count;
-        std::partial_sort(candidates.begin(), end, candidates.end(), [](const Candidate& a, const Candidate& b) {
-            if (a.distance != b.distance) return a.distance < b.distance;
-            if (a.key.lod != b.key.lod) return a.key.lod > b.key.lod;
-            return a.key < b.key;
-        });
-        for (auto it = candidates.begin(); it != end; ++it) *out++ = it->key;
-    };
-    select(missing, missingCount);
-    select(refresh, refreshCount);
-    // Rank existing allocations only when an admission needs space. Do not upload a
-    // lower-priority leaf only to evict it and collapse its entire sibling group again.
+    bool rankedVictims = false;
     std::vector<Candidate> victims;
-    bool ranked = false;
-    auto rankVictims = [&] {
-        if (ranked) return;
-        for (const auto& [key, size] : resident_)
-            if (key.lod < kMaxNodeLod) victims.push_back({key, distanceToGroup(key)});
-        std::ranges::sort(victims, [](const Candidate& a, const Candidate& b) {
-            if (a.key.lod != b.key.lod) return a.key.lod > b.key.lod;
-            if (a.distance != b.distance) return a.distance < b.distance;
+    const auto rankVictims = [&] {
+        if (rankedVictims) return;
+        for (const auto& [key, _] : resident_)
+            if (key.lod < kMaxNodeLod) victims.push_back(view.rank(key));
+        std::ranges::sort(victims, [&](const Candidate& a, const Candidate& b) {
+            if (evictionPriority(a, b)) return true;
+            if (evictionPriority(b, a)) return false;
             return a.key < b.key;
         });
-        ranked = true;
+        rankedVictims = true;
     };
-    for (auto it = batch.begin(); it != out; ++it) {
-        const auto k = *it;
-        auto n = store_->get(k);
-        if (n) {
-            const auto size = nodeBytes(*n);
-            const auto existing = resident_.find(k);
+
+    const auto deliver = [&](const Candidate& candidate, MeshWorkers::Result* built) {
+        const auto key = candidate.key;
+        if (built && built->error) std::rethrow_exception(built->error);
+        const auto node = built ? std::optional<VoxelNode>{} : store_->get(key);
+        const bool present = built ? bool(built->page) : bool(node);
+        if (!present) {
+            traceWatched(key, "missing");
+            // 唯一能写入负缓存的是已确认的缺键，不包括空节点、错误和上传回压。
+            if (absent_.size() < maxAbsent) absent_.insert(key);
+            else absenceOverflow_ = true;
+            if (savedSourceDemand_ && !resident_.contains(key)) offerSavedMiss(view, key);
+        } else {
+            const auto size = built ? built->bytes : nodeBytes(*node);
+            const auto existing = resident_.find(key);
+            const auto budget = config_.nodeStreamBudgetBytes;
             const auto projected = bytes_ - (existing == resident_.end() ? 0 : existing->second) + size;
-            if (existing == resident_.end() && k.lod < kMaxNodeLod && projected > config_.nodeStreamBudgetBytes) {
+            if (existing == resident_.end() && key.lod < kMaxNodeLod && projected > budget) {
                 rankVictims();
-                const double distance = distanceToGroup(k);
+                const auto incoming = view.rank(key);
                 std::size_t freed = 0;
                 for (auto victim = victims.rbegin(); victim != victims.rend(); ++victim) {
-                    if (victim->key.lod > k.lod || (victim->key.lod == k.lod && victim->distance <= distance)) break;
+                    if (!evictionPriority(incoming, *victim)) break;
                     if (auto r = resident_.find(victim->key); r != resident_.end()) freed += r->second;
-                    if (freed >= projected - config_.nodeStreamBudgetBytes) break;
+                    if (freed >= projected - budget) break;
                 }
-                if (freed < projected - config_.nodeStreamBudgetBytes) {
-                    deferred_.insert(k);
-                    pending_.erase(k);
-                    continue;
+                if (freed < projected - budget) {
+                    traceWatched(key, "budget-deferred");
+                    deferred_.insert(key);
+                    pending_.erase(key);
+                    if (built) meshWorkers_->completed.erase(key);
+                    else forgetWaiting(candidate);
+                    requested_.erase(key);
+                    committedDemand_.erase(key);
+                    directLeafRequests_.erase(key);
+                    return true;
                 }
             }
-            std::array<std::optional<VoxelNode>, 6> owned;
-            NodeNeighbors halo;
-            if (!n->knownEmpty)
-                for (unsigned f = 0; f < 6; ++f) {
-                    owned[f] = store_->get(neighbor(k, f));
-                    if (owned[f]) {
-                        halo.presentMask |= static_cast<std::uint8_t>(1u << f);
-                        halo.faces[f] = &*owned[f];
+            if (built) {
+                const auto& page = *built->page;
+                if (!config_.meshOutput(config_.worldEpoch, key, &page.mesh, page.styles, colors)) {
+                    traceWatched(key, "delivery-backpressure");
+                    return false;
+                }
+                traceWatched(key, page.mesh.hasGeometry() ? "delivered" : "delivered-meshless");
+                if (config_.traceLodStreaming && config_.log && (key.lod >= 3 || watches(key))) {
+                    const auto us = [](auto duration) { return std::chrono::duration_cast<std::chrono::microseconds>(duration).count(); };
+                    config_.log(std::format("lod page lod={} x={} y={} z={} hit={} read_us={} mesh_us={} enqueue_us={} quads={}",
+                        key.lod, key.x, key.y, key.z, built->cacheHit, us(built->read), us(built->mesh),
+                        us(MeshWorkers::Clock::now() - built->requested), page.mesh.totalQuads()));
+                }
+            } else {
+                std::array<std::optional<VoxelNode>, 6> owned;
+                NodeNeighbors halo;
+                if (!node->knownEmpty) {
+                    for (unsigned face = 0; face < owned.size(); ++face) {
+                        owned[face] = store_->get(neighbor(key, face));
+                        if (!owned[face]) continue;
+                        halo.presentMask |= static_cast<std::uint8_t>(1u << face);
+                        halo.faces[face] = &*owned[face];
                     }
                 }
-            if (!config_.nodeOutput(config_.worldEpoch, k, &*n, halo, colors))
-                return false;
-            auto& prior = resident_[k];
+                if (!config_.nodeOutput(config_.worldEpoch, key, &*node, halo, colors)) return false;
+                forgetWaiting(candidate);
+            }
+            auto& prior = resident_[key];
             bytes_ -= prior;
             prior = size;
             bytes_ += prior;
-            // Slots admitted in this batch outrank the victims they replaced.
+
+            if (config_.prefetchCachedChildren && key.lod != 0 && bytes_ < budget - budget / 4 && pending_.size() < 256) {
+                const auto mask = built ? built->page->mesh.childMask : node->childMask;
+                const double reach = std::min(radius, 128.0 * (1u << (key.lod - 1)));
+                const double width = 32u << (key.lod - 1);
+                for (unsigned oct = 0; oct < 8; ++oct) {
+                    if (pending_.size() >= 256) break;
+                    if (!(mask & (1u << oct))) continue;
+                    const auto child = childOf(key, static_cast<std::uint8_t>(oct));
+                    const auto origin = blockOrigin(child);
+                    const auto gap = [width](double eye, double lo) { return eye - std::clamp(eye, lo, lo + width); };
+                    const double dx = gap(camera.x, origin[0]), dy = gap(camera.y, origin[1]), dz = gap(camera.z, origin[2]);
+                    // 父页交付即准备近处细页，不等 GPU 回传；远端仍按实际屏幕误差请求。
+                    if (dx*dx + dy*dy + dz*dz <= reach*reach && !resident_.contains(child) &&
+                        !absent_.contains(child) && !deferred_.contains(child)) queue(child);
+                }
+            }
+        }
+        pending_.erase(key);
+        if (built) meshWorkers_->completed.erase(key);
+        else if (!node) forgetWaiting(candidate);
+        committedDemand_.erase(key);
+        // 保留有界负缓存内的需求优先级，等存档导入或预生成提交唤醒。
+        if (present || !absent_.contains(key)) {
+            requested_.erase(key);
+            directLeafRequests_.erase(key);
+        }
+        // 接收后再回收预算；回收受阻不能重复提交已接收的页。
+        if (present) {
             while (bytes_ > config_.nodeStreamBudgetBytes) {
                 rankVictims();
-                if (victims.empty()) break; // Roots are mandatory.
-                const auto key = victims.back().key;
+                if (victims.empty()) break;
+                const auto victim = victims.back().key;
                 victims.pop_back();
-                if (!resident_.contains(key)) continue;
-                if (!retire(key)) {
-                    retiring_.insert(key);
+                if (!resident_.contains(victim)) continue;
+                if (!retire(victim)) {
+                    retiring_.insert(victim);
                     return false;
                 }
             }
         }
-        pending_.erase(k);
+        return true;
+    };
+
+    const auto select = [](const auto& missing, const auto& refresh, auto& batch, std::size_t capacity) {
+        const auto repairs = refreshQuota(capacity, missing.size(), refresh.size());
+        const auto admissions = std::min(missing.size(), capacity - repairs);
+        auto out = std::copy_n(missing.begin(), admissions, batch.begin());
+        out = std::copy_n(refresh.begin(), repairs, out);
+        return static_cast<std::size_t>(out - batch.begin());
+    };
+    std::array<Candidate, batchCapacity> batch;
+    if (!deliveryBlocked && meshWorkers_ && !meshWorkers_->completed.empty()) {
+        // 完成表独立且有界；即使提交槽满或下游拒绝，也不用重排等待队列。
+        std::array<Candidate, batchCapacity> missing, refresh;
+        std::size_t misses = 0, repairs = 0;
+        for (const auto& [key, _] : meshWorkers_->completed) {
+            if (resident_.contains(key)) refresh[repairs++] = rankPending(view, key);
+            else missing[misses++] = rankPending(view, key);
+        }
+        const auto order = CandidateOrder{};
+        std::sort(missing.begin(), missing.begin() + misses, order);
+        std::sort(refresh.begin(), refresh.begin() + repairs, order);
+        const auto count = select(std::span{missing}.first(misses), std::span{refresh}.first(repairs), batch, batch.size());
+        for (std::size_t i = 0; i < count; ++i) {
+            if (!deliver(batch[i], &meshWorkers_->completed.at(batch[i].key))) {
+                // 回压阻止本轮继续交付，不应阻止空闲工作槽准备下一页。
+                deliveryBlocked = true;
+                break;
+            }
+        }
     }
-    return hasPendingWork();
+
+    const auto slots = meshWorkers_ ? meshWorkers_->jobSlots() : batch.size();
+    if (slots && hasWaiting()) {
+        rankWaiting(camera);
+        const auto count = select(waitingMissing_, waitingRefresh_, batch, slots);
+        // 单槽可能长期逐个释放；两类都有积压时交替，避免编辑饿死。
+        if (slots == 1 && !waitingMissing_.empty() && !waitingRefresh_.empty()) {
+            if (singleSlotRefresh_) batch[0] = *waitingRefresh_.begin();
+            singleSlotRefresh_ = !singleSlotRefresh_;
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto& candidate = batch[i];
+            if (meshWorkers_) {
+                if (!meshWorkers_->submit(candidate.key, now)) break;
+                traceWatched(candidate.key, "build-dispatched");
+                forgetWaiting(candidate);
+            } else if (!deliver(candidate, nullptr)) return false;
+        }
+    }
+    if (!meshWorkers_) return hasPendingWork();
+    return meshWorkers_->ready() ||
+        (!deliveryBlocked && (!retiring_.empty() || (meshWorkers_->jobSlots() && hasWaiting())));
 }
 } // namespace horizon::lod_engine

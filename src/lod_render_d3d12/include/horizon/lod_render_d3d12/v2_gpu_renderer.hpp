@@ -12,7 +12,7 @@
 
 namespace horizon::render::v2 {
 
-// HorizonBedrock 2.0 GPU-driven voxel renderer:
+// LLLayerRidge 2.0 GPU-driven voxel renderer:
 // - Compact 8-byte quads in a paged Mega-Buffer with fence-gated recycling
 // - Zero-input-layout vertex pulling (SV_VertexID)
 // - Compute Hi-Z pyramid + frustum/Hi-Z/pixel^2-error LOD selection
@@ -58,8 +58,19 @@ public:
 
     [[nodiscard]] MegaBufferStats megaBufferStats() const noexcept;
     [[nodiscard]] GpuFrameStats lastFrameStats() const noexcept;
+    [[nodiscard]] std::optional<GpuFrameStats> takeCaptureStats() noexcept;
     [[nodiscard]] std::vector<PageMissRequest> takePageRequests();
     [[nodiscard]] std::size_t residentNodeCount() const noexcept;
+    [[nodiscard]] std::size_t pageRequestSweepFrames() const noexcept;
+
+    struct CutEntry {
+        lod::v2::NodeKey key;
+        std::uint8_t childMask, readyMask;
+        float errorPxSq, thresholdPxSq;
+    };
+    // 离线诊断：下一次录制时记录通过范围、视锥和选层的节点，尚未应用 Hi-Z。
+    void requestCutTrace() noexcept;
+    [[nodiscard]] std::span<const CutEntry> cutTrace() const noexcept;
 
 private:
     struct Impl;

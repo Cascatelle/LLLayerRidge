@@ -50,7 +50,7 @@ const displayCheck = fileURLToPath(new URL('./check_comparison_sdr.py', import.m
 const initialDisplay = execFileSync('py', ['-3', displayCheck, '--disable-hdr'], { windowsHide: true });
 fs.writeFileSync(path.join(outDir, 'display-sdr.json'), initialDisplay);
 
-const modDir = path.join(instanceDir, 'mods', 'HorizonBedrock');
+const modDir = path.join(instanceDir, 'mods', 'LLLayerRidge');
 const cfgPath = path.join(modDir, 'config', 'config.json');
 const ws = new WebSocket(`${url}?token=${encodeURIComponent(token)}`);
 const pending = new Map();
@@ -209,7 +209,7 @@ try {
   await sleep(1500);
   await saveScreenshot('04_realworld_rd16_yaw270.png');
 
-  // Drop RD to 6 chunks so the entire 96m -> 1500m real survival megaworld is pure HorizonBedrock LOD!
+  // Drop RD to 6 chunks so the entire 96m -> 1500m real survival megaworld is pure LLLayerRidge LOD!
   await call('settings', { renderDistance: 6 }).catch(() => {});
   await sleep(6000);
   await call('look', { pitch: 5, yaw: baseYaw }).catch(() => {});

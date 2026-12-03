@@ -1,4 +1,4 @@
-set_project("HorizonBedrock")
+set_project("LLLayerRidge")
 set_xmakever("3.1.1")
 set_allowedplats("windows")
 set_allowedarchs("x64")
@@ -75,6 +75,8 @@ rule("hlsl_dxc")
             {source = "lod_opaque", stage = "ps", entry = "PSShaderpack", name = "lod_shaderpack_ps"},
             {source = "lod_opaque", stage = "ps", entry = "PSOpaque", name = "lod_opaque_ps"},
             {source = "lod_opaque", stage = "ps", entry = "PSTransparent", name = "lod_transparent_ps"},
+            {source = "clear_depth_probe", stage = "vs", entry = "VSMain", name = "clear_depth_probe_vs"},
+            {source = "clear_depth_probe", stage = "ps", entry = "PSMain", name = "clear_depth_probe_ps"},
             {source = "lod_composite", stage = "vs", entry = "VSMain", name = "lod_composite_vs"},
             {source = "lod_composite", stage = "ps", entry = "PSMain", name = "lod_composite_ps"},
             {source = "lod_composite", stage = "ps", entry = "PSMainHwDepth", name = "lod_composite_hwdepth_ps"},
@@ -206,6 +208,7 @@ target("rd_bridge_live")
     add_deps("lod_render_d3d12", "rd_bridge_probe", {public = true})
     add_files("src/rd_bridge/live/*.cpp")
     add_headerfiles("src/(rd_bridge/live/*.hpp)")
+    add_includedirs("build/generated/shaders")
     add_includedirs("src", {public = true})
     add_syslinks("d3d12", "dxgi", "user32")
     add_defines("WIN32_LEAN_AND_MEAN", "NOMINMAX")
@@ -218,24 +221,24 @@ target("rd_bridge_live_tests")
     add_files("tests/rd_bridge_live/main.cpp")
 target_end()
 
-target("horizon_bedrock")
-    local horizon_version = "2.0.5"
+target("lllayerridge")
+    local mod_version = "2.0.9"
     set_kind("shared")
     set_symbols("debug")
     set_enabled(has_config("with_bedrock"))
     on_load(function (target)
         import("core.project.config")
         if config.get("with_bedrock") then
-            assert(config.get("target_type") == "client", "HorizonBedrock requires --target_type=client.")
+            assert(config.get("target_type") == "client", "LLLayerRidge requires --target_type=client.")
         end
     end)
     if has_config("with_bedrock") then
         set_languages("cxx23")
         add_rules("@levibuildscript/linkrule")
         add_rules("@levibuildscript/modpacker", {
-            modName = "HorizonBedrock",
-            modFile = "horizon_bedrock.dll",
-            modVersion = horizon_version
+            modName = "LLLayerRidge",
+            modFile = "lllayerridge.dll",
+            modVersion = mod_version
         })
         add_packages("levilamina", "levibuildscript", "glm", "nlohmann_json")
         add_deps("rd_bridge_probe", "rd_bridge_live", "lod_engine")
@@ -243,7 +246,7 @@ target("horizon_bedrock")
         add_cxxflags("-Wno-microsoft-cast", "-Wno-invalid-offsetof", "-Wno-overloaded-virtual",
             "-Wno-ignored-qualifiers", "-Wno-missing-field-initializers", "-Wno-pragma-system-header-outside-header",
             {tools = {"clang_cl"}})
-        add_defines('HORIZON_VERSION="' .. horizon_version .. '"')
+        add_defines('HORIZON_VERSION="' .. mod_version .. '"')
         add_shflags("/PDBALTPATH:%_PDB%", {force = true})
         add_syslinks("user32", "gdi32")
         add_files("src/mc_adapter/v26_60_9/*.cpp")

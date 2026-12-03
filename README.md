@@ -1,23 +1,38 @@
-# HorizonBedrock 2.0（开发版）
+# LLLayerRidge (3LR) 2.0（开发版）
 
-HorizonBedrock 在 Minecraft 基岩版的原版视距之外绘制地形和建筑。默认半径为 128 区块（2,048 格），范围为 16–4,096 区块。单人游戏可在后台读取本地存档，传送到新区域会继续扫描。多人游戏用客户端收到的区块逐步建立远景。首次进档时，地平线会随着扫描与网格上传逐步出现。
+LLLayerRidge（3LR）在 Minecraft 基岩版的原版视距之外绘制地形和建筑。默认半径为 128 区块（2,048 格），范围为 16–4,096 区块。单人游戏可在后台读取本地存档，传送到新区域会继续扫描。多人游戏用客户端收到的区块逐步建立远景。首次进档时，地平线会随着扫描与网格上传逐步出现。
 
-[2.0 架构与分工](docs/V2_ARCHITECTURE.md) · [1.x 版本记录与画面对照](docs/1.x-history.md)
+接手后的新增开发与维护：**伊希娅**。原作者与第三方贡献、许可保持不变。
 
 ## 安装与使用
 
 支持 **Windows x64、Minecraft Bedrock 1.26.60.5、LeviLamina 客户端 26.60.9、Direct3D 12**。游戏或加载器版本改变后需重新核对客户端接口。
 
-1. 退出游戏，将发布 ZIP 解压到实例的 `mods/` 目录。解压后应能看到 `mods/HorizonBedrock/manifest.json` 和同目录的 DLL。升级时保留原有 `config/` 和 `data/`。
-2. 进入世界。模组首次启动会生成 `mods/HorizonBedrock/config/config.json`。日志中的 `singleplayer=true` 和 `scan finished` 可用来确认已找到存档并完成一次区域扫描。2.0 在 `mods/HorizonBedrock/data/worlds/v2/` 中为每个世界建立独立的 LMDB 缓存。日志中的 `v2 LMDB opened` 记录打开时的节点数，相机进入世界后按需读取。
-3. 在世界中按 **F7** 打开「远景设置」，可调整 16–4,096 区块视距并保存。在本机世界点击「生成并刷新远景」，会应用当前选定半径，并以点击时玩家所在区块为中心逐圈生成地形。菜单进度条与游戏快捷栏上方都显示已写入远景缓存的区块数，生成中可关闭菜单或手动停止。连接远程服务器时只刷新已收到的地形。
+**从 HorizonBedrock 升级？** 请先按[手动升级步骤](#从-horizonbedrock-手动升级)处理旧目录，再启动新版本。
+
+1. 退出游戏，将发布 ZIP 解压到实例的 `mods/` 目录。解压后应能看到 `mods/LLLayerRidge/manifest.json` 和 `mods/LLLayerRidge/lllayerridge.dll`。
+2. 进入世界。模组首次启动会生成 `mods/LLLayerRidge/config/config.json`。日志中的 `singleplayer=true` 和 `scan finished` 可用来确认已找到存档并完成一次区域扫描。2.0 在 `mods/LLLayerRidge/data/worlds/v2/` 中为每个世界建立独立的 LMDB 缓存。日志中的 `v2 LMDB opened` 记录打开时的节点数，相机进入世界后按需读取。
+3. 在世界中按 **Esc**，从原版暂停页进入 **3LR 远景设置**。鼠标、键盘和返回键由原版菜单处理，不再使用 F7 或 ImGui 覆盖层。需要随 DLL 一起安装 `resource_packs/3lr_pause/`，并重启客户端。单人世界可预生成；联机只刷新已收到的地形。
 4. 游戏窗口处于前台时，按 **F9** 隐藏或恢复实时远景，隐藏期间仍会采集。编辑并保存配置后按 **F10** 应用下表中的热更新字段。两个按键均按按下边沿触发，冷却 250 毫秒。重载成功和解析失败都会记入日志。
+
+### 可选前置：UtilityRenderDistanceExpansion
+
+如需让原版已加载区块中的植被、树叶和玻璃在更远处保留细节，可单独安装 **UtilityRenderDistanceExpansion** 的 Windows x64 客户端版。按该项目自己的安装说明操作；它不随 3LR 打包，不是运行 3LR 的必需依赖，也不会增加区块加载距离或修复 3LR 的远景接缝。
+
+### 从 HorizonBedrock 手动升级
+
+1. 保存世界并完全退出游戏。把整个旧目录 `mods/HorizonBedrock/` 移到实例的 `mods/` **之外**，保留作为备份。不要把旧、新模组同时留在 `mods/` 内。
+2. 安装新发布包，确认新目录为 `mods/LLLayerRidge/`，入口为 `lllayerridge.dll`。
+3. 从旧目录将 `config/` 和 `data/` 的内容复制到新目录下同名子目录。若目标已有同名文件，选择跳过，不要覆盖；不要复制旧 DLL 或 `manifest.json`。迁移不会自动进行。
+4. 启动游戏，检查设置和缓存是否可用。确认无误前保留旧目录备份。
+
+### 缓存与预生成
 
 从 1.7.1 起，每个由原版预生成并写入远景缓存的区块都有独立记录。中断后重新开始、扩大半径或重新进档时，已记录的区块直接计入进度，附近的实时方块变化仍会刷新。菜单分别显示生成进度和保存反馈。暂停游戏期间不会累计生成超时。
 
 2.0 从原版 LevelDB 重导单人数据，旧 SQLite 缓存保存在原目录。`data/worlds/v2/` 中的缓存文件名同时包含世界标识和存档目录或服务器地址的哈希，维度在文件内独立索引。升级前的缓存文件会保留。首次进入本地世界时，模组从该存档重建缓存；联机时从当前服务器收到的区块开始积累。客户端无法取得服务器地址时，当前会话使用临时缓存。
 
-按 **F7 → 远景数据管理** 可查看本实例各存档的缓存及磁盘占用。要复用数据，先用这个版本进入目标存档副本一次，再选来源缓存和目标，点击「复用所选缓存」并确认覆盖。复制包含各维度的地形和生成进度。两个存档随后独立更新。菜单按种子和生成器筛选本地目标，旧缓存按世界标识匹配，请核对所选目标确实是原存档的副本。退出当前世界后也可以在标题界面按 F7，删除选中的远景缓存。
+改为游戏内界面后，旧桌面面板的复制和删除缓存功能暂未迁入；已有缓存不会删除。
 
 后台只读扫描单人存档的 SSTable 和日志，在模组缓存中合并数据，保留实时方块修改。本机预生成调用原版生成器，范围为边长 2 × 半径 + 1 的正方形。服务器已完成装饰但尚未计算光照的远处区块，先按地表遮挡估算天光。水下、岩浆、细雪、失明或黑暗限制视野时自动暂停绘制，离开后恢复。
 
@@ -25,15 +40,16 @@ HorizonBedrock 在 Minecraft 基岩版的原版视距之外绘制地形和建筑
 
 | 宿主管线 | 远景如何融入画面 |
 | --- | --- |
-| 原版 Classic DX12 | 使用游戏深度缓冲遮挡近景，支持 1× 和 2× MSAA。 |
-| 原版 Vibrant Visuals | 在延迟 HDR 管线合成，保留游戏后续的曝光与叠加效果。 |
-| Arke 0.1.0 + Photon 1.4 适配包 | 光影包在延迟光照阶段读取远景的材质、法线、光照和深度。远水保留水面和水底两层深度，交给 Photon 的远水着色。 |
-| Arke 0.1.0 + 其他光影包 | 在 Arke 完成画面后合成远景，采样光影包的天空处理远雾和水面。关闭光影时使用当前基岩版渲染管线。 |
+| 原版 Classic DX12 | 可用兼容路径绘制远景，使用原版深度缓冲遮挡，支持 1× 和 2× MSAA。 |
+| 原版灵动视效（Vibrant Visuals） | 可用旧 HDR 兼容路径，尚未接入原生地形通道。 |
+| Arke 0.1.0 + Photon 1.4 适配包 | 优先使用配对相机的材质与深度输入；它不是原生地形提交。 |
+| Arke 0.1.0 + 其他光影包 | 未适配的包不显示 3LR 远景，不再叠加未着色网格。 |
+| 原版光追（DXR） | 未接入宿主光追场景，不标为支持。 |
 
-**使用 Photon 1.4。** 在 Arke 中选择 `Photon-v1.4-HorizonBedrock.zip`。从自己的 Photon 原包生成这个文件时，在仓库根目录运行下面的命令，再把生成的 ZIP 放进实例的 `mods/arke/shaderpacks/`。生成器保留原包。光影包作者可参考[远景纹理接口](docs/ARKE_SHADERPACK.md)。
+**使用 Photon 1.4。** 在 Arke 中选择 `Photon-v1.4-LLLayerRidge.zip`。从自己的 Photon 原包生成这个文件时，在仓库根目录运行下面的命令，再把生成的 ZIP 放进实例的 `mods/arke/shaderpacks/`。生成器保留原包。
 
 ```powershell
-py -3 tools/prepare_photon_arke.py photon_v1.4.zip Photon-v1.4-HorizonBedrock.zip
+py -3 tools/prepare_photon_arke.py photon_v1.4.zip Photon-v1.4-LLLayerRidge.zip
 ```
 
 远景读取客户端启用的全局资源包。单人存档还会按优先级叠加该世界的资源包与子包。方块贴图可引用包内其他目录和带扩展名的 PNG、TGA 文件。切换维度时，未发生变化的图集可直接复用。
@@ -61,13 +77,20 @@ py -3 tools/prepare_photon_arke.py photon_v1.4.zip Photon-v1.4-HorizonBedrock.zi
 | 字段 | 默认值 | 生效时机与作用 |
 | --- | --- | --- |
 | `enableLiveLod` | `true` | F10。启停实时世界会话，要求渲染桥开启且 `pocMode` 为 `off`。 |
-| `lodRadiusChunks` | `128` | F10。范围 16–4,096。更改后按新半径重新调度和预导入。 |
-| `extendVanillaFog` | `true` | F10。在原版管线、空气中且已有远景瓦片时延远雾线。 |
+| `lodRadiusChunks` | `128` | 暂停菜单或 F10。范围 16–4,096。更改后按新半径重新调度和预导入。 |
+| `allowCompatibilityFallback` | `true` | F10。仅允许原版 Classic／灵动视效兼容合成；Arke 无匹配输入时不回退。 |
+| `lodHiZ` | `true` | 暂停菜单或 F10。控制可用宿主深度路径的远景 Hi-Z；不关闭原有深度遮挡。 |
+| `panelLanguage` | `zh-CN` | 在暂停菜单里切换语言并应用；也可设为 `en-US` 后按 F10。 |
+| `traceNativeTerrainBuild` | `false` | 重启。仅供隔离调试，记录少量原版区块建网格样本，不提交 3LR 地形。 |
+| `lodSubdividePxSq` / `lodCoarsenPxSq` | `4.0` / `2.25` | 暂停菜单或 F10。细化和退回粗级的投影误差平方阈值，退回阈值低于细化阈值。 |
 | `hdrRadianceScale` | `0.24` | F10。原版延迟 HDR 的输出亮度乘数，范围 0.005–4。 |
 | `lodFogStart` | `280` | F10。预览模式的雾起点。实时模式以原版视距的 75%（至少 64 格）为基准，再乘以此值 / 280。 |
 | `lodFogEnd` | `2400` | F10。预览模式的雾终点。实时模式结合远景半径按此值 / 2400 缩放。终点至少比起点远 64 格。 |
 | `enableLodBridge` | `true` | 重启。启用游戏内 D3D12 渲染桥。 |
 | `enableSingleplayerPreImport` | `true` | 重启。在单人存档中预导入相机周边已探索地形。 |
+| `cacheCoarseMeshes` | `true` | 重启。复用粗级 Quad；关闭后仍并行建网格。 |
+| `meshWorkers` | `2` | 重启。运行时读取和建网格的工作线程数，范围 1–4。 |
+| `traceLodStreaming` | `false` | 重启。记录粗页缓存命中、读取、建网格和交付耗时；不含实际出画。 |
 | `toggleLodHotkeyVk` | `120` | 重启。切换实时远景显示，默认 F9。 |
 | `reloadConfigHotkeyVk` | `121` | 重启。重新载入配置，默认 F10。 |
 | `lodNear` / `lodFar` | `1` / `8192` | F10 应用。远景独立投影的近、远平面，范围分别为 0.1–128 和 256–65536。 |
@@ -80,7 +103,7 @@ py -3 tools/prepare_photon_arke.py photon_v1.4.zip Photon-v1.4-HorizonBedrock.zi
 | `maxSampledSubChunksPerCapture` | `64` | 重启。每次诊断最多采样 64 个子区块，设为 0 关闭该项采样。 |
 | `autoCaptureOnceAfterFrames` | `0` | 重启。到达指定帧数后自动触发一次诊断，0 关闭。 |
 
-在模组 `data/` 中创建空文件 `trigger_capture` 可请求诊断，结果写入 `data/captures/`。状态日志中的 `importedLod0` 表示本次会话新增的预导入瓦片，`activeGpuTiles` 为 GPU 驻留数，`mode` 和 `splices` 表示最近命中的合成路径和累计插入次数。[捕获手册](docs/M0_CAPTURE_RUNBOOK.md)
+在模组 `data/` 中创建空文件 `trigger_capture` 可请求诊断，结果写入 `data/captures/`。状态日志中的 `importedLod0` 表示本次会话新增的预导入瓦片，`activeGpuTiles` 为 GPU 驻留数，`mode` 和 `splices` 表示最近命中的合成路径和累计插入次数。
 
 ## 技术架构
 
@@ -111,9 +134,9 @@ xmake run lod_viewer --v2-smoke --render-png build/v2-smoke.png
 .\tools\package_release.ps1
 ```
 
-构建输出为 `bin/HorizonBedrock/`。仅开发独立库时可配置 `--with_bedrock=n`。GPU 桥测试分别执行各个支持 Shader Model 6.0 的硬件适配器和 WARP 路径，使用 Windows 图形工具提供的 D3D12 Debug Layer 检查资源状态与绑定。独立预览器可通过 `xmake run lod_viewer` 打开，左键捕获鼠标、WASD 移动、Shift 加速、Esc 释放鼠标。
+模组目标为 `lllayerridge`，构建输出为 `bin/LLLayerRidge/lllayerridge.dll`。仅开发独立库时可配置 `--with_bedrock=n`。GPU 桥测试分别执行各个支持 Shader Model 6.0 的硬件适配器和 WARP 路径，使用 Windows 图形工具提供的 D3D12 Debug Layer 检查资源状态与绑定。独立预览器可通过 `xmake run lod_viewer` 打开，左键捕获鼠标、WASD 移动、Shift 加速、Esc 释放鼠标。
 
-使用以下命令只读导入单人存档并渲染 v2 缓存。可用 `--cam-x`、`--cam-y`、`--cam-z` 指定方块坐标，用 `--cam-yaw`、`--cam-pitch` 指定游戏中的角度。缺少存档记录的区块可在游戏内通过 F7 的原版预生成补全。
+使用以下命令只读导入单人存档并渲染 v2 缓存。可用 `--cam-x`、`--cam-y`、`--cam-z` 指定方块坐标，用 `--cam-yaw`、`--cam-pitch` 指定游戏中的角度。缺少存档记录的区块可在游戏内通过暂停菜单的预生成功能补全。
 
 ```powershell
 xmake run lod_viewer --import-world "<存档目录>" --out-db build/world.mdb --dim 0

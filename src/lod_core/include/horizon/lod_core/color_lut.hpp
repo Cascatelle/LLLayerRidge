@@ -68,6 +68,7 @@ public:
     ColorLut();
     [[nodiscard]] MaterialStyle lookup(std::string_view material) const;
     [[nodiscard]] MaterialStyle tinted(std::string_view material, std::string_view biome) const;
+    [[nodiscard]] std::uint64_t meshFingerprint() const;
     // Returns the number of block definitions with usable texture samples.
     std::size_t loadResourcePack(const std::filesystem::path& root,
                                  std::span<const std::filesystem::path> overlays = {},

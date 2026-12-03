@@ -96,12 +96,11 @@ float4 terrainColor(int2 pixel, float depth) {
     return center;
 }
 
-float edgeOpacity(float3 pos) {
-    if (terrainRadius <= 0.0) return 1.0;
+bool insideTerrainRadius(float3 pos) {
+    if (terrainRadius <= 0.0) return true;
     float x = dot(pos,worldXInView.xyz);
     float z = dot(pos,cross(worldXInView.xyz,worldUpInView.xyz));
-    float extent = max(abs(x),abs(z));
-    return 1.0 - smoothstep(0.86 * terrainRadius, terrainRadius, extent);
+    return max(abs(x),abs(z)) <= terrainRadius;
 }
 
 float classicCoverage(float3 viewPosition) {
@@ -125,8 +124,14 @@ float4 PSMain(float4 position : SV_Position) : SV_Target0 {
     }
     if ((depthFlags & HasSceneDepth) != 0u) {
         float scene = sceneDepth.Load(int3(hostPixel, 0));
-        background = (depthFlags & SceneReverseZ) != 0u
-            ? scene <= sceneClearValue + 1e-6 : scene >= sceneClearValue - 1e-6;
+        // 本帧原版已写入的最远深度也属于原版。实时覆盖必须与硬件深度路径一致，
+        // 不能把清屏值附近的一整段 D24 深度当成天空。
+        if ((depthFlags & ClearDepthOnly) != 0u) {
+            background = scene == sceneClearValue;
+        } else {
+            background = (depthFlags & SceneReverseZ) != 0u
+                ? scene <= sceneClearValue + 1e-6 : scene >= sceneClearValue - 1e-6;
+        }
         if (!background) {
             float zLod = viewSpaceZ(ndc, lod, inverseLodProjection);
             float zScene = viewSpaceZ(ndc, scene, inverseSceneProjection);
@@ -157,7 +162,7 @@ float4 PSMain(float4 position : SV_Position) : SV_Target0 {
     }
     if (terrainRadius > 0.0) {
         float4 v = mul(float4(ndc,lod,1.0),inverseLodProjection);
-        coverage *= edgeOpacity(v.xyz / v.w);
+        if (!insideTerrainRadius(v.xyz / v.w)) discard;
     }
     return encodeOutput(color) * coverage;
 }
@@ -179,7 +184,7 @@ HwDepthOut PSMainHwDepth(float4 position : SV_Position) {
     float2 ndc = local / viewport.zw * float2(2.0, -2.0) + float2(-1.0, 1.0);
     float4 view = mul(float4(ndc, lod, 1.0), inverseLodProjection);
     float3 viewPosition = view.xyz / view.w;
-    output.color *= edgeOpacity(viewPosition);
+    if (!insideTerrainRadius(viewPosition)) discard;
     if ((depthFlags & ClearDepthOnly) != 0u) {
         if (classicFogDistance <= 0.0) {
             output.depth = asfloat(asuint(1.0f) - 1u);

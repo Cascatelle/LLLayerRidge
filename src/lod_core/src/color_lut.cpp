@@ -1,6 +1,7 @@
 #include "horizon/lod_core/color_lut.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <stdexcept>
 #include <utility>
@@ -327,6 +328,97 @@ MaterialStyle ColorLut::tinted(std::string_view material, std::string_view biome
         }
     }
     return result;
+}
+
+std::uint64_t ColorLut::meshFingerprint() const {
+    std::uint64_t hash = 14695981039346656037ULL;
+    // 固定字节序，不依赖对象布局。
+    const auto add = [&](auto value) {
+        for (std::size_t byte = 0; byte < sizeof(value); ++byte) {
+            hash ^= static_cast<std::uint8_t>(value >> (byte * 8U));
+            hash *= 1099511628211ULL;
+        }
+    };
+    const auto size = [&](const auto& items) { add(static_cast<std::uint64_t>(items.size())); };
+    const auto text = [&](std::string_view name) {
+        size(name);
+        for (const auto byte : name) add(static_cast<std::uint8_t>(byte));
+    };
+    const auto real = [&](float value) { add(std::bit_cast<std::uint32_t>(value)); };
+    const auto material = [&](const MaterialStyle& value) {
+        for (const auto c : value.topLinear) real(c);
+        for (const auto c : value.sideLinear) real(c);
+        add(static_cast<std::uint8_t>(value.surface));
+        real(value.alpha);
+        for (const auto face : value.faces) add(face);
+        for (const auto c : value.textureTint) real(c);
+    };
+    const auto table = [&](const Table& entries) {
+        size(entries);
+        for (const auto& [name, value] : entries) {
+            text(name);
+            material(value);
+        }
+    };
+    const auto model = [&](const BlockModel& faces) {
+        size(faces);
+        for (const auto& face : faces) {
+            for (const auto& corner : face.corners)
+                for (const auto coord : corner) add(static_cast<std::uint16_t>(coord));
+            for (const auto axis : face.normal) add(static_cast<std::uint8_t>(axis));
+            add(face.texture);
+            add(static_cast<std::uint8_t>(face.doubleSided));
+            for (const auto& uv : face.uv)
+                for (const auto coord : uv) add(coord);
+        }
+    };
+
+    // 派生网格布局版本：四边形按八分区簇排序后升版，旧缓存必须重建。
+    add(std::uint32_t{5});
+    table(defaults_);
+    table(overrides_);
+    material(fallback_);
+    size(waterColors_);
+    for (const auto& [biome, rgb] : waterColors_) {
+        text(biome);
+        add(rgb);
+    }
+    for (const auto face : wheatFaces_) add(face);
+
+    add(static_cast<std::uint32_t>(FaceTextureAtlas::width));
+    add(static_cast<std::uint32_t>(FaceTextureAtlas::texelsPerFace));
+    add(static_cast<std::uint8_t>(atlas_ != nullptr));
+    if (atlas_) {
+        size(atlas_->faces);
+        for (const auto& face : atlas_->faces)
+            for (const auto pixel : face) add(pixel);
+        const auto index = [&](const auto& entries) {
+            size(entries);
+            for (const auto& [face, value] : entries) {
+                add(face);
+                add(value);
+            }
+        };
+        index(atlas_->animations);
+        index(atlas_->distantLeaves);
+    }
+
+    size(models_);
+    for (const auto& [name, faces] : models_) {
+        text(name);
+        add(static_cast<std::uint8_t>(faces != nullptr));
+        if (faces) model(*faces);
+    }
+    add(static_cast<std::uint8_t>(nativeModels != nullptr));
+    if (nativeModels) {
+        size(nativeModels->models);
+        for (const auto& [key, faces] : nativeModels->models) {
+            add(static_cast<std::uint32_t>(key));
+            model(faces);
+        }
+        for (const auto occupancy : nativeModels->stairOccupancy) add(occupancy);
+    }
+    return hash == 0 ? 1 : hash;
 }
 
 void ColorLut::replaceOverrides(Table overrides) {

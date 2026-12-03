@@ -2,7 +2,9 @@
 
 #include "horizon/lod_core/voxel_node.hpp"
 #include "horizon/lod_storage/cache_library.hpp"
+#include <atomic>
 #include <filesystem>
+#include <map>
 #include <memory>
 
 namespace horizon::lod_storage {
@@ -18,11 +20,33 @@ class NodeStore {
     NodeStore(const NodeStore&) = delete;
     NodeStore& operator=(const NodeStore&) = delete;
     [[nodiscard]] std::optional<VoxelNode> get(NodeKey key) const;
+
+    // 自持压缩快照，查网格缓存时不占用读事务。单线程使用，节点指针由批次持有。
+    class ReadBatch {
+      public:
+        ReadBatch(ReadBatch&&) noexcept = default;
+        ReadBatch& operator=(ReadBatch&&) noexcept = default;
+        [[nodiscard]] std::optional<std::uint64_t> stamp(NodeKey key) const;
+        [[nodiscard]] const VoxelNode* decode(NodeKey key);
+
+      private:
+        friend class NodeStore;
+        struct Entry {
+            std::optional<std::vector<std::uint8_t>> compressed;
+            mutable std::optional<std::uint64_t> stamp;
+            std::optional<VoxelNode> node;
+        };
+        ReadBatch() = default;
+        std::map<NodeKey, Entry> entries_;
+        std::shared_ptr<std::atomic_uint64_t> decodes_;
+    };
+    [[nodiscard]] ReadBatch readBatch(std::span<const NodeKey> keys) const;
     [[nodiscard]] std::optional<NodeKey> firstLeaf(int dimension, std::optional<std::uint64_t> world = {}) const;
     [[nodiscard]] bool contains(NodeKey key) const;
     [[nodiscard]] std::uint64_t count() const;
     struct ReadStats {
         std::uint64_t pointReads{}, compressedBytes{};
+        std::uint64_t batchReads{}, batchLookups{}, batchDecodes{};
     };
     [[nodiscard]] ReadStats readStats() const noexcept;
     [[nodiscard]] std::optional<CacheIdentity> identity(std::uint64_t& payloadWorld) const;

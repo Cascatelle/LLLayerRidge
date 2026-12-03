@@ -28,7 +28,7 @@ if (!url || !token || !instanceDir) {
 }
 
 fs.mkdirSync(outDir, { recursive: true });
-const modDir = path.join(instanceDir, 'mods', 'HorizonBedrock');
+const modDir = path.join(instanceDir, 'mods', 'LLLayerRidge');
 const ws = new WebSocket(`${url}?token=${encodeURIComponent(token)}`);
 const pending = new Map();
 let seq = 0;
@@ -173,13 +173,13 @@ try {
   await saveScreenshot('01_rd16_live.png');
 
   // Phase 2: Drop vanilla renderDistance to lowRd (default 5 chunks = 80 blocks)
-  // Vanilla unloads distant terrain beyond ~80m; HorizonBedrock M1 keeps the whole landscape visible!
+  // Vanilla unloads distant terrain beyond ~80m; LLLayerRidge M1 keeps the whole landscape visible!
   const setRes = await call('settings', { renderDistance: lowRd }).catch((e) => ({ ok: false, error: String(e) }));
   console.log(`[settings:lowRd=${lowRd}]`, JSON.stringify(setRes));
   await sleep(6000);
   await call('look', { pitch: 6, yaw: baseYaw }).catch(() => {});
   await sleep(1500);
-  await saveScreenshot(`02_rd${lowRd}_horizon_on.png`);
+  await saveScreenshot(`02_rd${lowRd}_lod_on.png`);
 
   // Phase 3: Rotate camera +90 deg and +180 deg to inspect full 360-degree LOD horizon
   await call('look', { pitch: 6, yaw: baseYaw + 90 }).catch(() => {});

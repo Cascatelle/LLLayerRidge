@@ -1,0 +1,181 @@
+#include "stream_mesh_workers.hpp"
+
+#include <algorithm>
+#include <bit>
+
+namespace horizon::lod_engine {
+namespace {
+using namespace lod::v2;
+
+std::array<NodeKey, 7> meshKeys(NodeKey center) {
+    auto keys = std::array{center, center, center, center, center, center, center};
+    --keys[1].x;
+    ++keys[2].x;
+    --keys[3].y;
+    ++keys[4].y;
+    --keys[5].z;
+    ++keys[6].z;
+    return keys;
+}
+
+std::uint64_t haloStamp(const lod_storage::NodeStore::ReadBatch& batch, std::span<const NodeKey> neighbors) {
+    std::uint64_t stamp = 0xcbf29ce484222325ULL;
+    for (const auto& key : neighbors) {
+        auto value = batch.stamp(key);
+        stamp ^= value ? std::rotl(*value, 1) | 1 : 0;
+        stamp *= 0x100000001b3ULL;
+    }
+    return stamp;
+}
+} // namespace
+
+VoxelStream::MeshWorkers::MeshWorkers(std::shared_ptr<lod_storage::NodeStore> store, const WorldSessionConfig& config,
+                                      const lod::ColorLut& colors, std::function<void()> wake)
+    : store_(std::move(store)), colors_(colors), wake_(std::move(wake)) {
+    if (config.cacheCoarseMeshes && config.dbPath != ":memory:" && !config.dbPath.empty()) {
+        auto path = config.dbPath;
+        path += ".meshes";
+        cache_.emplace(std::move(path));
+        fingerprint_ = colors_.meshFingerprint();
+    }
+    const auto count = std::clamp(config.meshWorkers, 1u, 4u);
+    capacity_ = count * 2;
+    for (unsigned i = 0; i < count; ++i) {
+        threads_.emplace_back([this](std::stop_token stop) { run(stop); });
+    }
+    if (cache_) cacheWriter_ = std::jthread([this](std::stop_token stop) { writeCache(stop); });
+}
+
+VoxelStream::MeshWorkers::~MeshWorkers() {
+    for (auto& thread : threads_) thread.request_stop();
+    available_.notify_all();
+    threads_.clear();
+    if (cacheWriter_.joinable()) {
+        cacheWriter_.request_stop();
+        cacheReady_.notify_one();
+        cacheWriter_.join();
+    }
+}
+
+bool VoxelStream::MeshWorkers::submit(Key key, Clock::time_point requested) {
+    if (inFlight.size() + completed.size() >= capacity_) return false;
+    if (!inFlight.insert(key).second) return true;
+    {
+        std::lock_guard lock{mutex_};
+        jobs_.push_back({key, requested});
+    }
+    available_.notify_one();
+    return true;
+}
+
+bool VoxelStream::MeshWorkers::ready() const {
+    std::lock_guard lock{mutex_};
+    return !results_.empty();
+}
+
+void VoxelStream::MeshWorkers::discardQueuedOutside(const std::set<Key>& roots) {
+    std::lock_guard lock{mutex_};
+    std::erase_if(jobs_, [&](const Job& job) {
+        auto root = job.key;
+        while (root.lod < kMaxNodeLod) root = parentKey(root);
+        if (roots.contains(root)) return false;
+        inFlight.erase(job.key);
+        return true;
+    });
+}
+
+void VoxelStream::MeshWorkers::collect() {
+    std::deque<Result> results;
+    {
+        std::lock_guard lock{mutex_};
+        results.swap(results_);
+    }
+    for (auto& result : results) {
+        inFlight.erase(result.key);
+        completed.insert_or_assign(result.key, std::move(result));
+    }
+}
+
+void VoxelStream::MeshWorkers::run(std::stop_token stop) {
+    while (!stop.stop_requested()) {
+        Job job;
+        {
+            std::unique_lock lock{mutex_};
+            if (!available_.wait(lock, stop, [&] { return !jobs_.empty(); }) || stop.stop_requested()) return;
+            job = jobs_.front();
+            jobs_.pop_front();
+        }
+        Result result{.key = job.key, .requested = job.requested};
+        std::optional<lod_storage::MeshPageKey> cacheKey;
+        try {
+            const auto readStart = Clock::now();
+            const auto keys = meshKeys(job.key);
+            auto batch = store_->readBatch(keys);
+            if (const auto center = batch.stamp(job.key)) {
+                if (cache_ && job.key.lod >= 3) {
+                    cacheKey = lod_storage::MeshPageKey{job.key, *center, haloStamp(batch, std::span{keys}.subspan(1)), fingerprint_};
+                    if (auto page = cache_->get(*cacheKey)) {
+                        result.page = std::make_shared<lod_storage::MeshPage>(std::move(*page));
+                        result.cacheHit = true;
+                        cacheKey.reset();
+                    }
+                }
+                result.read = Clock::now() - readStart;
+                if (!result.page) {
+                    const auto meshStart = Clock::now();
+                    const auto* node = batch.decode(job.key);
+                    NodeNeighbors halo;
+                    if (!node->knownEmpty) {
+                        for (unsigned i = 0; i < halo.faces.size(); ++i) {
+                            halo.faces[i] = batch.decode(keys[i + 1]);
+                            if (halo.faces[i]) halo.presentMask |= static_cast<std::uint8_t>(1u << i);
+                        }
+                    }
+                    QuadStyleTable styles;
+                    auto mesh = buildNodeQuadMesh(*node, halo, colors_, styles);
+                    auto entries = styles.entries();
+                    result.page = std::make_shared<lod_storage::MeshPage>(lod_storage::MeshPage{
+                        std::move(mesh), {entries.begin(), entries.end()}});
+                    result.mesh = Clock::now() - meshStart;
+                }
+                result.bytes = sizeof(lod_storage::MeshPage) + result.page->mesh.totalQuads() * sizeof(CompactQuad)
+                    + result.page->styles.size() * sizeof(GpuQuadStyle);
+            }
+        } catch (...) {
+            result.error = std::current_exception();
+            cacheKey.reset();
+        }
+        bool queuedWrite = false;
+        {
+            std::lock_guard lock{mutex_};
+            constexpr std::size_t maxCacheWrites = 32;
+            constexpr std::size_t maxCacheWriteBytes = 16u << 20;
+            if (cacheKey && result.page && cacheWrites_.size() < maxCacheWrites &&
+                result.bytes <= maxCacheWriteBytes - cacheWriteBytes_) {
+                cacheWrites_.push_back({*cacheKey, result.page, result.bytes});
+                cacheWriteBytes_ += result.bytes;
+                queuedWrite = true;
+            }
+            results_.push_back(std::move(result));
+        }
+        wake_();
+        if (queuedWrite) cacheReady_.notify_one();
+    }
+}
+
+void VoxelStream::MeshWorkers::writeCache(std::stop_token stop) {
+    for (;;) {
+        CacheWrite write;
+        {
+            std::unique_lock lock{mutex_};
+            if (!cacheReady_.wait(lock, stop, [&] { return !cacheWrites_.empty(); })) return;
+            write = std::move(cacheWrites_.front());
+            cacheWrites_.pop_front();
+        }
+        static_cast<void>(cache_->put(write.key, write.page->mesh, write.page->styles));
+        std::lock_guard lock{mutex_};
+        cacheWriteBytes_ -= write.bytes;
+    }
+}
+
+} // namespace horizon::lod_engine

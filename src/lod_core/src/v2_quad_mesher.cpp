@@ -2,6 +2,7 @@
 #include "stair_geometry.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -137,6 +138,7 @@ struct SampledVoxel {
     BoundaryState boundary{BoundaryState::KnownAir};
     bool hasMain{};
     bool mainOpaqueFull{};
+    bool provenFullSolid{};
     bool mainWater{};
     bool mainTranslucent{};
     bool mainCutout{};
@@ -181,6 +183,12 @@ SampledVoxel classifyVoxel(const VoxelNodeView& node, const Cell& cell, const Co
             bool nonFull = false;
             (void)boxForShape(name, out.mainShape, nonFull);
             out.mainOpaqueFull = (ch == MaterialChannel::Opaque && !nonFull);
+            bool partial = false;
+            if constexpr (requires { cell.partial; }) partial = cell.partial;
+            out.provenFullSolid = node.key.lod == 0 && !partial && out.mainOpaqueFull && !out.mainStair &&
+                isFullBlockShape(out.mainShape) && cell.extraMaterialId == kAirMaterialId &&
+                style.alpha == 1.0F && !colors.model(name) &&
+                std::ranges::none_of(style.faces, [](auto tex) { return (tex & (kFaceCutout | kFaceGlass)) != 0; });
         }
     }
     if (cell.extraMaterialId != kAirMaterialId && cell.extraMaterialId != kUnknownMaterialId &&
@@ -389,9 +397,52 @@ std::size_t QuadStyleTable::StyleKeyHash::operator()(const StyleKey& k) const no
     return h;
 }
 
+std::size_t QuadStyleTable::RawStyleHash::operator()(const GpuQuadStyle& style) const noexcept {
+    std::uint64_t hash = 14695981039346656037ULL;
+    const auto add = [&](std::uint32_t value) { hash = (hash ^ value) * 1099511628211ULL; };
+    for (const auto face : style.faceTextures) add(face);
+    add(style.channelAndFlags);
+    add(style.boxMinMax);
+    for (const auto c : style.topColor) add(std::bit_cast<std::uint32_t>(c));
+    for (const auto c : style.sideColor) add(std::bit_cast<std::uint32_t>(c));
+    add(style.textureTintRgb);
+    return static_cast<std::size_t>(hash);
+}
+
+bool QuadStyleTable::RawStyleEqual::operator()(const GpuQuadStyle& a, const GpuQuadStyle& b) const noexcept {
+    const auto equalBits = [](float x, float y) {
+        return std::bit_cast<std::uint32_t>(x) == std::bit_cast<std::uint32_t>(y);
+    };
+    return a.faceTextures == b.faceTextures && a.channelAndFlags == b.channelAndFlags &&
+           a.boxMinMax == b.boxMinMax && a.textureTintRgb == b.textureTintRgb &&
+           std::ranges::equal(a.topColor, b.topColor, equalBits) &&
+           std::ranges::equal(a.sideColor, b.sideColor, equalBits);
+}
+
 QuadStyleTable::QuadStyleTable() {
-    // Entry 0 is reserved as fallback opaque white.
+    // 0 保留给不透明白色兜底样式。
     entries_.push_back(GpuQuadStyle{});
+    rawIndex_.emplace(entries_.front(), 0);
+}
+
+std::uint16_t QuadStyleTable::append(const GpuQuadStyle& style) {
+    if (entries_.size() > std::numeric_limits<std::uint16_t>::max())
+        throw std::overflow_error("Quad style table exhausted");
+    const auto id = static_cast<std::uint16_t>(entries_.size());
+    const auto [it, inserted] = rawIndex_.try_emplace(style, id);
+    try {
+        entries_.push_back(style);
+    } catch (...) {
+        if (inserted) rawIndex_.erase(it);
+        throw;
+    }
+    ++version_;
+    return id;
+}
+
+std::uint16_t QuadStyleTable::internRaw(const GpuQuadStyle& style) {
+    if (const auto it = rawIndex_.find(style); it != rawIndex_.end()) return it->second;
+    return append(style);
 }
 
 std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view biome,
@@ -399,9 +450,6 @@ std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view
     StyleKey key{std::string{material}, std::string{biome}, shape};
     if (const auto it = lookup_.find(key); it != lookup_.end()) {
         return it->second;
-    }
-    if (entries_.size() >= 65535U) {
-        return 0;
     }
     const auto tinted = colors.tinted(material, biome);
     const auto channel = classifyChannel(material, tinted);
@@ -423,6 +471,7 @@ std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view
     }
     if (crossedPlant(material)) {
         flags |= kStyleFlagCrossedPlant;
+        if (isGrassPlant(material)) flags |= kStyleFlagGrass;
         // Bedrock stores plant halves in down/up. The side slot can hold a sunflower head.
         unsigned half = (shape == 0xc1 || shape == kSeagrassShape) ? 3u : 2u;
         if (shape == kUpperSeagrassShape) half = 4u;
@@ -436,10 +485,8 @@ std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view
     gpu.textureTintRgb = tintByte(tinted.textureTint[0]) | (tintByte(tinted.textureTint[1])<<8) |
                          (tintByte(tinted.textureTint[2])<<16);
 
-    const auto id = static_cast<std::uint16_t>(entries_.size());
-    entries_.push_back(gpu);
+    const auto id = append(gpu);
     lookup_.emplace(std::move(key), id);
-    ++version_;
     return id;
 }
 
@@ -447,13 +494,10 @@ std::uint16_t QuadStyleTable::boxStyle(std::uint16_t base, std::uint32_t box) {
     if (entries_[base].boxMinMax == box) return base;
     const auto key = std::pair{base, box};
     if (auto it = boxStyles_.find(key); it != boxStyles_.end()) return it->second;
-    if (entries_.size() >= 65535U) return base;
     auto style = entries_[base];
     style.boxMinMax = box;
-    auto id = static_cast<std::uint16_t>(entries_.size());
-    entries_.push_back(style);
+    const auto id = append(style);
     boxStyles_.emplace(key, id);
-    ++version_;
     return id;
 }
 
@@ -461,16 +505,62 @@ std::uint16_t QuadStyleTable::waterTopStyle(std::uint16_t base, const std::array
     if (std::ranges::all_of(tints, [&](auto tint) { return tint == entries_[base].textureTintRgb; })) return base;
     const std::array<std::uint32_t,5> key{base,tints[0],tints[1],tints[2],tints[3]};
     if (const auto it = waterStyles_.find(key); it != waterStyles_.end()) return it->second;
-    if (entries_.size() >= 65535U) return base;
     auto style = entries_[base];
     style.channelAndFlags |= kStyleFlagWaterCorners << 8U;
     // Top-only styles retain the top texture in slot 3. Four unused side slots carry vertex tints.
     for (unsigned i=0; i<4; ++i) style.faceTextures[i == 3 ? 4 : i] = tints[i];
-    auto id = static_cast<std::uint16_t>(entries_.size());
-    entries_.push_back(style);
-    waterStyles_.emplace(key,id);
-    ++version_;
+    const auto id = append(style);
+    waterStyles_.emplace(key, id);
     return id;
+}
+
+namespace {
+unsigned clusterOfQuad(CompactQuad quad) noexcept {
+    const auto q = unpackQuad(quad);
+    return (q.x >= 16 ? 1U : 0U) | (q.y >= 16 ? 2U : 0U) | (q.z >= 16 ? 4U : 0U);
+}
+} // namespace
+
+bool rebuildOctantClusters(NodeQuadMesh& mesh) {
+    mesh.octantQuadStarts = {};
+    if (mesh.key.lod == 0) return true;
+    for (std::size_t channel = 0; channel < mesh.channels.size(); ++channel) {
+        auto& starts = mesh.octantQuadStarts[channel];
+        const auto& quads = mesh.channels[channel];
+        std::size_t index = 0;
+        for (unsigned oct = 0; oct < 8; ++oct) {
+            starts[oct] = static_cast<std::uint32_t>(index);
+            while (index < quads.size() && clusterOfQuad(quads[index]) == oct) ++index;
+            // 只接受已经按簇排好的页面；否则区间会切错，宁可重建缓存。
+            if (index < quads.size() && clusterOfQuad(quads[index]) < oct) return false;
+        }
+        starts[8] = static_cast<std::uint32_t>(quads.size());
+        if (index != quads.size()) return false;
+    }
+    return true;
+}
+
+void remapQuadStyles(NodeQuadMesh& mesh, std::span<const GpuQuadStyle> localStyles, QuadStyleTable& styles) {
+    constexpr auto maxId = std::numeric_limits<std::uint16_t>::max();
+    constexpr std::uint32_t unused = maxId + 1U;
+    constexpr std::uint32_t styleMask = static_cast<std::uint32_t>(maxId) << 4U;
+    const auto localId = [](CompactQuad quad) { return (quad.hi & styleMask) >> 4U; };
+    if (localStyles.size() > unused) throw std::overflow_error("Local quad style table exhausted");
+    std::vector<std::uint32_t> remap(localStyles.size(), unused);
+    for (const auto& channel : mesh.channels) {
+        for (const auto quad : channel) {
+            const auto id = localId(quad);
+            if (id >= remap.size()) throw std::out_of_range("Invalid local quad style ID");
+            remap[id] = 0;
+        }
+    }
+    for (std::size_t id = 0; id < remap.size(); ++id) {
+        if (remap[id] != unused) remap[id] = styles.internRaw(localStyles[id]);
+    }
+    // 解析全部样式后才改写网格，失败时保留原始 ID。
+    for (auto& channel : mesh.channels) {
+        for (auto& quad : channel) quad.hi = (quad.hi & ~styleMask) | (remap[localId(quad)] << 4U);
+    }
 }
 
 std::array<ExpandedQuadVertex, 6> expandQuadVerticesCpu(
@@ -622,7 +712,18 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
         return cached->second;
     };
     const auto occupied = [](const SampledVoxel& v) { return v.boundary == BoundaryState::Occupied; };
-    if (std::ranges::none_of(center.classified[0], occupied)) return mesh;
+    if (std::ranges::none_of(center.classified[0], occupied)) {
+        if (node.packed && !node.packed->palette.empty()) {
+            const auto& palette = node.packed->palette;
+            mesh.airWithUnknown = std::ranges::all_of(palette, [](const Voxel& v) {
+                return v.extraMaterialId == kAirMaterialId &&
+                    (v.materialId == kAirMaterialId || v.materialId == kUnknownMaterialId);
+            }) && std::ranges::any_of(palette, [](const Voxel& v) {
+                return v.partial || v.materialId == kUnknownMaterialId;
+            });
+        }
+        return mesh;
+    }
 
     std::array<int, 3> lo{0, 0, 0}, hi{32, 32, 32};
     if (!std::ranges::all_of(center.classified[0], occupied)) {
@@ -741,7 +842,11 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                     const bool adjUnobserved = (adj.boundary == BoundaryState::Unsampled ||
                                                 adj.boundary == BoundaryState::NotResident);
                     const bool connected = isPaneShape(cur.mainShape) || (isFenceShape(cur.mainShape) && cur.mainShape != 0x94);
-                    if (!cur.mainStair && !connected && adjUnobserved && !options.emitUnobservedBoundaries) continue;
+                    if (adjUnobserved) {
+                        // 未采到的邻区不能证明这个网格能完整接住父页。
+                        mesh.hasUnobservedBoundary = true;
+                        if (!cur.mainStair && !connected && !options.emitUnobservedBoundaries) continue;
+                    }
 
                     const auto biomeName = cur.mainBiomeId < node.biomePalette.size()
                         ? std::string_view{node.biomePalette[cur.mainBiomeId]}
@@ -931,6 +1036,63 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
         }
     }
 
+    // 地下整块可以包含多种岩石或光照；调色板条数不能代表覆盖是否完整。
+    const auto provenSolid = [](const SampledVoxel& cell) { return cell.provenFullSolid; };
+    if (!mesh.hasGeometry() && node.key.lod == 0 && node.packed &&
+        !center.classified[0].empty() &&
+        std::ranges::all_of(center.classified[0], provenSolid)) {
+        mesh.enclosedSolid = true;
+        for (unsigned face = 0; face < 6 && mesh.enclosedSolid; ++face) {
+            if (!node.neighbors[face] || !node.neighbors[face]->packed) {
+                mesh.enclosedSolid = false;
+                break;
+            }
+            const int axis = kFaceAxis[face];
+            const int plane = kFacePositive[face] ? 0 : 31;
+            for (int v = 0; v < 32 && mesh.enclosedSolid; ++v) {
+                for (int u = 0; u < 32; ++u) {
+                    std::array<int, 3> p{};
+                    p[axis] = plane;
+                    p[(axis + 1) % 3] = u;
+                    p[(axis + 2) % 3] = v;
+                    if (!center.neighbor(face, voxelIndex(p[0], p[1], p[2])).provenFullSolid) {
+                        mesh.enclosedSolid = false;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    mesh.faceOctants = 0;
+    mesh.octantQuadStarts = {};
+    if (mesh.key.lod != 0) {
+        const float scale = float(1u << mesh.key.lod);
+        for (const auto& channel : mesh.channels) {
+            for (const auto quad : channel) {
+                const auto verts = expandQuadVerticesCpu(quad, styles.entries()[unpackQuad(quad).styleId], scale);
+                auto lo = verts.front().localPos, hi = lo;
+                for (const auto& vertex : verts) for (unsigned axis = 0; axis < 3; ++axis) {
+                    lo[axis] = std::min(lo[axis], vertex.localPos[axis]);
+                    hi[axis] = std::max(hi[axis], vertex.localPos[axis]);
+                }
+                // 分界面上的面属于两侧，不能因换级错误撤掉。
+                for (unsigned oct = 0; oct < 8; ++oct) {
+                    bool overlaps = true;
+                    for (unsigned axis = 0; axis < 3; ++axis)
+                        overlaps &= (oct & (1u << axis)) ? hi[axis] >= 16 * scale : lo[axis] <= 16 * scale;
+                    if (overlaps) mesh.faceOctants |= static_cast<std::uint8_t>(1u << oct);
+                }
+            }
+        }
+        // 逐簇绘制要求同簇四边形连续：按最小格所在八分区稳定排序，跨中面的面只归一侧，
+        // 保证每个四边形恰好画一次。
+        for (auto& channel : mesh.channels) {
+            std::ranges::stable_sort(channel, [](CompactQuad a, CompactQuad b) {
+                return clusterOfQuad(a) < clusterOfQuad(b);
+            });
+        }
+        rebuildOctantClusters(mesh);
+    }
     return mesh;
 }
 

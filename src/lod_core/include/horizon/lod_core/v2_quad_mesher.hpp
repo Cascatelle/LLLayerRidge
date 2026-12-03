@@ -62,12 +62,6 @@ struct NodeKeyHash {
     return v / 2 - (v % 2 < 0);
 }
 
-[[nodiscard]] constexpr std::int32_t floorDivPow2(std::int64_t v, unsigned shift) noexcept {
-    if (shift == 0) return static_cast<std::int32_t>(v);
-    const std::int64_t mask = (std::int64_t{1} << shift) - 1;
-    return static_cast<std::int32_t>(v >= 0 ? (v >> shift) : -(((-v) + mask) >> shift));
-}
-
 [[nodiscard]] constexpr std::uint8_t octantOf(std::int32_t x, std::int32_t y, std::int32_t z) noexcept {
     return static_cast<std::uint8_t>((x & 1) | ((y & 1) << 1) | ((z & 1) << 2));
 }
@@ -208,6 +202,7 @@ inline constexpr std::uint32_t kStyleFlagWater = 1U << 0U;
 inline constexpr std::uint32_t kStyleFlagCutout = 1U << 1U;
 inline constexpr std::uint32_t kStyleFlagTranslucent = 1U << 2U;
 inline constexpr std::uint32_t kStyleFlagWaterCorners = 1U << 6U;
+inline constexpr std::uint32_t kStyleFlagGrass = 1U << 8U;
 inline constexpr std::uint32_t kStyleFlagCrossedPlant = 1U << 5U;
 inline constexpr std::uint32_t kStyleFlagNonFullBox = 1U << 3U;
 
@@ -217,7 +212,7 @@ inline constexpr std::uint32_t kStyleFlagNonFullBox = 1U << 3U;
 //   where maxCoord = (max_m1 + 1) / 16.0 (full block = min 0, max_m1 15 -> 0x00FFF000).
 struct GpuQuadStyle {
     std::array<std::uint32_t, 6> faceTextures{}; // -X,+X,-Y,+Y,-Z,+Z. WaterCorners stores RGB in slots 0,1,2,4.
-    std::uint32_t channelAndFlags{};             // low 2 bits = MaterialChannel, bits 8..15 = kStyleFlag*
+    std::uint32_t channelAndFlags{};             // low 2 bits = MaterialChannel, bits 8 and above = kStyleFlag*
     std::uint32_t boxMinMax{0x00FFF000U};
     std::array<float, 4> topColor{1, 1, 1, 1};   // Linear RGB + straight alpha
     std::array<float, 3> sideColor{1, 1, 1};
@@ -257,6 +252,7 @@ public:
 
     std::uint16_t intern(std::string_view material, std::string_view biome, std::uint8_t shape,
                          const ColorLut& colors);
+    std::uint16_t internRaw(const GpuQuadStyle& style);
 
     std::uint16_t boxStyle(std::uint16_t base, std::uint32_t box);
     std::uint16_t waterTopStyle(std::uint16_t base, const std::array<std::uint32_t,4>& cornerTints);
@@ -274,10 +270,20 @@ private:
         std::size_t operator()(const StyleKey& k) const noexcept;
     };
 
+    struct RawStyleHash {
+        std::size_t operator()(const GpuQuadStyle& style) const noexcept;
+    };
+    struct RawStyleEqual {
+        bool operator()(const GpuQuadStyle& a, const GpuQuadStyle& b) const noexcept;
+    };
+
+    std::uint16_t append(const GpuQuadStyle& style);
+
     std::map<std::pair<std::uint16_t,std::uint32_t>,std::uint16_t> boxStyles_;
     std::map<std::array<std::uint32_t,5>,std::uint16_t> waterStyles_;
     std::vector<GpuQuadStyle> entries_;
     std::unordered_map<StyleKey, std::uint16_t, StyleKeyHash> lookup_;
+    std::unordered_map<GpuQuadStyle, std::uint16_t, RawStyleHash, RawStyleEqual> rawIndex_;
     std::uint64_t version_{1};
 };
 
@@ -286,6 +292,16 @@ struct NodeQuadMesh {
     std::uint64_t revision{};
     std::uint8_t childMask{};
     bool knownEmpty{};
+    bool enclosedSolid{}; // 六面都被已知实心遮住；不是空气。
+    bool airWithUnknown{}; // 仅存有空气和未知体素，不能视为完整空气。
+    bool hasUnobservedBoundary{}; // 面被邻区未知抑制，不能作为完整替代。
+    std::uint8_t faceOctants{0xff}; // 缺少几何证明时，不放行任何未知子区。
+    /// 逐簇绘制：LOD>0 页面的每个通道按"四边形最小格所在八分区"分桶并排序，
+    /// octantQuadStarts[ch][o]..[o+1] 就是该簇在通道里的区间。叶页不分簇。
+    std::array<std::array<std::uint32_t, 9>, kChannelCount> octantQuadStarts{};
+    [[nodiscard]] std::uint32_t octantQuadCount(std::size_t channel, unsigned octant) const noexcept {
+        return octantQuadStarts[channel][octant + 1] - octantQuadStarts[channel][octant];
+    }
     std::array<std::vector<CompactQuad>, kChannelCount> channels;
     std::array<std::uint8_t, 3> minCell{32, 32, 32};
     std::array<std::uint8_t, 3> maxCell{0, 0, 0};
@@ -295,6 +311,11 @@ struct NodeQuadMesh {
     }
     [[nodiscard]] bool hasGeometry() const noexcept { return totalQuads() > 0; }
 };
+
+void remapQuadStyles(NodeQuadMesh& mesh, std::span<const GpuQuadStyle> localStyles, QuadStyleTable& styles);
+/// Rebuilds octantQuadStarts from the stored quad order; also verifies the order is already
+/// clustered, so a page decoded from an older cache is detected instead of drawn wrongly.
+[[nodiscard]] bool rebuildOctantClusters(NodeQuadMesh& mesh);
 
 struct NodeMeshOptions {
     bool emitUnobservedBoundaries{false};

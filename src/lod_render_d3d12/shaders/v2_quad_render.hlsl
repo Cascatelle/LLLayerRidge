@@ -1,10 +1,11 @@
 struct GpuNodeRecord {
     float4 originRelAndScale;
     float4 boundsMinAndLod;
-    float4 boundsMaxAndErr;
+    float4 boundsMaxAndErrorPxSq;
     uint4 channelOffsets;
     uint4 channelCounts;
     uint4 hierarchy;
+    uint4 octantStarts[9]; // per-octant start quad, one component per channel; [8] is the end sentinel
 };
 
 struct GpuQuadStyle {
@@ -260,7 +261,10 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent) {
         bool maskedTint = (input.faceTexture & (1u << 17u)) != 0u;
         albedo.rgb = tex.rgb * lerp(1.0, input.color.rgb, maskedTint ? tex.a : 1.0);
         if (isCutout) {
-            clip(tex.a - 0.35);
+            // 草叶缩成少量像素时，mip 平均透明度会吞掉整株；近处保持原阈值。
+            const bool grass = (input.styleFlags & 256u) != 0u;
+            const float alphaRef = grass ? lerp(0.35, 0.10, saturate((mip - 1.0) / 3.0)) : 0.35;
+            clip(tex.a - alphaRef);
         }
         if (isTranslucent || ((input.faceTexture & (1u << 19u)) != 0u)) {
             albedo.a *= tex.a;

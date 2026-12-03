@@ -86,6 +86,7 @@ struct GeneratedColumn {
     std::vector<lod::SubChunkSnapshot> sections;
     std::shared_ptr<std::atomic_uint> committed;
     bool estimateSky;
+    bool prepareRequestedColumn;
 };
 
 // A decorated server column can precede the native lighting pass. Propagate its
@@ -324,7 +325,7 @@ struct Session {
         if (config.cacheIdentity) lease = std::make_unique<lod_storage::CacheLease>(config.dbPath);
         importEligible = config.enableSingleplayerPreImport && config.singleplayerWorldDir &&
             fs::is_regular_file(*config.singleplayerWorldDir / "db" / "CURRENT");
-        if (config.nodeOutput) {
+        if (config.nodeOutput || config.meshOutput) {
             if (config.singleplayerWorldDir && fs::is_directory(*config.singleplayerWorldDir)) {
                 auto lockFile=config.dbPath;
                 lockFile += "-lock";
@@ -333,8 +334,10 @@ struct Session {
             nodes=lod_storage::NodeStore::openShared(config.dbPath);
             if (config.cacheIdentity) config.worldHash=nodes->identify(*config.cacheIdentity,config.worldHash);
             stream.emplace(nodes,config);
+            if (importEligible && config.enableSavedDemandImport) stream->enableSavedSourceDemand();
+            sampleNodeCount();
             if (config.log) config.log(std::format("v2 LMDB opened: nodes={} radiusChunks={} world={} dimension={}",
-                nodes->count(),config.lodRadiusChunks,config.worldHash,config.dimension));
+                nodeCount,config.lodRadiusChunks,config.worldHash,config.dimension));
             std::lock_guard lock(coverage.mutex);
             coverage.epoch=config.worldEpoch;
             coverage.world=config.worldHash;
@@ -374,6 +377,14 @@ struct Session {
             importThread.join();
         }
 
+    }
+
+    void sampleNodeCount() {
+        const auto now = Clock::now();
+        if (now < nextNodeCount) return;
+        // 诊断数值不参与流送；低频采样，避免每批开启 LMDB 读事务。
+        nodeCount = nodes->count();
+        nextNodeCount = now + 1s;
     }
 
     void remember(Sample sample) {
@@ -566,29 +577,40 @@ struct Session {
         return lod::ingestTile(key, snapshots, config.worldEpoch, revision, colors, config.sectionRange, previous);
     }
 
-    void generateNodes(bool force) {
+    bool generateNodes(bool force) {
         std::vector<const lod::SubChunkSnapshot*> snapshots;
         std::vector<std::uint64_t> revisions;
-        std::vector<std::array<int,2>> generated;
+        std::vector<std::array<int,2>> generated, requestedColumns;
         std::vector<lod::TileKey> processed;
         const auto now=Clock::now();
-        for (const auto& [key,due] : dirty) {
-            if (!force && due>now && sectionCount<=kSectionCapacity) continue;
-            const auto pending=pendingCommits.find(key);
-            for (int i=0;i<4;++i) {
-                const ChunkCoord c{2*key.tileX+(i&1),2*key.tileZ+(i>>1)};
-                const auto it=columns.find(c);
-                if (it!=columns.end()) for (const auto& [_, section] : it->second.sections) {
-                    snapshots.push_back(section.snapshot.get());
-                    revisions.push_back(section.revision);
+        constexpr std::size_t sectionLimit = 192;
+        constexpr std::size_t tileLimit = 32;
+        const auto full = [&] { return snapshots.size() >= sectionLimit || processed.size() >= tileLimit; };
+        const auto collect = [&](bool prioritizeReceipts) {
+            for (const auto& [key, due] : dirty) {
+                const auto pending = pendingCommits.find(key);
+                if ((pending != pendingCommits.end()) != prioritizeReceipts) continue;
+                if (!force && due > now && sectionCount <= kSectionCapacity) continue;
+                if (full()) return true;
+                for (int i = 0; i < 4; ++i) {
+                    const ChunkCoord c{2 * key.tileX + (i & 1), 2 * key.tileZ + (i >> 1)};
+                    const auto it = columns.find(c);
+                    if (it != columns.end()) for (const auto& [_, section] : it->second.sections) {
+                        snapshots.push_back(section.snapshot.get());
+                        revisions.push_back(section.revision);
+                    }
+                    if (prioritizeReceipts && (pending->second.mask & (1u << i))) generated.push_back({c.x, c.z});
+                    if (prioritizeReceipts && (pending->second.requestedMask & (1u << i))) requestedColumns.push_back({c.x, c.z});
                 }
-                if (pending!=pendingCommits.end() && (pending->second.mask & (1u<<i))) generated.push_back({c.x,c.z});
+                processed.push_back(key);
             }
-            processed.push_back(key);
-            if (snapshots.size()>=192) break;
-        }
-        if (processed.empty()) return;
-        stream->changed(nodes->ingest(config.worldHash,config.dimension,snapshots,generated,revisions));
+            return false;
+        };
+        // 提交回执释放预生成的在途名额，不能排在普通编辑之后。
+        const bool more = collect(true) || collect(false);
+        if (processed.empty()) return false;
+        const auto changed = nodes->ingest(config.worldHash, config.dimension, snapshots, generated, revisions);
+        stream->changed(changed, !generated.empty() && camera ? &*camera : nullptr, requestedColumns);
         for (auto key : processed) {
             if (auto pending=pendingCommits.extract(key); pending)
                 for (const auto& receipt : pending.mapped().receipts) ++*receipt;
@@ -601,10 +623,11 @@ struct Session {
             }
             dirty.erase(key);
         }
+        return more;
     }
 
-    void generate(bool force = false) {
-        if (nodes) { generateNodes(force); return; }
+    bool generate(bool force = false) {
+        if (nodes) return generateNodes(force);
         const auto now = Clock::now();
         std::vector<lod::LodTile> tiles;
         for (auto it = dirty.begin(); it != dirty.end() && tiles.size() < 32;) {
@@ -620,10 +643,11 @@ struct Session {
         }
         if (!tiles.empty()) flush(std::move(tiles));
         trimColumns();
+        return false;
     }
 
     struct PendingCommit {
-        unsigned mask{};
+        unsigned mask{}, requestedMask{};
         std::vector<decltype(GeneratedColumn::committed)> receipts;
     };
     std::unordered_map<lod::TileKey, PendingCommit, lod::TileKeyHash> pendingCommits;
@@ -642,6 +666,7 @@ struct Session {
         auto& pending = pendingCommits[key];
         pending.receipts.push_back(std::move(column.committed));
         pending.mask |= bit;
+        if (column.prepareRequestedColumn) pending.requestedMask |= bit;
         // Even if newer live revisions superseded every section, its receipt needs a transaction.
         dirty[key] = Clock::now();
     }
@@ -655,6 +680,10 @@ struct Session {
         scanned.clear();
         surveyed.clear();
         retryAfter = {};
+        demandBootstrap.reset();
+        nextDemandImport = {};
+        demandColumnsWithoutRecords.clear();
+        demandImport = preemptingSurvey = protectSurvey = false;
         scheduleDirty = recompute = true;
     }
 
@@ -673,6 +702,127 @@ struct Session {
         refresh.insert(active.begin(), active.end());
     }
 
+    bool startDemandImport(const LodEngine::ImportThreadSetup& setup) {
+        if (!config.enableSavedDemandImport || !stream || !importEligible || !camera) return false;
+        const auto now = Clock::now();
+        if (demandImport) {
+            if (!importFinished.load()) return true;
+            importThread.join();
+            demandImport = false;
+            auto missing = std::exchange(demandColumnsWithoutRecords, {});
+            if (!demandRetryAfterFailure.empty()) {
+                stream->restoreSavedSourceMisses(*camera, demandRetryAfterFailure);
+                demandRetryAfterFailure.clear();
+            }
+            // 存档快照可能早于当前宿主加载状态；已加载或已排队采样的列不再申请补列。
+            std::erase_if(missing, [&](const auto& column) {
+                const ChunkCoord chunk{column.first, column.second};
+                return loaded.contains(chunk) || columns.contains(chunk);
+            });
+            if (!missing.empty() && config.savedColumnsWithoutRecords)
+                config.savedColumnsWithoutRecords(config.worldEpoch, config.dimension, missing);
+            nextDemandImport = now + 500ms;
+            protectSurvey = true; // 每次优先批后至少让一次后台扫描走完，避免反复取消。
+            return false;
+        }
+        if (!demandBootstrap) demandBootstrap = now + 50ms;
+        if (!importThread.joinable() && now < *demandBootstrap && stream->hasPendingWork() &&
+            !stream->hasSavedSourceDetailMiss()) {
+            // Mesh worker 首批查询异步完成；冷启动先给真实缺页一个短窗口。
+            return true;
+        }
+        if (now < nextDemandImport) return false;
+        if (importThread.joinable()) {
+            if (!preemptingSurvey && (protectSurvey || !stream->hasSavedSourceDetailMiss())) return false;
+            if (!importFinished.load()) {
+                preemptingSurvey = true;
+                importThread.request_stop();
+                return true;
+            }
+            importThread.join();
+            preemptingSurvey = false;
+        }
+        std::vector<lod::v2::NodeKey> directLeaves;
+        auto keys = stream->takeSavedSourceMisses(*camera, config.savedColumnsWithoutRecords ? &directLeaves : nullptr);
+        if (keys.empty()) return false;
+
+        constexpr std::size_t maxColumns = 16;
+        const auto cx = static_cast<std::int64_t>(std::floor(camera->x / 16));
+        const auto cz = static_cast<std::int64_t>(std::floor(camera->z / 16));
+        const auto radius = static_cast<std::int64_t>(config.lodRadiusChunks);
+        const auto minX = std::max<std::int64_t>(INT32_MIN, cx - radius), maxX = std::min<std::int64_t>(INT32_MAX, cx + radius);
+        const auto minZ = std::max<std::int64_t>(INT32_MIN, cz - radius), maxZ = std::min<std::int64_t>(INT32_MAX, cz + radius);
+        leveldb_importer::ImportOptions options;
+        options.worldDir = *config.singleplayerWorldDir;
+        options.outDb = config.dbPath;
+        options.dimension = config.dimension;
+        options.worldHash = config.worldHash;
+        options.resources = &colors;
+        options.sectionRange = config.sectionRange;
+        options.centerChunkX = static_cast<int>(cx);
+        options.centerChunkZ = static_cast<int>(cz);
+        // 粗页横跨的列数可达百万；只取相机附近的代表列，整区仍由后台扫描补齐。
+        const auto collectColumns = [&](std::span<const lod::v2::NodeKey> candidates, int maxReach) {
+          for (int reach = 0; reach <= maxReach && options.exactColumns.size() < maxColumns; ++reach) {
+            for (const auto key : candidates) {
+                const auto width = std::int64_t{2} << key.lod;
+                const auto x0 = std::max(minX, key.x * width), x1 = std::min(maxX, (std::int64_t{key.x} + 1) * width - 1);
+                const auto z0 = std::max(minZ, key.z * width), z1 = std::min(maxZ, (std::int64_t{key.z} + 1) * width - 1);
+                if (x0 > x1 || z0 > z1) continue;
+                const auto x = std::clamp(cx, x0, x1), z = std::clamp(cz, z0, z1);
+                for (auto px = std::max(x0, x - reach); px <= std::min(x1, x + reach); ++px) {
+                    for (auto pz = std::max(z0, z - reach); pz <= std::min(z1, z + reach); ++pz) {
+                        if (options.exactColumns.size() == maxColumns) break;
+                        const auto column = std::pair{static_cast<int>(px), static_cast<int>(pz)};
+                        if (std::ranges::find(options.exactColumns, column) == options.exactColumns.end())
+                            options.exactColumns.push_back(column);
+                    }
+                }
+            }
+          }
+        };
+        // 细页每轴只跨两列；先读其完整范围，避免粗页代表列耗尽补读预算。
+        collectColumns(directLeaves, 1);
+        collectColumns(keys, 2);
+        if (options.exactColumns.empty()) {
+            // 相机在页范围外时可能无可读列；请求归还后由后续反馈重新排队。
+            stream->restoreSavedSourceMisses(*camera, keys);
+            return false;
+        }
+        options.streamSections = [this](std::vector<lod::SubChunkSnapshot>&& sections, std::stop_token stop) {
+            std::unique_lock lock(importMutex);
+            if (importSpace.wait(lock, stop, [&] { return incomingSections.size() < 4; }))
+                incomingSections.push_back(std::move(sections));
+        };
+        if (config.log) config.log(std::format("saved demand columns={}", options.exactColumns.size()));
+        demandImport = true;
+        importFinished = false;
+        importThread = std::jthread([this, options = std::move(options), setup, leaves = std::move(directLeaves), retry = std::move(keys)](std::stop_token stop) {
+            try {
+                if (setup) setup();
+                auto stats = leveldb_importer::importBedrockWorld(options, stop);
+                if (!stop.stop_requested() && !leaves.empty()) {
+                    // 代表列的补读结果不等于直接细页请求的缺列证据。
+                    std::erase_if(stats.exactColumnsWithoutRecords, [&](const auto& column) {
+                        const auto floorHalf = [](std::int64_t v) { return (v - (v < 0)) / 2; };
+                        return std::ranges::none_of(leaves, [&](const auto& leaf) {
+                            return leaf.x == floorHalf(column.first) && leaf.z == floorHalf(column.second);
+                        });
+                    });
+                    demandColumnsWithoutRecords = std::move(stats.exactColumnsWithoutRecords);
+                }
+            } catch (const std::exception& e) {
+                // 活跃存档轮换时交给普通扫描重试；失败不记录成缺列，也不吞掉请求。
+                if (!stop.stop_requested()) {
+                    demandRetryAfterFailure = std::move(retry);
+                    if (config.log) config.log(std::format("saved demand read deferred: {}", e.what()));
+                }
+            }
+            importFinished.store(true);
+        });
+        return true;
+    }
+
     void startImport(const LodEngine::ErrorCallback& error, const LodEngine::ImportThreadSetup& setup) {
         if (!importEligible || !camera) return;
         // Even cell widths keep every LOD0 tile wholly inside one survey cell.
@@ -687,6 +837,7 @@ struct Session {
                 return;
             }
             importThread.join();
+            protectSurvey = false;
             if (importSuccess) {
                 scanned.insert(importSector);
                 for (int z = -reach; z <= reach; ++z)
@@ -1169,7 +1320,13 @@ struct Session {
     lod::ColorLut colors;
     LoadedChunks scanned, surveyed;
     ChunkCoord importSector;
-    Clock::time_point retryAfter{};
+    Clock::time_point retryAfter{}, nextDemandImport{};
+    std::optional<Clock::time_point> demandBootstrap;
+    bool demandImport{}, preemptingSurvey{}, protectSurvey{};
+    // 补读线程写入；引擎线程只在 join 后读取或清理。
+    decltype(leveldb_importer::ImportStats::exactColumnsWithoutRecords) demandColumnsWithoutRecords;
+    // 补读线程写入，只在 join 后由引擎线程归还；避免一次失败永久吞掉缺页请求。
+    std::vector<lod::v2::NodeKey> demandRetryAfterFailure;
     std::mutex importMutex;
     std::condition_variable_any importSpace;
     std::deque<lod::LodTile> incoming;
@@ -1178,7 +1335,8 @@ struct Session {
     bool importSuccess{};
     std::jthread importThread;
     bool importEligible{}, scheduleDirty{true}, recompute{true};
-    std::uint64_t imported{};
+    std::uint64_t imported{}, nodeCount{};
+    Clock::time_point nextNodeCount = Clock::time_point::min();
 };
 
 } // namespace
@@ -1223,7 +1381,8 @@ struct LodEngine::Impl {
                 std::unique_lock lock(mutex);
                 wake.wait_until(lock, deadline, [&] {
                     return stop.stop_requested() || queued.load() || !generated.empty() || open || nextCamera || nextLoaded || nextRadius || nextRefresh || nextUpload ||
-                           maintenance || (session && session->config.worldEpoch != desiredEpoch);
+                           maintenance || (session && (session->config.worldEpoch != desiredEpoch ||
+                               (session->stream && session->stream->meshResultsReady())));
                 });
                 config.swap(open);
                 cacheWork.swap(maintenance);
@@ -1286,6 +1445,10 @@ struct LodEngine::Impl {
                         session->colors = resourceColors;
                     }
                     session->colors.nativeModels = session->config.nativeModels;
+                    if (session->stream) session->stream->startMeshWorkers(session->colors, [this] {
+                        std::lock_guard lock{mutex};
+                        wake.notify_one();
+                    });
                     epoch = session->config.worldEpoch;
                 }
                 if (!session) continue;
@@ -1320,8 +1483,11 @@ struct LodEngine::Impl {
                 }
                 if (stop.stop_requested() || cfg.worldEpoch != desiredEpoch) continue;
                 if (radius && radius->first == cfg.worldEpoch && radius->second != cfg.lodRadiusChunks) {
-                    if (refreshEpoch != cfg.worldEpoch) session->resetSurvey();
                     session->config.lodRadiusChunks = radius->second;
+                    if (refreshEpoch != cfg.worldEpoch) {
+                        session->resetSurvey();
+                        if (session->stream) session->stream->retryDeferred();
+                    }
                 }
                 if (refreshEpoch == cfg.worldEpoch) session->refreshNearby();
                 if (uploadEpoch == cfg.worldEpoch) {
@@ -1330,13 +1496,21 @@ struct LodEngine::Impl {
                     session->scheduleDirty = true;
                 }
                 const auto before = session->available.size();
-                session->startImport(error, importSetup);
-                session->generate();
+                if (!session->stream) session->startImport(error, importSetup);
+                const bool moreGenerated = session->generate();
                 session->mergeImport();
                 if (session->stream) {
-                    if (session->camera && desiredEpoch == cfg.worldEpoch)
-                        streamReady = session->stream->publish(*session->camera, session->colors);
-                    stored=session->nodes->count();
+                    // 已排队的存档工作不依赖游戏 tick 或下一帧相机事件。
+                    {
+                        std::lock_guard lock(session->importMutex);
+                        streamReady = moreGenerated || !session->incomingSections.empty();
+                    }
+                    if (session->camera && desiredEpoch == cfg.worldEpoch) {
+                        streamReady |= session->stream->publish(*session->camera, session->colors);
+                        if (!session->startDemandImport(importSetup)) session->startImport(error, importSetup);
+                    }
+                    session->sampleNodeCount();
+                    stored=session->nodeCount;
                     imported=session->imported;
                     active=session->stream->active();
                     scanned=session->scanned.size();
@@ -1445,7 +1619,7 @@ LodEngine::~LodEngine() {
 
 bool LodEngine::openWorld(const WorldSessionConfig& config) {
     if (config.worldEpoch <= 0 || config.dbPath.empty()) return false;
-    if (config.dbPath!=":memory:" && (config.dbPath.extension()==".mdb")!=static_cast<bool>(config.nodeOutput)) return false;
+    if (config.dbPath != ":memory:" && (config.dbPath.extension() == ".mdb") != bool(config.nodeOutput || config.meshOutput)) return false;
     std::unique_lock lock(impl_->mutex, std::try_to_lock);
     if (!lock || (impl_->open && impl_->open->worldEpoch != config.worldEpoch)) return false;
     impl_->open = config;
@@ -1521,11 +1695,12 @@ bool LodEngine::submitSubChunk(std::int64_t epoch, std::int32_t dimension, std::
 }
 
 bool LodEngine::submitGeneratedColumn(std::int64_t epoch, int dim, std::uint64_t revision,
-        std::vector<lod::SubChunkSnapshot>& sections, std::shared_ptr<std::atomic_uint> committed, bool estimateSky) {
+        std::vector<lod::SubChunkSnapshot>& sections, std::shared_ptr<std::atomic_uint> committed, bool estimateSky,
+        bool prepareRequestedColumn) {
     if (epoch <= 0 || sections.empty() || !committed) return false;
     std::unique_lock lock(impl_->mutex, std::try_to_lock);
     if (!lock || epoch != impl_->desiredEpoch || impl_->generated.size() >= 32) return false;
-    impl_->generated.push_back({epoch, dim, revision, std::move(sections), std::move(committed), estimateSky});
+    impl_->generated.push_back({epoch, dim, revision, std::move(sections), std::move(committed), estimateSky, prepareRequestedColumn});
     impl_->wake.notify_one();
     return true;
 }

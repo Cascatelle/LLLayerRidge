@@ -2,7 +2,9 @@
 #include "horizon/lod_core/ingest.hpp"
 #include "horizon/lod_core/mesher.hpp"
 #include "horizon/lod_core/scheduler.hpp"
+#include "horizon/lod_core/v2_quad_mesher.hpp"
 #include "rd_bridge/probe/frame_probe.hpp"
+#include "voxel_ray_test.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -810,11 +812,12 @@ void testFrameProbe() {
     } scratch{dir};
 
     probe::FrameProbe monitor;
-    auto capture = [&](std::string_view reason, bool pix) {
+    auto capture = [&](std::string_view reason, bool pix,
+                       std::optional<probe::FrameProbe::CompletedLodDraw> draw = std::nullopt) {
         std::string id;
         const auto deadline = std::chrono::steady_clock::now() + 5s;
         while (id.empty() && std::chrono::steady_clock::now() < deadline) {
-            id = monitor.requestCapture(reason, dir, pix);
+            id = monitor.requestCapture(reason, dir, pix, draw);
             if (id.empty()) {
                 std::this_thread::sleep_for(5ms);
             }
@@ -832,7 +835,17 @@ void testFrameProbe() {
 
     monitor.start();
     const auto empty = capture("clean", false);
-    check(empty.at("captureComplete") == true && empty.at("cameraFrames").empty(), "clean capture");
+    check(empty.at("captureComplete") == true && empty.at("cameraFrames").empty() &&
+              !empty.contains("completedLodDraw"), "clean capture");
+
+    monitor.start();
+    const auto paired = capture("draw-metadata", false, probe::FrameProbe::CompletedLodDraw{
+        123, 7, 9000, 9010, {3., 5., -9.}, 4, {4}});
+    const auto& draw = paired.at("completedLodDraw");
+    check(draw.at("fence") == 123 && draw.at("worldEpoch") == 7 && draw.at("depthCameraQpc") == 9000 &&
+              draw.at("latestCameraQpc") == 9010 && draw.at("eye").at(1) == 5 &&
+              draw.at("drawnNodes") == 4 && draw.at("selectedNodesByLod").at(0) == 4,
+          "Completed draw and submitting camera should be saved in the same capture");
 
     const auto triggerFile = dir / "trigger_capture";
     {
@@ -923,6 +936,168 @@ void testFrameProbe() {
           dropped.at("evictedRecords") == 0, "actual recording drops mark a capture incomplete");
 }
 
+void testEnclosedSolidCoverage() {
+    using namespace horizon::lod::v2;
+    VoxelNode stone;
+    stone.materialPalette.push_back("minecraft:stone");
+    stone.palette = {{.materialId = 1}};
+    std::array<VoxelNode, 6> adjacent;
+    adjacent.fill(stone);
+    NodeNeighbors halo;
+    for (unsigned i = 0; i < adjacent.size(); ++i) halo.faces[i] = &adjacent[i];
+    QuadStyleTable styles;
+    const ColorLut colors;
+    const auto enclosed = buildNodeQuadMesh(stone, halo, colors, styles);
+    check(enclosed.enclosedSolid && !enclosed.knownEmpty && !enclosed.hasGeometry(),
+          "Sealed solid is resolved without being classified as air");
+    auto mixed = stone;
+    mixed.materialPalette.push_back("minecraft:deepslate");
+    mixed.palette.push_back({.materialId = 2});
+    mixed.bits = 1;
+    mixed.words.assign(kNodeVoxelCount / 64, 0xAAAAAAAAAAAAAAAAULL);
+    const auto enclosedMixed = buildNodeQuadMesh(mixed, halo, colors, styles);
+    check(enclosedMixed.enclosedSolid && !enclosedMixed.knownEmpty && !enclosedMixed.hasGeometry(),
+          "A buried leaf with multiple rock types must not block fine coverage");
+
+    auto open = stone;
+    open.knownEmpty = true;
+    halo.faces[0] = &open;
+    const auto exposed = buildNodeQuadMesh(mixed, halo, colors, styles);
+    check(exposed.hasGeometry() && !exposed.enclosedSolid,
+          "The same mixed leaf must still draw an exposed wall or cave entrance");
+    halo.faces[0] = &adjacent[0];
+
+    mixed.palette[1].materialId = kUnknownMaterialId;
+    const auto incomplete = buildNodeQuadMesh(mixed, halo, colors, styles);
+    check(!incomplete.enclosedSolid && !incomplete.knownEmpty,
+          "Unsampled cells in a buried leaf must not count as resolved coverage");
+
+    halo.faces[0] = nullptr;
+    const auto unknown = buildNodeQuadMesh(stone, halo, colors, styles);
+    check(!unknown.enclosedSolid && !unknown.knownEmpty && !unknown.hasGeometry(),
+          "An unknown neighbor must not prove sealed coverage");
+}
+
+void testCoarseContactFacesRestored() {
+    using namespace horizon::lod::v2;
+    const ColorLut colors;
+    OwnedVoxelNode node;
+    node.key = {42, 0, 3, 0, -1, 0};
+    node.materialPalette.insert(node.materialPalette.end(), {"minecraft:stone", "minecraft:water"});
+    node.voxels.resize(kNodeVoxelCount);
+    const auto setStone = [&](int x, int y, int z, std::uint8_t shape) {
+        auto& cell = node.voxels[voxelIndex(x, y, z)];
+        cell.materialId = 1;
+        cell.shape = shape;
+    };
+    constexpr auto lower = std::uint8_t{0x04};
+    constexpr auto upper = std::uint8_t{0x48};
+    setStone(2, 2, 2, lower);
+    setStone(3, 2, 2, lower); // 对照原来的相接半砖网格。
+    setStone(2, 2, 6, 0);
+    setStone(3, 2, 6, lower); // Half-covered cliff: retain the full-height wall.
+    setStone(2, 2, 10, lower);
+    setStone(2, 3, 10, lower); // A gap remains; the facing horizontal faces are not touching.
+    setStone(2, 2, 13, upper);
+    setStone(2, 3, 13, lower); // Upper + lower slab touch at the cell plane.
+    setStone(15, 2, 2, lower);
+    setStone(16, 2, 2, lower); // Across a child octant: no new culling.
+    setStone(2, 2, 17, lower);
+    setStone(3, 2, 17, lower);
+    node.voxels[voxelIndex(3, 2, 17)].extraMaterialId = 2;
+    node.voxels[voxelIndex(1, 2, 2)].materialId = kUnknownMaterialId;
+
+    const auto hasFace = [](const NodeQuadMesh& mesh, MaterialChannel channel, int x, int y, int z, FaceDir face) {
+        return std::ranges::any_of(mesh.channels[static_cast<unsigned>(channel)], [&](CompactQuad packed) {
+            const auto q = unpackQuad(packed);
+            return q.x == x && q.y == y && q.z == z && q.face == face;
+        });
+    };
+    QuadStyleTable styles;
+    const auto incomplete = buildNodeQuadMesh(node.view(), colors, styles);
+    check(incomplete.hasGeometry() && incomplete.hasUnobservedBoundary,
+          "A nonempty mesh with missing boundary samples must carry that information");
+    node.voxels[voxelIndex(1, 2, 2)].materialId = kAirMaterialId;
+    check(!buildNodeQuadMesh(node.view(), colors, styles).hasUnobservedBoundary,
+          "A known-air update must clear the boundary flag when remeshed");
+    node.voxels[voxelIndex(1, 2, 2)].materialId = kUnknownMaterialId;
+    const auto coarse = buildNodeQuadMesh(node.view(), colors, styles, {.emitUnobservedBoundaries = true});
+    constexpr auto opaque = MaterialChannel::Opaque;
+    check(hasFace(coarse, opaque, 2, 2, 2, FaceDir::PosX) && hasFace(coarse, opaque, 3, 2, 2, FaceDir::NegX),
+          "coarse adjacent slabs retain the original contact faces");
+    check(hasFace(coarse, opaque, 2, 2, 6, FaceDir::PosX) && hasFace(coarse, opaque, 3, 2, 2, FaceDir::PosX) &&
+          hasFace(coarse, opaque, 2, 2, 2, FaceDir::NegX),
+          "partly exposed cliff and faces toward dark air or unresolved cells remain");
+    check(hasFace(coarse, opaque, 2, 2, 10, FaceDir::PosY) && hasFace(coarse, opaque, 2, 3, 10, FaceDir::NegY) &&
+          hasFace(coarse, opaque, 2, 2, 13, FaceDir::PosY) && hasFace(coarse, opaque, 2, 3, 13, FaceDir::NegY),
+          "coarse slabs retain both separated and touching vertical faces");
+    check(hasFace(coarse, opaque, 15, 2, 2, FaceDir::PosX) && hasFace(coarse, opaque, 16, 2, 2, FaceDir::NegX),
+          "new culling does not cross child octants");
+    check(hasFace(coarse, opaque, 2, 2, 17, FaceDir::PosX) && hasFace(coarse, opaque, 3, 2, 17, FaceDir::NegX) &&
+          hasFace(coarse, MaterialChannel::Water, 3, 2, 17, FaceDir::PosY), "waterlogged geometry is unchanged");
+
+    node.key.lod = 0;
+    const auto fine = buildNodeQuadMesh(node.view(), colors, styles);
+    check(hasFace(fine, opaque, 2, 2, 2, FaceDir::PosX) && hasFace(fine, opaque, 3, 2, 2, FaceDir::NegX),
+          "leaf meshing is unchanged");
+
+    // The live path uses palette-compressed cells, including the incomplete-coverage bit.
+    VoxelNode packed;
+    packed.key = coarse.key;
+    packed.materialPalette.push_back("minecraft:stone");
+    packed.palette = {{.materialId = 0}, {.materialId = 1, .shape = lower},
+                      {.materialId = 1, .shape = lower, .partial = true}};
+    packed.bits = 2;
+    packed.words.resize(kNodeVoxelCount / 32);
+    const auto setIndex = [&](int x, int y, int z, std::uint64_t index) {
+        const auto i = voxelIndex(x,y,z);
+        packed.words[i / 32] |= index << (2 * (i % 32));
+    };
+    setIndex(2, 2, 2, 1);
+    setIndex(3, 2, 2, 1);
+    setIndex(2, 2, 6, 1);
+    setIndex(3, 2, 6, 2);
+    const auto compressed = buildNodeQuadMesh(packed, NodeNeighbors{}, colors, styles);
+    check(hasFace(compressed, opaque, 2, 2, 2, FaceDir::PosX) &&
+          hasFace(compressed, opaque, 2, 2, 6, FaceDir::PosX) && hasFace(compressed, opaque, 3, 2, 6, FaceDir::NegX),
+          "packed coarse slabs retain contact faces with or without partial coverage");
+
+    // 面八分区遗漏会让粗页谎称没有覆盖（重复绘制），误标则让它挡住细页（露空）。
+    // 这里只用整数格坐标推导“该面所在子区”，与生产端按扩展顶点算出的掩码独立。
+    const auto minimumOctant = [](const NodeQuadMesh& mesh) {
+        unsigned mask = 0;
+        for (const auto& channel : mesh.channels) {
+            for (const auto packedQuad : channel) {
+                const auto q = unpackQuad(packedQuad);
+                mask |= 1u << ((q.x >= 16 ? 1u : 0u) | (q.y >= 16 ? 2u : 0u) | (q.z >= 16 ? 4u : 0u));
+            }
+        }
+        return mask;
+    };
+    const auto coarseMinimum = minimumOctant(coarse);
+    check(coarseMinimum != 0 && (coarse.faceOctants & coarseMinimum) == coarseMinimum,
+          "A coarse page must mark every octant that its own quads occupy");
+    check(coarse.faceOctants != 0xff, "Local coarse geometry must not claim the whole node");
+    check(fine.faceOctants == 0, "Leaf pages carry no sub-octant coverage");
+    // 逐簇绘制的前提：每个四边形恰好落在一个簇里，区间首尾相接、覆盖整个通道。
+    for (std::size_t channel = 0; channel < coarse.channels.size(); ++channel) {
+        const auto& starts = coarse.octantQuadStarts[channel];
+        check(starts[0] == 0 && starts[8] == coarse.channels[channel].size(),
+              "簇区间必须覆盖整个通道");
+        for (unsigned oct = 0; oct < 8; ++oct) {
+            check(starts[oct] <= starts[oct + 1], "簇区间必须单调");
+            for (std::uint32_t i = starts[oct]; i < starts[oct + 1]; ++i) {
+                const auto q = unpackQuad(coarse.channels[channel][i]);
+                const unsigned expected = (q.x >= 16 ? 1U : 0U) | (q.y >= 16 ? 2U : 0U) | (q.z >= 16 ? 4U : 0U);
+                check(expected == oct, "簇内四边形必须归在同一八分区");
+            }
+        }
+    }
+    std::uint64_t leafQuads = 0;
+    for (const auto& starts : fine.octantQuadStarts) leafQuads += starts[8];
+    check(leafQuads == 0, "叶页不参与簇划分");
+}
+
 } // namespace
 
 int main() {
@@ -936,7 +1111,10 @@ int main() {
         testCameraRelative();
         testScheduler();
         testFrameProbe();
-        std::cout << "lod_core_tests: 9 suites passed\n";
+        horizon::tests::testVoxelRay();
+        testEnclosedSolidCoverage();
+        testCoarseContactFacesRestored();
+        std::cout << "lod_core_tests: 11 suites passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

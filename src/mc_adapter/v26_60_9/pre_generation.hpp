@@ -1,7 +1,7 @@
 #pragma once
 
 #include "horizon/lod_engine/lod_engine.hpp"
-#include "settings_menu.hpp"
+#include "settings_state.hpp"
 #include "snapshot_adapter.hpp"
 #include "mc/platform/UUID.h"
 #include "mc/world/level/ChunkPos.h"
@@ -16,9 +16,17 @@ namespace horizon::mc::v26_60_9 {
 class PreGeneration {
 public:
     void request(Level* server, std::int64_t epoch, int dimension, ChunkPos center, unsigned radius, unsigned firstSide);
+    // 单列需求与显式批量生成共用宿主采样路径，不抢占正在运行的任务。
+    [[nodiscard]] bool requestColumn(Level* server, std::int64_t epoch, int dimension, ChunkPos target);
     void cancel();
     void clear();
     [[nodiscard]] ui::GenerationProgress progress();
+    struct PipelineProgress {
+        std::int64_t epoch{};
+        unsigned submitted{}, committed{}, serverTicks{};
+        std::chrono::steady_clock::time_point lastServerTick{};
+    };
+    [[nodiscard]] std::optional<PipelineProgress> pipelineProgress();
     void tick(Level& level, std::int64_t epoch, lod_engine::LodEngine& engine, std::atomic_uint64_t& revision,
               std::chrono::steady_clock::duration hostWork);
     bool retire(Level* currentServer);
@@ -41,5 +49,7 @@ private:
     std::uint64_t columnRevision_{};
     bool provisionalLight_{};
     unsigned idleTicks_{}, lastCommitted_{};
+    std::size_t sampledHighWater_{};
+    const char* waitStage_{"starting"}; // 只在服务端 tick 上更新。
 };
 }

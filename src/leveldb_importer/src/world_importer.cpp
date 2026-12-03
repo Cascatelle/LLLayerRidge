@@ -381,6 +381,10 @@ ImportStats importBedrockWorld(const ImportOptions& opts, std::stop_token stop) 
     }
     if (opts.sectionRange && opts.sectionRange->last < opts.sectionRange->first)
         throw std::invalid_argument("Inverted subchunk range");
+    if (!opts.exactColumns.empty() && !opts.streamSections)
+        throw std::invalid_argument("Exact column imports require a section stream");
+    const std::set exact(opts.exactColumns.begin(), opts.exactColumns.end());
+    auto unseenExact = exact;
     validateWorldOutputPath(opts.worldDir, opts.outDb);
     const auto world = fs::canonical(opts.worldDir);
     const auto outDb = fs::weakly_canonical(fs::absolute(opts.outDb));
@@ -409,11 +413,15 @@ ImportStats importBedrockWorld(const ImportOptions& opts, std::stop_token stop) 
             Statement putBiome(raw.get(),"INSERT INTO biomes VALUES(?,?,?,?)");
             Statement put(raw.get(), "INSERT INTO subchunks VALUES(?,?,?,?,?,?,?)");
             std::vector<std::uint64_t> prefixes;
-            if (opts.maxRadiusChunks > 0 && opts.maxRadiusChunks <= 512) {
-                const auto encoded = [](std::int64_t coord) {
-                    const auto n = static_cast<std::uint32_t>(coord);
-                    return (n>>24) | ((n>>8)&0xff00U) | ((n<<8)&0xff0000U) | (n<<24);
-                };
+            const auto encoded = [](std::int64_t coord) {
+                const auto n = static_cast<std::uint32_t>(coord);
+                return (n>>24) | ((n>>8)&0xff00U) | ((n<<8)&0xff0000U) | (n<<24);
+            };
+            if (!exact.empty()) {
+                prefixes.reserve(exact.size());
+                for (const auto& [x, z] : exact) prefixes.push_back((std::uint64_t{encoded(x)}<<32) | encoded(z));
+                std::ranges::sort(prefixes);
+            } else if (opts.maxRadiusChunks > 0 && opts.maxRadiusChunks <= 512) {
                 const auto radius = static_cast<int>(opts.maxRadiusChunks);
                 for (int dx=-radius; dx<=radius; ++dx) {
                     const auto x = encoded(static_cast<std::int64_t>(opts.centerChunkX)+dx);
@@ -431,6 +439,7 @@ ImportStats importBedrockWorld(const ImportOptions& opts, std::stop_token stop) 
             }
             stats.levelDb = levelDb.forEachSubChunk([&](const RawSubChunkRecord& record) {
                 const auto& key = record.key;
+                if (!unseenExact.empty()) unseenExact.erase({key.chunkX, key.chunkZ});
                 const auto tile = lod0KeyForChunk(stats.worldHash, opts.dimension, key.chunkX, key.chunkZ);
                 put.integer(1, tile.tileX);
                 put.integer(2, tile.tileZ);
@@ -443,11 +452,14 @@ ImportStats importBedrockWorld(const ImportOptions& opts, std::stop_token stop) 
                 put.reset();
                 return true;
             }, [&](const SubChunkKey& key) {
-                return key.dimension == opts.dimension && (!opts.skipTile || !opts.skipTile(lod0KeyForChunk(
+                if (key.dimension != opts.dimension) return false;
+                if (!exact.empty()) return exact.contains({key.chunkX, key.chunkZ});
+                return (!opts.skipTile || !opts.skipTile(lod0KeyForChunk(
                     stats.worldHash, opts.dimension, key.chunkX, key.chunkZ))) && (opts.maxRadiusChunks == 0 ||
                     (std::abs(static_cast<std::int64_t>(key.chunkX) - opts.centerChunkX) <= opts.maxRadiusChunks &&
                      std::abs(static_cast<std::int64_t>(key.chunkZ) - opts.centerChunkZ) <= opts.maxRadiusChunks));
             }, stop, prefixes, [&](const RawSubChunkRecord& record) {
+                if (!unseenExact.empty()) unseenExact.erase({record.key.chunkX, record.key.chunkZ});
                 if (record.payload.empty()) return true;
                 putBiome.integer(1,record.key.chunkX);
                 putBiome.integer(2,record.key.chunkZ);
@@ -476,6 +488,8 @@ ImportStats importBedrockWorld(const ImportOptions& opts, std::stop_token stop) 
     }
     stats.elapsedMs = static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+    if (!stop.stop_requested() && stats.levelDb.incompleteWalTails == 0)
+        stats.exactColumnsWithoutRecords.assign(unseenExact.begin(), unseenExact.end());
     return stats;
 }
 

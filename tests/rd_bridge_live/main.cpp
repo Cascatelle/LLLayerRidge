@@ -5,7 +5,9 @@
 #include "horizon/lod_render_d3d12/lod_renderer.hpp"
 #include "horizon/lod_render_d3d12/v2_gpu_renderer.hpp"
 #include "rd_bridge/live/splice_planner.hpp"
+#include "rd_bridge/live/clear_depth_probe.hpp"
 #include "rd_bridge/live/metadata_budget.hpp"
+#include "rd_bridge/live/lod_projection.hpp"
 #include "rd_bridge/probe/hook_activity.hpp"
 #include <thread>
 #include "rd_bridge/live/d3d12_render_bridge.hpp"
@@ -17,12 +19,15 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <format>
 #include <iostream>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <vector>
 
@@ -105,12 +110,8 @@ void testSplicePlannerAllModes() {
         arkeFrame = {clPrep, clArke, clHud};
         std::array<const CommandListSummary*, 3> lists{&clPrep, &clArke, &clHud};
         const auto plan = planSplice({lists, swap, 0}, W, H);
-        require(plan.has_value(), "Arke splice plan must match");
-        require(plan->mode == RenderMode::ArkeL1Composite, "Mode must be ArkeL1Composite");
-        require(plan->insertBeforeIndex == 2, "Arke splice must insert immediately after Arke CL and before HUD CL");
-        require(plan->colorTarget.identity == sc0.identity && plan->depthTarget.identity == depth0.identity, "Arke targets match");
-        require(plan->optionalHostColor.has_value() && plan->optionalHostColor->identity == arkeFinal.identity, "Arke final color SRV detected");
-        require(plan->outputSrgbEncode && !plan->useHardwareDepthTest, "Arke uses SRV depth compare and sRGB encode");
+        require(!plan, "Unadapted Arke must not receive an unshaded late composite");
+        require(!planSplice({lists, swap, 0}, W, H, false), "Strict mode must also reject late Arke composition");
 
         auto input = fakeAtt(0x3020, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
                              W, H, 1, AttachmentName::Colortex15Main);
@@ -118,13 +119,24 @@ void testSplicePlannerAllModes() {
         auto planned = [&] { return planSplice({lists, swap, 0}, W, H); };
         const auto producer = planned();
         require(producer && producer->mode == RenderMode::ArkeShaderpack && producer->insertBeforeIndex == 1 &&
-            producer->colorTarget.identity == input.identity && !producer->optionalHostColor,
+            producer->colorTarget.identity == input.identity,
             "Pack terrain must be prepared before the consuming Arke command list");
+        const auto strictProducer = planSplice({lists, swap, 0}, W, H, false);
+        require(strictProducer && strictProducer->mode == RenderMode::ArkeShaderpack,
+                "Strict mode must retain the matched shaderpack producer");
+        clArke.shaderpackInput->name = AttachmentName::Colortex16Main;
+        const auto alternate = planned();
+        require(alternate && alternate->mode == RenderMode::ArkeShaderpack && alternate->insertBeforeIndex == 1 &&
+                    alternate->colorTarget.name == AttachmentName::Colortex16Main,
+                "Alternate marked attachment must preserve the early producer contract");
+        clArke.shaderpackInput->name = AttachmentName::Other;
+        require(!planned(), "Unrecognized attachment must not be used for shaderpack terrain");
+        clArke.shaderpackInput->name = AttachmentName::Colortex16Main;
         clArke.shaderpackInput->width /= 2;
-        require(planned()->mode == RenderMode::ArkeL1Composite, "Reject scaled pack input");
+        require(!planned(), "Scaled pack input must not fall back to a late composite");
         clArke.shaderpackInput = input;
         clArke.shaderpackInput->viewFormat = DXGI_FORMAT_R32_FLOAT;
-        require(planned()->mode == RenderMode::ArkeL1Composite, "Reject incompatible pack input");
+        require(!planned(), "Incompatible pack input must not fall back to a late composite");
     }
 
     // 2. Vanilla Vibrant Visuals / Deferred topology (GBuffer -> HDR + depth -> HDR sky DSV=none -> Clouds)
@@ -136,10 +148,20 @@ void testSplicePlannerAllModes() {
         CommandListSummary clGb{}, clLit{}, clSky{}, clClouds{};
         PassSummary pGb{};
         pGb.colors[0] = gb0; pGb.colors[1] = gb1; pGb.colorCount = 2; pGb.depth = dsv; pGb.hasDepthBinding = true; pGb.draws = 300;
-        clGb.passes = {pGb};
+        auto terrainCamera = std::make_shared<CameraState>();
+        terrainCamera->qpc = 100;
+        pGb.camera = terrainCamera;
+        auto laterCamera = std::make_shared<CameraState>();
+        laterCamera->qpc = 110;
+        auto unrelated = pGb;
+        unrelated.depth.identity += 1;
+        unrelated.camera = laterCamera;
+        clGb.passes = {pGb, unrelated};
         clGb.endStates[dsv.identity] = D3D12_RESOURCE_STATE_DEPTH_WRITE;
         PassSummary pLit{};
         pLit.colors[0] = hdr; pLit.colorCount = 1; pLit.depth = dsv; pLit.hasDepthBinding = true; pLit.draws = 1;
+        pLit.depth.depthReadOnly = true;
+        pLit.camera = laterCamera;
         clLit.passes = {pLit};
         clLit.endStates[hdr.identity] = D3D12_RESOURCE_STATE_RENDER_TARGET;
         PassSummary pSky{};
@@ -152,7 +174,10 @@ void testSplicePlannerAllModes() {
         const auto plan = planSplice({lists, swap, 0}, W, H);
         require(plan.has_value(), "Deferred splice plan must match");
         require(plan->mode == RenderMode::VanillaDeferredHdr, "Mode must be VanillaDeferredHdr");
+        require(!planSplice({lists, swap, 0}, W, H, false), "Strict mode must reject late HDR composition");
         require(plan->insertBeforeIndex == 3, "Deferred splice must insert right after Sky and before Clouds");
+        require(plan->depthCamera == terrainCamera,
+                "Deferred splice must use the selected GBuffer camera, not another DSV or the later lighting camera");
         require(plan->colorTarget.identity == hdr.identity && plan->depthTarget.identity == dsv.identity, "Deferred targets match");
         require(!plan->outputSrgbEncode && !plan->useHardwareDepthTest, "Deferred outputs linear HDR with SRV depth");
         const auto scaled = planSplice({lists,swap,0},W*4/3,H*4/3);
@@ -178,6 +203,7 @@ void testSplicePlannerAllModes() {
         const auto plan = planSplice({lists, swap, 0}, W, H);
         require(plan.has_value(), "Classic MSAA splice plan must match");
         require(plan->mode == RenderMode::VanillaClassicDx12, "Mode must be VanillaClassicDx12");
+        require(!planSplice({lists, swap, 0}, W, H, false), "Strict mode must reject Classic late composition");
         require(plan->insertBeforeIndex == 1, "Classic splice must insert immediately before mid-frame depth clear");
         require(plan->useHardwareDepthTest && plan->outputSrgbEncode, "Classic MSAA must select HW depth test + sRGB encode");
         for (const auto format : {DXGI_FORMAT_B8G8R8A8_UNORM,DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
@@ -208,8 +234,7 @@ void testSplicePlannerAllModes() {
     }
     const std::array<const CommandListSummary*,3> resumed{&arkeFrame[0],&arkeFrame[1],&arkeFrame[2]};
     const auto plan = planSplice({resumed,swap,0},W,H);
-    require(plan && plan->mode == RenderMode::ArkeL1Composite && plan->optionalHostColor,
-        "Re-enabled Arke did not reacquire host sky and scene depth");
+    require(!plan, "Re-enabled unadapted Arke must not receive late composition");
     std::cout << "PASS splice_planner (Arke ON -> VanillaDeferredHdr -> VanillaClassicMSAA -> Arke ON)\n";
 }
 
@@ -284,7 +309,7 @@ struct GpuHarness {
     // Draw the near half of the synthetic scene. A second rectangle clear with a
     // different depth would itself violate the resource's optimized clear value.
     auto drawOccluder(D3D12_CPU_DESCRIPTOR_HANDLE dsv, UINT w, UINT h, UINT samples,
-                      std::optional<float> recessedDepth = {}) {
+                      std::optional<float> recessedDepth = {}, UINT sampleMask = UINT_MAX) {
         constexpr char shader[] = R"(float4 main(uint i : SV_VertexID) : SV_Position {
             float2 uv = float2((i << 1) & 2, i & 2);
             return float4(uv * float2(2, -2) + float2(-1, 1), 0.5, 1);
@@ -308,7 +333,7 @@ struct GpuHarness {
         desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
         desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         desc.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
-        desc.SampleMask = UINT_MAX;
+        desc.SampleMask = sampleMask;
         desc.SampleDesc.Count = samples;
         ComPtr<ID3D12PipelineState> pso;
         check(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso)), "Create occluder pipeline");
@@ -548,8 +573,8 @@ void testGpuRhWindingAndOcclusion(UINT& nextAdapter) {
                 both[0]>farOnly[0]+15 && both[2]>nearOnly[2]+15, "A transparent layer disappeared");
         for (unsigned c=0;c<3;++c) require(std::abs(both[c]-reversed[c])<=2, "Transparent result depends on mesh order");
         camera.terrainRadius=64;
-        require(layers({0,1})==std::array{0,0,0}, "A fragment beyond the configured radius must fade to host sky");
-        std::cout << "PASS overlapping near/far transparent layers, reverse order and outer radius fade\n";
+        require(layers({0,1})==std::array{0,0,0}, "A fragment beyond the configured radius must be clipped");
+        std::cout << "PASS overlapping near/far transparent layers, reverse order and outer radius clip\n";
     }
     {
         LodRendererD3D12 renderer(gpu.device.Get(), RenderMode::VanillaClassicDx12);
@@ -741,6 +766,30 @@ void testGpuRhWindingAndOcclusion(UINT& nextAdapter) {
         require(protectedPixels && skyLodPixels, "Fixture must show LOD over recessed geometry and sky in the control");
         std::cout << "PASS GPU clearDepthOnly: " << protectedPixels << " recessed facade pixels protected, "
                   << skyLodPixels << " sky LOD pixels preserved\n";
+
+        // One quantized D24 step below clear is still native geometry.
+        check(gpu.alloc->Reset(), "Reset near-clear depth allocator");
+        check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset near-clear depth list");
+        auto toDepth = toSrv;
+        std::swap(toDepth.Transition.StateBefore, toDepth.Transition.StateAfter);
+        gpu.list->ResourceBarrier(1, &toDepth);
+        const auto farOccluder = gpu.drawOccluder(dsvH->GetCPUDescriptorHandleForHeapStart(), W, H, 1,
+                                                  std::nextafter(1.0F, 0.0F));
+        gpu.list->ResourceBarrier(1, &toSrv);
+        gpu.list->ClearRenderTargetView(att.rtv, clrColor.Color, 0, nullptr);
+        att.submissionFence = gpu.nextFence + 1;
+        renderer.recordLodPass(gpu.list.Get(), liveView, att);
+        gpu.runAndWait();
+        renderer.collectCompleted(att.submissionFence);
+        require(readbackRgba(gpu, colorTex.Get(), W, H, D3D12_RESOURCE_STATE_RENDER_TARGET) == livePixels,
+                "Clear-only composite must preserve native D24 depth even one step below clear");
+        check(gpu.alloc->Reset(), "Reset recessed depth allocator");
+        check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset recessed depth list");
+        gpu.list->ResourceBarrier(1, &toDepth);
+        const auto restoredOccluder = gpu.drawOccluder(dsvH->GetCPUDescriptorHandleForHeapStart(), W, H, 1, recessedDepth);
+        gpu.list->ResourceBarrier(1, &toSrv);
+        gpu.runAndWait();
+        std::cout << "PASS native depth ownership one D24 step below clear\n";
 
         for (float nativeRange : {800.0F,235.0F,100.0F}) {
             check(gpu.alloc->Reset(), "Reset Classic SRV allocator");
@@ -1081,6 +1130,8 @@ void testV2B1B2B3() {
         for (const auto packed : plants) {
             const auto q = unpackQuad(packed);
             const auto& style = styles.entries()[q.styleId];
+            require(((style.channelAndFlags >> 8U) & kStyleFlagGrass) == (q.x == 2 ? kStyleFlagGrass : 0U),
+                    "Only grass blades should use the grass-specific alpha test, not sunflower blades");
             if (q.face == FaceDir::PosX) {
                 require(q.x == 6 && q.y == 2 && style.faceTextures[1] == 91, "Head belongs only to upper sunflower");
                 continue;
@@ -1283,6 +1334,8 @@ void testV2B1B2B3() {
         NodeQuadMesh parentMesh = fixture.meshes[1];
         parentMesh.key = {0xCAFEULL, 0, 1, 0, 0, 0};
         parentMesh.childMask = 0xFFU;
+        // 合成测试把第七子区分别标为有、无父面，独立验证接管判定。
+        parentMesh.faceOctants = 0xFFU;
         check(gpu.alloc->Reset(), "Reset lod alloc");
         check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset lod list");
         const auto fLod1 = gpu.nextFence + 1;
@@ -1349,24 +1402,371 @@ void testV2B1B2B3() {
         require(!reqs.empty() && reqs[0].worldEpoch == 20 && reqs[0].missingChildMask == 0xF0U,
                 "GPU must emit PageMissRequest with exact missing octant mask (0xF0) and epoch");
 
-        // Now upload remaining 4 children (octants 4..7) -> parent yields cleanly to children!
-        check(gpu.alloc->Reset(), "Reset lod2 alloc");
-        check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset lod2 list");
-        const auto fLod2 = gpu.nextFence + 1;
-        for (std::uint8_t oct = 4; oct < 8; ++oct) {
-            NodeQuadMesh kid = fixture.meshes[1];
-            kid.key = childOf(parentMesh.key, oct);
-            kid.childMask = 0;
-            require(renderer.upsertNode(gpu.list.Get(), 20, kid, fLod2), "Upload remaining LOD0 child");
+        const auto drawLodUpdate = [&](auto&& upload) {
+            check(gpu.alloc->Reset(), "Reset LOD update alloc");
+            check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset LOD update list");
+            const auto fence = gpu.nextFence + 1;
+            upload(fence);
+            att.submissionFence = fence;
+            gpu.list->ClearRenderTargetView(att.rtv, clr.Color, 0, nullptr);
+            renderer.recordPass(gpu.list.Get(), vClose, att, opts, gpu.queue.Get());
+            gpu.runAndWait();
+            renderer.collectCompleted(fence);
+            return renderer.lastFrameStats();
+        };
+
+        // Finish residency, but leave octant 7 with neither geometry nor proof of emptiness.
+        NodeQuadMesh unresolved{};
+        unresolved.key = childOf(parentMesh.key, 7);
+        unresolved.revision = 1;
+        const auto stUnresolved = drawLodUpdate([&](std::uint64_t fence) {
+            for (std::uint8_t oct = 4; oct < 7; ++oct) {
+                NodeQuadMesh kid = fixture.meshes[1];
+                kid.key = childOf(parentMesh.key, oct);
+                kid.childMask = 0;
+                require(renderer.upsertNode(gpu.list.Get(), 20, kid, fence), "Upload drawable LOD0 child");
+            }
+            require(renderer.upsertNode(gpu.list.Get(), 20, unresolved, fence), "Upload unresolved LOD0 child");
+        });
+        const auto unresolvedReqs = renderer.takePageRequests();
+        require(renderer.megaBufferStats().residentNodes == 9 && stUnresolved.drawnNodes == 1 &&
+                    stUnresolved.lodSkipped == 8,
+                "An active zero-quad child without known emptiness must keep only the parent drawn");
+        require(stUnresolved.pageMissCount == 1 && unresolvedReqs.size() == 1 &&
+                    unresolvedReqs[0].worldEpoch == 20 && unresolvedReqs[0].nodeKey == parentMesh.key &&
+                    unresolvedReqs[0].missingChildMask == 0x80U,
+                "Page miss must report only the unresolved resident octant");
+
+        opts.waitForFineCoverage = true;
+        const auto stFinePriority = drawLodUpdate([](auto) {});
+        const auto finePriorityRequests = renderer.takePageRequests();
+        require(stFinePriority.selectedNodesByLod[0] == 7 && stFinePriority.selectedNodesByLod[1] == 0 &&
+                finePriorityRequests.size() == 1 && finePriorityRequests.front().missingChildMask == 0x80U,
+                "Fine-first mode must draw ready siblings and request the gap without drawing the coarse parent");
+        opts.waitForFineCoverage = false;
+        std::cout << "PASS fine-first missing coverage feedback without coarse draw\n";
+
+        opts.debugLegacyReady = true;
+        const auto stLegacyReady = drawLodUpdate([](auto) {});
+        require(stLegacyReady.drawnNodes == 7 && stLegacyReady.pageMissCount == 0,
+                "Legacy readiness experiment should allow already uploaded fine siblings to draw");
+        opts.debugLegacyReady = false;
+        const auto stRestoredReady = drawLodUpdate([](auto) {});
+        require(stRestoredReady.drawnNodes == 1 && stRestoredReady.pageMissCount == 1,
+                "Disabling the experiment must restore unknown coverage protection without reloading nodes");
+        require(renderer.takePageRequests().size() == 1, "Restored coverage rule must request the unresolved octant");
+        std::cout << "PASS live legacy readiness switch and restoration\n";
+
+        // 升降时缺页不能造成父级提前消失，也不能停止请求缺页。
+        for (const double y : {24.0, 48.0, 12.0, 24.0}) {
+            vClose = makeV2Cam(32.0, y, -30.0);
+            const auto moving = drawLodUpdate([](auto) {});
+            const auto requests = renderer.takePageRequests();
+            require(moving.selectedNodesByLod[1] == 1 && moving.selectedNodesByLod[0] == 0 &&
+                        requests.size() == 1 && requests.front().missingChildMask == 0x80U,
+                    "Vertical motion with incomplete fine coverage must keep the parent and request the gap");
         }
-        att.submissionFence = fLod2;
-        gpu.list->ClearRenderTargetView(att.rtv, clr.Color, 0, nullptr);
-        renderer.recordPass(gpu.list.Get(), vClose, att, opts, gpu.queue.Get());
-        gpu.runAndWait();
-        renderer.collectCompleted(fLod2);
-        const auto stComplete = renderer.lastFrameStats();
-        require(stComplete.lodSkipped == 1 && stComplete.drawnNodes == 8 && renderer.takePageRequests().empty(),
-                "Once all 8 children are resident, parent must yield atomically with zero page-miss requests");
+        std::cout << "PASS vertical motion retains terrain while the fine octant is missing\n";
+
+        auto sampledAir = unresolved;
+        sampledAir.airWithUnknown = true;
+        const auto stProtected = drawLodUpdate([&](auto fence) {
+            require(renderer.upsertNode(gpu.list.Get(), 20, sampledAir, fence), "Upload partially sampled air");
+        });
+        require(stProtected.drawnNodes == 1 && renderer.takePageRequests().size() == 1,
+                "Partially sampled air must not remove parent faces in a covered octant");
+        auto noUpperFaces = parentMesh;
+        noUpperFaces.faceOctants = 0x7f;
+        const auto stFineHandoff = drawLodUpdate([&](auto fence) {
+            require(renderer.upsertNode(gpu.list.Get(), 20, noUpperFaces, fence), "Upload parent geometry coverage proof");
+        });
+        require(stFineHandoff.selectedNodesByLod[0] == 7 && stFineHandoff.selectedNodesByLod[1] == 0 &&
+                    renderer.takePageRequests().empty(), "Uncovered air octant must not block drawable siblings");
+        // 固定驻留数据和机位，只转视角；可见细级不能重新被粗父级覆盖。
+        for (const float yaw : {-0.05F, 0.05F, 0.0F}) {
+            vClose = makeV2Cam(32.0, 24.0, -30.0, yaw);
+            const auto turned = drawLodUpdate([](auto) {});
+            require(turned.selectedNodesByLod[0] != 0 && turned.selectedNodesByLod[1] == 0,
+                    "Turning at a fixed position must retain the fine handoff in view");
+        }
+        require(drawLodUpdate([&](auto fence) {
+            require(renderer.upsertNode(gpu.list.Get(), 20, parentMesh, fence), "Restore parent octant coverage");
+        }).drawnNodes == 1, "Restoring coverage must restore protection");
+        require(renderer.takePageRequests().size() == 1, "Restoring parent coverage must request the unresolved child");
+        std::cout << "PASS partially sampled air handoff respects parent face coverage\n";
+
+        auto emptyChild = unresolved;
+        ++emptyChild.revision;
+        emptyChild.knownEmpty = true;
+        const auto stEmpty = drawLodUpdate([&](std::uint64_t fence) {
+            require(renderer.upsertNode(gpu.list.Get(), 20, emptyChild, fence), "Upload known-empty LOD0 child");
+        });
+        require(stEmpty.lodSkipped == 1 && stEmpty.drawnNodes == 7 && stEmpty.pageMissCount == 0 &&
+                    renderer.takePageRequests().empty(),
+                "An explicitly known-empty child must allow the parent to yield without drawing or requesting it");
+
+        VoxelNode sealedVoxel;
+        sealedVoxel.key = unresolved.key;
+        sealedVoxel.revision = emptyChild.revision + 1;
+        sealedVoxel.materialPalette.insert(sealedVoxel.materialPalette.end(), {"minecraft:stone", "minecraft:deepslate"});
+        sealedVoxel.palette = {{.materialId = 1}, {.materialId = 2}};
+        sealedVoxel.bits = 1;
+        sealedVoxel.words.assign(kNodeVoxelCount / 64, 0xAAAAAAAAAAAAAAAAULL);
+        NodeNeighbors sealedHalo;
+        sealedHalo.faces.fill(&sealedVoxel);
+        QuadStyleTable sealedStyles;
+        const auto sealedChild = buildNodeQuadMesh(sealedVoxel, sealedHalo, colors, sealedStyles);
+        require(sealedChild.enclosedSolid && !sealedChild.hasGeometry() && !sealedChild.knownEmpty,
+                "Mixed buried cells must produce sealed coverage from the actual mesher");
+        const auto stSealed = drawLodUpdate([&](std::uint64_t fence) {
+            require(renderer.upsertNode(gpu.list.Get(), 20, sealedChild, fence), "Upload sealed LOD0 child");
+        });
+        require(stSealed.selectedNodesByLod[0] == 7 && stSealed.selectedNodesByLod[1] == 0 &&
+                    stSealed.pageMissCount == 0 && renderer.takePageRequests().empty(),
+                "A sealed solid child must not trap seven drawable siblings behind a coarse parent");
+
+        auto drawableChild = fixture.meshes[1];
+        drawableChild.key = unresolved.key;
+        drawableChild.revision = sealedChild.revision + 1;
+        drawableChild.childMask = 0;
+        auto incompleteDrawable = drawableChild;
+        incompleteDrawable.hasUnobservedBoundary = true;
+        const auto stIncompleteDrawable = drawLodUpdate([&](auto fence) {
+            require(renderer.upsertNode(gpu.list.Get(), 20, incompleteDrawable, fence), "Upload fine child with unresolved boundary");
+        });
+        require(stIncompleteDrawable.selectedNodesByLod[1] == 1 && stIncompleteDrawable.selectedNodesByLod[0] == 0,
+                "A drawable child with unresolved boundary must not replace a parent covering that octant");
+        static_cast<void>(renderer.takePageRequests());
+        std::cout << "PASS experimental coverage rejects drawable child with unresolved boundary\n";
+        ++drawableChild.revision;
+        const auto stComplete = drawLodUpdate([&](std::uint64_t fence) {
+            require(renderer.upsertNode(gpu.list.Get(), 20, drawableChild, fence), "Replace with drawable LOD0 child");
+        });
+        require(stComplete.lodSkipped == 1 && stComplete.drawnNodes == 8 && stComplete.pageMissCount == 0 &&
+                    renderer.takePageRequests().empty(),
+                "Once all 8 children are drawable, parent must yield atomically with zero page-miss requests");
+        vClose = makeV2Cam(32.0, 48.0, -30.0);
+        const auto stEvicted = drawLodUpdate([&](auto fence) {
+            renderer.removeNode(20, drawableChild.key, fence);
+        });
+        const auto evictedRequests = renderer.takePageRequests();
+        require(stEvicted.selectedNodesByLod[1] == 1 && stEvicted.selectedNodesByLod[0] == 0 &&
+                    evictedRequests.size() == 1 && evictedRequests.front().missingChildMask == 0x80U,
+                "Evicting a fine child during ascent must restore exactly one covering parent");
+        vClose = makeV2Cam(32.0, 12.0, -30.0);
+        const auto stReturned = drawLodUpdate([&](auto fence) {
+            require(renderer.upsertNode(gpu.list.Get(), 20, drawableChild, fence), "Reload evicted child during descent");
+        });
+        require(stReturned.selectedNodesByLod[0] == 8 && stReturned.selectedNodesByLod[1] == 0 &&
+                    renderer.takePageRequests().empty(), "Reloading the child must hand off without double draw");
+        vClose = makeV2Cam(32.0, 24.0, -30.0);
+        std::cout << "PASS vertical LOD handoff through eviction and reload\n";
+
+        {
+            // 逐簇：粗页在两个八分区有面，只有一个子区已有可画细页时，粗页只应画剩下的簇。
+            V2GpuRenderer partial(gpu.device.Get(), RenderMode::StandaloneViewer, 4ULL * 1024ULL * 1024ULL);
+            partial.setWorldEpoch(24);
+            partial.setStyleTable(fixture.styles);
+            NodeQuadMesh coarse{};
+            coarse.key = {0xCAFEULL, 0, 2, 0, 0, 0};
+            coarse.revision = 1;
+            coarse.childMask = 0x03; // 八分区 0 与 1 都能细化
+            coarse.minCell = {0, 0, 0};
+            coarse.maxCell = {20, 2, 2};
+            coarse.channels[0] = {
+                packQuad(UnpackedQuad{.x = 1, .y = 1, .z = 1, .width = 2, .height = 2, .face = FaceDir::NegZ}),
+                packQuad(UnpackedQuad{.x = 17, .y = 1, .z = 1, .width = 2, .height = 2, .face = FaceDir::NegZ}),
+            };
+            require(rebuildOctantClusters(coarse), "Coarse fixture must cluster by octant");
+            require(coarse.octantQuadCount(0, 0) == 1 && coarse.octantQuadCount(0, 1) == 1,
+                    "Coarse fixture must place one quad in each of two octants");
+            auto fine = coarse;
+            fine.key = childOf(coarse.key, 0);
+            fine.childMask = 0;
+            fine.channels[0] = {packQuad(UnpackedQuad{.x = 1, .y = 1, .z = 1, .width = 2, .height = 2, .face = FaceDir::NegZ})};
+            require(rebuildOctantClusters(fine), "Leaf fixture carries no clusters");
+            check(gpu.alloc->Reset(), "Reset cluster alloc");
+            check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset cluster list");
+            const auto testFence = gpu.nextFence + 1;
+            require(partial.upsertNode(gpu.list.Get(), 24, coarse, testFence), "Upload coarse cluster page");
+            require(partial.upsertNode(gpu.list.Get(), 24, fine, testFence), "Upload fine child");
+            auto clusterAtt = att;
+            clusterAtt.submissionFence = testFence;
+            auto clusterOpts = opts;
+            clusterOpts.subdividePxSq = 4.0F;
+            clusterOpts.coarsenPxSq = 2.5F;
+            partial.recordPass(gpu.list.Get(), makeV2Cam(16., 16., -20.), clusterAtt, clusterOpts, gpu.queue.Get());
+            gpu.runAndWait();
+            partial.collectCompleted(testFence);
+            const auto clustered = partial.lastFrameStats();
+            std::cout << "  cluster probe: nodes=" << clustered.drawnNodes << " draws=" << clustered.indirectDraws[0]
+                      << " quads=" << clustered.drawnQuads[0] << " skipped=" << clustered.lodSkipped << "\n";
+            // 粗页只画未让位的那一个簇，细页画自己的整页：两次绘制、两个四边形，而不是整页粗几何。
+            require(clustered.drawnNodes == 2 && clustered.indirectDraws[0] == 2 &&
+                        clustered.drawnQuads[0] == 2,
+                    "A yielded octant must stop the coarse page from redrawing that cluster");
+            std::cout << "PASS partial octant yield draws only the unmatched clusters\n";
+        }
+
+        {
+            V2GpuRenderer rotation(gpu.device.Get(), RenderMode::StandaloneViewer, 4ULL * 1024ULL * 1024ULL);
+            rotation.setWorldEpoch(21);
+            rotation.setStyleTable(fixture.styles);
+            NodeQuadMesh parent{};
+            parent.key = {0xCAFEULL, 0, 1, 0, 0, 0};
+            parent.revision = 1;
+            parent.childMask = 1;
+            parent.minCell = {0, 0, 0};
+            parent.maxCell = {2, 1, 1};
+            const auto quad = packQuad(UnpackedQuad{.width = 1, .height = 1, .face = FaceDir::NegZ});
+            parent.channels[0] = {quad};
+            auto child = parent;
+            child.key = childOf(parent.key, 0);
+            child.childMask = 0;
+            child.channels[0].push_back(packQuad(UnpackedQuad{.x = 1, .width = 1, .height = 1, .face = FaceDir::NegZ}));
+            auto rotationOpts = opts;
+            rotationOpts.subdividePxSq = 36.0F;
+            rotationOpts.coarsenPxSq = 32.5F;
+            auto rotationAtt = att;
+            const auto draw = [&](double cameraZ, float yaw, bool upload = false) {
+                check(gpu.alloc->Reset(), "Reset rotation alloc");
+                check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset rotation list");
+                const auto fence = gpu.nextFence + 1;
+                if (upload) {
+                    require(rotation.upsertNode(gpu.list.Get(), 21, parent, fence), "Upload rotation parent");
+                    require(rotation.upsertNode(gpu.list.Get(), 21, child, fence), "Upload rotation child");
+                }
+                rotationAtt.submissionFence = fence;
+                rotation.recordPass(gpu.list.Get(), makeV2Cam(0.0, 0.0, cameraZ, yaw), rotationAtt, rotationOpts, gpu.queue.Get());
+                gpu.runAndWait();
+                rotation.collectCompleted(fence);
+                const auto stats = rotation.lastFrameStats();
+                require(stats.drawnNodes == 1 && stats.lodSkipped == 1 && stats.frustumCulled == 0,
+                        "Rotation LOD fixture must keep exactly one in-view level selected");
+                return stats.drawnQuads[0];
+            };
+            // 旧 clip-W 误差在两种朝向约为 16.6 和 21.6 px²，足以跨过滞回区间。
+            require(draw(-100.0, 0.0F, true) == 1 && draw(-100.0, 0.50F) == 1 && draw(-100.0, 0.0F) == 1,
+                    "Rotating a fixed camera must not switch LOD for a visible node");
+            require(draw(-75.0, 0.50F) == 2 && draw(-92.0, 0.0F) == 2 && draw(-100.0, 0.0F) == 1,
+                    "Actual translation must refine and coarsen through both hysteresis thresholds");
+            rotationOpts.subdividePxSq = 20.0F;
+            rotationOpts.coarsenPxSq = 18.0F;
+            require(draw(-100.0, 0.0F) == 2 && draw(-100.0, 0.50F) == 2 && draw(-100.0, 0.0F) == 2,
+                    "The screen-edge error bound must retain finer geometry at a fixed camera distance");
+            std::cout << "PASS fixed-camera finer selection and translation through GPU LOD hysteresis\n";
+        }
+
+        {
+            V2GpuRenderer edge(gpu.device.Get(), RenderMode::StandaloneViewer, 4ULL * 1024ULL * 1024ULL);
+            edge.setWorldEpoch(21);
+            edge.setStyleTable(fixture.styles);
+            NodeQuadMesh parent{};
+            parent.key = {0xCAFEULL, 0, 1, 0, 0, 0};
+            parent.revision = 1;
+            parent.childMask = 0x03;
+            parent.minCell = {7, 6, 24};
+            parent.maxCell = {10, 10, 25};
+            parent.channels[0] = {packQuad(UnpackedQuad{.x=7, .y=6, .z=24, .width=3, .height=4, .face=FaceDir::NegZ})};
+            auto child = parent;
+            child.key = childOf(parent.key, 0);
+            child.childMask = 0;
+            child.minCell = {14, 12, 10};
+            child.maxCell = {20, 20, 11};
+            child.channels[0] = {packQuad(UnpackedQuad{.x=14, .y=12, .z=10, .width=6, .height=8, .face=FaceDir::NegZ})};
+            auto edgeOptions = opts;
+            edgeOptions.enableHiZ = false;
+            edgeOptions.debugLegacyReady = true;
+            edgeOptions.traceSelectedKeys = true;
+            edgeOptions.watchedNode = std::array<std::int32_t, 5>{child.key.dimension, child.key.lod,
+                child.key.x, child.key.y, child.key.z};
+            auto edgeAtt = att;
+            std::vector<std::uint8_t> coarseOnlyPixels;
+            struct EdgeCase { float radius; bool diagonal, square; unsigned expectedLod; bool independentChild{}; };
+            for (const auto [radius, diagonal, square, level, independentChild] : std::array{
+                     EdgeCase{48.F, false, false, 0}, EdgeCase{100.F, false, false, 1},
+                     EdgeCase{48.F, false, false, 0}, EdgeCase{70.F, true, false, 0},
+                     EdgeCase{70.F, true, true, 1}, EdgeCase{70.F, true, false, 0},
+                     EdgeCase{100.F, false, false, 1, true}}) {
+                check(gpu.alloc->Reset(), "Reset edge alloc");
+                check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset edge list");
+                const auto fence = gpu.nextFence + 1;
+                if (edge.megaBufferStats().residentNodes == 0) {
+                    require(edge.upsertNode(gpu.list.Get(), 21, parent, fence), "Upload edge parent");
+                    require(edge.upsertNode(gpu.list.Get(), 21, child, fence), "Upload edge child");
+                }
+                if (independentChild) {
+                    auto staleParent = parent;
+                    staleParent.revision++;
+                    staleParent.childMask = 0x02;
+                    staleParent.faceOctants = 0xf0; // Coarse surface in the upper Z half only.
+                    require(edge.upsertNode(gpu.list.Get(), 21, staleParent, fence), "Upload parent without fine octant");
+                }
+                edgeOptions.maxRadiusBlocks = radius;
+                edgeOptions.retainCaptureStats = independentChild;
+                edgeAtt.submissionFence = fence;
+                edge.requestCutTrace();
+                auto edgeView = diagonal ? makeV2Cam(-40., 16., -12., 0.76F) : makeV2Cam(16., 16., -20.);
+                edgeView.terrainRadius = square ? radius : 0.F;
+                edgeView.depthCameraQpc = static_cast<std::int64_t>(fence * 10);
+                edgeView.latestCameraQpc = edgeView.depthCameraQpc + 3;
+                gpu.list->ClearRenderTargetView(edgeAtt.rtv, clr.Color, 0, nullptr);
+                edge.recordPass(gpu.list.Get(), edgeView, edgeAtt, edgeOptions, gpu.queue.Get());
+                const auto submittedEye = edgeView.cameraPosDouble;
+                edgeView.cameraPosDouble[1] += 100.; // 录制后修改调用方相机，不得污染异步回读。
+                gpu.runAndWait();
+                edge.collectCompleted(fence);
+                const auto stats = edge.lastFrameStats();
+                const auto capture = edge.takeCaptureStats();
+                require(capture.has_value() == independentChild, "Only the requested submission may retain capture stats");
+                if (capture) require(capture->submissionFence == fence && capture->worldEpoch == 21 &&
+                    capture->depthCameraQpc == stats.depthCameraQpc && capture->watchedSelected,
+                    "Capture must retain the watched decision from its exact GPU submission");
+                require(!edge.takeCaptureStats(), "Capture stats must be consumed once");
+                require(stats.submissionFence == fence && stats.worldEpoch == 21 &&
+                            stats.depthCameraQpc == static_cast<std::int64_t>(fence * 10) &&
+                            stats.latestCameraQpc == stats.depthCameraQpc + 3 && stats.cameraPosition == submittedEye,
+                        "GPU readback must retain the submitting camera and fence");
+                std::array<std::uint32_t, 2> expectedKeys{};
+                for (const auto& entry : edge.cutTrace()) {
+                    const auto hash = static_cast<std::uint32_t>(NodeKeyHash{}(entry.key));
+                    expectedKeys[0] ^= hash;
+                    expectedKeys[1] += hash * (hash | 1u);
+                }
+                require(stats.selectedKeyFingerprint == expectedKeys, "GPU selected-key fingerprint must match the expected cut");
+                require(stats.watchedNode == edgeOptions.watchedNode && stats.watchedResident &&
+                            stats.watchedSelected == (independentChild || level == 0),
+                        "Watched GPU page must distinguish resident fallback suppression from selection");
+                require(stats.watchedSelected ? stats.watchedSkipReason == 0 :
+                            stats.watchedSkipReason == 3 || stats.watchedSkipReason == 6,
+                        "Watched GPU decision must report ancestor suppression, not culling");
+                if (radius == 100.F && !diagonal) {
+                    auto pixels = readbackRgba(gpu, colorTex.Get(), W, H, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    if (!independentChild) {
+                        coarseOnlyPixels = std::move(pixels);
+                    } else {
+                        require(coarseOnlyPixels.size() == pixels.size(), "Missing same-pose coarse pixel control");
+                        unsigned newlyCovered = 0;
+                        for (std::size_t i = 0; i < pixels.size(); i += 4) {
+                            if (std::memcmp(coarseOnlyPixels.data() + i, coarseOnlyPixels.data(), 4) == 0 &&
+                                std::memcmp(pixels.data() + i, coarseOnlyPixels.data(), 4) != 0) ++newlyCovered;
+                        }
+                        require(newlyCovered > 100, "An independent child must actually cover previously clear pixels");
+                        std::cout << "PASS independent fine page reaches final color (new pixels=" << newlyCovered << ")\n";
+                    }
+                }
+                if (independentChild) {
+                    require(stats.drawnNodes == 2 && stats.selectedNodesByLod[0] == 1 && stats.selectedNodesByLod[1] == 1 &&
+                                edge.cutTrace().size() == 2,
+                            "An older parent with neither child nor face coverage in the octant must not suppress new detail");
+                    continue;
+                }
+                require(stats.drawnNodes == 1 && stats.selectedNodesByLod[level] == 1 &&
+                            edge.cutTrace().size() == 1 && edge.cutTrace().front().key.lod == level,
+                        "A radius-culled parent must not suppress a visible child; an eligible parent retains coverage");
+            }
+            std::cout << "PASS culled ancestor does not suppress valid fine terrain\n";
+        }
 
         // Verify Hi-Z occlusion culling with a full-screen foreground host depth occluder!
         D3D12_CLEAR_VALUE clrD{DXGI_FORMAT_D24_UNORM_S8_UINT, {}};
@@ -1407,6 +1807,70 @@ void testV2B1B2B3() {
         const auto stHiZ = renderer.lastFrameStats();
         require(stHiZ.hiZCulled == 8 && stHiZ.drawnNodes == 0,
                 "Conservative Hi-Z must cull all nodes strictly behind a close foreground occluder");
+        {
+            // The simplified parent is behind the host plane, but its finer surface is in front.
+            V2GpuRenderer split(gpu.device.Get(), RenderMode::StandaloneViewer, 4ULL * 1024ULL * 1024ULL);
+            split.setWorldEpoch(23);
+            split.setStyleTable(fixture.styles);
+            NodeQuadMesh coarse{};
+            coarse.key = {0xCAFEULL, 0, 1, 0, 0, 0};
+            coarse.revision = 1;
+            coarse.childMask = 0x03;
+            coarse.minCell = {7, 6, 24};
+            coarse.maxCell = {10, 10, 25};
+            coarse.channels[0] = {packQuad(UnpackedQuad{.x=7, .y=6, .z=24, .width=3, .height=4, .face=FaceDir::NegZ})};
+            auto fine = coarse;
+            fine.key = childOf(coarse.key, 0);
+            fine.childMask = 0;
+            fine.minCell = {14, 12, 10};
+            fine.maxCell = {20, 20, 11};
+            fine.channels[0] = {packQuad(UnpackedQuad{.x=14, .y=12, .z=10, .width=6, .height=8, .face=FaceDir::NegZ})};
+            check(gpu.alloc->Reset(), "Reset split Hi-Z allocator");
+            check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset split Hi-Z list");
+            D3D12_CLEAR_VALUE planeClear{DXGI_FORMAT_D24_UNORM_S8_UINT, {}};
+            planeClear.DepthStencil = {0.9973F, 0};
+            auto planeDepth = makeTex(gpu.device.Get(), W, H, DXGI_FORMAT_R24G8_TYPELESS, 1,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, &planeClear);
+            ComPtr<ID3D12DescriptorHeap> planeDsv, planeSrv;
+            check(gpu.device->CreateDescriptorHeap(&dsvHd, IID_PPV_ARGS(&planeDsv)), "split Hi-Z DSV");
+            check(gpu.device->CreateDescriptorHeap(&srvHd, IID_PPV_ARGS(&planeSrv)), "split Hi-Z SRV");
+            gpu.device->CreateDepthStencilView(planeDepth.Get(), &dsvd, planeDsv->GetCPUDescriptorHandleForHeapStart());
+            gpu.device->CreateShaderResourceView(planeDepth.Get(), &srvd, planeSrv->GetCPUDescriptorHandleForHeapStart());
+            gpu.list->ClearDepthStencilView(planeDsv->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH,
+                planeClear.DepthStencil.Depth, 0, 0, nullptr);
+            auto planeToSrv = dToSrv;
+            planeToSrv.Transition.pResource = planeDepth.Get();
+            gpu.list->ResourceBarrier(1, &planeToSrv);
+            const auto fence = gpu.nextFence + 1;
+            require(split.upsertNode(gpu.list.Get(), 23, coarse, fence), "Upload occluded coarse page");
+            require(split.upsertNode(gpu.list.Get(), 23, fine, fence), "Upload visible fine page");
+            auto splitAtt = att;
+            splitAtt.sceneDepthSrv = planeSrv->GetCPUDescriptorHandleForHeapStart();
+            splitAtt.submissionFence = fence;
+            auto splitOpts = opts;
+            splitOpts.debugLegacyReady = true;
+            splitOpts.watchedNode = std::array<std::int32_t, 5>{0, 0, 0, 0, 0};
+            auto splitView = makeV2Cam(16., 16., -20.);
+            splitView.enableDepthCompare = true;
+            // 先清除上一帧颜色；否则选中计数无法证明本次细页写入了像素。
+            gpu.list->ClearRenderTargetView(splitAtt.rtv, clr.Color, 0, nullptr);
+            split.recordPass(gpu.list.Get(), splitView, splitAtt, splitOpts, gpu.queue.Get());
+            gpu.runAndWait();
+            split.collectCompleted(fence);
+            const auto s = split.lastFrameStats();
+            require(s.hiZCulled == 1 && s.drawnNodes == 1 && s.watchedSelected,
+                    "Hi-Z occluded coarse fallback must not suppress the visible fine page");
+            const auto pixels = readbackRgba(gpu, colorTex.Get(), W, H, D3D12_RESOURCE_STATE_RENDER_TARGET);
+            unsigned covered = 0;
+            for (std::size_t i = 0; i < pixels.size(); i += 4) {
+                bool changed = false;
+                for (unsigned ch = 0; ch < 3; ++ch)
+                    changed |= std::abs(int(pixels[i + ch]) - int(std::lround(clr.Color[ch] * 255.F))) > 1;
+                covered += changed;
+            }
+            require(covered > 100, "Visible fine page must change final color after the clear");
+            std::cout << "PASS Hi-Z occluded fallback retains visible fine terrain (pixels=" << covered << ")\n";
+        }
         check(gpu.alloc->Reset(), "Reset ancestor-gap allocator");
         check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset ancestor-gap list");
         const auto fGap = gpu.nextFence + 1;
@@ -1423,6 +1887,186 @@ void testV2B1B2B3() {
         const auto gap = renderer.lastFrameStats();
         require(gap.drawnNodes == 1 && gap.lodSkipped == 8 && gap.pageMissCount == 1,
                 "A missing middle level must request the child and draw only the covering grandparent");
+        // The intermediate page can be evicted while the older grandparent still
+        // contains a coarse face in that octant, even if its child bit is absent.
+        check(gpu.alloc->Reset(), "Reset face-only ancestor allocator");
+        check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset face-only ancestor list");
+        const auto fFaceOnly = gpu.nextFence + 1;
+        ++grandparent.revision;
+        grandparent.childMask = 0;
+        grandparent.faceOctants = 1;
+        require(renderer.upsertNode(gpu.list.Get(), 20, grandparent, fFaceOnly), "Upload face-only grandparent");
+        att.submissionFence = fFaceOnly;
+        renderer.requestCutTrace();
+        renderer.recordPass(gpu.list.Get(), vClose, att, opts, gpu.queue.Get());
+        gpu.runAndWait();
+        renderer.collectCompleted(fFaceOnly);
+        const auto faceOnly = renderer.lastFrameStats();
+        require(faceOnly.drawnNodes == 1 && faceOnly.selectedNodesByLod[2] == 1 &&
+                    renderer.cutTrace().size() == 1 && renderer.cutTrace().front().key == grandparent.key,
+                "Face-only grandparent must not double draw an overlapping fine branch across an evicted middle page");
+        std::cout << "PASS face-only grandparent protects coverage across an evicted middle page\n";
+        // A resident meshless middle level must not trap selection at the coarse draw.
+        // Force the threshold between LOD2 and LOD1 at equal radial distance so the
+        // middle level cannot simply depend on its own ordinary subdivision decision.
+        renderer.setWorldEpoch(22);
+        att.sceneDepthSrv = {};
+        att.sceneDepthComputeReadable = false;
+        const float focalPx = std::abs(vClose.lodProjReverseZ[5]) * vClose.viewport.Height * 0.5F;
+        opts.subdividePxSq = opts.coarsenPxSq = 9.0F * focalPx * focalPx / (30.0F * 30.0F);
+        NodeQuadMesh coarse{};
+        coarse.key = {0xCAFEULL, 0, 2, 0, 0, 0};
+        coarse.revision = 1;
+        coarse.childMask = 0x01U;
+        coarse.minCell = {8, 6, 0};
+        coarse.maxCell = {9, 7, 1};
+        coarse.channels[0] = {packQuad(UnpackedQuad{.x = 8, .y = 6, .width = 1, .height = 1, .face = FaceDir::NegZ})};
+        NodeQuadMesh middle{};
+        middle.key = childOf(coarse.key, 0);
+        middle.revision = 1;
+        middle.childMask = 0x03U;
+        auto fine0 = coarse;
+        fine0.key = childOf(middle.key, 0);
+        fine0.childMask = 0;
+        fine0.minCell = {16, 20, 8};
+        fine0.maxCell = {18, 21, 9};
+        fine0.channels[0] = {
+            packQuad(UnpackedQuad{.x = 16, .y = 20, .z = 8, .width = 1, .height = 1, .face = FaceDir::NegZ}),
+            packQuad(UnpackedQuad{.x = 17, .y = 20, .z = 8, .width = 1, .height = 1, .face = FaceDir::NegZ}),
+        };
+        auto fine1 = fine0;
+        fine1.key = childOf(middle.key, 1);
+        opts.watchedNode = std::array<std::int32_t, 5>{middle.key.dimension, middle.key.lod,
+            middle.key.x, middle.key.y, middle.key.z};
+        const auto stMissingFine = drawLodUpdate([&](std::uint64_t fence) {
+            renderer.clearNodes(fence);
+            require(renderer.upsertNode(gpu.list.Get(), 22, fine0, fence), "Upload first fine descendant");
+            require(renderer.upsertNode(gpu.list.Get(), 22, middle, fence), "Upload meshless middle level");
+            require(renderer.upsertNode(gpu.list.Get(), 22, coarse, fence), "Upload coarse fallback");
+        });
+        const auto fineReqs = renderer.takePageRequests();
+        require(stMissingFine.drawnNodes == 1 && stMissingFine.drawnQuads[0] == 1,
+                "An incomplete meshless branch must retain only the coarse fallback draw");
+        require(fineReqs.size() == 1 && fineReqs[0].worldEpoch == 22 && fineReqs[0].nodeKey == middle.key &&
+                    fineReqs[0].missingChildMask == 0x02U,
+                "Request the missing fine descendant, not the already-resident meshless node");
+        const auto stFine = drawLodUpdate([&](std::uint64_t fence) {
+            require(renderer.upsertNode(gpu.list.Get(), 22, fine1, fence), "Upload requested fine descendant");
+        });
+        require(stFine.selectedNodesByLod[0] == 2 && stFine.selectedNodesByLod[2] == 0,
+                "LOD diagnostics must show the fine cut replacing its coarse fallback");
+        require(stFine.drawnNodes == 2 && stFine.drawnQuads[0] == 4 && stFine.pageMissCount == 0 &&
+                    renderer.takePageRequests().empty(),
+                "A fully covered meshless branch must select its descendants, even below its error threshold");
+        const auto middleWatch = opts.watchedNode;
+        opts.watchedNode = std::array<std::int32_t, 5>{coarse.key.dimension, coarse.key.lod,
+            coarse.key.x, coarse.key.y, coarse.key.z};
+        const auto stDeeper = drawLodUpdate([](std::uint64_t) {});
+        require(stDeeper.watchedSkipReason == 4 &&
+                    stDeeper.watchedChildMasks == std::array<std::uint8_t, 5>{1,1,1,0,1},
+                "Selected grandchildren must mark their containing octant without marking the direct child selected");
+        opts.watchedNode = middleWatch;
+        const auto stFineEvicted = drawLodUpdate([&](std::uint64_t fence) {
+            renderer.removeNode(22, fine1.key, fence);
+        });
+        require(stMissingFine.watchedChildMasks == std::array<std::uint8_t, 5>{3,1,1,0,0} &&
+                    stFine.watchedChildMasks == std::array<std::uint8_t, 5>{3,3,3,3,0} &&
+                    stFineEvicted.watchedChildMasks == std::array<std::uint8_t, 5>{3,1,1,0,0},
+                "Watched direct-child masks must describe the same-frame fallback and handoff");
+        opts.watchedNode.reset();
+        std::cout << "PASS watched child masks distinguish missing, selected and evicted fine pages\n";
+        const auto evictedReqs = renderer.takePageRequests();
+        require(stFineEvicted.drawnNodes == 1 && stFineEvicted.drawnQuads[0] == 1 && evictedReqs.size() == 1 &&
+                    evictedReqs[0].nodeKey == middle.key && evictedReqs[0].missingChildMask == 0x02U,
+                "Evicting fine coverage must restore the coarse fallback and request the missing descendant again");
+        const auto stNoDrawableFallback = drawLodUpdate([&](std::uint64_t fence) {
+            renderer.removeNode(22, coarse.key, fence);
+        });
+        const auto partialReqs = renderer.takePageRequests();
+        require(stNoDrawableFallback.drawnNodes == 1 && stNoDrawableFallback.drawnQuads[0] == 2 &&
+                    partialReqs.size() == 1 && partialReqs[0].nodeKey == middle.key &&
+                    partialReqs[0].missingChildMask == 0x02U && std::isfinite(partialReqs[0].priorityPxSq) &&
+                    partialReqs[0].priorityPxSq < opts.subdividePxSq,
+                "Without a drawable fallback, draw the known descendant and request only missing coverage at real priority");
+        std::cout << "PASS meshless middle-level fallback, descendant requests, refinement and eviction\n";
+
+        renderer.setWorldEpoch(25);
+        coarse.childMask = 0x03U;
+        middle.childMask = 0x01U;
+        middle.minCell = {16, 12, 0};
+        middle.maxCell = {17, 13, 1};
+        middle.channels[0] = {packQuad(UnpackedQuad{.x = 16, .y = 12, .width = 1, .height = 1, .face = FaceDir::NegZ})};
+        opts.subdividePxSq = opts.coarsenPxSq = 0.01F;
+        const auto prefetch = drawLodUpdate([&](std::uint64_t fence) {
+            renderer.clearNodes(fence);
+            require(renderer.upsertNode(gpu.list.Get(), 25, coarse, fence), "Upload covering root");
+            require(renderer.upsertNode(gpu.list.Get(), 25, middle, fence), "Upload ready intermediate sibling");
+        });
+        const auto prefetchRequests = renderer.takePageRequests();
+        require(prefetch.drawnNodes == 1 && prefetch.selectedNodesByLod[2] == 1 &&
+                    prefetchRequests.size() == 2 &&
+                    std::ranges::any_of(prefetchRequests, [&](const auto& r) {
+                        return r.nodeKey == middle.key && r.missingChildMask == 1;
+                    }), "Keep coarse coverage, but request fine terrain from the ready sibling while the other waits");
+        const auto handoff = drawLodUpdate([&](std::uint64_t fence) {
+            auto emptySibling = NodeQuadMesh{};
+            emptySibling.key = childOf(coarse.key, 1);
+            emptySibling.revision = 1;
+            emptySibling.knownEmpty = true;
+            require(renderer.upsertNode(gpu.list.Get(), 25, emptySibling, fence), "Resolve delayed sibling");
+            require(renderer.upsertNode(gpu.list.Get(), 25, fine0, fence), "Upload prefetched leaf");
+        });
+        require(handoff.drawnNodes == 1 && handoff.selectedNodesByLod[0] == 1 && handoff.pageMissCount == 0,
+                "Handoff must jump directly from LOD2 to the already prepared leaf without double drawing");
+        std::cout << "PASS fine prefetch while coarse ancestor retains coverage\n";
+
+        renderer.setWorldEpoch(23);
+        auto behind = middle;
+        behind.key = {0xCAFEULL, 0, 1, 0, 0, -6};
+        behind.childMask = 1;
+        behind.minCell = {15, 11, 0};
+        behind.maxCell = {17, 13, 2};
+        behind.channels[0] = {packQuad(UnpackedQuad{.x = 15, .y = 11, .width = 1, .height = 1, .face = FaceDir::NegZ})};
+        opts.maxRadiusBlocks = 512.0F;
+        opts.subdividePxSq = 0.01F;
+        opts.coarsenPxSq = 0.005F;
+        const auto outsideView = drawLodUpdate([&](std::uint64_t fence) {
+            renderer.clearNodes(fence);
+            require(renderer.upsertNode(gpu.list.Get(), 23, behind, fence), "Upload distant out-of-view parent");
+        });
+        const auto offscreenRequests = renderer.takePageRequests();
+        require(outsideView.drawnNodes == 0 && outsideView.frustumCulled == 1 &&
+                    offscreenRequests.size() == 1 && offscreenRequests[0].nodeKey == behind.key &&
+                    offscreenRequests[0].missingChildMask == 1,
+                "Live radius must request fine coverage behind a stationary camera without drawing off-screen");
+        opts.maxRadiusBlocks = 256.0F;
+        const auto outsideRadius = drawLodUpdate([](std::uint64_t) {});
+        require(outsideRadius.drawnNodes == 0 && renderer.takePageRequests().empty(),
+                "Off-screen prefetch must respect the configured radius");
+        std::cout << "PASS stationary off-screen refinement request inside live radius\n";
+
+        renderer.setWorldEpoch(24);
+        constexpr int requestCount = 513;
+        opts.maxRadiusBlocks = 4096.0F;
+        opts.subdividePxSq = opts.coarsenPxSq = 0.0001F;
+        const auto flood = drawLodUpdate([&](std::uint64_t fence) {
+            renderer.clearNodes(fence);
+            for (int i = 0; i < requestCount; ++i) {
+                behind.key = {0xCAFEULL, 0, 1, i % 23, 0, i / 23};
+                require(renderer.upsertNode(gpu.list.Get(), 24, behind, fence), "Upload request saturation fixture");
+            }
+        });
+        const auto firstWindow = renderer.takePageRequests();
+        require(flood.pageMissCount == 512 && firstWindow.size() == 512,
+                "A saturated frame must stay within the readback budget");
+        drawLodUpdate([](std::uint64_t) {});
+        const auto secondWindow = renderer.takePageRequests();
+        std::set<NodeKey> requested;
+        for (const auto& req : firstWindow) requested.insert(req.nodeKey);
+        for (const auto& req : secondWindow) requested.insert(req.nodeKey);
+        require(requested.size() == requestCount,
+                "Persistent misses must not starve other nodes while the camera is stationary");
+        std::cout << "PASS saturated page requests rotate within budget without camera movement\n";
         std::cout << "PASS B2 Parent/Child LOD swap, PageMissRequest (0xF0), Hi-Z occlusion (8/8 culled, gpuMs="
                   << stHiZ.gpuTotalMs << ")\n";
     }
@@ -1577,28 +2221,30 @@ void testV2B1B2B3() {
                 "Classic 1x SRV Standard-Z");
         runMode(RenderMode::VanillaClassicDx12, DXGI_FORMAT_R8G8B8A8_UNORM, 2, false, true, false, true, 1.0F,
                 "Classic 2x MSAA HW-DSV");
+        runMode(RenderMode::VanillaClassicDx12, DXGI_FORMAT_R8G8B8A8_UNORM, 4, false, true, false, true, 1.0F,
+                "Classic 4x MSAA HW-DSV (live attachment sample count)");
 
-        // Classic 2x MSAA HW-DSV two-pass (clearDepthOnly + classicFogDistance):
-        // All fixture geometry is within 0.72 * classicFogDistance (Pass 1 discards it);
-        // Pass 2 (ClassicSkyRemainder) must fill the clear-sky right half while protecting foreground left half!
-        {
+        // Classic HW-DSV: both live clear-only and the optional fog-band path
+        // must distinguish untouched depth from the last occupied D24 step.
+        for (const UINT sampleCount : {2u, 4u}) {
             V2GpuRenderer msaaR(gpu.device.Get(), RenderMode::VanillaClassicDx12, 4ULL * 1024ULL * 1024ULL);
             msaaR.setWorldEpoch(1);
             msaaR.setStyleTable(fixture.styles);
             D3D12_CLEAR_VALUE clrC{};
             clrC.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
             clrC.Color[0] = 0.04F; clrC.Color[1] = 0.08F; clrC.Color[2] = 0.16F; clrC.Color[3] = 1.0F;
-            auto colorTex = makeTex(gpu.device.Get(), W, H, DXGI_FORMAT_R8G8B8A8_UNORM, 2,
+            auto colorTex = makeTex(gpu.device.Get(), W, H, DXGI_FORMAT_R8G8B8A8_UNORM, sampleCount,
                                     D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, &clrC);
             auto resolved = makeTex(gpu.device.Get(), W, H, DXGI_FORMAT_R8G8B8A8_UNORM, 1,
                                     D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_RESOLVE_DEST, nullptr);
             D3D12_CLEAR_VALUE clrSkyD{DXGI_FORMAT_D24_UNORM_S8_UINT, {}};
             clrSkyD.DepthStencil = {1.0F, 0};
             D3D12_CLEAR_VALUE clrFgD{DXGI_FORMAT_D24_UNORM_S8_UINT, {}};
-            clrFgD.DepthStencil = {0.5F, 0};
-            auto skyDepthTex = makeTex(gpu.device.Get(), W, H, DXGI_FORMAT_R24G8_TYPELESS, 2,
+            const float occupiedDepth = std::nextafter(1.0F, 0.0F);
+            clrFgD.DepthStencil = {occupiedDepth, 0};
+            auto skyDepthTex = makeTex(gpu.device.Get(), W, H, DXGI_FORMAT_R24G8_TYPELESS, sampleCount,
                                        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, &clrSkyD);
-            auto fgDepthTex = makeTex(gpu.device.Get(), W, H, DXGI_FORMAT_R24G8_TYPELESS, 2,
+            auto fgDepthTex = makeTex(gpu.device.Get(), W, H, DXGI_FORMAT_R24G8_TYPELESS, sampleCount,
                                       D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, &clrFgD);
             D3D12_DESCRIPTOR_HEAP_DESC rtvHd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
             D3D12_DESCRIPTOR_HEAP_DESC dsvHd{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0};
@@ -1637,7 +2283,10 @@ void testV2B1B2B3() {
             vM.outputSrgbEncode = true;
             vM.enableDepthCompare = true;
 
-            const auto runMsaaCase = [&](D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle, float clearDepthVal, bool uploadNodes) {
+            const auto runMsaaCase = [&](D3D12_CPU_DESCRIPTOR_HANDLE dsvHandle, float clearDepthVal, bool uploadNodes,
+                                         UINT occupiedSamples = 0, std::vector<std::uint8_t>* rgba = nullptr,
+                                         const NodeQuadMesh* changedPage = nullptr, bool evict = false,
+                                         std::vector<float>* lodDepth = nullptr) {
                 check(gpu.alloc->Reset(), "Reset msaa2 alloc");
                 check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset msaa2 list");
                 const auto fM = gpu.nextFence + 1;
@@ -1646,19 +2295,41 @@ void testV2B1B2B3() {
                         require(msaaR.upsertNode(gpu.list.Get(), 1, m, fM), "MSAA2 node upload failed");
                     }
                 }
+                if (changedPage) {
+                    if (evict) msaaR.removeNode(1, changedPage->key, fM);
+                    else require(msaaR.upsertNode(gpu.list.Get(), 1, *changedPage, fM), "Restore missing fixture page");
+                }
                 gpu.list->ClearRenderTargetView(rtvH->GetCPUDescriptorHandleForHeapStart(), clrC.Color, 0, nullptr);
                 gpu.list->ClearDepthStencilView(dsvHandle, D3D12_CLEAR_FLAG_DEPTH, clearDepthVal, 0, 0, nullptr);
+                std::optional<decltype(gpu.drawOccluder(dsvHandle, W, H, sampleCount))> mixed;
+                if (occupiedSamples) {
+                    mixed = gpu.drawOccluder(dsvHandle, W, H, sampleCount, occupiedDepth, occupiedSamples);
+                }
                 HostFrameAttachments attM{};
                 attM.rtv = rtvH->GetCPUDescriptorHandleForHeapStart();
                 attM.rtvFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
                 attM.hostDsv = dsvHandle;
                 attM.hostDsvFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
-                attM.hostSampleCount = 2;
+                attM.hostSampleCount = sampleCount;
                 attM.submissionFence = fM;
                 V2PassOptions oM{};
                 oM.enableHiZ = true;
                 oM.enableLodSelection = false;
+                std::optional<ClearDepthSample> depthSample;
+                if (lodDepth) {
+                    depthSample.emplace(gpu.device.Get(), W, H, DXGI_SAMPLE_DESC{sampleCount, 0});
+                    depthSample->prepareLodDepth(gpu.device.Get());
+                    require(depthSample->prepareColor(gpu.device.Get(), colorTex.Get(), DXGI_FORMAT_R8G8B8A8_UNORM),
+                        "Expected supported Classic color attachment");
+                    depthSample->record(gpu.list.Get(), dsvHandle);
+                    attM.inspectLodDepthContext = &*depthSample;
+                    attM.inspectLodDepth = [](ID3D12GraphicsCommandList* list, ID3D12Resource* opaque,
+                                              ID3D12Resource* transparent, void* context) noexcept {
+                        static_cast<ClearDepthSample*>(context)->recordLodDepth(list, opaque, transparent);
+                    };
+                }
                 msaaR.recordPass(gpu.list.Get(), vM, attM, oM, gpu.queue.Get());
+                if (depthSample) depthSample->recordColor(gpu.list.Get());
                 D3D12_RESOURCE_BARRIER toRes{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {}};
                 toRes.Transition = {colorTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                     D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_RESOLVE_SOURCE};
@@ -1674,14 +2345,116 @@ void testV2B1B2B3() {
                 for (std::size_t i = 0; i < W * H; ++i) {
                     if (bytes[i * 4] != bg[0] || bytes[i * 4 + 1] != bg[1] || bytes[i * 4 + 2] != bg[2]) ++drawn;
                 }
+                if (rgba) *rgba = bytes;
+                if (lodDepth) {
+                    require(depthSample->readColor() == bytes, "Same-submission Classic color must match the reference resolve");
+                    *lodDepth = depthSample->readLodDepth();
+                    require(lodDepth->size() == W * H && std::ranges::all_of(*lodDepth, [](float z) {
+                        return std::isfinite(z) && z >= 0.F && z <= 1.F;
+                    }), "Expected complete reverse-Z depth attachment capture");
+                    const auto counts = depthSample->readCounts();
+                    for (UINT y = 0; y < H; ++y) for (UINT x = 0; x < W; ++x) {
+                        const unsigned expected = x < W / 2 ? 4 - std::popcount(occupiedSamples) : 4;
+                        require(counts[y * W + x] == expected, "Native clear mask must match the same submission");
+                    }
+                }
                 return drawn;
             };
             const auto skyFilled = runMsaaCase(skyDsv, 1.0F, true);
-            const auto fgProtected = runMsaaCase(fgDsv, 0.5F, false);
-            require(fgProtected == 0 && skyFilled == 41899,
-                    "Classic 2x MSAA Pass 2 (ClassicSkyRemainder) must fill all 41899 clear-sky pixels while protecting foreground depth");
-            std::cout << "PASS B3 Classic 2x MSAA ClassicSkyRemainder (fgProtected=0, skyFilled="
-                      << skyFilled << ")\n";
+            const auto fgWrites = runMsaaCase(fgDsv, occupiedDepth, false);
+            require(fgWrites == 0 && skyFilled == 41899,
+                    "Classic MSAA sky remainder must fill sky but preserve the last occupied D24 step");
+            vM.classicFogDistance = 0.0F; // 实际 Classic 通道不启用雾带混合。
+            const auto liveSkyFilled = runMsaaCase(skyDsv, 1.0F, false);
+            const auto liveFgWrites = runMsaaCase(fgDsv, occupiedDepth, false);
+            require(liveFgWrites == 0 && liveSkyFilled == skyFilled,
+                    "Classic MSAA live clear-only must preserve the last occupied D24 step without losing sky coverage");
+            std::cout << "PASS B3 Classic " << sampleCount << "x MSAA exact D24 ownership (skyFilled="
+                      << liveSkyFilled << ")\n";
+            if (sampleCount == 4) {
+                std::vector<std::uint8_t> sky, foreground, mixedEdge;
+                runMsaaCase(skyDsv, 1.0F, false, 0, &sky);
+                runMsaaCase(fgDsv, occupiedDepth, false, 0, &foreground);
+                // Write native depth to 1, 2 and 3 samples of the same pixel in turn.
+                for (UINT occupied : {1u, 2u, 3u}) {
+                    runMsaaCase(skyDsv, 1.0F, false, (1u << occupied) - 1, &mixedEdge);
+                    unsigned tested = 0;
+                    for (UINT y = 0; y < H; ++y) for (UINT x = 0; x < W; ++x) {
+                        const auto i = (y * W + x) * 4;
+                        if (x < W / 2 && std::abs(int(sky[i]) - int(foreground[i])) > 8) ++tested;
+                        for (unsigned c = 0; c < 3; ++c) {
+                            const auto j = i + c;
+                            const int expected = x < W / 2
+                                ? (sky[j] * (4 - occupied) + foreground[j] * occupied + 2) / 4
+                                : sky[j];
+                            require(std::abs(int(mixedEdge[j]) - expected) <= 1,
+                                    "Classic mixed MSAA pixel must fill only its clear samples");
+                        }
+                    }
+                    require(tested > 100, "Mixed MSAA fixture needs visible terrain behind the native mask");
+                }
+                std::cout << "PASS B3 Classic 4x MSAA mixed native/sky depth at 1/2/3 occupied samples\n";
+
+                // 原版实机使用强类型 D24，不建立深度 SRV。逐样本比较后仅解析颜色掩码。
+                auto typedDepth = makeTex(gpu.device.Get(), W, H, DXGI_FORMAT_D24_UNORM_S8_UINT, 4,
+                    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, &clrSkyD);
+                gpu.device->CreateDepthStencilView(typedDepth.Get(), &dsvd, skyDsv);
+                const ClearDepthSample probe(gpu.device.Get(), W, H, {4, 0});
+                for (UINT occupied = 0; occupied <= 4; ++occupied) {
+                    check(gpu.alloc->Reset(), "Reset clear-depth probe allocator");
+                    check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset clear-depth probe list");
+                    gpu.list->ClearDepthStencilView(skyDsv, D3D12_CLEAR_FLAG_DEPTH, 1.0F, 0, 0, nullptr);
+                    std::optional<decltype(gpu.drawOccluder(skyDsv, W, H, 4))> native;
+                    if (occupied) native = gpu.drawOccluder(skyDsv, W, H, 4, occupiedDepth, (1u << occupied) - 1u);
+                    probe.record(gpu.list.Get(), skyDsv);
+                    gpu.runAndWait();
+                    const auto mask = probe.readCounts();
+                    for (UINT y = 0; y < H; ++y) for (UINT x = 0; x < W; ++x) {
+                        const auto expected = x < W / 2 ? 4 - occupied : 4;
+                        require(mask[y * W + x] == expected,
+                            "Typed D24 clear probe must count only exact clear samples");
+                    }
+                }
+                gpu.device->CreateDepthStencilView(skyDepthTex.Get(), &dsvd, skyDsv);
+                gpu.device->CreateRenderTargetView(colorTex.Get(), nullptr, rtvH->GetCPUDescriptorHandleForHeapStart());
+                std::cout << "PASS typed D24 4x hardware probe counts 0..4 clear samples without depth SRV\n";
+
+                // 同一相机与原版深度：仅逐出并恢复一个远景页，读回每帧最终颜色。
+                constexpr UINT nativeSamples = 0x03;
+                const auto& page = fixture.meshes.at(1);
+                std::vector<std::uint8_t> before, missingPage, restoredPage, fullyNative;
+                std::vector<float> beforeDepth, missingDepth, restoredDepth;
+                runMsaaCase(skyDsv, 1.0F, false, nativeSamples, &before, nullptr, false, &beforeDepth);
+                runMsaaCase(skyDsv, 1.0F, false, nativeSamples, &missingPage, &page, true, &missingDepth);
+                const auto missingStats = msaaR.lastFrameStats();
+                runMsaaCase(skyDsv, 1.0F, false, nativeSamples, &restoredPage, &page, false, &restoredDepth);
+                require(restoredDepth == beforeDepth, "Restoring page must recover the original LOD depth");
+                const auto restoredStats = msaaR.lastFrameStats();
+                require(missingStats.drawnNodes + 1 == restoredStats.drawnNodes && restoredPage == before,
+                        "Restoring a missing page must recover the original selection count and color");
+                runMsaaCase(fgDsv, occupiedDepth, false, 0, &fullyNative);
+                unsigned recoveredUnderMixedDepth = 0, recoveredFromClearLodDepth = 0;
+                for (UINT y = 0; y < H; ++y) for (UINT x = 0; x < W / 2; ++x) {
+                    const auto i = (y * W + x) * 4;
+                    if (std::memcmp(missingPage.data() + i, fullyNative.data() + i, 3) == 0 &&
+                        std::memcmp(restoredPage.data() + i, missingPage.data() + i, 3) != 0) {
+                        for (unsigned c = 0; c < 3; ++c) {
+                            const auto j = i + c;
+                            const int expected = (sky[j] + foreground[j] + 1) / 2;
+                            require(std::abs(int(restoredPage[j]) - expected) <= 1,
+                                    "Restored page must fill only the clear samples of the fixture pixel");
+                        }
+                        if (missingDepth[i / 4] == 0.F && restoredDepth[i / 4] > 0.F)
+                            ++recoveredFromClearLodDepth;
+                        ++recoveredUnderMixedDepth;
+                    }
+                }
+                require(recoveredUnderMixedDepth > 100 && recoveredFromClearLodDepth > 100,
+                        "Page must recover both empty LOD depth and final color under mixed native depth");
+                std::cout << "PASS B3 Classic 4x MSAA restored page fills mixed-depth pixels="
+                          << recoveredUnderMixedDepth << " recoveredFromClearLodDepth="
+                          << recoveredFromClearLodDepth << "\n";
+            }
         }
         runMode(RenderMode::VanillaClassicDx12, DXGI_FORMAT_R8G8B8A8_UNORM, 1, false, false, false, true, 1.0F,
                 "Classic No-Depth Fallback");
@@ -1761,6 +2534,18 @@ void testV2B1B2B3() {
             for (unsigned i = 1; i <= 3; ++i)
                 require(px[i][3] <= -1024.0F && px[i][3] >= -1031.0F && px[i][2] >= 0,
                         "Arke direction rows must carry a signed projection marker and cannot be water");
+            const auto unguarded = XMMatrixMultiply(viewM, revProj);
+            XMStoreFloat4x4(&tmp, unguarded);
+            for (unsigned row = 1; row <= 3; ++row) {
+                const unsigned column = row == 3 ? 3 : row - 1;
+                const float scale = row == 3 ? 1.0F : 0.98F;
+                const auto signs = static_cast<unsigned>(-1024.0F - px[row][3]);
+                for (unsigned axis = 0; axis < 3; ++axis) {
+                    const float value = (signs & (1u << axis)) ? -px[row][axis] : px[row][axis];
+                    require(std::abs(value - tmp.m[axis][column] * scale) < 1e-5F,
+                            "Arke export must describe the widened raster projection, without scaling view depth");
+                }
+            }
             std::size_t opaquePx = 0, cutoutPx = 0, waterOverBedPx = 0;
             for (std::size_t i = 1; i < px.size(); ++i) {
                 const auto [r, g, b, a] = px[i];
@@ -1825,17 +2610,11 @@ void testV2BridgeQueueAndFeedback() {
         // Inactive bridge rejects uploads cleanly without blocking.
         require(!bridge.tryEnqueueV2Node(5, fixture.meshes[0]), "Inactive bridge must reject v2 upload");
         require(!bridge.removeV2Node(5, fixture.meshes[0].key), "Inactive bridge must reject v2 remove");
-        // Verify exact WorldSessionConfig::NodeOutput / nodeRequests signature compatibility.
-        const auto nodeOut = [&](std::int64_t ep, NodeKey k, const VoxelNode* n,
-                                 const NodeNeighbors& nb, const ColorLut& lut) -> bool {
-            return bridge.deliverV2VoxelNode(ep, k, n, nb, lut);
-        };
-        const auto nodeReq = [&](std::int64_t ep) -> std::vector<NodeKey> {
-            return bridge.takeV2RequestedChildren(ep);
-        };
-        require(!nodeOut(5, fixture.meshes[0].key, nullptr, NodeNeighbors{}, colors),
-                "Inactive deliverV2VoxelNode must reject cleanly");
-        require(nodeReq(5).empty(), "Fresh takeV2RequestedChildren must be empty");
+        require(!bridge.deliverV2Mesh(5, fixture.meshes[0].key, nullptr, {}),
+                "Inactive mesh delivery must reject retirement cleanly");
+        require(!bridge.deliverV2Mesh(5, fixture.meshes[0].key, &fixture.meshes[0], fixture.styles.entries()),
+                "Inactive bridge must reject prepared meshes");
+        require(bridge.takeV2RequestedChildren(5).empty(), "Fresh takeV2RequestedChildren must be empty");
         require(bridge.takeV2PageRequests().empty(), "Fresh bridge must have no page-miss requests");
         const auto diag = bridge.diagnostics();
         require(diag.find("v2Nodes=0") != std::string::npos && diag.find("v2Pending=0") != std::string::npos,
@@ -1938,8 +2717,16 @@ void testV2BridgeQueueAndFeedback() {
     renderFrame(42);
     require(queue.uploadedNodeCount(42) == 5 && queue.pendingCount() == 0,
             "Render thread must consume parent + 4 children and ignore coalesced transient");
+    const auto initialUploads = queue.uploadFrameStats();
+    require(initialUploads.submissionFence == completedFence && initialUploads.recordedBytes > 0 &&
+                initialUploads.acceptedNodes == 5 && initialUploads.retriedNodes == 0,
+            "Upload metrics must describe the batch recorded at the frame fence");
     // Frame 2: collects Frame 1 readback and publishes GPU PageMissRequest back to game thread!
     renderFrame(42);
+    const auto idleUploads = queue.uploadFrameStats();
+    require(idleUploads.submissionFence == completedFence && idleUploads.recordedBytes == 0 &&
+                idleUploads.acceptedNodes == 0,
+            "Idle recording must not reuse upload counts from the prior frame");
     // Stale epoch query must NOT drain epoch 42's requests!
     require(queue.takeRequestedChildren(41).empty(), "Stale epoch takeRequestedChildren must return empty");
     const auto missingKids = queue.takeRequestedChildren(42);
@@ -2147,6 +2934,10 @@ void testV2BridgeQueueAndFeedback() {
         (void)queue.consumeToRenderer(gpu.list.Get(), rCap, 77, fFill, fFail,
                                       generation, styleRevision, atlasRevision, gpu.queue.Get());
         require(queue.pendingCount() == 1, "GPU budget rejection lost the pending replacement");
+        const auto failedUpload = queue.uploadFrameStats();
+        require(failedUpload.submissionFence == fFail && failedUpload.recordedBytes == 0 &&
+                    failedUpload.acceptedNodes == 0 && failedUpload.retriedNodes == 1,
+                "Rejected replacement must count as a retry, not a recorded upload");
 
         // Old rev1 allocation MUST NOT be retired or altered!
         const auto statsAfterFail = rCap.megaBufferStats();
@@ -2192,6 +2983,29 @@ int main() {
     try {
         testTrackerLifetime();
         testSplicePlannerAllModes();
+        {
+            // 3LR 只接管 Z 范围；X/Y 映射（含宿主可能写入的亚像素偏移）必须原样保留，
+            // 否则近远景会相对原版地形错开。
+            horizon::rd::live::Matrix4 scene{};
+            scene[0] = 1.732F; scene[5] = 2.309F;
+            scene[8] = 0.125F; scene[9] = -0.0625F;      // 非对称视锥/倾斜
+            scene[12] = 0.00195F; scene[13] = -0.00098F; // 亚像素偏移
+            scene[11] = 1.0F; scene[10] = -1.0F / 1023.0F; scene[14] = 1024.0F / 1023.0F;
+            const auto lod = horizon::rd::live::makeLodProjReverseZ(scene, 1.0F, 8192.0F);
+            for (const auto index : {0, 1, 4, 5, 8, 9, 12, 13}) {
+                require(lod[index] == scene[index], "LOD projection must preserve the host X/Y mapping");
+            }
+            const auto ndcZ = [&](float z) { return (z * lod[10] + lod[14]) / (z * lod[11]); };
+            require(std::abs(ndcZ(1.0F) - 1.0F) < 1e-4F && std::abs(ndcZ(8192.0F)) < 1e-4F,
+                    "LOD projection must map its own near plane to 1 and far plane to 0");
+            auto rh = scene;
+            rh[11] = -1.0F; rh[10] = 0;  rh[14] = 0;
+            const auto lodRh = horizon::rd::live::makeLodProjReverseZ(rh, 1.0F, 8192.0F);
+            require(lodRh[11] == -1.0F && lodRh[10] > 0.0F &&
+                    std::abs((-8192.0F * lodRh[10] + lodRh[14]) / (-8192.0F * lodRh[11])) < 1e-4F,
+                    "Right-handed projections keep their w sign and still map far to 0");
+            std::cout << "PASS LOD projection preserves host X/Y mapping and only replaces depth range\n";
+        }
         testV2B1B2B3();
         testV2BridgeQueueAndFeedback();
         D3d12RenderBridge bridge;

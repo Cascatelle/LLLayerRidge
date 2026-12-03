@@ -1,0 +1,65 @@
+{
+  "namespace": "hud",
+  "3lr_loading_status": {
+    "type": "image",
+    "size": ["100%c + 10px", "100%c + 6px"],
+    "texture": "textures/ui/Black",
+    "alpha": 0.65,
+    "layer": 10,
+    "visible": false,
+    "bindings": [
+      {"binding_type": "global", "binding_name": "$3lr_loading_visible", "binding_name_override": "#visible", "binding_condition": "always"}
+    ],
+    "controls": [
+      {
+        "status_text": {
+          "type": "label",
+          "text": "#text",
+          "localize": false,
+          "shadow": true,
+          "text_alignment": "$3lr_loading_align",
+          "bindings": [
+            {"binding_type": "global", "binding_name": "#3lr_loading_text", "binding_name_override": "#text", "binding_condition": "always_when_visible"}
+          ]
+        }
+      }
+    ]
+  },
+  "root_panel": {
+    "modifications": [
+      {
+        "array_name": "controls",
+        "operation": "insert_back",
+        "value": [
+          {
+            "3lr_loading_upper_left@hud.3lr_loading_status": {
+              "$3lr_loading_visible": "#3lr_loading_upper_left",
+              "$3lr_loading_align": "left",
+              "anchor_from": "top_left",
+              "anchor_to": "top_left",
+              "offset": [6, 6]
+            }
+          },
+          {
+            "3lr_loading_upper_center@hud.3lr_loading_status": {
+              "$3lr_loading_visible": "#3lr_loading_upper_center",
+              "$3lr_loading_align": "center",
+              "anchor_from": "top_middle",
+              "anchor_to": "top_middle",
+              "offset": [0, 6]
+            }
+          },
+          {
+            "3lr_loading_upper_right@hud.3lr_loading_status": {
+              "$3lr_loading_visible": "#3lr_loading_upper_right",
+              "$3lr_loading_align": "right",
+              "anchor_from": "top_right",
+              "anchor_to": "top_right",
+              "offset": [-6, 6]
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

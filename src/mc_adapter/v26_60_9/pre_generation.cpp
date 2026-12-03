@@ -50,23 +50,38 @@ struct PreGeneration::Job {
     int dimension;
     ChunkPos center;
     unsigned radius, total, firstSide;
+    bool background{}; // 单列补洞：不占用用户可见的预生成进度
     ChunkPos target(unsigned i) const { return targetAt(center,i,firstSide); }
     std::shared_ptr<std::atomic_uint> committed{std::make_shared<std::atomic_uint>(0)};
     std::atomic<State> state{State::Running};
     unsigned loggedPercent{};
+    std::atomic_uint submitted{}, serverTicks{};
+    std::atomic<Clock::duration::rep> lastServerTick{Clock::now().time_since_epoch().count()};
 };
 
 void PreGeneration::request(Level* server, std::int64_t epoch, int dimension, ChunkPos center, unsigned radius, unsigned firstSide) {
     std::lock_guard lock(mutex_);
-    if (job_ && job_->epoch == epoch && job_->state == State::Running) return;
-    radius = std::clamp(radius,ui::SettingsMenu::kMinRadiusChunks,ui::SettingsMenu::kMaxRadiusChunks);
+    radius = std::clamp(radius,ui::kMinRadiusChunks, ui::kMaxRadiusChunks);
+    if (job_ && job_->epoch == epoch && job_->radius == radius && job_->state == State::Running) return;
+    if (job_) {
+        auto running = State::Running;
+        job_->state.compare_exchange_strong(running, State::Cancelled);
+    }
     const unsigned width = radius * 2 + 1;
     job_.reset(new Job{server, epoch, dimension, center, radius, width * width, firstSide});
     if (!epoch) job_->state = State::NoWorld;
     else if (!server) job_->state = State::Unavailable;
     else if (auto mod = ll::mod::NativeMod::current())
-        mod->getLogger().info("Terrain generation started center=({}, {}) radius={} total={} epoch={}",
+        mod->getLogger().info("LLLayerRidge Terrain generation started center=({}, {}) radius={} total={} epoch={}",
             center.x, center.z, radius, job_->total, epoch);
+}
+
+bool PreGeneration::requestColumn(Level* server, std::int64_t epoch, int dimension, ChunkPos target) {
+    if (!server || epoch <= 0) return false;
+    std::lock_guard lock(mutex_);
+    if (job_ && job_->state == State::Running) return false;
+    job_.reset(new Job{server, epoch, dimension, target, 0, 1, 0, true});
+    return true;
 }
 
 void PreGeneration::cancel() {
@@ -82,7 +97,19 @@ void PreGeneration::clear() {
 ui::GenerationProgress PreGeneration::progress() {
     std::lock_guard lock(mutex_);
     if (!job_) return {};
-    return {job_->state.load(),job_->committed->load(),job_->total,job_->radius};
+    // 单列补洞只写日志；面板和 HUD 继续显示用户自己的批量任务状态。
+    if (job_->background) return {};
+    const auto state = job_->state.load();
+    const auto lastTick = Clock::time_point{Clock::duration{job_->lastServerTick.load()}};
+    return {state, job_->committed->load(), job_->total, job_->radius,
+            state == State::Running && Clock::now() - lastTick >= std::chrono::seconds(2)};
+}
+
+std::optional<PreGeneration::PipelineProgress> PreGeneration::pipelineProgress() {
+    std::lock_guard lock(mutex_);
+    if (!job_ || job_->state != State::Running) return std::nullopt;
+    return PipelineProgress{job_->epoch, job_->submitted.load(), job_->committed->load(),
+        job_->serverTicks.load(), Clock::time_point{Clock::duration{job_->lastServerTick.load()}}};
 }
 
 void PreGeneration::release(Level* level) {
@@ -120,7 +147,7 @@ void PreGeneration::ensureArea(Level& level, ChunkPos pos) {
     }
     const auto bounds = chunkBounds(pos,previous);
     const auto id = mce::UUID::random();
-    const auto ticket = manager.addTransientScopedArea(active_->dimension,"HorizonBedrock",id.a,id,bounds);
+    const auto ticket = manager.addTransientScopedArea(active_->dimension,"LLLayerRidge",id.a,id,bounds);
     if (static_cast<bool>(*ticket.mUuid)) area_ = *ticket.mUuid;
 }
 
@@ -131,6 +158,8 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
     if (active_ && (owner_ != &level || job != active_ || !job || job->state != State::Running || job->epoch != epoch))
         release(&level);
     if (!job || job->server != &level || job->epoch != epoch || job->state != State::Running) return;
+    job->lastServerTick.store(Clock::now().time_since_epoch().count());
+    ++job->serverTicks;
     if (engine.stats().failedWorldEpoch == epoch) {
         auto running = State::Running;
         job->state.compare_exchange_strong(running,State::Failed);
@@ -138,18 +167,26 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
         return;
     }
     if (!active_) {
-        if (auto mod = ll::mod::NativeMod::current()) mod->getLogger().info("Terrain generation attached to integrated server");
+        if (auto mod = ll::mod::NativeMod::current()) mod->getLogger().info("LLLayerRidge Terrain generation attached to integrated server");
         active_ = job;
         owner_ = &level;
         serverThread_ = std::this_thread::get_id();
         next_ = areaEnd_ = 0;
         idleTicks_ = lastCommitted_ = 0;
+        sampledHighWater_ = 0;
+        waitStage_ = "starting";
     }
+    // 发布本 tick 已交付的列数，包括从回执复用的列。
+    struct PublishSubmitted {
+        Job& job;
+        const unsigned& next;
+        ~PublishSubmitted() { job.submitted.store(next); }
+    } publishSubmitted{*job, next_};
     const unsigned done = job->committed->load();
     const unsigned pct = static_cast<unsigned>(std::uint64_t{done} * 100 / job->total);
     if (pct / 10 > job->loggedPercent / 10) {
         job->loggedPercent = pct;
-        if (auto mod = ll::mod::NativeMod::current()) mod->getLogger().info("Terrain generation committed {}/{} ({}%)", done,job->total,pct);
+        if (auto mod = ll::mod::NativeMod::current()) mod->getLogger().info("LLLayerRidge Terrain generation committed {}/{} ({}%)", done,job->total,pct);
     }
     if (done != lastCommitted_) { lastCommitted_ = done; idleTicks_ = 0; }
     auto running = State::Running;
@@ -160,26 +197,30 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
     }
     if (++idleTicks_ > 2400) {
         job->state.compare_exchange_strong(running,State::Failed);
-        if (auto mod = ll::mod::NativeMod::current()) mod->getLogger().error("Terrain generation stalled chunk=({}, {}) submitted={} committed={} sections={}",
+        if (auto mod = ll::mod::NativeMod::current()) mod->getLogger().error("LLLayerRidge Terrain generation stalled chunk=({}, {}) submitted={} committed={} sections={}",
             job->target(next_).x,job->target(next_).z,next_,done,sections_.size());
+        if (auto mod = ll::mod::NativeMod::current())
+            mod->getLogger().info("3LR pregen last wait stage={} ticket={}", waitStage_, area_.has_value());
         release(&level);
         return;
     }
     auto dimension = level.getDimension(job->dimension).lock();
-    if (!dimension) return;
+    if (!dimension) { waitStage_ = "dimension"; return; }
     auto& region = dimension->getBlockSourceFromMainChunkSource();
     auto& source = region.mChunkSource;
     const int ymin = region.getMinHeight() >> 4, ymax = (region.getMaxHeight()-1) >> 4;
     using namespace std::chrono_literals;
     const auto budget = std::clamp(35ms - std::chrono::duration_cast<std::chrono::milliseconds>(hostWork),2ms,12ms);
     const auto until = Clock::now() + budget;
-    while (next_ < job->total && next_ - job->committed->load() < 48 && Clock::now() < until) {
+    const auto canSubmit = [&] { return next_ < job->total && next_ - job->committed->load() < 48; };
+    while (canSubmit() && Clock::now() < until) {
         const ChunkPos pos = job->target(next_);
         if (area_ && next_ >= areaEnd_) {
             level.getTickingAreasMgr().removeScopedAreas({*area_});
             area_.reset();
         }
         if (sections_.empty() && engine.wasGenerated(epoch,job->dimension,{pos.x,pos.z})) {
+            sampledHighWater_ = 0;
             ++next_;
             ++*job->committed;
             idleTicks_ = 0;
@@ -196,6 +237,7 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
             samplingChunk_.reset();
         }
         if (state != ChunkState::NeedsLighting && state != ChunkState::LightingFinished && state != ChunkState::Loaded) {
+            waitStage_ = "chunk-not-ready";
             ensureArea(level,pos);
             return;
         }
@@ -213,35 +255,47 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
         if (lit && !neighbors_) neighbors_ = lightNeighbors(source,pos);
         const LightNeighbors emptyNeighbors{};
         for (int y = ymin + static_cast<int>(sections_.size()); y <= ymax; ++y) {
-            if (Clock::now() >= until) return;
+            if (Clock::now() >= until) { waitStage_ = "sampling-budget"; return; }
             auto& out = sections_.emplace_back();
             auto* sub = chunk->getSubChunk(static_cast<short>(y));
             if (sub) {
                 bool incomplete = false;
                 {
                   SectionReadLock guard(*sub->mWriteLock);
-                  if (!guard) { sections_.pop_back(); return; }
+                  if (!guard) { waitStage_ = "section-lock"; sections_.pop_back(); return; }
                   if (sub->mBlocksReadPtr[0]) {
                     SubChunkCopyStats stats;
                     captureSubChunkSnapshot(*chunk,*sub,job->dimension,epoch,columnRevision_,out,stats,
                         neighbors_ ? *neighbors_ : emptyNeighbors,lit);
-                    if (stats.borderLightContended) { sections_.pop_back(); return; }
+                    if (stats.borderLightContended) { waitStage_ = "border-light-lock"; sections_.pop_back(); return; }
                     incomplete = !stats.initialized || out.isPlaceholder || stats.unknownBlocks;
-                    if (!incomplete) { idleTicks_ = 0; continue; }
+                    if (!incomplete) {
+                        // 重复采同一列的前几节不算有进展。
+                        if (sections_.size() > sampledHighWater_) {
+                            sampledHighWater_ = sections_.size();
+                            idleTicks_ = 0;
+                        }
+                        continue;
+                    }
                   }
                 }
-                if (incomplete) { sections_.pop_back(); ensureArea(level,pos); return; }
+                if (incomplete) { waitStage_ = "section-incomplete"; sections_.pop_back(); ensureArea(level,pos); return; }
             }
             // Fully loaded server columns may omit uniform empty sections.
             out.chunkX = pos.x; out.chunkZ = pos.z; out.sectionY = static_cast<std::int16_t>(y);
             out.mainLayer.fill(lod::kAirMaterialId);
         }
-        if (!engine.submitGeneratedColumn(epoch,job->dimension,columnRevision_,sections_,job->committed,provisionalLight_)) return;
+        if (!engine.submitGeneratedColumn(epoch,job->dimension,columnRevision_,sections_,job->committed,provisionalLight_,job->radius == 0)) {
+            waitStage_ = "submit-backpressure";
+            return;
+        }
+        sampledHighWater_ = 0;
         sections_.clear();
         neighbors_.reset();
         samplingChunk_.reset();
         ++next_;
         idleTicks_ = 0;
     }
+    waitStage_ = canSubmit() ? "sampling-budget" : "commit-window";
 }
 }

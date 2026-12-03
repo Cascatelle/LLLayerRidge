@@ -2,13 +2,19 @@
 
 #include "horizon/lod_render_d3d12/render_bridge.hpp"
 
+#include <memory>
 #include <span>
 #include <unordered_map>
 #include <vector>
 
 namespace horizon::rd::live {
 
-enum class AttachmentName { Other, Depthtex0, ArkeFinal, Colortex15Main };
+struct CameraState;
+
+enum class AttachmentName { Other, Depthtex0, ArkeFinal, Colortex15Main, Colortex16Main };
+constexpr bool isShaderpackTerrainInput(AttachmentName name) noexcept {
+    return name == AttachmentName::Colortex15Main || name == AttachmentName::Colortex16Main;
+}
 
 struct Attachment {
     ID3D12Resource* resource{}; // Identity only in the planner. Never dereferenced here.
@@ -31,6 +37,7 @@ struct PassSummary {
     bool hasDepthBinding{}; // Distinguishes an unknown descriptor from DSV = none.
     UINT draws{};
     std::optional<float> clearDepth;
+    std::shared_ptr<const CameraState> camera;
 };
 
 struct CommandListSummary {
@@ -56,13 +63,13 @@ struct SplicePlan {
     Attachment colorTarget, depthTarget;
     D3D12_RESOURCE_STATES colorState{D3D12_RESOURCE_STATE_RENDER_TARGET};
     D3D12_RESOURCE_STATES depthState{};
-    std::optional<Attachment> optionalHostColor;
     bool outputSrgbEncode{};
     bool useHardwareDepthTest{};
     bool outputHdr10{};
+    std::shared_ptr<const CameraState> depthCamera;
 };
 
 [[nodiscard]] std::optional<SplicePlan> planSplice(
-    const SubmissionSummary& sub, UINT swapW, UINT swapH);
+    const SubmissionSummary& sub, UINT swapW, UINT swapH, bool allowLegacyComposite = true);
 
 } // namespace horizon::rd::live

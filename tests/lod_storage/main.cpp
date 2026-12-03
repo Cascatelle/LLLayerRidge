@@ -8,6 +8,7 @@
 #include "horizon/lod_storage/cache_library.hpp"
 
 #include "../fixtures/bedrock_world.hpp"
+#include "mesh_page_cache_test.hpp"
 #include <sqlite3.h>
 
 #include <algorithm>
@@ -439,6 +440,82 @@ void testVoxelWorld(const fs::path& world,const fs::path& file) {
     std::cout << "PASS v2 LevelDB -> 32^3 -> LMDB/Zstd LOD0-9, overlay, negative Y, halo, rollback and reopen\n";
 }
 
+void testVoxelReadBatch(const fs::path& file) {
+    using namespace horizon::lod::v2;
+    SubChunkSnapshot center;
+    center.materialPalette = {"minecraft:air", "minecraft:stone"};
+    center.mainLayer.fill(1);
+    auto east = center;
+    east.chunkX = 2;
+    auto nextEast = center;
+    nextEast.chunkX = 4;
+    const auto centerKey = leafKey(31, 0, center);
+    const auto eastKey = leafKey(31, 0, east);
+    const auto nextEastKey = leafKey(31, 0, nextEast);
+    const std::array keys{centerKey, eastKey, eastKey, nextEastKey, nextEastKey, centerKey};
+    std::optional<std::uint64_t> persistedStamp;
+    {
+        NodeStore store(file);
+        const std::array<const SubChunkSnapshot*, 2> pair{&center, &east};
+        store.ingest(31, 0, pair);
+        const auto before = store.readStats();
+        auto snapshot = store.readBatch(keys);
+        const auto centerStamp = snapshot.stamp(centerKey);
+        const auto eastStamp = snapshot.stamp(eastKey);
+        const auto reads = store.readStats();
+        check(centerStamp && eastStamp && !snapshot.stamp(nextEastKey) && !snapshot.decode(nextEastKey),
+              "Batch stamps must distinguish missing nodes without a decode");
+        check(reads.pointReads == before.pointReads && reads.batchReads == before.batchReads + 1 &&
+                  reads.batchLookups == before.batchLookups + 3 && reads.compressedBytes > before.compressedBytes &&
+                  store.readStats().batchDecodes == before.batchDecodes,
+              "Batch must use one transaction, deduplicate keys and leave metadata reads compressed");
+        check(!store.readBatch({}).stamp(centerKey) && store.readStats().batchReads == reads.batchReads,
+              "Empty batch unexpectedly opened a transaction");
+
+        center.materialPalette[1] = "minecraft:dirt";
+        east.materialPalette[1] = "minecraft:grass_block";
+        store.ingest(31, 0, std::array<const SubChunkSnapshot*, 3>{&center, &east, &nextEast});
+        const auto* oldCenter = snapshot.decode(centerKey);
+        const auto* oldEast = snapshot.decode(eastKey);
+        check(oldCenter && oldEast && oldCenter->revision == oldEast->revision &&
+                  oldCenter->materialPalette.at(oldCenter->at(0, 0, 0).materialId) == "minecraft:stone" &&
+                  oldEast->materialPalette.at(oldEast->at(0, 0, 0).materialId) == "minecraft:stone" &&
+                  !snapshot.decode(nextEastKey) && snapshot.stamp(eastKey) == eastStamp,
+              "Owned batch mixed old and new center/halo data after a commit");
+        check(snapshot.decode(eastKey) == oldEast && store.readStats().batchDecodes == before.batchDecodes + 2,
+              "An overlapping halo was decoded more than once");
+
+        auto updated = store.readBatch(keys);
+        const auto* newCenter = updated.decode(centerKey);
+        const auto* newEast = updated.decode(eastKey);
+        const auto* newNeighbor = updated.decode(nextEastKey);
+        persistedStamp = updated.stamp(centerKey);
+        check(persistedStamp && persistedStamp != centerStamp && updated.stamp(eastKey) != eastStamp &&
+                  updated.stamp(nextEastKey) && newCenter && newEast && newNeighbor &&
+                  newCenter->revision > oldCenter->revision && newCenter->revision == newEast->revision &&
+                  newCenter->revision == newNeighbor->revision,
+              "New batch did not observe the atomic center/halo update and missing-to-present transition");
+    }
+    const NodeStore reopened(file);
+    check(reopened.readBatch(keys).stamp(centerKey) == persistedStamp && reopened.readStats().batchDecodes == 0,
+          "Persisted dependency stamp changed on reopen or required decoding");
+
+    const auto fresh = [&](const SubChunkSnapshot& section) {
+        NodeStore store(":memory:");
+        store.ingest(31, 0, std::array{&section});
+        return store.readBatch(keys);
+    };
+    auto dirt = fresh(center);
+    center.materialPalette[1] = "minecraft:stone";
+    auto stone = fresh(center);
+    const auto* dirtNode = dirt.decode(centerKey);
+    const auto* stoneNode = stone.decode(centerKey);
+    check(dirtNode && stoneNode && dirtNode->revision == stoneNode->revision &&
+              dirt.stamp(centerKey) != stone.stamp(centerKey),
+          "A rebuilt database with reused transaction IDs cannot reuse stale mesh dependencies");
+    std::cout << "PASS v2 batched center/halo snapshot, overlapping dependencies and lazy decode\n";
+}
+
 void testOctants() {
     using namespace horizon::lod::v2;
     const NodeKey parent{1,0,1,-1,-1,-1};
@@ -571,6 +648,12 @@ void testVoxelLibrary(const fs::path& root) {
 int main(int argc,char** argv) {
     try {
         const Scratch scratch;
+        if (argc == 2 && std::string_view(argv[1]) == "--mesh-cache") {
+            testVoxelReadBatch(scratch.path / "v2" / "batch.mdb");
+            testMeshPageCache(scratch.path);
+            std::cout << "PASS batched voxel snapshots and persisted mesh pages\n";
+            return 0;
+        }
         testTileCache(scratch.path);
         testCacheLibrary(scratch.path / "library");
         std::cout << "PASS active WAL cache reuse, receipts, source isolation and deletion\n";
@@ -582,6 +665,8 @@ int main(int argc,char** argv) {
         std::cout << "PASS Bedrock SSTable compression, fragmented WAL and tombstones\n";
         testImport(world, scratch.path / "import.sqlite");
         testVoxelWorld(world, scratch.path / "v2" / "world.mdb");
+        testVoxelReadBatch(scratch.path / "v2" / "batch.mdb");
+        testMeshPageCache(scratch.path);
         testOctants();
         testJointGeometry(scratch.path/"v2"/"joint.mdb");
         testVoxelLibrary(scratch.path/"v2-library");

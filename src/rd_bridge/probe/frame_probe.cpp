@@ -82,6 +82,7 @@ struct Capture {
     std::uint64_t droppedRecords{};
     std::uint64_t evictedRecords{};
     std::vector<CameraFrameSample> frames;
+    std::optional<FrameProbe::CompletedLodDraw> completedDraw;
     std::vector<HookEventSample> events;
     std::vector<std::unique_ptr<SampledSubChunk>> subChunks;
 };
@@ -266,6 +267,27 @@ void writeCapture(Capture& capture) {
               {"pixHresult", nullable(pixResult)}, {"environment", environmentJson(capture.environment)},
               {"cameraFrames", std::move(frames)}, {"hookEvents", std::move(events)},
               {"subChunkProbe", subChunksJson(ingestSubChunks(capture))}};
+
+    if (const auto& draw = capture.completedDraw) {
+        json["completedLodDraw"] = {{"fence", draw->fence}, {"worldEpoch", draw->epoch},
+            {"depthCameraQpc", draw->depthCameraQpc}, {"latestCameraQpc", draw->latestCameraQpc},
+            {"eye", draw->eye}, {"drawnNodes", draw->drawnNodes}, {"selectedNodesByLod", draw->selectedNodesByLod}};
+        if (draw->watchedNode) {
+            json["completedLodDraw"]["watchedNode"] = {{"key", *draw->watchedNode},
+                {"resident", draw->watchedResident}, {"selected", draw->watchedSelected},
+                {"requiredChildMask", draw->watchedChildMasks[0]}, {"readyChildMask", draw->watchedChildMasks[1]},
+                {"residentChildMask", draw->watchedChildMasks[2]}, {"selectedChildMask", draw->watchedChildMasks[3]},
+                {"selectedDeeperOctantMask", draw->watchedChildMasks[4]}};
+            constexpr std::array reasons{"undetermined", "known_empty", "outside_radius", "ancestor_coarse",
+                "yield_to_children", "waiting_for_fine", "ancestor_fallback", "outside_frustum", "hi_z", "no_quads"};
+            const auto code = draw->watchedSkipReason;
+            json["completedLodDraw"]["watchedNode"]["decision"] = draw->watchedSelected ? "selected" :
+                !draw->watchedResident ? "not_resident" : code < reasons.size() ? reasons[code] : "undetermined";
+        }
+        if (draw->selectedKeyFingerprint) {
+            json["completedLodDraw"]["selectedKeyFingerprint"] = *draw->selectedKeyFingerprint;
+        }
+    }
 
     auto temporary = output;
     temporary += ".tmp";
@@ -499,7 +521,7 @@ void FrameProbe::recordSubChunk(std::unique_ptr<SampledSubChunk> sample) noexcep
 }
 
 std::string FrameProbe::requestCapture(std::string_view reason, const std::filesystem::path& captureDir,
-                                       bool enablePixTrigger) {
+                                       bool enablePixTrigger, std::optional<CompletedLodDraw> completedDraw) {
     auto& state = *impl_;
     std::unique_lock lock(state.mutex, std::try_to_lock);
     if (!lock || !state.running || state.pending || state.processing) {
@@ -518,6 +540,7 @@ std::string FrameProbe::requestCapture(std::string_view reason, const std::files
     job.enablePixTrigger = enablePixTrigger;
     job.requestedAt = stamp(worldEpoch());
     job.environment = state.environment;
+    job.completedDraw = std::move(completedDraw);
     job.frames.reserve(state.frames.size());
     job.events.reserve(state.events.size());
     job.subChunks.reserve(state.subChunks.size());

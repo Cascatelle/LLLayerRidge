@@ -1,0 +1,79 @@
+#pragma once
+
+#include "horizon/lod_storage/mesh_page_cache.hpp"
+#include "../fixtures/bedrock_world.hpp"
+
+#include <fstream>
+
+inline void testMeshPageCache(const std::filesystem::path& root) {
+    using namespace horizon::lod::v2;
+    using namespace horizon::lod_storage;
+    using horizon::tests::check;
+    namespace fs = std::filesystem;
+
+    const auto dir = root / "mesh-pages";
+    const MeshPageKey key{{31, -1, 2, -19, 3, -7}, 111, 222, 333};
+    NodeQuadMesh mesh;
+    mesh.key = key.node;
+    mesh.revision = 17;
+    mesh.childMask = 0xa1;
+    mesh.hasUnobservedBoundary = true;
+    mesh.minCell = {1, 2, 3};
+    mesh.maxCell = {8, 10, 12};
+    std::array<GpuQuadStyle, 2> styles{};
+    styles[1].faceTextures = {3, 19, 2, 79, 43, 11};
+    styles[1].channelAndFlags = 1U | (kStyleFlagCutout << 8U);
+    styles[1].boxMinMax = packBoxSixteenths(1, 2, 3, 14, 15, 16);
+    styles[1].topColor = {0.2f, 0.1f, 0.4f, 0.9f};
+    styles[1].sideColor = {0.3f, 0.4f, 0.1f};
+    styles[1].textureTintRgb = 0x112233U;
+    mesh.channels[0].push_back(packQuad({1, 2, 3, 4, 1, FaceDir::PosY, 15, 6, 0, {1, 2, 3, 0}, 2}));
+    mesh.channels[1].push_back(packQuad({4, 5, 6, 2, 1, FaceDir::NegZ, 1, 5, 1, {0, 2, 3, 1}, 1}));
+
+    {
+        MeshPageCache cache(dir);
+        check(!cache.get(key) && !fs::exists(dir), "A cold mesh lookup should not create a cache");
+        check(cache.put(key, mesh, styles), "Could not store mesh page");
+        MeshPageCache shared(dir);
+        check(shared.get(key).has_value(), "A second cache handle should see a committed mesh page");
+    }
+    {
+        MeshPageCache cache(dir);
+        const auto hit = cache.get(key);
+        check(hit && hit->mesh.key == mesh.key && hit->mesh.revision == mesh.revision &&
+              hit->mesh.childMask == mesh.childMask && !hit->mesh.knownEmpty &&
+              hit->mesh.hasUnobservedBoundary == mesh.hasUnobservedBoundary &&
+              hit->mesh.minCell == mesh.minCell && hit->mesh.maxCell == mesh.maxCell &&
+              hit->mesh.channels == mesh.channels &&
+              hit->styles == std::vector<GpuQuadStyle>(styles.begin(), styles.end()),
+              "Reopening the mesh cache should preserve geometry and local IDs");
+        auto wrong = key;
+        ++wrong.node.x;
+        check(!cache.get(wrong) && !cache.put(wrong, mesh, styles), "Mesh page accepted a mismatched node");
+        wrong = key;
+        ++wrong.contentRevision;
+        check(!cache.get(wrong), "Mesh page ignored content revision");
+        wrong = key;
+        ++wrong.haloRevision;
+        check(!cache.get(wrong), "Mesh page ignored halo revision");
+        wrong = key;
+        ++wrong.fingerprint;
+        check(!cache.get(wrong), "Mesh page ignored resource or mesher fingerprint");
+        check(!cache.put(key, mesh, std::span(styles).first(1)) && cache.get(key).has_value(),
+              "Malformed style IDs should not replace a valid mesh page");
+
+        NodeQuadMesh empty;
+        empty.key = key.node;
+        empty.revision = 18;
+        empty.knownEmpty = true;
+        check(cache.put(wrong, empty, {}) && !cache.get(key), "A replacement mesh left the old page reachable");
+        const auto emptyHit = cache.get(wrong);
+        check(emptyHit && emptyHit->mesh.knownEmpty && !emptyHit->mesh.hasGeometry() &&
+              emptyHit->mesh.revision == 18, "Known-empty mesh pages should be cached");
+    }
+    const auto corrupt = root / "corrupt-mesh-pages";
+    fs::create_directories(corrupt);
+    std::ofstream(corrupt / "data.mdb", std::ios::binary) << "not an LMDB file";
+    MeshPageCache unavailable(corrupt);
+    check(!unavailable.get(key) && !unavailable.put(key, mesh, styles), "Broken cache should fail soft");
+}

@@ -1,22 +1,22 @@
-"""Build a local Photon 1.4 variant that consumes HorizonBedrock's Arke terrain input."""
+"""Build a local Photon 1.4 variant that consumes LLLayerRidge's Arke terrain input."""
 import argparse
 from pathlib import Path
 import os
-import re
 import tempfile
 import zipfile
 
 
 GLSL = """uniform sampler2D colortex15;
 
-// HorizonBedrock v1: RGB24, octahedral normal + sky/block light, material or water, axial distance.
+// Terrain input v1: RGB24, octahedral normal + sky/block light, material or water, axial distance.
 vec3 horizonAxis(vec4 row) {
     uint signs = uint(-1024.0 - row.w);
     return row.xyz * vec3((signs & 1u) != 0u ? -1.0 : 1.0,
                           (signs & 2u) != 0u ? -1.0 : 1.0,
                           (signs & 4u) != 0u ? -1.0 : 1.0);
 }
-vec4 horizonSurface(ivec2 pixel) {
+vec4 horizonSurface(ivec2 pixel, out float axialScale) {
+    axialScale = 1.0;
     ivec2 extent = textureSize(colortex15, 0);
     vec2 center = vec2(pixel) + 0.5;
 #if defined TAA && defined TAAU
@@ -25,7 +25,6 @@ vec4 horizonSurface(ivec2 pixel) {
     center -= 0.33 * vec2(extent) * taa_offset;
 #endif
     vec2 uv = center / (taau_render_scale * vec2(extent));
-    float axialScale = 1.0;
     if (extent.x >= 4) {
         vec4 clipX = texelFetch(colortex15, ivec2(1, 0), 0);
         if (clipX.w <= -1024.0 && clipX.w >= -1031.0) {
@@ -44,30 +43,76 @@ vec4 horizonSurface(ivec2 pixel) {
     vec4 sampleData = texelFetch(colortex15, p, 0);
     if (sampleData.w < 0.0) return vec4(0.0);
     sampleData.w /= axialScale;
-    if (sampleData.z < 0.0 && abs(axialScale - 1.0) > 0.00001) {
-        uint waterBits = uint(-sampleData.z);
-        uint distance = uint(clamp(round(float(waterBits >> 10) / axialScale), 1.0, 16383.0));
-        uint updated = (distance << 10) | (waterBits & 1023u);
-        // The fractional light field depends on the exponent of its packed integer.
-        float skyBits = findMSB(updated) == findMSB(waterBits) ? fract(-sampleData.z) : 0.0;
-        sampleData.z = -(float(updated) + skyBits);
-    }
+    // Keep packed water tint and sky light untouched. Convert water distance separately.
     return sampleData;
 }
-float horizonWaterZ(vec4 surface) {
-    return surface.z < 0.0 ? float(uint(-surface.z) >> 10) * 0.5 : 0.0;
+vec4 horizonSurface(ivec2 pixel) {
+    float axialScale;
+    return horizonSurface(pixel, axialScale);
 }
-float horizonFrontZ(vec4 surface) {
-    return surface.z < 0.0 ? horizonWaterZ(surface) : surface.w;
-}
-float horizonBorder(float nativeFog, vec3 scene) {
-    float radius = texelFetch(colortex15, ivec2(0), 0).x;
-    return radius > 1.0 ? exp2(-2.4 * dot(scene.xz, scene.xz) / (radius * radius)) : nativeFog;
+vec3 horizonAtZ(vec3 view, float axialZ) {
+    return view * (axialZ / max(-view.z, 0.00001));
 }
 float horizonDepth(float scene, float distanceZ) {
     if (scene < 1.0 || distanceZ <= 0.0) return scene;
     vec4 clip = gbufferProjection * vec4(0.0, 0.0, -distanceZ, 1.0);
     return clamp(clip.z / clip.w * 0.5 + 0.5, 0.0, 0.99999994);
+}
+"""
+
+BORDER_FOG_GLSL = """
+#ifdef BORDER_FOG
+float horizonBorderFog(vec3 scenePos, vec3 worldDir) {
+    vec4 header = texelFetch(colortex15, ivec2(0), 0);
+    if (header.r <= 1.0 || any(notEqual(header.gba, vec3(0.0))))
+        return border_fog(scenePos, worldDir);
+
+    // 近景和远景共用帧头半径，不能按像素归属切换雾曲线。
+    float distanceXZ = length((scenePos - gbufferModelViewInverse[3].xyz).xz);
+    float fog = 1.0 - smoothstep(0.70 * header.r, header.r, distanceXZ);
+#if defined WORLD_OVERWORLD || defined WORLD_END
+    fog = mix(fog, 1.0, 0.75 * dampen(linear_step(0.0, 0.2, worldDir.y)));
+#endif
+    return fog;
+}
+#endif
+"""
+
+
+# These native depth snapshots are both available only after translucents.
+# Deferred uses solid depth alone (depthtex0 is its atmosphere LUT).
+LAYER_GLSL = """
+struct HorizonLayers {
+    float frontZ; // 0 means use Photon's native front, including sky
+    float solidZ; // 0 means use Photon's native solid, including sky
+    bool water;
+    float waterError;
+};
+HorizonLayers horizonLayers(float nativeFront, float nativeSolid, vec4 surface, float axialScale) {
+    HorizonLayers result = HorizonLayers(0.0, 0.0, false, 0.0);
+    if (nativeSolid >= 1.0) result.solidZ = surface.w;
+    // Never replace a native translucent fragment, hand, or nearer solid.
+    // Packed water was rounded in the producer's view, so compare its far edge.
+    float waterZ = surface.z < 0.0 ? float(uint(-surface.z) >> 10) * 0.5 / axialScale : 0.0;
+    if (waterZ > 0.0 && (result.solidZ <= 0.0 || waterZ <= result.solidZ)) {
+        result.waterError = 0.26 / axialScale;
+        result.water = nativeFront >= 1.0 || (nativeFront == nativeSolid &&
+            nativeFront > hand_depth &&
+            waterZ + result.waterError < screen_to_view_space_depth(gbufferProjectionInverse, nativeFront));
+    }
+    if (result.water) result.frontZ = waterZ;
+    else if (nativeFront >= 1.0) result.frontZ = result.solidZ;
+    return result;
+}
+vec2 horizonWaterLight(vec4 surface) {
+    uint nl = uint(surface.y);
+    vec2 light = surface.w > 0.0 ? vec2((nl >> 20) & 15u, (nl >> 16) & 15u) / 15.0 : vec2(0.0, 1.0);
+    uint packedWater = uint(-surface.z);
+    float bins = exp2(min(5.0, 23.0 - float(findMSB(packedWater))));
+    float fraction = fract(-surface.z);
+    if (fraction > 0.0 && bins >= 8.0)
+        light.y = clamp((round(fraction * bins) - 1.0) / (0.5 * bins - 2.0), 0.0, 1.0);
+    return light;
 }
 """
 
@@ -90,7 +135,7 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
                            "brightness_control * max(light_levels.x, light_levels.y)")
     if name == "program/gbuffers_all_translucent.fsh":
         # The native water mesh can extend past the native opaque bed at a chunk boundary.
-        fetch = GLSL.split("float horizonWaterZ", 1)[0]
+        fetch = GLSL
         source = replace_one(source, "void main() {", "#define HORIZON_TERRAIN_INPUT\n" + fetch + "\nvoid main() {")
         source = replace_one(source, "    vec3 scene_back_pos = view_to_scene_space(view_back_pos);", """    if (depth1 >= 1.0) {
         float bedZ = horizonSurface(ivec2(gl_FragCoord.xy)).w;
@@ -109,26 +154,99 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
         anchor = "vec3 get_closest_fragment("
     elif name == "program/d4_deferred_shading.fsh":
         anchor = '#include "/include/lighting/shadows/ssrt.glsl"'
-    source = replace_one(source, anchor, "#define HORIZON_TERRAIN_INPUT\n" + GLSL + "\n" + anchor)
+    post_translucent = name != "program/d4_deferred_shading.fsh"
+    layers = LAYER_GLSL if post_translucent else ""
+    border_fog = BORDER_FOG_GLSL if name in {"program/d4_deferred_shading.fsh", "program/c1_blend_layers.fsh"} else ""
+    source = replace_one(source, anchor, "#define HORIZON_TERRAIN_INPUT\n" + GLSL + layers + border_fog + "\n" + anchor)
+    if name in {"program/c2_dof.fsh", "program/c4_taa_exposure.fsh"}:
+        source = replace_one(source, "uniform sampler2D depthtex0;",
+                             "uniform sampler2D depthtex0;\nuniform sampler2D depthtex1;")
     if name == "program/c4_taa_exposure.fsh":
-        # Keep Photon's closest native fragment (including silhouette dilation).
-        # Arke stores axial block distance, including terrain past the native far plane.
-        return replace_one(source, "    vec3 closest_scene = view_to_scene_space(closest_view);", """    if (!is_lod && closest.z >= 1.0) {
-        float terrainZ = horizonFrontZ(horizonSurface(texel));
-        if (terrainZ > 0.0) {
-            closest.xy = (vec2(texel) + 0.5) * view_pixel_size / taau_render_scale;
-            closest_view = screen_to_view_space(vec3(closest.xy, 0.5), false, false);
-            closest_view *= terrainZ / max(-closest_view.z, 0.00001);
+        # Keep native silhouette dilation; use the winning center layer when
+        # it is distant water over a native bed or there is no native sample.
+        source = replace_one(source, "    vec3 closest_scene = view_to_scene_space(closest_view);", """    bool horizonCurrentFrame = false;
+    ivec2 horizonColorTexel = texel;
+#if defined TAAU
+    // 与原版 TAAU 取当前帧的中心位置一致，且不采到未绘制的低分辨率视口外。
+    vec2 horizonExtent = vec2(textureSize(colortex0, 0));
+    vec2 horizonPos = uv * taau_render_scale + 0.5 * taa_offset;
+    ivec2 horizonLast = max(ivec2(0), ivec2(ceil(horizonExtent * taau_render_scale - 0.5)) - 1);
+    horizonColorTexel = clamp(ivec2(floor(horizonPos * horizonExtent)), ivec2(0), horizonLast);
+#endif
+    if (!is_lod) {
+        float axialScale;
+        vec4 surface = horizonSurface(horizonColorTexel, axialScale);
+        float nativeFront = texelFetch(depthtex0, horizonColorTexel, 0).x;
+        float nativeSolid = texelFetch(depthtex1, horizonColorTexel, 0).x;
+        HorizonLayers hb = horizonLayers(nativeFront, nativeSolid, surface, axialScale);
+        horizonCurrentFrame = hb.frontZ > 0.0;
+        if (hb.frontZ > 0.0 && (closest.z >= 1.0 ||
+            (hb.water && closest.z > hand_depth && nativeFront < 1.0 &&
+             hb.frontZ + hb.waterError < screen_to_view_space_depth(gbufferProjectionInverse, closest.z)))) {
+            closest.xy = (vec2(horizonColorTexel) + 0.5) * view_pixel_size / taau_render_scale;
+            closest.z = max(hand_depth, horizonDepth(1.0, hb.frontZ));
+            closest_view = horizonAtZ(screen_to_view_space(vec3(closest.xy, 0.5), false), hb.frontZ);
         }
     }
     vec3 closest_scene = view_to_scene_space(closest_view);""")
+        source = replace_one(source, "    float pixel_age = texelFetch(colortex5, ivec2(previous_uv * view_res), 0).a;", """    // Preserve ownership in the history alpha sign. When camera motion exposes
+    // native terrain or sky, don't blend a stale 3LR edge into that pixel.
+    ivec2 historyExtent = textureSize(colortex5, 0);
+    vec2 historyPos = clamp(previous_uv, vec2(0.0), vec2(1.0)) * vec2(historyExtent);
+    ivec2 historyCenter = clamp(ivec2(historyPos), ivec2(0), historyExtent - 1);
+    float pixel_age = max0(texelFetch(colortex5, historyCenter, 0).a);
+    bool horizonHistory = false;
+    if (!horizonCurrentFrame && all(greaterThanEqual(previous_uv, vec2(0.0))) &&
+        all(lessThan(previous_uv, vec2(1.0)))) {
+        // Catmull-Rom reads a 4x4 footprint, not just the reprojected center.
+        ivec2 base = ivec2(floor(historyPos - 0.5));
+        for (int y = -1; y <= 2; ++y) {
+            for (int x = -1; x <= 2; ++x) {
+                ivec2 p = clamp(base + ivec2(x,y), ivec2(0), historyExtent - 1);
+                horizonHistory = horizonHistory || texelFetch(colortex5, p, 0).a < 0.0;
+            }
+        }
+    }""")
+        source = replace_one(source, "    current_color = mix(history_color, current_color, alpha);", """    if (horizonCurrentFrame) {
+        current_color = reinhard(texelFetch(colortex0, horizonColorTexel, 0).rgb);
+        pixel_age = -1.0;
+        offcenter_rejection = 1.0;
+    } else if (horizonHistory) {
+        pixel_age = 1.0;
+        offcenter_rejection = 1.0;
+    } else {
+        current_color = mix(history_color, current_color, alpha);
+    }""")
+        return source
+    if name == "program/c2_dof.fsh":
+        source = replace_one(source, "    float depth = texelFetch(depthtex0, texel, 0).x;", """    float axialScale;
+    vec4 surface = horizonSurface(texel, axialScale);
+    HorizonLayers hb = horizonLayers(texelFetch(depthtex0, texel, 0).x,
+        texelFetch(depthtex1, texel, 0).x, surface, axialScale);
+    float depth = texelFetch(depthtex0, texel, 0).x;""")
+        return replace_one(source, "    if (depth < hand_depth) {", "    if (hb.frontZ > 0.0 || depth < hand_depth) {")
+    if name == "program/c0_vl.fsh":
+        source = replace_one(source, "    vec4 gbuffer_data_0 =", """    float axialScale;
+    vec4 surface = horizonSurface(view_texel, axialScale);
+    HorizonLayers hb = horizonLayers(depth0, depth1, surface, axialScale);
+    if (hb.frontZ > 0.0) depth0 = horizonDepth(1.0, hb.frontZ);
+    if (hb.solidZ > 0.0) depth1 = horizonDepth(1.0, hb.solidZ);
+    vec4 gbuffer_data_0 =""")
+        source = replace_one(source, "    vec3 scene_pos = view_to_scene_space(view_pos);", """    if (hb.frontZ > 0.0) {
+        view_pos = horizonAtZ(screen_to_view_space(vec3(uv, 0.5), true), hb.frontZ);
+        skylight = hb.water ? horizonWaterLight(surface).y : float((uint(surface.y) >> 16) & 15u) / 15.0;
+    }
+    vec3 scene_pos = view_to_scene_space(view_pos);""")
+        return replace_one(source, "    vec3 scene_back_pos = view_to_scene_space(view_back_pos);", """    if (hb.solidZ > 0.0)
+        view_back_pos = horizonAtZ(screen_to_view_space(vec3(uv, 0.5), true), hb.solidZ);
+    vec3 scene_back_pos = view_to_scene_space(view_back_pos);""")
     if name == "program/d4_deferred_shading.fsh":
         source = replace_one(source, "    // Check for LoD terrain", """    vec4 hb = horizonSurface(texel);
     bool hbVisible = depth >= 1.0 && hb.w > 0.0;
-    if (hbVisible) depth = horizonDepth(depth, hb.w);
+    if (hbVisible) depth = max(hand_depth, horizonDepth(depth, hb.w));
 
     // Check for LoD terrain""")
-        source = replace_one(source, "    vec3 position_scene = view_to_scene_space(position_view);", """    if (hbVisible) position_view *= hb.w / max(-position_view.z, 0.00001);
+        source = replace_one(source, "    vec3 position_scene = view_to_scene_space(position_view);", """    if (hbVisible) position_view = horizonAtZ(screen_to_view_space(vec3(uv, 0.5), true), hb.w);
     vec3 position_scene = view_to_scene_space(position_view);""")
         source = replace_one(source, "        uint overlay_id =", """        if (hbVisible) {
             uint rgb = uint(hb.x), nl = uint(hb.y), kind = uint(max(hb.z, 0.0)) & 255u;
@@ -142,63 +260,54 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
         source = replace_one(source, "        bool parallax_shadow = false;", "        bool parallax_shadow = false;\n        if (!hbVisible) {")
         source = replace_one(source, "        // Rain puddles", "        }\n\n        // Rain puddles")
         source = replace_one(source, "= border_fog(position_scene, direction_world);",
-                             "= horizonBorder(border_fog(position_scene, direction_world), position_scene);")
+                             "= horizonBorderFog(position_scene, direction_world);")
         source = replace_one(source, "        if (is_hand) {\n            ao = 1.0;", """        if (is_hand || hbVisible) {
             ao = hbVisible ? 1.0 - 0.58 * float(uint(max(hb.z, 0.0)) >> 16) / 255.0 : 1.0;""")
         return source
     if name == "program/c1_blend_layers.fsh":
         # Decide ownership using the native transparent and solid depths before injecting LOD depth.
-        source = replace_one(source, "    float front_depth = texelFetch(depthtex0, texel, 0).x;", """    vec4 hbWater = horizonSurface(texel);
-    float nativeFront = texelFetch(depthtex0, texel, 0).r;
-    float nativeBack = texelFetch(depthtex1, texel, 0).r;
-    float waterZ = horizonWaterZ(hbWater);
-    bool hbWaterVisible = waterZ > 0.0 && (nativeFront >= 1.0 ||
-        (nativeFront == nativeBack && horizonDepth(1.0, waterZ + 0.26) < nativeFront));
-    float front_depth = hbWaterVisible ? horizonDepth(1.0, waterZ) : horizonDepth(nativeFront, hbWater.w);""")
+        source = replace_one(source, "    float front_depth = texelFetch(depthtex0, texel, 0).x;\n    float back_depth = texelFetch(depthtex1, texel, 0).x;", """    float axialScale;
+    vec4 surface = horizonSurface(texel, axialScale);
+    float nativeFront = texelFetch(depthtex0, texel, 0).x;
+    float nativeSolid = texelFetch(depthtex1, texel, 0).x;
+    HorizonLayers hb = horizonLayers(nativeFront, nativeSolid, surface, axialScale);
+    float front_depth = max(hand_depth, horizonDepth(1.0, hb.frontZ));
+    if (hb.frontZ <= 0.0) front_depth = nativeFront;
+    float back_depth = max(hand_depth, horizonDepth(1.0, hb.solidZ));
+    if (hb.solidZ <= 0.0) back_depth = nativeSolid;""")
+        source = replace_one(source, "    bool is_translucent = front_depth != back_depth;", """    // Depth values can coincide after projection, particularly beyond the far plane.
+    bool is_translucent = hb.water || nativeFront != nativeSolid;""")
+        source = replace_one(source, "            front_position_world,\n            is_sky,", "            front_position_world,\n            front_depth == 1.0 && front_depth_lod == 1.0,")
+        source = replace_one(source, "    if (is_translucent && refraction_data != vec4(0.0)) {",
+                             "    if (!hb.water && is_translucent && refraction_data != vec4(0.0)) {")
         source = replace_one(source, "#define SSRT_LOD", "// Reflections use Arke's scene depth.")
         source = replace_one(source, "#ifdef LOD_MOD_ACTIVE\nuniform sampler2D colortex8;",
                              "uniform sampler2D colortex8;")
         source = replace_one(source, 'cloud_shadows.glsl"\n#endif\n#endif', 'cloud_shadows.glsl"\n#endif')
         source = replace_one(source, '#ifdef LOD_MOD_ACTIVE\n#include "/include/misc/distant_water.glsl"\n#endif',
                              '#include "/include/misc/distant_water.glsl"')
-        source = replace_one(source, "    // Blend layers", """    if (hbWaterVisible) {
-        uint packedWater = uint(-hbWater.z);
+        source = replace_one(source, "    // Blend layers", """    if (hb.water) {
+        uint packedWater = uint(-surface.z);
         vec3 tint = vec3(packedWater & 7u, (packedWater >> 3) & 15u, (packedWater >> 7) & 7u) / vec3(7.0,15.0,7.0);
-        vec3 waterView = front_position_view * (horizonWaterZ(hbWater) / max(-front_position_view.z, 0.00001));
-        vec3 waterWorld = view_to_scene_space(waterView) + cameraPosition;
-        float bedZ = nativeBack < 1.0 ? -back_position_view.z : hbWater.w;
-        float thickness = bedZ > 0.0 ? max(0.0, bedZ - waterZ) *
-            length(waterView) / max(-waterView.z, 0.00001) : 64.0;
-        uint nl = uint(hbWater.y);
-        vec2 light = hbWater.w > 0.0 ? vec2((nl >> 20) & 15u, (nl >> 16) & 15u) / 15.0 : vec2(0.0, 1.0);
-        float bins = exp2(min(5.0, 23.0 - float(findMSB(packedWater))));
-        float fraction = fract(-hbWater.z);
-        if (fraction > 0.0 && bins >= 8.0)
-            light.y = clamp((round(fraction * bins) - 1.0) / (0.5 * bins - 2.0), 0.0, 1.0);
-        vec4 water = draw_distant_water(front_position_screen, waterView, waterWorld,
-            direction_world, vec3(0.0,1.0,0.0), tint, light, length(waterView), thickness);
-        translucent_color = water;
+        float thickness = is_sky ? 64.0 : max(0.0, length(back_position_view) - view_distance);
+        vec4 water = draw_distant_water(front_position_screen, front_position_view, front_position_world,
+            direction_world, vec3(0.0,1.0,0.0), tint, horizonWaterLight(surface), view_distance, thickness);
+        // Retain native translucent contributions that do not write depth (e.g. weather).
+        translucent_color = water * (1.0 - translucent_color.a) + translucent_color;
     }
 
     // Blend layers""")
-        source = replace_one(source, "    vec3 front_position_scene = view_to_scene_space(front_position_view);", """    if (hbWaterVisible) front_position_view *= waterZ / max(-front_position_view.z, 0.00001);
+        source = replace_one(source, "    vec3 front_position_scene = view_to_scene_space(front_position_view);", """    if (hb.frontZ > 0.0)
+        front_position_view = horizonAtZ(screen_to_view_space(vec3(uv, 0.5), true), hb.frontZ);
     vec3 front_position_scene = view_to_scene_space(front_position_view);""")
-        source = replace_one(source, "    vec3 back_position_world\n        = view_to_scene_space(back_position_view)", """    if (nativeBack >= 1.0 && hbWater.w > 0.0)
-        back_position_view *= hbWater.w / max(-back_position_view.z, 0.00001);
+        source = replace_one(source, "    vec3 back_position_world\n        = view_to_scene_space(back_position_view)", """    if (hb.solidZ > 0.0)
+        back_position_view = horizonAtZ(screen_to_view_space(vec3(uv, 0.5), true), hb.solidZ);
     vec3 back_position_world
         = view_to_scene_space(back_position_view)""")
-        source = replace_one(source, "        border_fog(front_position_scene, direction_world)",
-                             "        horizonBorder(border_fog(front_position_scene, direction_world), front_position_scene)")
-    # Pass front and solid depth separately so water keeps its thickness.
-    pattern = r"texelFetch\((depthtex[01]|depth_sampler), (\w+), 0\)\.x"
-    def replace_depth(match):
-        sample = f"horizonSurface({match[2]})"
-        depth = sample + ".w" if match[1] == "depthtex1" else f"horizonFrontZ({sample})"
-        return f"horizonDepth({match[0]}, {depth})"
-    source, count = re.subn(pattern, replace_depth, source)
-    if not count:
-        raise ValueError("Missing depth reads in " + name)
-    return source
+        # c0 已使用远景深度，保留 c1 原版大气／体积光混合，不按像素归属跳过。
+        return replace_one(source, "        border_fog(front_position_scene, direction_world)",
+                           "        horizonBorderFog(front_position_scene, direction_world)")
+    raise ValueError("Unsupported shader " + name)
 
 
 FILES = {"include/misc/distant_water.glsl", "program/gbuffers_all_translucent.fsh", "include/buffers.glsl", "include/lighting/shadows/ssrt.glsl", "program/d4_deferred_shading.fsh", "program/c0_vl.fsh",

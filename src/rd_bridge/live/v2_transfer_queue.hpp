@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -22,7 +23,7 @@
 namespace horizon::rd::live {
 
 // Thread-safe handoff queue between CPU/game/worker threads and the D3D12 render thread
-// for HorizonBedrock 2.0 32^3 voxel nodes, style/atlas snapshots, and GPU feedback.
+// for LLLayerRidge 2.0 32^3 voxel nodes, style/atlas snapshots, and GPU feedback.
 // Lock order contract: callers may hold D3d12RenderBridge::Impl::gate before locking this
 // queue, and this queue NEVER acquires external locks or invokes user callbacks.
 class V2TransferQueue {
@@ -33,6 +34,11 @@ public:
     static constexpr std::size_t kDefaultChangesPerFrame = 512;
     static constexpr std::uint64_t kDefaultUploadBytesPerFrame = 8ULL * 1024ULL * 1024ULL;
     static constexpr std::size_t kMaxFeedbackRequests = 512;
+
+    struct UploadFrameStats {
+        std::uint64_t submissionFence{}, recordedBytes{}, cpuMicros{};
+        std::size_t acceptedNodes{}, retriedNodes{};
+    };
 
     struct DrainBatch {
         std::int64_t epoch{};
@@ -265,8 +271,10 @@ public:
                         renderer.lastFrameStats(), renderer.megaBufferStats(),
                         renderer.refreshBudget(budgetQueue));
 
+        const auto start = std::chrono::steady_clock::now();
         auto drained = drainForFrame(expectedEpoch, appliedStyleRevision, appliedAtlasRevision);
         if (drained.epoch == expectedEpoch) {
+            const auto uploadedBefore = renderer.megaBufferStats().uploadedBytesTotal;
             if (appliedGeneration != drained.generation || renderer.worldEpoch() != expectedEpoch) {
                 renderer.clearNodes(submissionFence);
                 renderer.setWorldEpoch(expectedEpoch);
@@ -297,6 +305,7 @@ public:
                 }
             }
             const auto mb = renderer.megaBufferStats();
+            const auto cpu = std::chrono::steady_clock::now() - start;
             std::lock_guard lock(mutex_);
             megaStats_ = mb;
             if (expectedEpoch == epoch_ && drained.generation == generation_ && active_ && !failed_) {
@@ -313,6 +322,10 @@ public:
                         ++pendingCount_;
                     }
                 }
+                uploadFrame_ = {submissionFence,
+                    mb.uploadedBytesTotal - std::min(uploadedBefore, mb.uploadedBytesTotal),
+                    static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(cpu).count()),
+                    uploadedKeys.size(), retry.size()};
                 uploadedNodes_.store(mb.residentNodes, std::memory_order_release);
                 uploadedEpoch_.store(expectedEpoch, std::memory_order_release);
             }
@@ -387,6 +400,11 @@ public:
             ? uploadedNodes_.load(std::memory_order_acquire) : 0;
     }
 
+    [[nodiscard]] UploadFrameStats uploadFrameStats() const noexcept {
+        std::lock_guard lock(mutex_);
+        return uploadFrame_;
+    }
+
     [[nodiscard]] std::size_t pendingCount() const noexcept {
         std::lock_guard lock(mutex_);
         return pendingCount_;
@@ -439,6 +457,7 @@ private:
         pending_.clear();
         pendingCount_ = 0;
         pageRequests_.clear();
+        uploadFrame_ = {};
         uploadedNodes_.store(0, std::memory_order_release);
     }
 
@@ -486,6 +505,7 @@ private:
     render::v2::GpuFrameStats frameStats_{};
     render::v2::MegaBufferStats megaStats_{};
     render::v2::BudgetFeedback budget_{};
+    UploadFrameStats uploadFrame_{};
     std::atomic<std::size_t> uploadedNodes_{};
     std::atomic<std::int64_t> uploadedEpoch_{};
 };

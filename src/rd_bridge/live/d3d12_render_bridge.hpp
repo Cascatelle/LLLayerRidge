@@ -6,9 +6,13 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <stop_token>
 #include <string>
+
+struct IDXGISwapChain3;
+struct ID3D12CommandQueue;
 
 namespace horizon::rd::live {
 
@@ -38,6 +42,18 @@ struct BridgeSettings {
     float lodNear{1.0F}, lodFar{8192.0F};
     float lodFogStart{280.0F}, lodFogEnd{2400.0F};
     float hdrRadianceScale{0.24F};
+    bool allowLegacyComposite{false};
+};
+
+struct ClassicClearCapture {
+    std::uint64_t fence{};
+    CameraState camera;
+    Matrix4 lodProjection{};
+    unsigned width{}, height{};
+    std::vector<std::uint8_t> counts;
+    std::vector<float> lodDepth;
+    std::vector<std::uint8_t> compositedRgba;
+    std::optional<render::v2::GpuFrameStats> selection;
 };
 
 class D3d12RenderBridge {
@@ -49,6 +65,7 @@ public:
 
     void start(probe::HookOps ops, BridgeSettings settings, probe::D3d12TopologyProbe::ErrorHandler onError);
     [[nodiscard]] bool stop() noexcept;
+
     void updateSettings(BridgeSettings settings);
     [[nodiscard]] BridgeSettings settings() const;
     void setActive(bool active);
@@ -63,7 +80,7 @@ public:
     [[nodiscard]] bool enqueueTileUpdates(std::int64_t epoch, std::vector<lod::TileUpdate> changes);
     [[nodiscard]] std::size_t uploadedTileCount() const noexcept;
 
-    // --- HorizonBedrock 2.0 (v2) game-thread queue & GPU feedback interface ---
+    // --- LLLayerRidge 2.0 (v2) game-thread queue & GPU feedback interface ---
     void setV2Enabled(bool enabled) noexcept;
     [[nodiscard]] bool v2Enabled() const noexcept;
     void setV2StyleTable(lod::v2::QuadStyleTable table);
@@ -71,21 +88,16 @@ public:
     void setV2TextureAtlas(std::shared_ptr<const lod::FaceTextureAtlas> atlas);
     void setV2PassOptions(render::v2::V2PassOptions options);
     [[nodiscard]] render::v2::V2PassOptions v2PassOptions() const;
-    // Production worker-side delivery matching WorldSessionConfig::NodeOutput.
-    // Meshes a non-null VoxelNode into CompactQuads, auto-syncs the style table, and enqueues for the render thread.
-    // A null node retires key. Returns false on stale epoch, inactive bridge, or backpressure.
-    [[nodiscard]] bool deliverV2VoxelNode(std::int64_t epoch, lod::v2::NodeKey key,
-                                          const lod::v2::VoxelNode* node,
-                                          const lod::v2::NodeNeighbors& neighbors,
-                                          const lod::ColorLut& colors);
+    // 网格工作线程交付已生成的页；空指针退役该页，回压时返回 false。
+    [[nodiscard]] bool deliverV2Mesh(std::int64_t epoch, lod::v2::NodeKey key,
+                                     const lod::v2::NodeQuadMesh* mesh,
+                                     std::span<const lod::v2::GpuQuadStyle> styles);
     // Production feedback getter matching WorldSessionConfig::nodeRequests.
     // Drains epoch-matched GPU page-miss requests and expands them into prioritized missing child NodeKeys.
     [[nodiscard]] std::vector<lod::v2::NodeKey> takeV2RequestedChildren(std::int64_t epoch);
     // Thread-safe node upload/removal/batch queue consumed on the D3D12 render thread. Stale epochs are rejected.
-    [[nodiscard]] bool enqueueV2Node(std::int64_t epoch, lod::v2::NodeQuadMesh mesh, std::stop_token stop = {});
     [[nodiscard]] bool tryEnqueueV2Node(std::int64_t epoch, lod::v2::NodeQuadMesh mesh);
     [[nodiscard]] bool removeV2Node(std::int64_t epoch, const lod::v2::NodeKey& key);
-    [[nodiscard]] bool enqueueV2NodeUpdates(std::int64_t epoch, std::vector<V2NodeUpdate> changes);
     void clearV2Nodes(std::int64_t epoch);
     // Epoch-filtered GPU page-miss requests (sorted by descending screen-space priority) & telemetry.
     [[nodiscard]] std::vector<render::v2::PageMissRequest> takeV2PageRequests();
@@ -97,6 +109,8 @@ public:
     [[nodiscard]] bool usingVanillaPipeline() const noexcept;
     [[nodiscard]] std::int64_t takeReuploadEpoch() noexcept;
     [[nodiscard]] bool needsContinuousSurface() const noexcept;
+    void requestClassicClearCapture(std::int64_t epoch) noexcept;
+    [[nodiscard]] std::optional<ClassicClearCapture> takeClassicClearCapture();
     [[nodiscard]] std::string diagnostics() const;
 
 private:

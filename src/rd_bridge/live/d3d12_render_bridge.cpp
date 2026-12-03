@@ -4,7 +4,9 @@
 #include "horizon/lod_render_d3d12/v2_gpu_renderer.hpp"
 #include "horizon/lod_render_d3d12/lod_renderer.hpp"
 #include "rd_bridge/live/splice_planner.hpp"
+#include "rd_bridge/live/clear_depth_probe.hpp"
 #include "rd_bridge/live/metadata_budget.hpp"
+#include "rd_bridge/live/lod_projection.hpp"
 #include <unordered_set>
 
 #include <Windows.h>
@@ -121,6 +123,12 @@ struct GpuContext {
     std::uint64_t lastExecuted{}, lastSignalled{}, tileGeneration{};
     std::uint64_t v2Generation{}, v2StyleRevision{}, v2AtlasRevision{};
     std::size_t nextFrame{};
+    std::unique_ptr<ClearDepthSample> clearDepthSample;
+    std::uint64_t clearDepthFence{};
+    std::int64_t clearDepthEpoch{}, clearDepthQpc{};
+    std::array<std::uint64_t, 5> clearDepthCounts{};
+    bool clearDepthReady{}, clearDepthUnavailable{};
+    ClassicClearCapture clearCapture;
 
     ~GpuContext() { if (event) CloseHandle(event); }
 
@@ -179,7 +187,7 @@ struct GpuContext {
     }
 };
 
-enum class Timing { Before, After, HotBefore, HotAfter, HotVoidAfter, Factory, Execute, Resize };
+enum class Timing { Before, After, HotBefore, HotAfter, HotVoidAfter, Factory, Execute, Present, Resize };
 
 } // namespace
 
@@ -190,7 +198,7 @@ struct D3d12RenderBridge::Impl {
     inline static Impl* observer{};
     inline static std::atomic<bool> tracking{};
     inline static thread_local bool internal{};
-    inline static thread_local unsigned factoryDepth{}, exportDepth{}, executeDepth{}, resizeDepth{};
+    inline static thread_local unsigned factoryDepth{}, exportDepth{}, executeDepth{}, presentDepth{}, resizeDepth{};
 
     struct InternalScope {
         bool previous = std::exchange(internal,true);
@@ -239,6 +247,8 @@ struct D3d12RenderBridge::Impl {
                 }
                 if constexpr (When == Timing::Execute) {
                     return Impl::execute(origin, self, args...);
+                } else if constexpr (When == Timing::Present) {
+                    return Impl::present(origin, self, args...);
                 } else if constexpr (When == Timing::Resize) {
                     return Impl::resize(origin, self, args...);
                 } else {
@@ -334,9 +344,7 @@ struct D3d12RenderBridge::Impl {
         bool consumesInput{};
         CommandListSummary summary{.complete=false};
         PassSummary bindings;
-        CameraState depthCamera{};
-        CameraState shaderpackCamera{};
-        std::uint64_t cameraDepthIdentity{};
+        std::shared_ptr<const CameraState> shaderpackCamera;
         bool batchOpen{};
         bool closed{};
         bool submitted{};
@@ -354,6 +362,7 @@ struct D3d12RenderBridge::Impl {
     probe::HookOps ops{};
     probe::D3d12TopologyProbe::ErrorHandler onError;
     BridgeSettings settings;
+    // Read/write only under submissionGate. Never invoke user callbacks under gate.
     std::vector<Hook> hooks;
     std::unordered_map<void*, std::string_view> attempted;
     std::vector<HMODULE> modules;
@@ -373,16 +382,23 @@ struct D3d12RenderBridge::Impl {
     lod::v2::QuadStyleTable v2StyleTable;
     bool v2StyleSynced{};
     mutable std::mutex cameraMutex;
-    CameraState camera;
+    std::shared_ptr<const CameraState> camera{std::make_shared<const CameraState>()};
     std::uint64_t metadataUse{};
     Recording untrackedList;
-    std::array<std::uint64_t,3> lastTargets{};
+    std::array<std::uint64_t, 2> lastTargets{};
     unsigned lastSamples{};
+    DXGI_FORMAT lastDepthFormat{DXGI_FORMAT_UNKNOWN};
+    DXGI_FORMAT lastDepthViewFormat{DXGI_FORMAT_UNKNOWN};
+    bool lastDepthShaderReadable{}, lastHardwareDepth{};
+    std::uint64_t lastDepthContractFence{};
     std::int64_t worldEpoch{}, frequency{};
     std::uint64_t resourceId{}, resourceGeneration{}, tileGeneration{}, spliceCount{}, errors{};
     std::atomic<std::int64_t> requestedEpoch{}, uploadedEpoch{};
+    std::atomic<std::int64_t> classicCaptureRequestedEpoch{};
     std::atomic_bool drawPermitted{};
     std::atomic<std::size_t> uploaded{};
+    enum class TerrainWork { None, Draw, Clear };
+    TerrainWork lastTerrainWork{TerrainWork::None};
     std::optional<RenderMode> lastMode;
     std::atomic_bool vanillaMode{}, continuousSurface{};
     std::atomic<std::int64_t> lastSplice{};
@@ -397,6 +413,7 @@ struct D3d12RenderBridge::Impl {
         worldEpoch = epoch;
         ++tileGeneration;
         lastEmptyModeCheck = 0;
+        lastTerrainWork = TerrainWork::None;
         vanillaMode = false;
         continuousSurface = false;
         pending.clear();
@@ -592,7 +609,8 @@ struct D3d12RenderBridge::Impl {
         const std::wstring_view label(name);
         auto kind = label == L"depthtex0" ? AttachmentName::Depthtex0 :
             label == L"arke final" ? AttachmentName::ArkeFinal :
-            label == L"colortex15 main" ? AttachmentName::Colortex15Main : AttachmentName::Other;
+            label == L"colortex15 main" ? AttachmentName::Colortex15Main :
+            label == L"colortex16 main" ? AttachmentName::Colortex16Main : AttachmentName::Other;
         if (kind == AttachmentName::Other && !resources.contains(reinterpret_cast<ID3D12Resource*>(object))) return;
         ComPtr<ID3D12Resource> resource;
         if (SUCCEEDED(object->QueryInterface(IID_PPV_ARGS(&resource))) && isAttachment(resource->GetDesc())) {
@@ -690,7 +708,7 @@ struct D3d12RenderBridge::Impl {
         record.summary.endStates.clear();
         record.summary.complete = true;
         record.summary.suspendsRenderPass = record.summary.resumesRenderPass = false;
-        record.cameraDepthIdentity = 0;
+        record.shaderpackCamera.reset();
         record.bindings = {};
         record.batchOpen = record.closed = record.submitted = false;
     }
@@ -757,10 +775,10 @@ struct D3d12RenderBridge::Impl {
         auto& record = recording(list);
         if (!record.summary.complete || (!record.bindings.colorCount && !record.bindings.hasDepthBinding)) return;
         if (!record.batchOpen) {
-            if (record.bindings.depth.identity && record.cameraDepthIdentity != record.bindings.depth.identity) {
+            // 每个地形批次保留自己的相机，其他深度目标不会覆盖它。
+            if (record.bindings.depth.identity && !record.bindings.depth.depthReadOnly) {
                 std::lock_guard cameraLock(cameraMutex);
-                record.depthCamera = camera;
-                record.cameraDepthIdentity = record.bindings.depth.identity;
+                record.bindings.camera = camera;
             }
             append(record, record.bindings);
             if (!record.summary.complete) return;
@@ -781,7 +799,7 @@ struct D3d12RenderBridge::Impl {
             color[2] != 0.5F || color[3] != 0.0F) return;
         if (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
         const auto target = attachment(rtvs, handle);
-        if (target.name != AttachmentName::Colortex15Main || target.format != DXGI_FORMAT_R32G32B32A32_FLOAT ||
+        if (!isShaderpackTerrainInput(target.name) || target.format != DXGI_FORMAT_R32G32B32A32_FLOAT ||
             target.viewFormat != target.format || target.samples != 1 || !target.shaderReadable) return;
         auto& rec = recording(list);
         if (!rec.summary.complete || rec.summary.shaderpackInput || !mainSwap) return;
@@ -834,9 +852,8 @@ struct D3d12RenderBridge::Impl {
         list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
         list->ResourceBarrier(2, barriers.data());
-        // One use per submission. A disabled, skipped or late producer leaves an empty input.
-        constexpr float empty[4]{};
-        list->ClearRenderTargetView(currentInput->rtv->GetCPUDescriptorHandleForHeapStart(), empty, 0, nullptr);
+        // No trailing clear: the export pass clears this texture at the start of every frame it runs, and a frame
+        // without a producer clears it in the empty-input branch, so a full-size clear here only costs bandwidth.
     }
 
     void barriers(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers) {
@@ -893,17 +910,22 @@ struct D3d12RenderBridge::Impl {
         if (SUCCEEDED(chain->GetDesc(&desc))) {
             swap.width = desc.BufferDesc.Width;
             swap.height = desc.BufferDesc.Height;
-            DWORD pid{};
-            if (desc.OutputWindow) GetWindowThreadProcessId(desc.OutputWindow, &pid);
-            swap.window = desc.OutputWindow;
-            swap.gameWindow = pid == GetCurrentProcessId() && GetAncestor(desc.OutputWindow,GA_ROOT) == desc.OutputWindow;
         }
+        HWND window = desc.OutputWindow;
         ComPtr<IDXGISwapChain1> chain1;
         DXGI_SWAP_CHAIN_DESC1 desc1{};
-        if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&chain1))) && SUCCEEDED(chain1->GetDesc1(&desc1))) {
-            swap.width = desc1.Width;
-            swap.height = desc1.Height;
+        if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&chain1)))) {
+            if (SUCCEEDED(chain1->GetDesc1(&desc1))) {
+                swap.width = desc1.Width;
+                swap.height = desc1.Height;
+            }
+            HWND hwnd{};
+            if (SUCCEEDED(chain1->GetHwnd(&hwnd))) window = hwnd;
         }
+        DWORD pid{};
+        if (window) GetWindowThreadProcessId(window, &pid);
+        swap.window = window;
+        swap.gameWindow = window && pid == GetCurrentProcessId() && GetAncestor(window, GA_ROOT) == window;
         ComPtr<IDXGISwapChain3> swap3;
         if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&swap3)))) {
             swap.backBuffer = swap3->GetCurrentBackBufferIndex();
@@ -939,7 +961,7 @@ struct D3d12RenderBridge::Impl {
             swap.window == swaps.at(mainSwap).window || !IsWindow(swaps.at(mainSwap).window)))) mainSwap = base.Get();
 
         auto hookSwap = [&](IDXGISwapChain* iface) {
-            hook<&IDXGISwapChain::Present, &Impl::presented, Timing::After>("Present", iface, 8);
+            hook<&IDXGISwapChain::Present, nullptr, Timing::Present>("Present", iface, 8);
             hook<&IDXGISwapChain::GetBuffer, &Impl::getBuffer, Timing::After>("GetBuffer", iface, 9);
             hook<&IDXGISwapChain::ResizeBuffers, nullptr, Timing::Resize>("ResizeBuffers", iface, 13);
         };
@@ -949,9 +971,9 @@ struct D3d12RenderBridge::Impl {
         if (swap3 && swap3.Get() != base.Get() && swap3.Get() != chain && swap3.Get() != swap1.Get()) hookSwap(swap3.Get());
         hook<&IDXGISwapChain3::SetColorSpace1, &Impl::setColorSpace, Timing::After>("SetColorSpace1", swap3.Get(), 38);
         hook<&IDXGISwapChain3::ResizeBuffers1, nullptr, Timing::Resize>("ResizeBuffers1", swap3.Get(), 39);
-        hook<&IDXGISwapChain1::Present1, &Impl::presented1, Timing::After>("Present1", swap1.Get(), 22);
+        hook<&IDXGISwapChain1::Present1, nullptr, Timing::Present>("Present1", swap1.Get(), 22);
         if (swap3.Get() != swap1.Get())
-            hook<&IDXGISwapChain1::Present1, &Impl::presented1, Timing::After>("Present1", swap3.Get(), 22);
+            hook<&IDXGISwapChain1::Present1, nullptr, Timing::Present>("Present1", swap3.Get(), 22);
         ComPtr<ID3D12Device> realDevice;
         if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&realDevice)))) deviceHooks(realDevice.Get());
         queueHooks(queue.Get());
@@ -979,8 +1001,15 @@ struct D3d12RenderBridge::Impl {
         ComPtr<IDXGISwapChain3> current;
         if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&current)))) swap.backBuffer = current->GetCurrentBackBufferIndex();
     }
-    void presented1(IDXGISwapChain1* chain, UINT interval, UINT flags, const DXGI_PRESENT_PARAMETERS*) {
-        presented(chain,interval,flags);
+    template <class Fn, class Chain, class... Extra>
+    static HRESULT present(Fn origin, Chain* chain, UINT interval, UINT flags, Extra... extra) {
+        // Both DXGI entry points (and all aliased implementations) share this guard.
+        if (presentDepth || resizeDepth) return origin(chain, interval, flags, extra...);
+        DepthScope depth(presentDepth);
+        if (flags & DXGI_PRESENT_TEST) return origin(chain, interval, flags, extra...);
+        const auto result = origin(chain, interval, flags, extra...);
+        if (SUCCEEDED(result)) observe([&](Impl& state) { state.presented(chain, interval, flags); });
+        return result;
     }
     void createSwapHwnd(IDXGIFactory2*, IUnknown* device, HWND, const DXGI_SWAP_CHAIN_DESC1*,
                         const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1** out) {
@@ -1053,23 +1082,7 @@ struct D3d12RenderBridge::Impl {
     }
 
     static render::Matrix4 makeLodProjReverseZ(const render::Matrix4& sceneProj, float lodNear, float lodFar) {
-        render::Matrix4 out{};
-        out[0] = sceneProj[0];
-        out[5] = sceneProj[5];
-        out[8] = sceneProj[8];
-        out[9] = sceneProj[9];
-        const bool rh = sceneProj[11] < 0.0F;
-        const float denom = std::max(lodFar - lodNear, 1.0F);
-        if (rh) {
-            out[10] = lodNear / denom;
-            out[11] = -1.0F;
-            out[14] = (lodFar * lodNear) / denom;
-        } else {
-            out[10] = -lodNear / denom;
-            out[11] = 1.0F;
-            out[14] = (lodFar * lodNear) / denom;
-        }
-        return out;
+        return rd::live::makeLodProjReverseZ(sceneProj, lodNear, lodFar);
     }
 
     template <class Fn>
@@ -1089,6 +1102,7 @@ struct D3d12RenderBridge::Impl {
         std::shared_ptr<ShaderpackInput> packInput;
         bool consumePackInput{};
         CameraState cam{};
+        std::int64_t depthCameraQpc{};
         BridgeSettings cfg{};
         std::vector<lod::TileUpdate> toUpload;
         std::uint64_t resGen{};
@@ -1145,7 +1159,7 @@ struct D3d12RenderBridge::Impl {
                 return;
             }
             const auto qpcNow = now();
-            { std::lock_guard cameraLock(state->cameraMutex); cam = state->camera; }
+            { std::lock_guard cameraLock(state->cameraMutex); cam = *state->camera; }
             const bool camFresh = cam.inLevel && cam.worldEpoch == state->worldEpoch &&
                 state->frequency > 0 && (qpcNow - cam.qpc) < (state->frequency / 2);
             const bool hasV1Geometry = !state->pending.empty() || state->uploaded > 0;
@@ -1170,25 +1184,32 @@ struct D3d12RenderBridge::Impl {
                 summaries.push_back(it == state->recordings.end() ? nullptr : &it->second.summary);
             }
             const SubmissionSummary sub{summaries, state->mainSwap, swapIt->second.backBuffer};
-            plan = planSplice(sub, swapW, swapH);
+            plan = planSplice(sub, swapW, swapH, state->settings.allowLegacyComposite);
             if (plan) {
-                const CameraState* recordedCamera = nullptr;
+                auto recordedCamera = plan->depthCamera;
                 if (plan->mode == RenderMode::ArkeShaderpack) {
                     const auto& record = state->recordings.at(state->listKey(lists[plan->insertBeforeIndex]));
                     packInput = record.shaderpack;
                     consumePackInput = record.consumesInput;
-                    recordedCamera = &record.shaderpackCamera;
+                    // 适配包必须使用自己的采样视图；不能借别的深度通道的相机。
+                    recordedCamera = record.shaderpackCamera;
                 } else {
                     state->currentInput.reset();
                 }
-                // Match the LOD transform to the recorded host depth even if the next CPU frame has begun.
-                for (auto i = std::min<std::size_t>(plan->insertBeforeIndex + (packInput ? 1 : 0), count); !recordedCamera && plan->depthTarget.identity && i > 0; --i) {
-                    const auto record = state->recordings.find(state->listKey(lists[i - 1]));
-                    if (record == state->recordings.end() || record->second.cameraDepthIdentity != plan->depthTarget.identity) continue;
-                    recordedCamera = &record->second.depthCamera;
+                // 使用选中深度批次的矩阵，不从提交时正在录制的下一帧重新取样。
+                const bool pairedCamera = recordedCamera && recordedCamera->inLevel &&
+                    recordedCamera->worldEpoch == cam.worldEpoch && recordedCamera->qpc <= cam.qpc &&
+                    cam.qpc - recordedCamera->qpc < state->frequency / 2;
+                if (plan->mode == RenderMode::ArkeShaderpack && !pairedCamera) {
+                    consumePackInput = false;
                 }
-                if (recordedCamera && recordedCamera->inLevel && recordedCamera->worldEpoch == cam.worldEpoch &&
-                    recordedCamera->qpc <= cam.qpc && cam.qpc - recordedCamera->qpc < state->frequency / 2) {
+                if (!pairedCamera && plan->mode != RenderMode::ArkeShaderpack) {
+                    lock.unlock();
+                    origin(queue, count, lists);
+                    return;
+                }
+                if (pairedCamera) {
+                    depthCameraQpc = recordedCamera->qpc;
                     cam.view = recordedCamera->view;
                     cam.proj = recordedCamera->proj;
                     cam.invProj = recordedCamera->invProj;
@@ -1200,15 +1221,14 @@ struct D3d12RenderBridge::Impl {
                     const auto it = state->resources.find(a.resource);
                     return it != state->resources.end() && it->second.identity == a.identity;
                 };
-                if (!known(plan->colorTarget) || !known(plan->depthTarget) ||
-                    (plan->optionalHostColor && !known(*plan->optionalHostColor))) plan.reset();
+                if (!known(plan->colorTarget) || !known(plan->depthTarget)) plan.reset();
             }
             if (plan && !hasGeometry) {
                 // Classic needs an overlapping terrain surface. Tell the scheduler even when its first cut is empty.
                 state->continuousSurface = packInput || plan->mode == RenderMode::VanillaClassicDx12;
                 state->lastEmptyModeCheck = qpcNow;
             }
-            if (!plan || !hasGeometry) {
+            if (!plan || (!hasGeometry && !packInput)) {
                 lock.unlock();
                 origin(queue, count, lists);
                 return;
@@ -1229,6 +1249,7 @@ struct D3d12RenderBridge::Impl {
         ID3D12GraphicsCommandList* injectedList{};
         std::uint64_t nextFenceValue{};
         bool recordedOk = false;
+        TerrainWork terrainWork = TerrainWork::None;
 
         try {
             InternalScope scope;
@@ -1265,6 +1286,28 @@ struct D3d12RenderBridge::Impl {
             const auto completed = ctx.fence->GetCompletedValue();
             if (completed == UINT64_MAX) {
                 throw std::runtime_error("D3D12 device removed before LOD splice");
+            }
+            if (ctx.clearDepthSample && ctx.clearDepthFence <= completed) {
+                try {
+                    if (ctx.clearDepthEpoch == cam.worldEpoch) {
+                        ctx.clearCapture.counts = ctx.clearDepthSample->readCounts();
+                        ctx.clearCapture.lodDepth = ctx.clearDepthSample->readLodDepth();
+                        ctx.clearCapture.compositedRgba = ctx.clearDepthSample->readColor();
+                        if (ctx.v2Renderer) {
+                            ctx.v2Renderer->collectCompleted(completed);
+                            auto selected = ctx.v2Renderer->takeCaptureStats();
+                            if (selected && selected->submissionFence == ctx.clearDepthFence &&
+                                selected->worldEpoch == ctx.clearDepthEpoch && selected->depthCameraQpc == ctx.clearDepthQpc)
+                                ctx.clearCapture.selection = std::move(selected);
+                        }
+                        for (const auto n : ctx.clearCapture.counts) ++ctx.clearDepthCounts[n];
+                        ctx.clearDepthReady = true;
+                    }
+                } catch (const std::exception&) {
+                    ctx.clearCapture = {};
+                    ctx.clearDepthUnavailable = true;
+                }
+                ctx.clearDepthSample.reset();
             }
             ctx.renderer->collectCompleted(completed);
             if (!useV2ThisFrame && ctx.v2Renderer) {
@@ -1323,6 +1366,7 @@ struct D3d12RenderBridge::Impl {
             if (packInput && (!consumePackInput || !canDrawThisFrame)) {
                 constexpr float empty[4]{};
                 cmd->ClearRenderTargetView(packInput->rtv->GetCPUDescriptorHandleForHeapStart(), empty, 0, nullptr);
+                terrainWork = TerrainWork::Clear;
             } else if (canDrawThisFrame) {
                 // Create non-owning host RTV view.
                 D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
@@ -1341,7 +1385,6 @@ struct D3d12RenderBridge::Impl {
 
                 bool transitionedDepth = false;
                 D3D12_RESOURCE_STATES depthSrvStateUsed = kPixelResource;
-                const auto srvStep = ctx.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 const auto srvBase = ctx.srv->GetCPUDescriptorHandleForHeapStart();
                 if (plan->useHardwareDepthTest) {
                     D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
@@ -1371,11 +1414,6 @@ struct D3d12RenderBridge::Impl {
                     makeSrv(ctx.device.Get(), plan->depthTarget.resource, depthSrvFmt, srvBase);
                     att.sceneDepthSrv = srvBase;
                     att.sceneDepthComputeReadable = wantComputeDepth;
-                    if (plan->optionalHostColor) {
-                        const D3D12_CPU_DESCRIPTOR_HANDLE colorSrv{srvBase.ptr + srvStep};
-                        makeSrv(ctx.device.Get(), plan->optionalHostColor->resource, plan->optionalHostColor->viewFormat, colorSrv);
-                        att.hostColorSrv = colorSrv;
-                    }
                 }
 
                 const float liveRadius = (cam.liveRadiusBlocks > 0.0F && std::isfinite(cam.liveRadiusBlocks))
@@ -1402,6 +1440,8 @@ struct D3d12RenderBridge::Impl {
                 view.invProj = cam.invProj;
                 view.lodProjReverseZ = makeLodProjReverseZ(cam.proj, cfg.lodNear, effectiveLodFar);
                 view.cameraPosDouble = cam.cameraPosDouble;
+                view.depthCameraQpc = depthCameraQpc;
+                view.latestCameraQpc = cam.qpc;
                 view.viewport = {0.0F, 0.0F, static_cast<float>(plan->colorTarget.width), static_cast<float>(plan->colorTarget.height), 0.0F, 1.0F};
                 view.fogColor = cam.fogColor;
                 view.skyHorizonColor = cam.skyHorizonColor;
@@ -1410,26 +1450,19 @@ struct D3d12RenderBridge::Impl {
                 view.fogEnd = cfg.lodFogEnd;
                 if (liveRadius > 0.0F) {
                     view.terrainRadius = liveRadius;
-                    view.fogEnd = std::max(32.0F, liveRadius * (cfg.lodFogEnd / 2400.0F));
-                    view.fogStart = std::min(view.fogStart, view.fogEnd * 0.76F);
+                    // 实时远景不额外加距离雾；原版及光影包的环境雾不受影响。
+                    view.fogStart = 1.0e9F;
+                    view.fogEnd = 2.0e9F;
                 }
                 view.sceneDepthClearValue = 1.0F;
                 view.sceneDepthIsReverseZ = false;
                 view.enableDepthCompare = att.sceneDepthSrv.has_value() || att.hostDsv.has_value();
                 view.clearDepthOnly = liveRadius > 0.0F;
-                if (view.clearDepthOnly && plan->mode == RenderMode::VanillaClassicDx12 && std::isfinite(cam.renderDistance)) {
-                    view.classicFogDistance = std::max(0.0F, cam.renderDistance);
-                }
                 view.depthEpsilon = 1.25F;
 
                 view.rightHanded = cam.proj[11] < 0.0F;
                 view.outputSrgbEncode = plan->outputSrgbEncode && !plan->outputHdr10;
                 view.outputHdr10 = plan->outputHdr10;
-                view.hostSkySrgb = plan->optionalHostColor &&
-                    (plan->optionalHostColor->viewFormat == DXGI_FORMAT_R8G8B8A8_UNORM ||
-                     plan->optionalHostColor->viewFormat == DXGI_FORMAT_B8G8R8A8_UNORM);
-                view.useHostSkyFog = plan->optionalHostColor.has_value();
-                view.flipHostTexturesY = (plan->mode == RenderMode::ArkeL1Composite);
                 view.outputRadianceScale = (plan->mode == RenderMode::VanillaDeferredHdr) ? cfg.hdrRadianceScale : 1.0F;
                 view.sunDirection = cam.sunDirection;
                 view.skyLightScale = cam.skyLightScale;
@@ -1439,11 +1472,56 @@ struct D3d12RenderBridge::Impl {
                 view.rain = cam.rain;
 
                 if (useV2ThisFrame) {
+                    // 显式抓取才采集；只保留一份在途或待取的样本，不等待 GPU。
+                    auto captureEpoch = cam.worldEpoch;
+                    if (v2Opts.watchedNode && captureEpoch > 0 && !ctx.clearDepthSample &&
+                        (ctx.clearCapture.counts.empty() || ctx.clearDepthEpoch != captureEpoch) &&
+                        plan->mode == RenderMode::VanillaClassicDx12 &&
+                        view.clearDepthOnly && att.hostDsv && plan->depthState == D3D12_RESOURCE_STATE_DEPTH_WRITE &&
+                        plan->depthTarget.format == DXGI_FORMAT_D24_UNORM_S8_UINT &&
+                        att.hostDsvFormat == DXGI_FORMAT_D24_UNORM_S8_UINT && plan->depthTarget.samples == 4 &&
+                        plan->depthTarget.width == plan->colorTarget.width &&
+                        plan->depthTarget.height == plan->colorTarget.height &&
+                        state->classicCaptureRequestedEpoch.compare_exchange_strong(captureEpoch, 0)) {
+                        ctx.clearDepthReady = false;
+                        ctx.clearDepthUnavailable = false;
+                        ctx.clearDepthCounts = {};
+                        try {
+                            auto sample = std::make_unique<ClearDepthSample>(ctx.device.Get(),
+                                plan->depthTarget.width, plan->depthTarget.height,
+                                DXGI_SAMPLE_DESC{4, plan->depthTarget.sampleQuality});
+                            sample->prepareLodDepth(ctx.device.Get());
+                            if (plan->colorState == D3D12_RESOURCE_STATE_RENDER_TARGET) {
+                                // 不支持的颜色附件不影响原版与 LOD 深度采集。
+                                try { sample->prepareColor(ctx.device.Get(), plan->colorTarget.resource, att.rtvFormat); }
+                                catch (const std::exception&) {}
+                            }
+                            ctx.clearDepthSample = std::move(sample);
+                            ctx.clearDepthSample->record(cmd, *att.hostDsv);
+                            att.inspectLodDepthContext = ctx.clearDepthSample.get();
+                            att.inspectLodDepth = [](ID3D12GraphicsCommandList* list, ID3D12Resource* opaque,
+                                                     ID3D12Resource* transparent, void* context) noexcept {
+                                static_cast<ClearDepthSample*>(context)->recordLodDepth(list, opaque, transparent);
+                            };
+                            ctx.clearDepthFence = nextFenceValue;
+                            ctx.clearDepthEpoch = cam.worldEpoch;
+                            ctx.clearDepthQpc = depthCameraQpc;
+                            ctx.clearCapture = {nextFenceValue, cam, view.lodProjReverseZ,
+                                ctx.clearDepthSample->width(), ctx.clearDepthSample->height(), {}, {}, {}, {}};
+                            ctx.clearCapture.camera.qpc = depthCameraQpc;
+                        } catch (const std::exception&) {
+                            ctx.clearDepthUnavailable = true;
+                        }
+                    }
+                    v2Opts.retainCaptureStats = att.inspectLodDepthContext != nullptr;
                     ctx.v2Renderer->recordPass(cmd, view, att, v2Opts, queue);
+                    if (att.inspectLodDepthContext)
+                        ctx.clearDepthSample->recordColor(cmd);
                 } else {
                     ctx.renderer->recordLodPass(cmd, view, att);
                 }
 
+                terrainWork = TerrainWork::Draw;
                 if (transitionedDepth) {
                     const auto b = transition(plan->depthTarget.resource, depthSrvStateUsed, plan->depthState);
                     cmd->ResourceBarrier(1, &b);
@@ -1461,8 +1539,12 @@ struct D3d12RenderBridge::Impl {
             state->uploaded = tileCountNow;
             state->uploadedEpoch = cam.worldEpoch;
             state->lastSamples = plan->depthTarget.samples;
-            state->lastTargets = {plan->colorTarget.identity,plan->depthTarget.identity,
-                plan->optionalHostColor ? plan->optionalHostColor->identity : 0};
+            state->lastDepthFormat = plan->depthTarget.format;
+            state->lastDepthViewFormat = plan->depthTarget.viewFormat;
+            state->lastDepthShaderReadable = plan->depthTarget.shaderReadable;
+            state->lastHardwareDepth = plan->useHardwareDepthTest;
+            state->lastDepthContractFence = nextFenceValue;
+            state->lastTargets = {plan->colorTarget.identity, plan->depthTarget.identity};
             state->lastMode = plan->mode;
             state->lastSplice = now();
             state->continuousSurface = packInput || plan->mode == RenderMode::VanillaClassicDx12;
@@ -1499,6 +1581,10 @@ struct D3d12RenderBridge::Impl {
             patched.insert(patched.end(), lists + split, lists + count);
             origin(queue, static_cast<UINT>(patched.size()), patched.data());
             if (packInput) packInput->initialized.store(true);
+            {
+                std::lock_guard lock(gate);
+                if (auto* state = observer) state->lastTerrainWork = terrainWork;
+            }
             InternalScope scope;
             if (auto* state = observer; state && state->gpu && state->gpu->fence) {
                 if (SUCCEEDED(queue->Signal(state->gpu->fence.Get(), nextFenceValue))) {
@@ -1728,7 +1814,7 @@ void D3d12RenderBridge::publishCamera(const CameraState& camera) {
     if (!camera.inLevel || !camera.drawLod) state.drawPermitted = false;
     std::lock_guard lock(state.cameraMutex);
     if (camera.worldEpoch == state.requestedEpoch) {
-        state.camera = camera;
+        state.camera = std::make_shared<const CameraState>(camera);
         state.drawPermitted = camera.inLevel && camera.drawLod;
     }
 }
@@ -1808,41 +1894,28 @@ render::v2::V2PassOptions D3d12RenderBridge::v2PassOptions() const {
     return impl_->v2Queue.passOptions();
 }
 
-bool D3d12RenderBridge::deliverV2VoxelNode(std::int64_t epoch, lod::v2::NodeKey key,
-                                           const lod::v2::VoxelNode* node,
-                                           const lod::v2::NodeNeighbors& neighbors,
-                                           const lod::ColorLut& colors) {
+bool D3d12RenderBridge::deliverV2Mesh(std::int64_t epoch, lod::v2::NodeKey key,
+                                     const lod::v2::NodeQuadMesh* mesh,
+                                     std::span<const lod::v2::GpuQuadStyle> styles) {
     impl_->v2Queue.setEpoch(impl_->requestedEpoch.load());
     if (!impl_->v2Queue.canAccept(epoch)) return false;
-    if (!node) {
-        return impl_->v2Queue.removeNode(epoch, key);
+    if (!mesh) return impl_->v2Queue.removeNode(epoch, key);
+    if (mesh->key != key) return false;
+
+    auto output = *mesh;
+    std::lock_guard lock{impl_->v2StyleMutex};
+    const auto version = impl_->v2StyleTable.version();
+    lod::v2::remapQuadStyles(output, styles, impl_->v2StyleTable);
+    if (!impl_->v2StyleSynced || impl_->v2StyleTable.version() != version) {
+        impl_->v2Queue.setStyleTable(impl_->v2StyleTable);
+        impl_->v2StyleSynced = true;
     }
-    lod::v2::NodeQuadMesh mesh;
-    std::optional<lod::v2::QuadStyleTable> updatedStyles;
-    {
-        std::lock_guard lock(impl_->v2StyleMutex);
-        const std::uint64_t beforeVersion = impl_->v2StyleTable.version();
-        mesh = lod::v2::buildNodeQuadMesh(*node, neighbors, colors, impl_->v2StyleTable);
-        mesh.key = key;
-        if (!impl_->v2StyleSynced || impl_->v2StyleTable.version() != beforeVersion) {
-            updatedStyles = impl_->v2StyleTable;
-            impl_->v2StyleSynced = true;
-        }
-    }
-    if (updatedStyles) {
-        impl_->v2Queue.setStyleTable(std::move(*updatedStyles));
-    }
-    return impl_->v2Queue.tryEnqueueNode(epoch, std::move(mesh));
+    return impl_->v2Queue.tryEnqueueNode(epoch, std::move(output));
 }
 
 std::vector<lod::v2::NodeKey> D3d12RenderBridge::takeV2RequestedChildren(std::int64_t epoch) {
     impl_->v2Queue.setEpoch(impl_->requestedEpoch.load());
     return impl_->v2Queue.takeRequestedChildren(epoch);
-}
-
-bool D3d12RenderBridge::enqueueV2Node(std::int64_t epoch, lod::v2::NodeQuadMesh mesh, std::stop_token stop) {
-    impl_->v2Queue.setEpoch(impl_->requestedEpoch.load());
-    return impl_->v2Queue.enqueueNode(epoch, std::move(mesh), std::move(stop));
 }
 
 bool D3d12RenderBridge::tryEnqueueV2Node(std::int64_t epoch, lod::v2::NodeQuadMesh mesh) {
@@ -1853,11 +1926,6 @@ bool D3d12RenderBridge::tryEnqueueV2Node(std::int64_t epoch, lod::v2::NodeQuadMe
 bool D3d12RenderBridge::removeV2Node(std::int64_t epoch, const lod::v2::NodeKey& key) {
     impl_->v2Queue.setEpoch(impl_->requestedEpoch.load());
     return impl_->v2Queue.removeNode(epoch, key);
-}
-
-bool D3d12RenderBridge::enqueueV2NodeUpdates(std::int64_t epoch, std::vector<V2NodeUpdate> changes) {
-    impl_->v2Queue.setEpoch(impl_->requestedEpoch.load());
-    return impl_->v2Queue.enqueueBatch(epoch, std::move(changes));
 }
 
 void D3d12RenderBridge::clearV2Nodes(std::int64_t epoch) {
@@ -1894,6 +1962,21 @@ bool D3d12RenderBridge::needsContinuousSurface() const noexcept {
     return impl_->continuousSurface.load(std::memory_order_relaxed);
 }
 
+void D3d12RenderBridge::requestClassicClearCapture(std::int64_t epoch) noexcept {
+    if (epoch > 0 && epoch == impl_->requestedEpoch.load())
+        impl_->classicCaptureRequestedEpoch.store(epoch);
+}
+
+std::optional<ClassicClearCapture> D3d12RenderBridge::takeClassicClearCapture() {
+    std::lock_guard submitLock(Impl::submissionGate);
+    auto& state = *impl_;
+    if (!state.gpu || !state.gpu->clearDepthReady || state.gpu->clearCapture.counts.empty() ||
+        state.gpu->clearDepthEpoch != state.requestedEpoch) return {};
+    ClassicClearCapture result;
+    std::swap(result, state.gpu->clearCapture);
+    return result;
+}
+
 std::string D3d12RenderBridge::diagnostics() const {
     const auto& state = *impl_;
     std::lock_guard submitLock(Impl::submissionGate);
@@ -1906,17 +1989,43 @@ std::string D3d12RenderBridge::diagnostics() const {
     const auto regions=state.gpu && state.gpu->renderer ? state.gpu->renderer->completedOcclusion() : render::OcclusionStats{};
     const auto v2Mb = state.v2Queue.megaBufferStats();
     const auto v2Frame = state.v2Queue.frameStats();
+    const auto uploads = state.v2Queue.uploadFrameStats();
+    std::string selectedLods;
+    for (std::size_t lod = 0; lod < v2Frame.selectedNodesByLod.size(); ++lod) {
+        if (const auto count = v2Frame.selectedNodesByLod[lod]) {
+            if (!selectedLods.empty()) selectedLods += ',';
+            selectedLods += std::format("{}:{}", lod, count);
+        }
+    }
+    std::string depthProbe;
+    if (state.gpu && state.gpu->clearDepthReady && state.gpu->clearDepthEpoch == state.requestedEpoch) {
+        const auto& gpu = *state.gpu;
+        const auto& counts = gpu.clearDepthCounts;
+        depthProbe = std::format(" clearProbeFence={} clearProbeEpoch={} clearProbeQpc={} clearProbeCounts=[{},{},{},{},{}]",
+            gpu.clearDepthFence, gpu.clearDepthEpoch, gpu.clearDepthQpc,
+            counts[0], counts[1], counts[2], counts[3], counts[4]);
+    } else if (state.gpu && state.gpu->clearDepthUnavailable) {
+        depthProbe = " clearProbe=unavailable";
+    }
     std::lock_guard cameraLock(state.cameraMutex);
     return std::format(
-        "active={} failed={} mode={} splices={} uploaded={} pending={} swaps={} res={} rtv={} dsv={} hooks={} errs={} devRemoved=0x{:08X} rain={:.3f} target={:.3f} saved={:.3f} sky={:.3f} ambient={:.3f} regionQueries={} regionHidden={} samples={} v2Nodes={} v2Pending={} v2Miss={} v2LiveMB={:.1f} v2Drawn={} v2HiZCulled={} v2GpuMs={:.3f}",
-        state.active, state.failed, modeName(state.lastMode), state.spliceCount, uploadedTileCount(),
+        "active={} failed={} mode={} terrainWork={} splices={} uploaded={} pending={} swaps={} res={} rtv={} dsv={} hooks={} errs={} devRemoved=0x{:08X} rain={:.3f} target={:.3f} saved={:.3f} sky={:.3f} ambient={:.3f} regionQueries={} regionHidden={} samples={} v2Nodes={} v2Pending={} v2Miss={} v2LiveMB={:.1f} v2Drawn={} v2SelectedLods=[{}] v2HiZCulled={} v2GpuMs={:.3f} v2UploadFence={} v2UploadBytes={} v2UploadCpuUs={} v2UploadAccepted={} v2UploadRetried={} v2DrawFence={} v2DrawEpoch={} depthCameraQpc={} latestCameraQpc={} drawEye=({:.6f},{:.6f},{:.6f}) qpcFrequency={} depthContractFence={} depthFormat={} depthViewFormat={} depthShaderReadable={} hardwareDepth={}{}", 
+        state.active, state.failed, modeName(state.lastMode),
+        state.lastTerrainWork == Impl::TerrainWork::Draw ? "draw" :
+            state.lastTerrainWork == Impl::TerrainWork::Clear ? "clear" : "none",
+        state.spliceCount, uploadedTileCount(),
         state.pendingCount, state.swaps.size(), state.resources.size(), state.rtvs.size(),
         state.dsvs.size(), state.hooks.size(), state.errors, static_cast<UINT>(removed),
-        state.camera.rain, state.camera.rainTarget, state.camera.savedRain, state.camera.skyLightScale, state.camera.ambientLight,
+        state.camera->rain, state.camera->rainTarget, state.camera->savedRain, state.camera->skyLightScale, state.camera->ambientLight,
         regions.tested, regions.hidden, state.lastSamples,
         uploadedV2NodeCount(), state.v2Queue.pendingCount(), state.v2Queue.pendingFeedbackCount(),
         static_cast<double>(v2Mb.liveUsedBytes) / (1024.0 * 1024.0),
-        v2Frame.drawnNodes, v2Frame.hiZCulled, v2Frame.gpuTotalMs);
+        v2Frame.drawnNodes, selectedLods, v2Frame.hiZCulled, v2Frame.gpuTotalMs,
+        uploads.submissionFence, uploads.recordedBytes, uploads.cpuMicros, uploads.acceptedNodes, uploads.retriedNodes,
+        v2Frame.submissionFence, v2Frame.worldEpoch, v2Frame.depthCameraQpc, v2Frame.latestCameraQpc,
+        v2Frame.cameraPosition[0], v2Frame.cameraPosition[1], v2Frame.cameraPosition[2], state.frequency,
+        state.lastDepthContractFence, static_cast<unsigned>(state.lastDepthFormat),
+        static_cast<unsigned>(state.lastDepthViewFormat), state.lastDepthShaderReadable, state.lastHardwareDepth, depthProbe);
 }
 
 } // namespace horizon::rd::live

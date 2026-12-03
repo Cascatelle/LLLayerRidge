@@ -4,6 +4,7 @@
 #include <zstd.h>
 #include <bit>
 #include <atomic>
+#include <cstring>
 #include <map>
 #include <mutex>
 #include <random>
@@ -99,7 +100,7 @@ Buffer encode(const VoxelNode& n) {
     out.resize(len);
     return out;
 }
-VoxelNode decode(NodeKey key, MDB_val value) {
+VoxelNode decodeNode(NodeKey key, MDB_val value) {
     const auto size = ZSTD_getFrameContentSize(value.mv_data, value.mv_size);
     if (size > maxRecord || size < 16)
         throw std::runtime_error("Invalid compressed node size");
@@ -142,7 +143,7 @@ VoxelNode decode(NodeKey key, MDB_val value) {
         throw std::runtime_error("Trailing node data");
     return n;
 }
-std::optional<VoxelNode> read(MDB_txn* txn, MDB_dbi db, NodeKey key, std::atomic_uint64_t* bytesRead = nullptr) {
+std::optional<MDB_val> lookup(MDB_txn* txn, MDB_dbi db, NodeKey key) {
     const auto encoded = keyBytes(key);
     auto k = val(encoded);
     MDB_val value{};
@@ -150,19 +151,18 @@ std::optional<VoxelNode> read(MDB_txn* txn, MDB_dbi db, NodeKey key, std::atomic
     if (rc == MDB_NOTFOUND)
         return {};
     check(rc);
+    return value;
+}
+std::optional<VoxelNode> read(MDB_txn* txn, MDB_dbi db, NodeKey key, std::atomic_uint64_t* bytesRead = nullptr) {
+    const auto value = lookup(txn, db, key);
+    if (!value)
+        return {};
     if (bytesRead)
-        bytesRead->fetch_add(value.mv_size, std::memory_order_relaxed);
-    return decode(key, value);
+        bytesRead->fetch_add(value->mv_size, std::memory_order_relaxed);
+    return decodeNode(key, *value);
 }
 bool exists(MDB_txn* txn, MDB_dbi db, NodeKey key) {
-    const auto encoded = keyBytes(key);
-    auto k = val(encoded);
-    MDB_val value{};
-    const int rc = mdb_get(txn, db, &k, &value);
-    if (rc == MDB_NOTFOUND)
-        return false;
-    check(rc);
-    return true;
+    return lookup(txn, db, key).has_value();
 }
 void put(MDB_txn* txn, MDB_dbi db, NodeKey key, const Buffer& data) {
     const auto encoded = keyBytes(key);
@@ -186,7 +186,8 @@ struct NodeStore::Impl {
     std::unique_ptr<MDB_env, decltype(&mdb_env_close)> env{nullptr, mdb_env_close};
     MDB_dbi nodes{}, columns{};
     std::uint64_t sessionStart{};
-    std::atomic_uint64_t pointReads{}, compressedReadBytes{};
+    std::atomic_uint64_t pointReads{}, compressedReadBytes{}, batchReads{}, batchLookups{};
+    std::shared_ptr<std::atomic_uint64_t> batchDecodes = std::make_shared<std::atomic_uint64_t>(0);
     mutable std::shared_mutex mapping;
     std::mutex writer;
     explicit Impl(std::filesystem::path file) {
@@ -194,7 +195,7 @@ struct NodeStore::Impl {
             std::random_device random;
             for (;;) {
                 auto directory =
-                    std::filesystem::temp_directory_path() / ("HorizonBedrock-v2-" + std::to_string(random()));
+                    std::filesystem::temp_directory_path() / ("LLLayerRidge-v2-" + std::to_string(random()));
                 if (std::filesystem::create_directory(directory)) {
                     temp.path = std::move(directory);
                     break;
@@ -316,9 +317,64 @@ std::optional<VoxelNode> NodeStore::get(NodeKey key) const {
     impl_->pointReads.fetch_add(1, std::memory_order_relaxed);
     return read(t.get(), impl_->nodes, key, &impl_->compressedReadBytes);
 }
+NodeStore::ReadBatch NodeStore::readBatch(std::span<const NodeKey> keys) const {
+    ReadBatch batch;
+    if (keys.empty())
+        return batch;
+    batch.decodes_ = impl_->batchDecodes;
+    for (auto key : keys)
+        batch.entries_.try_emplace(key);
+
+    std::shared_lock lock(impl_->mapping);
+    auto t = begin(impl_->env.get(), MDB_RDONLY);
+    std::uint64_t bytes = 0;
+    for (auto& [key, entry] : batch.entries_) {
+        const auto value = lookup(t.get(), impl_->nodes, key);
+        if (!value)
+            continue;
+        entry.compressed.emplace(value->mv_size);
+        if (value->mv_size)
+            std::memcpy(entry.compressed->data(), value->mv_data, value->mv_size);
+        bytes += value->mv_size;
+    }
+    impl_->batchReads.fetch_add(1, std::memory_order_relaxed);
+    impl_->batchLookups.fetch_add(batch.entries_.size(), std::memory_order_relaxed);
+    impl_->compressedReadBytes.fetch_add(bytes, std::memory_order_relaxed);
+    return batch;
+}
+std::optional<std::uint64_t> NodeStore::ReadBatch::stamp(NodeKey key) const {
+    const auto it = entries_.find(key);
+    if (it == entries_.end() || !it->second.compressed)
+        return {};
+    const auto& entry = it->second;
+    if (!entry.stamp) {
+        // HBN1 的版本号在压缩帧内；直接哈希帧，无需解压或迁移。
+        std::uint64_t hash = 14695981039346656037ULL;
+        for (auto byte : *entry.compressed) {
+            hash ^= byte;
+            hash *= 1099511628211ULL;
+        }
+        entry.stamp = hash;
+    }
+    return entry.stamp;
+}
+const VoxelNode* NodeStore::ReadBatch::decode(NodeKey key) {
+    const auto it = entries_.find(key);
+    if (it == entries_.end() || !it->second.compressed)
+        return nullptr;
+    auto& entry = it->second;
+    if (!entry.node) {
+        entry.node.emplace(decodeNode(key, val(*entry.compressed)));
+        decodes_->fetch_add(1, std::memory_order_relaxed);
+    }
+    return &*entry.node;
+}
 NodeStore::ReadStats NodeStore::readStats() const noexcept {
     return {impl_->pointReads.load(std::memory_order_relaxed),
-            impl_->compressedReadBytes.load(std::memory_order_relaxed)};
+            impl_->compressedReadBytes.load(std::memory_order_relaxed),
+            impl_->batchReads.load(std::memory_order_relaxed),
+            impl_->batchLookups.load(std::memory_order_relaxed),
+            impl_->batchDecodes->load(std::memory_order_relaxed)};
 }
 bool NodeStore::contains(NodeKey key) const {
     std::shared_lock lock(impl_->mapping);
@@ -384,6 +440,7 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
                 leaves[leafKey(world, dim, *s)].updates.push_back(s);
             }
             std::map<NodeKey, unsigned> parents;
+            std::set<NodeKey> checkedAncestors;
             std::vector<NodeKey> changed;
             for (const auto& [key, batch] : leaves) {
                 auto old = read(t.get(), impl_->nodes, key);
@@ -392,6 +449,16 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
                                 : ingestSections(key, batch.updates, revision, old ? &*old : nullptr);
                 if (!batch.fill.empty())
                     node = ingestSections(key, batch.fill, revision, &node, true);
+                // 存档内容没变化也可能缺中间页；沿本批涉及的分支补建缺键，不重写健康页。
+                if (fromDisk) {
+                    for (auto child = key; child.lod < kMaxNodeLod;) {
+                        const auto parent = parentKey(child);
+                        if (!checkedAncestors.insert(parent).second) break;
+                        if (!exists(t.get(), impl_->nodes, parent))
+                            parents[parent] |= 1u << octant(child.x, child.y, child.z);
+                        child = parent;
+                    }
+                }
                 if (old && sameContent(*old, node))
                     continue;
                 put(t.get(), impl_->nodes, key, encode(node));

@@ -172,9 +172,22 @@ public:
     void recordSubChunk(std::unique_ptr<SampledSubChunk> sample) noexcept;
     void recordDrop() noexcept;
 
+    struct CompletedLodDraw {
+        std::uint64_t fence{};
+        std::int64_t epoch{}, depthCameraQpc{}, latestCameraQpc{};
+        std::array<double, 3> eye{};
+        std::uint32_t drawnNodes{};
+        std::array<std::uint32_t, 10> selectedNodesByLod{};
+        std::optional<std::array<std::uint32_t, 2>> selectedKeyFingerprint{};
+        std::optional<std::array<std::int32_t, 5>> watchedNode{};
+        bool watchedResident{}, watchedSelected{};
+        std::uint8_t watchedSkipReason{}; // Matches the GPU cull diagnostic codes.
+        std::array<std::uint8_t, 5> watchedChildMasks{}; // Required, ready, resident, selected direct, selected deeper.
+    };
     // Returns an ID when queued. An empty result means the producer can retry next frame.
     [[nodiscard]] std::string requestCapture(std::string_view reason,
-        const std::filesystem::path& captureDir, bool enablePixTrigger);
+        const std::filesystem::path& captureDir, bool enablePixTrigger,
+        std::optional<CompletedLodDraw> completedDraw = std::nullopt);
 
 private:
     struct Impl;

@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 
 namespace horizon::render::v2 {
 
@@ -36,10 +37,20 @@ struct GpuFrameStats {
     std::uint32_t pageMissCount{};
     std::array<std::uint32_t, lod::v2::kChannelCount> indirectDraws{};
     std::array<std::uint32_t, lod::v2::kChannelCount> drawnQuads{};
+    std::array<std::uint32_t, 10> selectedNodesByLod{};
     double gpuHiZMs{};
     double gpuSelectMs{};
     double gpuDrawMs{};
     double gpuTotalMs{};
+    std::uint64_t submissionFence{};
+    std::int64_t worldEpoch{}, depthCameraQpc{}, latestCameraQpc{};
+    std::array<double, 3> cameraPosition{};
+    std::optional<std::array<std::uint32_t, 2>> selectedKeyFingerprint;
+    // dimension, LOD, x, y, z in the current world.
+    std::optional<std::array<std::int32_t, 5>> watchedNode;
+    bool watchedResident{}, watchedSelected{};
+    std::uint8_t watchedSkipReason{}; // Matches the GPU cull diagnostic codes.
+    std::array<std::uint8_t, 5> watchedChildMasks{}; // Required, ready, resident, selected direct, selected deeper.
 };
 
 struct PageMissRequest {
@@ -57,6 +68,12 @@ struct V2PassOptions {
     float maxRadiusBlocks{65536.0F}; // Up to 4096 chunks
     bool useHostDepthForHiZ{true};
     bool compositeToHost{true};
+    bool debugLegacyReady{};
+    bool debugLegacyProjectedError{};
+    bool waitForFineCoverage{};
+    bool traceSelectedKeys{};
+    bool retainCaptureStats{};
+    std::optional<std::array<std::int32_t, 5>> watchedNode;
 };
 
 } // namespace horizon::render::v2

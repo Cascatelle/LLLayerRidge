@@ -36,7 +36,7 @@ if (!instanceDir || ((!url || !token) && !configureOnly)) {
   process.exit(2);
 }
 
-const modDir = path.join(instanceDir, 'mods', 'HorizonBedrock');
+const modDir = path.join(instanceDir, 'mods', 'LLLayerRidge');
 if (enableGpuProbe || pocMode !== null || pocDb !== null) {
   const configPath = path.join(modDir, 'config', 'config.json');
   const config = fs.existsSync(configPath) ? JSON.parse(fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, '')) : {};
@@ -235,7 +235,7 @@ try {
   await call('settings', { renderDistance: 16 }).catch(() => {});
   await sleep(2500);
 
-  // Trigger HorizonBedrock M0 capture via trigger_capture file
+  // Trigger LLLayerRidge M0 capture via trigger_capture file
   const modDataDir = path.join(modDir, 'data');
   const capturesDir = path.join(modDataDir, 'captures');
   fs.mkdirSync(modDataDir, { recursive: true });

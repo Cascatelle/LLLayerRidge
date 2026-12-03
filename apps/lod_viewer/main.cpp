@@ -654,6 +654,12 @@ struct OfflineOptions {
     fs::path png;
     fs::path resourcePack;
     fs::path worldPacks;
+    bool cacheMeshes{};
+    bool syncMesh{};
+    bool prefetchCached{};
+    bool legacyReady{};
+    bool traceSelectedKeys{};
+    unsigned renderRadiusChunks{};
     std::array<std::optional<double>, 3> camera;
     std::optional<float> yawDegrees, pitchDegrees;
 };
@@ -694,8 +700,26 @@ bool samePath(const fs::path& a, const fs::path& b) {
 OfflineOptions parseOffline(int argc, wchar_t** argv) {
     OfflineOptions result;
     bool importOnly = false, explicitLod = false;
+    std::optional<std::int16_t> sectionMin, sectionMax;
     for (int i = 1; i < argc; ++i) {
         const std::wstring_view option = argv[i];
+        if (option == L"--prefetch-cached") {
+            result.prefetchCached = true;
+            continue;
+        }
+        if (option == L"--legacy-ready" || option == L"--trace-selected-keys") {
+            if (option == L"--legacy-ready") result.legacyReady = true;
+            else result.traceSelectedKeys = true;
+            continue;
+        }
+        if (option == L"--sync-mesh") {
+            result.syncMesh = true;
+            continue;
+        }
+        if (option == L"--cache-meshes") {
+            result.cacheMeshes = true;
+            continue;
+        }
         require(i + 1 < argc && !std::wstring_view{argv[i + 1]}.starts_with(L"--"),
             "Each offline option requires a value");
         const std::wstring_view value = argv[++i];
@@ -703,6 +727,11 @@ OfflineOptions parseOffline(int argc, wchar_t** argv) {
         else if (option == L"--out-db") result.import.outDb = value;
         else if (option == L"--open-db") result.openDb = value;
         else if (option == L"--render-png") result.png = value;
+        else if (option == L"--render-radius-chunks") {
+            result.renderRadiusChunks = parseNumber<unsigned>(value, option);
+            require(result.renderRadiusChunks >= 16 && result.renderRadiusChunks <= 4096,
+                    "Render radius must be between 16 and 4096 chunks");
+        }
         else if (option == L"--world-packs") result.worldPacks = value;
         else if (option == L"--resource-pack") result.resourcePack = value;
         else if (option == L"--dim") result.import.dimension = parseNumber<std::int32_t>(value, option);
@@ -723,6 +752,8 @@ OfflineOptions parseOffline(int argc, wchar_t** argv) {
             importOnly = true;
             if (option == L"--center-chunk-x") result.import.centerChunkX = parseNumber<std::int32_t>(value, option);
             else if (option == L"--center-chunk-z") result.import.centerChunkZ = parseNumber<std::int32_t>(value, option);
+            else if (option == L"--section-min") sectionMin = parseNumber<std::int16_t>(value, option);
+            else if (option == L"--section-max") sectionMax = parseNumber<std::int16_t>(value, option);
             else if (option == L"--max-radius-chunks") {
                 result.import.maxRadiusChunks = parseNumber<std::uint32_t>(value, option);
             } else if (option == L"--max-lod") {
@@ -735,6 +766,12 @@ OfflineOptions parseOffline(int argc, wchar_t** argv) {
             }
         }
     }
+    require(sectionMin.has_value() == sectionMax.has_value(), "Specify both section bounds");
+    if (sectionMin) {
+        require(*sectionMin >= -128 && *sectionMax <= 127 && *sectionMin <= *sectionMax,
+                "Section bounds must be ordered within -128..127");
+        result.import.sectionRange = horizon::lod::SectionRange{*sectionMin, *sectionMax};
+    }
     const bool importing = !result.import.worldDir.empty();
     if (explicitLod && result.import.outDb.extension() == ".mdb")
         require(result.import.maxLod == horizon::lod::v2::kMaxNodeLod, "v2 caches build the full LOD 0-9 hierarchy");
@@ -745,12 +782,44 @@ OfflineOptions parseOffline(int argc, wchar_t** argv) {
         std::ranges::any_of(result.camera, [](const auto& axis) { return axis.has_value(); });
     require(!manual || !result.png.empty(), "Camera coordinates require --render-png");
     require(result.worldPacks.empty() || !result.resourcePack.empty(), "--world-packs requires --resource-pack");
+    const auto& db = importing ? result.import.outDb : result.openDb;
+    const bool v2 = db.extension() == ".mdb";
+    require(!result.renderRadiusChunks || (v2 && !result.png.empty()), "--render-radius-chunks requires v2 PNG rendering");
+    require(!(result.cacheMeshes || result.prefetchCached) || (v2 && !result.png.empty()),
+            "--cache-meshes and --prefetch-cached require v2 PNG rendering");
+    require(!result.syncMesh || (v2 && !result.png.empty() && !result.cacheMeshes),
+            "--sync-mesh requires v2 PNG rendering without --cache-meshes");
     if (!result.png.empty()) {
-        const auto& db = importing ? result.import.outDb : result.openDb;
         require(!samePath(db, result.png) && !samePath(db.wstring() + L"-wal", result.png) &&
             !samePath(db.wstring() + L"-shm", result.png) && !samePath(db.wstring() + L"-journal", result.png) &&
             !samePath(db.wstring() + L"-lock", result.png) && !samePath(db.wstring() + L".lock", result.png),
             "PNG path collides with the cache or its sidecar files");
+        if (v2) {
+            const auto actualDb = fs::weakly_canonical(fs::absolute(db));
+            require(!samePath(actualDb.wstring() + L"-lock", result.png),
+                    "PNG path collides with the v2 cache lock");
+            auto meshDir = actualDb;
+            meshDir += L".meshes";
+            for (auto path = fs::weakly_canonical(fs::absolute(result.png)); !path.empty(); path = path.parent_path()) {
+                require(!samePath(path, meshDir), "PNG path collides with the derived mesh cache directory");
+                if (path == path.root_path()) break;
+            }
+            for (const auto* name : {L"data.mdb", L"lock.mdb"}) {
+                const auto sidecar = meshDir / name;
+                require(!samePath(sidecar, result.png), "PNG path collides with the derived mesh cache files");
+                if (result.cacheMeshes) {
+                    require(!samePath(sidecar, db) && !fs::is_symlink(fs::symlink_status(sidecar)) &&
+                                (!fs::exists(sidecar) || (fs::is_regular_file(sidecar) && fs::hard_link_count(sidecar) == 1)),
+                            "Unsafe derived mesh cache file");
+                    if (importing) importer::validateWorldOutputPath(result.import.worldDir, sidecar);
+                }
+            }
+            if (result.cacheMeshes) {
+                require(!fs::is_symlink(fs::symlink_status(meshDir)) && (!fs::exists(meshDir) || fs::is_directory(meshDir)),
+                        "Derived mesh cache path must be a directory");
+                if (importing) importer::validateWorldOutputPath(result.import.worldDir, meshDir);
+            }
+        }
         if (importing) {
             importer::validateWorldOutputPath(result.import.worldDir, result.png);
         }
@@ -981,7 +1050,8 @@ void renderTerrain(const cache::TileDatabase& db, const OfflineOptions& opts, st
               << "png=" << utf8(opts.png) << '\n';
 }
 
-void renderVoxelCache(const OfflineOptions& opts, const std::shared_ptr<cache::NodeStore>& store,
+void renderVoxelCache(const OfflineOptions& opts, const fs::path& dbPath,
+                      const std::shared_ptr<cache::NodeStore>& store,
                       horizon::lod::v2::NodeKey leaf, const ColorLut& colors) {
     namespace engine = horizon::lod_engine;
     namespace voxel = horizon::lod::v2;
@@ -1018,14 +1088,82 @@ void renderVoxelCache(const OfflineOptions& opts, const std::shared_ptr<cache::N
     camera.pitch = opts.pitchDegrees ? -XMConvertToRadians(*opts.pitchDegrees) : -0.55F;
     engine::WorldSessionConfig config;
     config.worldHash=leaf.worldHash; config.dimension=leaf.dimension; config.worldEpoch=1;
-    config.lodRadiusChunks=std::clamp(opts.import.maxRadiusChunks ? opts.import.maxRadiusChunks : 4096u,16u,4096u);
-    config.nodeOutput=[&](auto epoch,auto key,const voxel::VoxelNode* node,const auto& neighbors,const auto& resources) {
-        if (!node) {renderer.removeNode(epoch,key,commands.nextFence());return true;}
-        auto mesh=voxel::buildNodeQuadMesh(*node,neighbors,resources,styles);
-        return renderer.upsertNode(list,epoch,mesh,commands.nextFence());
+    config.dbPath=dbPath;
+    config.cacheCoarseMeshes=opts.cacheMeshes;
+    config.prefetchCachedChildren=opts.prefetchCached;
+    config.lodRadiusChunks=opts.renderRadiusChunks ? opts.renderRadiusChunks :
+        std::clamp(opts.import.maxRadiusChunks ? opts.import.maxRadiusChunks : 4096u,16u,4096u);
+    using Clock = std::chrono::steady_clock;
+    const auto loadStart=Clock::now();
+    const auto elapsedMs=[&]{return std::chrono::duration<double,std::milli>(Clock::now()-loadStart).count();};
+    double firstUploadMs=-1.0, firstDrawMs=-1.0, firstFineDrawMs=-1.0;
+    bool recordedUpload{}, residencyChanged{};
+    struct PageState {
+        bool draws, resolved;
+        std::uint8_t faceSplitMask{};
     };
+    std::unordered_map<voxel::NodeKey, PageState, voxel::NodeKeyHash> uploadedPages;
+    const auto pageState = [&](const voxel::NodeQuadMesh& mesh) {
+        PageState result{mesh.hasGeometry(), mesh.knownEmpty || mesh.enclosedSolid};
+        if (mesh.key.lod < 3) return result;
+        // 调用方已将样式号映射到共享表。按实际顶点包围盒保守记录交叠，分割面两侧都计入。
+        for (const auto& channel : mesh.channels) for (const auto quad : channel) {
+            const auto style = voxel::unpackQuad(quad).styleId;
+            const auto vertices = voxel::expandQuadVerticesCpu(quad, styles.entries()[style], 1.0F);
+            auto lo = vertices.front().localPos, hi = lo;
+            for (const auto& v : vertices) for (unsigned axis = 0; axis < 3; ++axis) {
+                lo[axis] = std::min(lo[axis], v.localPos[axis]);
+                hi[axis] = std::max(hi[axis], v.localPos[axis]);
+            }
+            for (unsigned oct = 0; oct < 8; ++oct) {
+                bool touches = true;
+                for (unsigned axis = 0; axis < 3; ++axis)
+                    touches &= (oct & (1u << axis)) ? hi[axis] >= 16 : lo[axis] <= 16;
+                if (touches) result.faceSplitMask |= static_cast<std::uint8_t>(1u << oct);
+            }
+        }
+        return result;
+    };
+    config.meshOutput=[&](auto epoch,auto key,const voxel::NodeQuadMesh* mesh,
+                          std::span<const voxel::GpuQuadStyle> pageStyles,const ColorLut&) {
+        if (!mesh) {
+            renderer.removeNode(epoch,key,commands.nextFence());
+            uploadedPages.erase(key);
+            residencyChanged=true;
+            return true;
+        }
+        // 页内样式编号独立，上传前转换到共享样式表。
+        auto output=*mesh;
+        voxel::remapQuadStyles(output,pageStyles,styles);
+        recordedUpload=true;
+        if (!renderer.upsertNode(list,epoch,output,commands.nextFence())) return false;
+        uploadedPages.insert_or_assign(key, pageState(output));
+        residencyChanged=true;
+        return true;
+    };
+    if (opts.syncMesh) {
+        config.meshOutput = {};
+        config.nodeOutput = [&](auto epoch, auto key, const voxel::VoxelNode* node,
+                                const voxel::NodeNeighbors& halo, const ColorLut&) {
+            if (!node) {
+                renderer.removeNode(epoch, key, commands.nextFence());
+                uploadedPages.erase(key);
+                residencyChanged = true;
+                return true;
+            }
+            // 对照旧版：同线程建网格，直接使用全局样式表，不经过局部编号重映射。
+            const auto mesh = voxel::buildNodeQuadMesh(*node, halo, colors, styles);
+            recordedUpload = true;
+            if (!renderer.upsertNode(list, epoch, mesh, commands.nextFence())) return false;
+            uploadedPages.insert_or_assign(key, pageState(mesh));
+            residencyChanged = true;
+            return true;
+        };
+    }
     std::vector<voxel::NodeKey> requests;
     config.nodeRequests=[&](auto){return std::exchange(requests,{});};
+    const std::unique_ptr<void,decltype(&CloseHandle)> meshReady(CreateEventW(nullptr,FALSE,FALSE,nullptr),CloseHandle);
+    require(meshReady != nullptr, "Create mesh worker event failed");
     engine::VoxelStream stream(store,config);
     engine::Camera view{.epoch=1,.dimension=leaf.dimension,.x=camera.position[0],.y=camera.position[1],.z=camera.position[2]};
     view.minY=std::min(view.minY,static_cast<int>(origin[1]));
@@ -1036,40 +1174,175 @@ void renderVoxelCache(const OfflineOptions& opts, const std::shared_ptr<cache::N
     frame.fogStart=frame.fogEnd*0.6F;
     gpu::V2PassOptions options;
     options.maxRadiusBlocks=config.lodRadiusChunks*16.0F;
+    options.debugLegacyReady=opts.legacyReady;
     unsigned frames{};
-    const auto loadStart=std::chrono::steady_clock::now();
-    const auto elapsedMs=[&]{return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-loadStart).count();};
-    double firstDrawMs=-1.0;
-    do {
-        commands.begin();
-        stream.publish(view,colors);
-        renderer.setStyleTable(styles);
+    std::size_t quietFrames{};
+    std::set<voxel::NodeKey> requestedSinceChange;
+    std::unordered_map<voxel::NodeKey, gpu::PageMissRequest, voxel::NodeKeyHash> observedMisses;
+    std::size_t uploadedStyles{};
+    bool more=true;
+    // 实地形对照要等细页扫完，不能把 30 秒时尚未加载完的画面当最终结果。
+    const auto deadline=loadStart+std::chrono::seconds(120);
+    stream.startMeshWorkers(colors,[event=meshReady.get()]{SetEvent(event);});
+    commands.begin();
+    bool settled = false;
+    while (frames<4096 && Clock::now()<deadline) {
+        if (!more && requests.empty() && !stream.meshResultsReady() && stream.hasPendingWork()) {
+            // 等工作线程产出；超时后也重试 GPU 背压，不消耗绘制帧额度。
+            const auto delay=std::chrono::ceil<std::chrono::milliseconds>(deadline-Clock::now());
+            if (delay.count()<=0) break;
+            const auto wait=WaitForSingleObject(meshReady.get(),static_cast<DWORD>(std::min<std::int64_t>(16,delay.count())));
+            require(wait==WAIT_OBJECT_0 || wait==WAIT_TIMEOUT,"Mesh worker wait failed");
+        }
+        more=stream.publish(view,colors);
+        if (!residencyChanged && frames!=0) {
+            if (recordedUpload) {
+                commands.execute();
+                renderer.collectCompleted(commands.wait());
+                commands.begin();
+                recordedUpload=false;
+            }
+            if (stream.hasPendingWork()) continue;
+        }
+        if (residencyChanged) {
+            quietFrames = 0;
+            requestedSinceChange.clear();
+        }
+        if (firstUploadMs<0 && renderer.megaBufferStats().uploadedBytesTotal!=0) {
+            // 首次上传单独过 fence，避免把绘制耗时记成上传耗时。
+            commands.execute();
+            renderer.collectCompleted(commands.wait());
+            firstUploadMs=elapsedMs();
+            commands.begin();
+        }
+        if (const auto size=styles.entries().size(); size!=uploadedStyles) {
+            renderer.setStyleTable(styles);
+            uploadedStyles=size;
+        }
         list->ClearRenderTargetView(rtv,kSky.data(),0,nullptr);
         HostFrameAttachments attachments;
         attachments.rtv=rtv; attachments.rtvFormat=kBackBufferFormat; attachments.submissionFence=commands.nextFence();
         renderer.recordPass(list,frame,attachments,options,commands.queue.Get());
         commands.execute();
         renderer.collectCompleted(commands.wait());
-        for (const auto& miss : renderer.takePageRequests())
-            if (miss.worldEpoch==1 && miss.nodeKey.lod) for (unsigned i=0;i<8;++i)
-                if (miss.missingChildMask & (1u<<i)) requests.push_back(voxel::childOf(miss.nodeKey,static_cast<std::uint8_t>(i)));
-        if (firstDrawMs<0 && renderer.lastFrameStats().drawnNodes) firstDrawMs=elapsedMs();
+        for (const auto& miss : renderer.takePageRequests()) {
+            if (miss.worldEpoch != 1 || !miss.nodeKey.lod) continue;
+            observedMisses.insert_or_assign(miss.nodeKey, miss);
+            for (unsigned i=0;i<8;++i)
+                if (miss.missingChildMask & (1u<<i)) {
+                    const auto key = voxel::childOf(miss.nodeKey, static_cast<std::uint8_t>(i));
+                    if (requestedSinceChange.insert(key).second) requests.push_back(key);
+                }
+        }
+        const auto frameStats = renderer.lastFrameStats();
+        if (firstDrawMs<0 && frameStats.drawnNodes) firstDrawMs=elapsedMs();
+        if (firstFineDrawMs<0 && (frameStats.selectedNodesByLod[0] || frameStats.selectedNodesByLod[1]))
+            firstFineDrawMs=elapsedMs();
         ++frames;
-    } while (frames<512 && (stream.hasPendingWork() || !requests.empty()));
+        recordedUpload=residencyChanged=false;
+        commands.begin();
+        // 一帧没有缺页不代表轮转窗口已扫完所有槽。
+        if (!stream.hasPendingWork() && requests.empty()) {
+            if (++quietFrames >= renderer.pageRequestSweepFrames()) {
+                settled = true;
+                break;
+            }
+        } else {
+            quietFrames = 0;
+        }
+    }
+    // 同一最终帧记录 CPU 选层和实际 GPU 计数；保留原遮挡设置。
+    renderer.requestCutTrace();
+    list->ClearRenderTargetView(rtv,kSky.data(),0,nullptr);
+    HostFrameAttachments finalAttachments;
+    finalAttachments.rtv=rtv; finalAttachments.rtvFormat=kBackBufferFormat;
+    finalAttachments.submissionFence=commands.nextFence();
+    renderer.recordPass(list,frame,finalAttachments,options,commands.queue.Get());
+    const auto readbackStart=Clock::now();
     const auto src=subresource(surface.Get()), dst=placed(readback.Get(),footprint);
-    commands.begin();
     changeState(list,surface.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE);
     list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
     commands.execute();
     renderer.collectCompleted(commands.wait());
     auto pixels=readPixels(readback.Get(),footprint,static_cast<SIZE_T>(buffer.Width),width,height);
+    const auto finalReadbackMs=elapsedMs();
+    const auto readbackMs=std::chrono::duration<double,std::milli>(Clock::now()-readbackStart).count();
     const auto stats=renderer.lastFrameStats();
     const auto changed=std::ranges::count_if(pixels,[](const Pixel& pixel){return pixel!=Pixel{59,107,166,255};});
     const auto debug=commands.validateDebugMessages();
     writePng(opts.png,width,height,pixels);
-    std::cout<<"v2 firstDrawMs="<<firstDrawMs<<" loadMs="<<elapsedMs()<<" frames="<<frames<<" resident="<<stream.active()<<" drawn="<<stats.drawnNodes
-             <<" pixels="<<changed<<" settled="<<(!stream.hasPendingWork() && requests.empty())
-             <<" camera=("<<camera.position[0]<<','<<camera.position[1]<<','<<camera.position[2]<<") debug="<<debug<<'\n';
+    std::cout<<"v2 firstUploadMs="<<firstUploadMs<<" firstDrawMs="<<firstDrawMs<<" firstFineDrawMs="<<firstFineDrawMs
+             <<" finalReadbackMs="<<finalReadbackMs<<" readbackMs="<<readbackMs
+             <<" frames="<<frames<<" resident="<<stream.active()<<" drawn="<<stats.drawnNodes
+             <<" pixels="<<changed<<" settled="<<settled
+             <<" camera=("<<camera.position[0]<<','<<camera.position[1]<<','<<camera.position[2]<<") debug="<<debug
+             <<" selectedLods=";
+    for (std::size_t lod = 0; lod < stats.selectedNodesByLod.size(); ++lod) {
+        if (stats.selectedNodesByLod[lod]) std::cout << lod << ':' << stats.selectedNodesByLod[lod] << ',';
+    }
+    std::cout << '\n';
+    std::cout << "pre_hiz_cut=" << renderer.cutTrace().size() << " gpu_selected=" << stats.drawnNodes << '\n';
+    for (const auto& entry : renderer.cutTrace()) {
+        if (opts.traceSelectedKeys) {
+            const auto& key = entry.key;
+            std::cout << "cut_key=" << unsigned(key.lod) << ':' << key.x << ',' << key.y << ',' << key.z << '\n';
+        }
+        if (entry.key.lod < 3) continue;
+        std::cout << "coarse_key=" << unsigned(entry.key.lod) << ':' << entry.key.x << ',' << entry.key.y << ',' << entry.key.z
+                  << " error=" << entry.errorPxSq << " threshold=" << entry.thresholdPxSq
+                  << " required=" << unsigned(entry.childMask) << " ready=" << unsigned(entry.readyMask) << '\n';
+        for (std::uint8_t oct = 0; oct < 8; ++oct) {
+            if (!((entry.childMask & ~entry.readyMask) & (1u << oct))) continue;
+            const auto key = voxel::childOf(entry.key, oct);
+            const auto page = uploadedPages.find(key);
+            const auto parent = uploadedPages.find(entry.key);
+            std::cout << "parent_face_overlap=" << (parent != uploadedPages.end() && (parent->second.faceSplitMask & (1u << oct)) != 0)
+                      << " blocked_child=" << unsigned(key.lod) << ':' << key.x << ',' << key.y << ',' << key.z
+                      << " disk=" << store->contains(key) << " uploaded=" << (page != uploadedPages.end())
+                      << " draws=" << (page != uploadedPages.end() && page->second.draws);
+            if (const auto node = store->get(key)) {
+                std::array<unsigned, 4> cells{};
+                unsigned partial = 0;
+                for (unsigned i = 0; i < voxel::kVoxelCount; ++i) {
+                    const auto& cell = node->palette.at(node->paletteIndex(i));
+                    ++cells[static_cast<unsigned>(cell.coverage())];
+                    partial += cell.partial;
+                }
+                std::cout << " unsampled=" << cells[0] << " air=" << cells[1]
+                          << " occupied=" << cells[2] << " partial=" << partial;
+            }
+            std::cout << '\n';
+        }
+    }
+    std::array<std::size_t, 4> observedChildren{};
+    for (const auto& [parent, miss] : observedMisses) {
+        if (!uploadedPages.contains(parent)) continue;
+        for (std::uint8_t oct = 0; oct < 8; ++oct) {
+            if (!(miss.missingChildMask & (1u << oct))) continue;
+            const auto child = voxel::childOf(parent, oct);
+            const auto page = uploadedPages.find(child);
+            if (page == uploadedPages.end()) {
+                ++observedChildren[store->contains(child) ? 1 : 0];
+            } else {
+                ++observedChildren[page->second.draws || page->second.resolved ? 3 : 2];
+                if (child.lod == 0 && !page->second.draws && !page->second.resolved && observedChildren[2] <= 12) {
+                    std::array<unsigned, 4> cells{};
+                    if (const auto node = store->get(child)) {
+                        for (unsigned i = 0; i < voxel::kVoxelCount; ++i) {
+                            const auto& cell = node->palette.at(node->paletteIndex(i));
+                            ++cells[static_cast<unsigned>(cell.coverage())];
+                        }
+                    }
+                    std::cout << "zero_face_leaf=" << child.x << ',' << child.y << ',' << child.z
+                              << " unsampled=" << cells[0] << " air=" << cells[1] << " occupied=" << cells[2] << '\n';
+                }
+            }
+        }
+    }
+    std::cout << "observed_feedback_children absent=" << observedChildren[0]
+              << " cached_not_uploaded=" << observedChildren[1]
+              << " uploaded_without_faces_or_proof=" << observedChildren[2]
+              << " uploaded_drawable_or_resolved=" << observedChildren[3] << '\n';
 }
 
 int offlineViewer(const OfflineOptions& opts) {
@@ -1095,10 +1368,11 @@ int offlineViewer(const OfflineOptions& opts) {
             std::cout<<"decoded="<<result.decodedSubChunks<<" nodes="<<result.generated.tileCount<<" elapsedMs="<<result.elapsedMs<<'\n';
             world=result.worldHash;
         } else require(fs::is_regular_file(file),"Missing v2 cache");
-        auto store=cache::NodeStore::openShared(file);
+        const auto dbPath=fs::canonical(file);
+        auto store=cache::NodeStore::openShared(dbPath);
         const auto leaf=store->firstLeaf(source.dimension,world);
         require(leaf.has_value(),"No cached terrain for the selected dimension");
-        if (!opts.png.empty()) renderVoxelCache(opts,store,*leaf,colors);
+        if (!opts.png.empty()) renderVoxelCache(opts,dbPath,store,*leaf,colors);
         else std::cout<<"v2 cache nodes="<<store->count()<<'\n';
         return 0;
     }
@@ -1226,7 +1500,7 @@ int windowedViewer() {
     SetProcessDPIAware();
     Window window;
     const auto instance = GetModuleHandleW(nullptr);
-    constexpr auto className = L"HorizonBedrockLodViewer";
+    constexpr auto className = L"LLLayerRidgeLodViewer";
     WNDCLASSW wndClass{};
     wndClass.lpfnWndProc = windowProc;
     wndClass.hInstance = instance;
@@ -1235,7 +1509,7 @@ int windowedViewer() {
     require(RegisterClassW(&wndClass) != 0, "RegisterClassW failed");
     RECT outer{0, 0, static_cast<LONG>(window.width), static_cast<LONG>(window.height)};
     require(AdjustWindowRect(&outer, WS_OVERLAPPEDWINDOW, FALSE) != 0, "AdjustWindowRect failed");
-    const auto hwnd = CreateWindowExW(0, className, L"HorizonBedrock LOD Viewer | WASD | Click to look | Esc",
+    const auto hwnd = CreateWindowExW(0, className, L"LLLayerRidge (3LR) | LOD Viewer | WASD | Click to look | Esc",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, outer.right - outer.left, outer.bottom - outer.top,
         nullptr, nullptr, instance, &window);
     require(hwnd != nullptr, "CreateWindowExW failed");
@@ -1356,8 +1630,11 @@ int wmain(int argc, wchar_t** argv) {
             std::cout << "lod_viewer [--headless-smoke | --v2-smoke]\n"
                 "lod_viewer --import-world <directory> --out-db <v2.mdb|legacy.sqlite> [--dim 0] [--max-radius-chunks 64]\n"
                 "           [--center-chunk-x X --center-chunk-z Z] [--max-lod 4] [--render-png <png>]\n"
+                "           [--section-min Y --section-max Y] supplies the save's known vertical section range.\n"
                 "lod_viewer --open-db <v2.mdb|legacy.sqlite> [--dim 0] [--render-png <png>]\n"
                 "PNG modes also accept --resource-pack <vanilla> [--world-packs <save>] and --cam-x X --cam-y Y --cam-z Z.\n"
+                "V2 PNG mode: --render-radius-chunks <16..4096>; --sync-mesh compares synchronous delivery.\n"
+                "--prefetch-cached enables live-style cached child prefetch; --cache-meshes enables an adjacent <db>.meshes directory.\n"
                 "A radius of 0 imports the whole dimension.\n";
             return 0;
         }

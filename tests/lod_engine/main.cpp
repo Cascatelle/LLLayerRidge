@@ -1,19 +1,24 @@
 #include "horizon/lod_engine/lod_engine.hpp"
 #include "horizon/lod_engine/voxel_stream.hpp"
+#include "horizon/leveldb_importer/world_importer.hpp"
 #include "horizon/lod_storage/node_store.hpp"
 #include "horizon/lod_core/ingest.hpp"
 #include "horizon/lod_storage/tile_database.hpp"
 #include "../fixtures/bedrock_world.hpp"
+#include "horizon/lod_engine/auto_column_repair.hpp"
 
 #include <sqlite3.h>
+#include <lmdb.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <iostream>
+#include <map>
 #include <mutex>
-#include <unordered_map>
 #include <set>
 #include <thread>
+#include <unordered_map>
 
 namespace {
 
@@ -59,6 +64,219 @@ void submit(LodEngine& engine, std::int64_t epoch, std::uint64_t revision, SubCh
     until([&] { return engine.submitSubChunk(epoch, 0, revision, std::move(snapshot)); }, "Snapshot was not accepted");
 }
 
+void testNearestRootFirst(const fs::path& path) {
+    using namespace horizon::lod::v2;
+    const auto store = NodeStore::openShared(path);
+    auto west = section(-1, 0, 0, "minecraft:stone");
+    auto east = section(0, 0, 0, "minecraft:stone");
+    store->ingest(kWorld, 0, std::array<const SubChunkSnapshot*, 2>{&west, &east});
+    std::vector<NodeKey> delivered;
+    WorldSessionConfig config;
+    config.worldHash = kWorld;
+    config.worldEpoch = 1;
+    config.dbPath = path;
+    config.sectionRange = SectionRange{0, 0};
+    config.nodeOutput = [&](auto, NodeKey key, const VoxelNode* node, const auto&, const auto&) {
+        if (node) delivered.push_back(key);
+        return true;
+    };
+    VoxelStream stream(store, config);
+    stream.publish({.epoch = 1, .x = 128, .y = 8, .z = 128}, ColorLut{});
+    check(delivered.size() == 2 && delivered.front().x == 0 && delivered.back().x == -1,
+          "Nearby coarse coverage should publish before the farther root without moving the camera");
+    std::cout << "PASS nearest coarse root publishes before farther cached coverage\n";
+}
+
+void testProactiveFinePages(const fs::path& path) {
+    using namespace horizon::lod::v2;
+    const auto store = NodeStore::openShared(path);
+    auto nearby = section(-4, 0, 0, "minecraft:stone");
+    auto farther = section(16, 0, 0, "minecraft:stone");
+    store->ingest(kWorld, 0, std::array<const SubChunkSnapshot*, 2>{&nearby, &farther});
+    const auto nearLeaf = leafKey(kWorld, 0, nearby);
+    const auto farLeaf = leafKey(kWorld, 0, farther);
+    for (bool enabled : {false, true}) {
+        WorldSessionConfig config;
+        config.worldHash = kWorld;
+        config.worldEpoch = 1;
+        config.lodRadiusChunks = 32;
+        config.sectionRange = SectionRange{0, 0};
+        config.prefetchCachedChildren = enabled;
+        std::set<NodeKey> delivered;
+        config.nodeOutput = [&](auto, NodeKey key, const VoxelNode* node, const auto&, const auto&) {
+            if (node) delivered.insert(key);
+            return true;
+        };
+        VoxelStream stream(store, config);
+        const Camera camera{.epoch = 1, .x = 0, .y = 8, .z = 0};
+        const ColorLut colors;
+        for (unsigned i = 0; i < 64 && stream.publish(camera, colors); ++i) {}
+        check(delivered.contains(nearLeaf) == enabled, "Cached nearby leaf must not require a GPU request");
+        check(!delivered.contains(farLeaf), "Speculative prefetch must not load distant LOD0 pages");
+        check(!stream.hasPendingWork(), "Proactive requests must drain at a stationary camera");
+    }
+    std::cout << "PASS stationary proactive fine pages without GPU feedback\n";
+}
+
+void testGeneratedCommitPreparesNearbyPages(const fs::path& path) {
+    using namespace horizon::lod::v2;
+    const auto store = NodeStore::openShared(path);
+    auto near = section(2, 0, 0, "minecraft:stone");
+    auto far = section(20, 0, 0, "minecraft:stone");
+    WorldSessionConfig config;
+    config.worldHash = kWorld;
+    config.worldEpoch = 1;
+    config.lodRadiusChunks = 32;
+    config.sectionRange = SectionRange{0, 0};
+    const Camera camera{.epoch = 1, .y = 8};
+    const ColorLut colors;
+    std::set<NodeKey> delivered;
+    config.nodeOutput = [&](auto, NodeKey key, const VoxelNode* node, const auto&, const auto&) {
+        if (node) delivered.insert(key);
+        return true;
+    };
+    VoxelStream stream(store, config);
+    const auto drain = [&] {
+        for (unsigned i = 0; i < 64 && stream.publish(camera, colors); ++i) {}
+        check(!stream.hasPendingWork(), "Generated stream must drain");
+    };
+    drain();
+    const auto changed = store->ingest(kWorld, 0, std::array<const SubChunkSnapshot*, 2>{&near, &far});
+    stream.changed(changed, &camera);
+    drain();
+    check(delivered.contains(leafKey(kWorld, 0, near)), "Nearby generated leaf must reach the consumer without GPU feedback");
+    check(!delivered.contains(leafKey(kWorld, 0, far)), "Generated commit must not request distant LOD0 indiscriminately");
+    auto competing = section(12, 0, 0, "minecraft:stone");
+    const auto competingKey = leafKey(kWorld, 0, competing);
+    store->ingest(kWorld, 0, std::array<const SubChunkSnapshot*, 1>{&competing});
+    std::vector<NodeKey> order;
+    config.nodeOutput = [&](auto, NodeKey key, const VoxelNode* node, const auto&, const auto&) {
+        if (node) { delivered.insert(key); order.push_back(key); }
+        return true;
+    };
+    config.nodeRequests = [&](auto) { return std::vector<NodeKey>{competingKey}; };
+    const std::array<std::array<int, 2>, 1> requested{{{20, 0}}};
+    stream.changed(changed, &camera, requested);
+    stream.publish(camera, colors);
+    config.nodeRequests = {};
+    drain();
+    const auto farKey = leafKey(kWorld, 0, far);
+    check(delivered.contains(farKey) && delivered.contains(competingKey),
+          "Explicit and ordinary demand must both reach the consumer");
+    check(std::ranges::find(order, farKey) < std::ranges::find(order, competingKey),
+          "Committed explicit demand must be dispatched ahead of closer ordinary demand");
+    std::cout << "PASS generated commits prepare nearby detail and explicitly requested distant detail\n";
+}
+
+void testCommittedColumnBeforeRootRefresh(const fs::path& path, bool asyncMesh) {
+    using namespace horizon::lod::v2;
+    const auto store = NodeStore::openShared(path);
+    auto initial = section(0, 0, 0, "minecraft:stone");
+    auto remote = section(20, 0, 0, "minecraft:stone");
+    const NodeKey root{kWorld, 0, kMaxNodeLod, 0, 0, 0};
+    const auto leaf = leafKey(kWorld, 0, remote);
+    store->ingest(kWorld, 0, std::array<const SubChunkSnapshot*, 1>{&initial});
+    WorldSessionConfig config;
+    config.worldHash = kWorld;
+    config.worldEpoch = 1;
+    config.lodRadiusChunks = 32;
+    config.sectionRange = SectionRange{0, 0};
+    const Camera camera{.epoch = 1, .y = 8};
+    const ColorLut colors;
+    bool refresh = false, sawLeaf = false, sawRefresh = false;
+    config.nodeOutput = [&](auto, NodeKey key, const VoxelNode* node, const auto&, const auto&) {
+        if (!node) return true;
+        if (key == leaf) sawLeaf = true;
+        if (refresh && key == root) {
+            if (!sawLeaf) return false;
+            sawRefresh = true;
+        }
+        return true;
+    };
+    bool rootBlocked = false;
+    if (asyncMesh) {
+        config.cacheCoarseMeshes = false;
+        config.meshOutput = [&](auto epoch, NodeKey key, const NodeQuadMesh* mesh, auto, const auto& lut) {
+            VoxelNode marker{};
+            const bool accepted = config.nodeOutput(epoch, key, mesh ? &marker : nullptr, {}, lut);
+            rootBlocked |= !accepted && key == root;
+            return accepted;
+        };
+    }
+    VoxelStream stream(store, config);
+    if (asyncMesh) stream.startMeshWorkers(colors, [] {});
+    const auto drain = [&] {
+        if (asyncMesh) until([&] {
+            stream.publish(camera, colors);
+            return !stream.hasPendingWork();
+        }, "Asynchronous root and explicit column preparation must drain");
+        else for (unsigned i = 0; i < 64 && stream.publish(camera, colors); ++i) {}
+    };
+    drain();
+    check(!stream.hasPendingWork(), "Initial root preparation must drain");
+    refresh = true;
+    // Let the survey refresh reach the rejected delivery stage before committing the column.
+    stream.changed(std::array{root});
+    if (asyncMesh) until([&] {
+        stream.publish(camera, colors);
+        return rootBlocked;
+    }, "Root refresh must reach backpressure before column commit");
+    const auto changed = store->ingest(kWorld, 0, std::array<const SubChunkSnapshot*, 1>{&remote});
+    const std::array<std::array<int, 2>, 1> requested{{{20, 0}}};
+    stream.changed(changed, &camera, requested);
+    drain();
+    check(sawLeaf && sawRefresh && !stream.hasPendingWork(),
+          "Committed column must pass a refreshed root without starving its refresh");
+    std::cout << "PASS committed column precedes root refresh and both drain\n";
+}
+
+void testRetirementBackpressureAllowsMeshPreparation(const fs::path& path) {
+    using namespace horizon::lod::v2;
+    auto store = NodeStore::openShared(path);
+    auto first = section(0, 0, 0, "minecraft:stone");
+    auto second = section(1088, 0, 0, "minecraft:stone");
+    store->ingest(kWorld, 0, std::array<const SubChunkSnapshot*, 2>{&first, &second});
+    const NodeKey oldRoot{kWorld, 0, kMaxNodeLod, 0, 0, 0};
+    const NodeKey newRoot{kWorld, 0, kMaxNodeLod, 1, 0, 0};
+    WorldSessionConfig cfg;
+    cfg.worldHash = kWorld;
+    cfg.worldEpoch = 1;
+    cfg.lodRadiusChunks = 16;
+    cfg.sectionRange = SectionRange{0, 0};
+    cfg.cacheCoarseMeshes = false;
+    cfg.traceLodStreaming = true;
+    cfg.watchedLodNode = std::array<std::int32_t, 5>{0, kMaxNodeLod, 1, 0, 0};
+    bool blocked = false, attempted = false, prepared = false;
+    bool oldDelivered = false, oldRetired = false, newDelivered = false;
+    cfg.log = [&](std::string_view line) {
+        if (line.starts_with("watched page ") && line.ends_with("stage=build-complete")) prepared = true;
+    };
+    cfg.meshOutput = [&](auto, NodeKey key, const NodeQuadMesh* mesh, auto, const auto&) {
+        if (key == oldRoot && mesh) oldDelivered = true;
+        if (key == oldRoot && !mesh) {
+            attempted = true;
+            if (blocked) return false;
+            oldRetired = true;
+        }
+        if (key == newRoot && mesh) newDelivered = true;
+        return true;
+    };
+    const ColorLut colors;
+    VoxelStream stream(store, cfg);
+    stream.startMeshWorkers(colors, [] {});
+    Camera camera{.epoch = 1, .x = 1024, .y = 8, .z = 1024};
+    until([&] { stream.publish(camera, colors); return oldDelivered; }, "Initial root must be resident");
+    blocked = true;
+    camera.x = 17408;
+    until([&] { stream.publish(camera, colors); return attempted && prepared; },
+          "Retirement backpressure must not prevent preparing the new root");
+    check(!oldRetired && !newDelivered, "Do not bypass the renderer while retirement is blocked");
+    blocked = false;
+    until([&] { stream.publish(camera, colors); return oldRetired && newDelivered && !stream.hasPendingWork(); },
+          "Retirement and prepared delivery must drain after backpressure clears");
+    std::cout << "PASS blocked retirement leaves mesh preparation running\n";
+}
+
 void testVoxelStream(const fs::path& path) {
     using namespace horizon::lod::v2;
     const NodeKey leaf{kWorld,0,0,1800,-1,0};
@@ -91,14 +309,423 @@ void testVoxelStream(const fs::path& path) {
             until([&]{return done->load()==1;},"v2 pre-generation commit");
         }
         until([&]{return engine.wasGenerated(17,0,{3600,0});},"v2 receipt reopen");
+        const auto previousLeaves = leaves.load();
         Camera camera{.epoch=17,.dimension=0};
         until([&]{return engine.updateCamera(camera);},"v2 camera");
-        until([&]{return leaves.load()>static_cast<unsigned>(pass);},"GPU-requested leaf beyond 256 chunks");
-        until([&]{return engine.setRadius(17,16);},"v2 radius shrink");
-        until([&]{return removals.load()>static_cast<unsigned>(pass);},"Far v2 root remained visible after radius shrink");
+        until([&]{return leaves.load() > previousLeaves;},"GPU-requested leaf beyond 256 chunks");
+        const auto previousRemovals = removals.load();
+        engine.refreshNearby(17, 16);
+        until([&]{return removals.load() > previousRemovals;},"Far v2 root remained visible after radius refresh");
+        const auto previousRoots = roots.load();
+        engine.refreshNearby(17, 4096);
+        until([&]{return roots.load() > previousRoots;},"Expanding the radius must re-admit cached roots without moving");
         engine.closeWorld();
     }
     std::cout << "PASS v2 cold/warm stream at 4096 chunks, page requests, 16-chunk eviction and pre-generation receipt\n";
+}
+
+void testAbsentStreamWake(const fs::path& path, bool meshOutput) {
+    using namespace horizon::lod::v2;
+    const auto store = NodeStore::openShared(path);
+    auto empty = section(-1, 0, 0, "minecraft:air");
+    auto stone = section(1024, 0, 0, "minecraft:stone");
+    const auto leaf = leafKey(kWorld, 0, empty);
+    const auto distantLeaf = leafKey(kWorld, 0, stone);
+    const NodeKey distantRoot{kWorld, 0, kMaxNodeLod, 1, 0, 0};
+    WorldSessionConfig cfg;
+    cfg.worldEpoch = 21;
+    cfg.worldHash = kWorld;
+    cfg.lodRadiusChunks = 8;
+    cfg.sectionRange = SectionRange{0, 0};
+    cfg.cacheCoarseMeshes = false;
+    cfg.meshWorkers = 1; // 初始请求超过提交槽位，必须在完成后继续排队。
+    std::set<NodeKey> delivered, retired;
+    const auto record = [&](auto epoch, NodeKey key, bool present) {
+        check(epoch == cfg.worldEpoch, "Delivery used the wrong world epoch");
+        (present ? delivered : retired).insert(key);
+        return true;
+    };
+    if (meshOutput) {
+        cfg.meshOutput = [&](auto epoch, NodeKey key, const NodeQuadMesh* mesh, auto, const auto&) {
+            return record(epoch, key, mesh != nullptr);
+        };
+    } else {
+        cfg.nodeOutput = [&](auto epoch, NodeKey key, const VoxelNode* node, const auto&, const auto&) {
+            return record(epoch, key, node != nullptr);
+        };
+    }
+    cfg.nodeRequests = [&](auto) { return std::vector{leaf}; };
+    const Camera camera{.epoch = 21, .dimension = 0, .z = 256};
+    const ColorLut colors;
+    VoxelStream stream(store, cfg);
+    stream.startMeshWorkers(colors, [] {});
+    const auto drain = [&] {
+        until([&] {
+            stream.publish(camera, colors);
+            return !stream.hasPendingWork();
+        }, "Stream did not drain its pending requests");
+    };
+    drain();
+    const auto before = store->readStats();
+    check((meshOutput ? before.batchReads : before.pointReads) > 0 && delivered.empty() && retired.empty(),
+          "An unknown key must be looked up but not published as air or retirement");
+    for (int i = 0; i < 8; ++i) {
+        stream.publish(camera, colors);
+        check(!stream.hasPendingWork(), "Repeated GPU miss queued a known-absent key");
+    }
+    const auto after = store->readStats();
+    check(before.pointReads == after.pointReads && before.batchReads == after.batchReads,
+          "Known-absent requests repeated LMDB reads");
+    cfg.nodeRequests = {};
+    stream.changed(store->ingest(kWorld, 0, std::array<const SubChunkSnapshot*, 1>{&empty}));
+    drain();
+    check(delivered.contains(leaf), "Late committed data did not wake the one-time request without GPU feedback");
+
+    cfg.lodRadiusChunks = 1025;
+    drain(); // Distinct root is now in range but absent.
+    cfg.lodRadiusChunks = 8;
+    drain();
+    stream.changed(store->ingest(kWorld, 0, std::array<const SubChunkSnapshot*, 1>{&stone}));
+    drain();
+    check(!delivered.contains(distantRoot), "Out-of-range commit queued a distant root");
+    cfg.lodRadiusChunks = 1025;
+    cfg.nodeRequests = [&](auto) { return std::vector{distantLeaf}; };
+    drain();
+    check(delivered.contains(distantRoot) && delivered.contains(distantLeaf),
+          "Expanding the radius did not re-admit the previously absent root and its requested leaf");
+    std::cout << "PASS v2 absence cache: no repeat reads, wake after commit, radius re-entry ("
+              << (meshOutput ? "mesh" : "node") << ")\n";
+}
+
+void testUnchangedImportRepairsMissingAncestor(const fs::path& path) {
+    using namespace horizon::lod::v2;
+    auto stone = section(-2, 0, -4, "minecraft:stone");
+    const std::array<const SubChunkSnapshot*, 1> input{&stone};
+    const auto missing = parentKey(parentKey(leafKey(kWorld, 0, stone)));
+    VoxelNode original;
+    {
+        NodeStore store(path);
+        store.ingest(kWorld, 0, input);
+        original = *store.get(missing);
+    }
+    // 在独立测试库中移走中间层，保留上下层原样。
+    MDB_env* env{};
+    MDB_txn* txn{};
+    MDB_dbi nodes{};
+    const auto checked = [](int status) { check(status == MDB_SUCCESS, mdb_strerror(status)); };
+    checked(mdb_env_create(&env));
+    checked(mdb_env_set_maxdbs(env, 4));
+    const auto name = path.u8string();
+    checked(mdb_env_open(env, reinterpret_cast<const char*>(name.c_str()), MDB_NOSUBDIR, 0664));
+    checked(mdb_txn_begin(env, nullptr, 0, &txn));
+    checked(mdb_dbi_open(txn, "nodes", 0, &nodes));
+    std::array<unsigned char, 25> bytes{};
+    const auto encode = [&](unsigned off, std::uint64_t value, unsigned size) {
+        for (unsigned i = 0; i < size; ++i) bytes[off+i] = static_cast<unsigned char>(value >> (8*i));
+    };
+    encode(0, missing.worldHash, 8); encode(4+4, missing.dimension, 4);
+    bytes[12] = missing.lod;
+    encode(13, missing.x, 4); encode(17, missing.y, 4); encode(21, missing.z, 4);
+    MDB_val key{bytes.size(), bytes.data()};
+    checked(mdb_del(txn, nodes, &key, nullptr));
+    checked(mdb_txn_commit(txn));
+    mdb_env_close(env);
+    NodeStore store(path);
+    const auto leaf = leafKey(kWorld, 0, stone);
+    const auto oldRevision = store.get(leaf)->revision;
+    check(!store.contains(missing), "Test ancestor must be missing");
+    const auto repaired = store.ingest(kWorld, 0, input, {}, {}, true);
+    const auto rebuilt = store.get(missing);
+    check(rebuilt && rebuilt->childMask == original.childMask && rebuilt->words == original.words &&
+          std::ranges::find(repaired, missing) != repaired.end(), "Unchanged source import must rebuild and publish a missing ancestor");
+    check(store.get(leaf)->revision == oldRevision && store.ingest(kWorld, 0, input, {}, {}, true).empty(),
+          "Ancestor repair must not rewrite unchanged leaf data or repeat");
+    std::cout << "PASS unchanged source data repairs a missing intermediate node\n";
+}
+
+void testSavedMissPriority(const fs::path& path) {
+    using namespace horizon::lod::v2;
+    const auto store = NodeStore::openShared(path);
+    auto far = section(20, 0, 0, "minecraft:stone");
+    auto near = section(0, 0, 0, "minecraft:stone");
+    const auto farLeaf = leafKey(kWorld, 0, far);
+    const auto nearLeaf = leafKey(kWorld, 0, near);
+    WorldSessionConfig cfg;
+    cfg.worldEpoch = 1;
+    cfg.worldHash = kWorld;
+    cfg.lodRadiusChunks = 32;
+    cfg.sectionRange = SectionRange{0, 0};
+    std::vector<NodeKey> requests;
+    for (int x = 1; x <= 16; ++x) for (int z = 1; z <= 8; ++z)
+        requests.push_back({kWorld, 0, 0, x, 0, z});
+    requests.push_back(farLeaf);
+    cfg.nodeRequests = [&](auto) { return requests; };
+    cfg.nodeOutput = [](auto, auto, const auto*, const auto&, const auto&) { return true; };
+    VoxelStream stream(store, cfg);
+    stream.enableSavedSourceDemand();
+    const ColorLut colors;
+    const Camera camera{.epoch = 1, .y = 8};
+    for (unsigned n = 0; n < 64 && stream.publish(camera, colors); ++n) {}
+    check(!stream.hasPendingWork(), "Fixture must fill the saved-source queue before the camera requests the nearer leaf");
+    requests = {nearLeaf};
+    for (unsigned n = 0; n < 64 && stream.publish(camera, colors); ++n) {}
+    const auto keys = stream.takeSavedSourceMisses(camera);
+    const auto nearestLeaf = std::ranges::find_if(keys, [](NodeKey k) { return k.lod == 0; });
+    check(keys.size() == 64 && nearestLeaf != keys.end() && *nearestLeaf == nearLeaf,
+          "A full saved-source queue must retain a later, higher-priority leaf");
+    std::cout << "PASS full saved source demand retains the later nearest requested leaf\n";
+
+    // An automatic root lookup misses before the GPU asks for its branch.
+    requests.clear();
+    VoxelStream late(store, cfg);
+    late.enableSavedSourceDemand();
+    for (unsigned n = 0; n < 64 && late.publish(camera, colors); ++n) {}
+    const auto initial = late.takeSavedSourceMisses(camera);
+    auto root = nearLeaf;
+    while (root.lod < kMaxNodeLod) root = parentKey(root);
+    check(std::ranges::find(initial, root) != initial.end(), "Automatic root lookup must miss before GPU feedback");
+    const auto before = store->readStats();
+    requests = {root};
+    late.publish(camera, colors);
+    check(late.takeSavedSourceMisses(camera) == std::vector{root}, "First explicit demand must promote a cached miss");
+    late.publish(camera, colors);
+    check(late.takeSavedSourceMisses(camera).empty() && before.pointReads == store->readStats().pointReads,
+          "Repeated GPU feedback must not repeat either lookup");
+    std::cout << "PASS first GPU demand promotes an already cached miss without repeated reads\n";
+}
+
+void testLateDemandKeepsPriority(const fs::path& path) {
+    using namespace horizon::lod::v2;
+    const auto store = NodeStore::openShared(path);
+    auto near = section(0, 0, 0, "minecraft:stone");
+    auto far = section(20, 0, 0, "minecraft:stone");
+    const auto nearLeaf = leafKey(kWorld, 0, near);
+    const auto farLeaf = leafKey(kWorld, 0, far);
+    store->ingest(kWorld, 0, std::array<const SubChunkSnapshot*, 1>{&near});
+    WorldSessionConfig cfg;
+    cfg.worldEpoch = 1;
+    cfg.worldHash = kWorld;
+    cfg.lodRadiusChunks = 32;
+    cfg.sectionRange = SectionRange{0, 0};
+    cfg.prefetchCachedChildren = true;
+    bool requested = false, blockedNear = false, releaseNear = false;
+    std::vector<NodeKey> leaves;
+    cfg.nodeRequests = [&](auto) {
+        if (std::exchange(requested, true)) return std::vector<NodeKey>{};
+        return std::vector{farLeaf};
+    };
+    cfg.nodeOutput = [&](auto, NodeKey key, const VoxelNode* node, const auto&, const auto&) {
+        if (!node || key.lod != 0) return true;
+        if (key == nearLeaf && !releaseNear) { blockedNear = true; return false; }
+        leaves.push_back(key);
+        return true;
+    };
+    const Camera camera{.epoch = 1, .y = 8};
+    const ColorLut colors;
+    VoxelStream stream(store, cfg);
+    for (unsigned n = 0; n < 64 && !blockedNear; ++n) stream.publish(camera, colors);
+    check(blockedNear && leaves.empty(), "Fixture must leave a speculative leaf waiting after the demand misses");
+    stream.changed(store->ingest(kWorld, 0, std::array<const SubChunkSnapshot*, 1>{&far}));
+    releaseNear = true;
+    for (unsigned n = 0; n < 64 && stream.publish(camera, colors); ++n) {}
+    check(leaves == std::vector{farLeaf, nearLeaf},
+          "One-time GPU demand must retain its priority after the saved data arrives");
+    std::cout << "PASS late source commit retains GPU priority over speculative detail\n";
+}
+
+void testPendingMeshEdit(const fs::path& path) {
+    using namespace horizon::lod::v2;
+    const auto store = NodeStore::openShared(path);
+    auto stone = section(0, 0, 0, "minecraft:stone");
+    const NodeKey root{kWorld, 0, kMaxNodeLod, 0, 0, 0};
+    store->ingest(kWorld, 0, std::array<const SubChunkSnapshot*, 1>{&stone});
+    const auto initial = store->get(root)->revision;
+    std::uint64_t attempted{}, accepted{};
+    bool accept = false;
+    WorldSessionConfig config;
+    config.worldEpoch = 1;
+    config.worldHash = kWorld;
+    config.dbPath = path;
+    config.sectionRange = SectionRange{0, 0};
+    config.traceLodStreaming = true;
+    config.watchedLodNode = std::array<std::int32_t, 5>{0, kMaxNodeLod, 0, 0, 0};
+    std::vector<std::string> stages;
+    config.log = [&](std::string_view line) {
+        if (const auto pos = line.find(" stage="); line.starts_with("watched page ") && pos != line.npos) {
+            check(line.starts_with("watched page epoch=1 lod=9 x=0 y=0 z=0 "), "Unrelated page leaked into trace");
+            stages.emplace_back(line.substr(pos + 7));
+        }
+    };
+    config.meshOutput = [&](auto, auto key, const NodeQuadMesh* mesh, auto, const auto&) {
+        check(key == root && mesh != nullptr, "Unexpected edited root delivery");
+        attempted = mesh->revision;
+        if (!accept) return false;
+        accepted = mesh->revision;
+        return true;
+    };
+    ColorLut colors;
+    VoxelStream stream(store, config);
+    stream.startMeshWorkers(colors, [] {});
+    const Camera camera{.epoch = 1, .dimension = 0};
+    until([&] {
+        stream.publish(camera, colors);
+        return attempted != 0;
+    }, "Initial mesh did not reach the blocked consumer");
+    check(attempted == initial && stream.active() == 0, "Rejected mesh counted as delivered");
+
+    auto grass = section(0, 0, 0, "minecraft:grass_block");
+    const auto changed = store->ingest(kWorld, 0, std::array<const SubChunkSnapshot*, 1>{&grass});
+    const auto edited = store->get(root)->revision;
+    check(edited > initial, "Fixture did not change the coarse root");
+    stream.changed(changed);
+    accept = true;
+    until([&] {
+        stream.publish(camera, colors);
+        return accepted != 0;
+    }, "Edited mesh did not reach the consumer");
+    check(accepted == edited && stream.active() == 1, "A completed stale mesh survived edit invalidation");
+    auto stage = stages.begin();
+    for (const auto expected : {"queued", "build-dispatched", "build-complete", "delivery-backpressure",
+                                "build-dispatched", "build-complete"}) {
+        stage = std::find(stage, stages.end(), expected);
+        check(stage != stages.end(), "Missing or out-of-order watched page stage");
+        ++stage;
+    }
+    check(std::find_if(stage, stages.end(), [](const auto& value) {
+        return value == "delivered" || value == "delivered-meshless";
+    }) != stages.end(), "Watched page trace must record accepted delivery");
+    std::cout << "PASS watched page trace distinguishes dispatch, build, backpressure and delivery\n";
+    std::cout << "PASS blocked mesh is rebuilt after an edit before delivery\n";
+}
+
+void testCpuMeshStream(const fs::path& path, unsigned repeats = 1, bool wide = false,
+                       const fs::path& source = {}) {
+    using namespace horizon::lod::v2;
+    using Clock = std::chrono::steady_clock;
+    struct Page {
+        NodeQuadMesh mesh;
+        std::vector<GpuQuadStyle> styles;
+    };
+    constexpr unsigned defaultRadius = 128;
+    const SectionRange sectionRange = source.empty() ? SectionRange{0, 0} : SectionRange{-4, 19};
+    auto worldHash = kWorld;
+    if (!source.empty()) {
+        horizon::leveldb_importer::ImportOptions options;
+        options.worldDir = source;
+        options.outDb = path;
+        options.maxRadiusChunks = defaultRadius;
+        options.sectionRange = sectionRange;
+        const auto imported = horizon::leveldb_importer::importVoxelWorld(options);
+        check(imported.decodedSubChunks > 0, "No terrain in offline fixture");
+        worldHash = imported.worldHash;
+    }
+    const auto store = NodeStore::openShared(path);
+    const auto chunksPerRoot = static_cast<int>(nodeBlockSize(kMaxNodeLod) / 16);
+    const auto chunksPerCell = 1 << kMaxNodeLod >> 4;
+    std::set<NodeKey> expected;
+    if (!source.empty()) {
+        for (int y : {-1, 0}) for (int z : {-1, 0}) for (int x : {-1, 0}) {
+            const NodeKey key{worldHash, 0, kMaxNodeLod, x, y, z};
+            if (store->contains(key)) expected.insert(key);
+        }
+        check(!expected.empty(), "No coarse roots near offline fixture origin");
+    } else {
+        std::vector<SubChunkSnapshot> sections;
+        const int extent = wide ? 2 : 1;
+        for (int z = -extent; z < extent; ++z) for (int x = -extent; x < extent; ++x) {
+            expected.insert({kWorld, 0, kMaxNodeLod, x, 0, z});
+            sections.push_back(section(x * chunksPerRoot, z * chunksPerRoot, 0, "minecraft:grass_block"));
+            sections.push_back(section(x * chunksPerRoot + chunksPerCell, z * chunksPerRoot, 0, "minecraft:water"));
+            sections.push_back(section(x * chunksPerRoot + 2 * chunksPerCell, z * chunksPerRoot, 0, "minecraft:glass"));
+        }
+        std::vector<const SubChunkSnapshot*> refs;
+        for (const auto& s : sections) refs.push_back(&s);
+        store->ingest(kWorld, 0, refs);
+    }
+    auto derived = path;
+    derived += ".meshes";
+    std::array<std::vector<double>, 2> elapsed;
+    for (unsigned run = 0; run < repeats; ++run) {
+        fs::remove_all(derived);
+        std::map<NodeKey, Page> cold;
+        for (int pass = 0; pass < 2; ++pass) {
+            const auto epoch = static_cast<std::int64_t>(1 + 2 * run + pass);
+            std::mutex mutex;
+            std::string error;
+            std::map<NodeKey, Page> pages;
+            Clock::time_point complete;
+            WorldSessionConfig cfg;
+            cfg.worldEpoch = epoch;
+            cfg.worldHash = worldHash;
+            cfg.dbPath = path;
+            cfg.lodRadiusChunks = wide ? static_cast<unsigned>(chunksPerRoot + 1) : defaultRadius;
+            cfg.sectionRange = sectionRange;
+            cfg.meshWorkers = 2;
+            cfg.meshOutput = [&](std::int64_t outputEpoch, NodeKey key, const NodeQuadMesh* mesh,
+                                 std::span<const GpuQuadStyle> styles, const ColorLut&) {
+                if (!mesh) return true;
+                std::lock_guard lock(mutex);
+                check(outputEpoch == epoch && expected.contains(key) && mesh->key == key,
+                    "CPU stream delivered an unexpected key or epoch");
+                check(mesh->childMask && (!mesh->hasGeometry() || !styles.empty()),
+                    "CPU stream root lacks child coverage or required styles");
+                if (source.empty()) check(!mesh->knownEmpty && mesh->hasGeometry(), "Synthetic root lacks geometry");
+                for (const auto& channel : mesh->channels) for (auto quad : channel)
+                    check(unpackQuad(quad).styleId < styles.size(), "CPU stream quad has an invalid local style ID");
+                check(pages.emplace(key, Page{*mesh, {styles.begin(), styles.end()}}).second,
+                    "CPU stream delivered a duplicate root");
+                if (pages.size() == expected.size()) complete = Clock::now();
+                return true;
+            };
+            LodEngine engine([](auto, auto) -> bool { throw std::runtime_error("CPU stream entered legacy tile output"); },
+                [&](std::string_view message) { std::lock_guard lock(mutex); error = message; });
+            until([&] { return engine.openWorld(cfg); }, "Open CPU mesh session");
+            until([&] { return engine.stats().worldEpoch == epoch; }, "CPU mesh session did not open");
+            const auto before = store->readStats();
+            const auto start = Clock::now();
+            Camera camera{.epoch = epoch, .dimension = 0};
+            until([&] { return engine.updateCamera(camera); }, "CPU mesh camera rejected");
+            until([&] {
+                std::lock_guard lock(mutex);
+                if (!error.empty()) throw std::runtime_error(error);
+                return pages.size() == expected.size() && engine.stats().activeTiles == expected.size();
+            }, "CPU mesh stream did not deliver the complete root set");
+            const auto after = store->readStats();
+            elapsed[pass].push_back(std::chrono::duration<double, std::milli>(complete - start).count());
+            check(after.batchReads >= before.batchReads + expected.size() && after.pointReads == before.pointReads,
+                "CPU stream did not batch terrain lookups");
+            if (pass == 0) {
+                check(after.batchDecodes >= before.batchDecodes + expected.size(), "Cold roots did not decode from terrain");
+            } else {
+                check(after.batchDecodes == before.batchDecodes, "Warm roots decoded terrain or halo payloads");
+            }
+            engine.closeWorld();
+            until([&] { return engine.stats().worldEpoch == 0; }, "CPU mesh session did not close");
+            check(error.empty(), "Unexpected CPU mesh stream error");
+            if (pass == 0) {
+                cold = std::move(pages);
+            } else {
+                for (const auto& [key, page] : pages) {
+                    const auto& baseline = cold.at(key);
+                    const auto& a = baseline.mesh;
+                    const auto& b = page.mesh;
+                    check(a.key == b.key && a.revision == b.revision && a.childMask == b.childMask &&
+                        a.knownEmpty == b.knownEmpty && a.minCell == b.minCell && a.maxCell == b.maxCell &&
+                        a.channels == b.channels && baseline.styles == page.styles,
+                        "Warm root differs from cold geometry or styles");
+                }
+            }
+        }
+    }
+    std::cout << "PASS v2 CPU mesh stream: " << expected.size() << " complete roots, identical cold/warm meshes and styles, zero warm decodes\n";
+    if (repeats > 1) {
+        const auto p95 = [](auto& samples) {
+            std::ranges::sort(samples);
+            return samples[(samples.size() * 95 + 99) / 100 - 1];
+        };
+        std::cout << "stream-bench camera-to-complete (ms), samples=" << repeats
+                  << ": cold-derived p95=" << p95(elapsed[0]) << ", warm-derived p95=" << p95(elapsed[1]) << '\n';
+    }
 }
 
 void testScopedResidency(const fs::path& path) {
@@ -140,12 +767,152 @@ void testScopedResidency(const fs::path& path) {
     camera.forwardZ=-1;
     for(int i=0;i<8;++i) stream.publish(camera,colors);
     check(!live.contains(farLeaf) && live.contains(nearLeaf),"Retargeting the scope must allow detail to migrate");
+
+    auto behind = section(32,-24,3,"minecraft:stone");
+    const std::array<const SubChunkSnapshot*,1> behindSnapshot{&behind};
+    store->ingest(kWorld,0,behindSnapshot);
+    const auto behindCoarse = parentKey(leafKey(kWorld,0,behind));
+    auto behindRequest = parentKey(behindCoarse);
+    cfg.nodeRequests = [&](auto) { return std::vector{farLeaf,behindRequest}; };
+    cfg.nodeStreamBudgetBytes = 256u << 20;
+    live.clear();
+    VoxelStream scoped(store,cfg);
+    camera.forwardZ=1;
+    for(int i=0;i<8;++i) scoped.publish(camera,colors);
+    check(live.contains(farLeaf) && live.contains(behindRequest) && !live.contains(behindCoarse),
+          "Scoped pressure fixture must seed the aimed leaf and only coarse coverage behind it");
+    cfg.nodeStreamBudgetBytes=0;
+    for(const auto& [key,bytes] : live) cfg.nodeStreamBudgetBytes+=bytes;
+    behindRequest=behindCoarse;
+    for(int i=0;i<8;++i) scoped.publish(camera,colors);
+    check(live.contains(farLeaf) && !live.contains(behindCoarse),
+          "A coarser off-cone request must not evict the finer, aimed leaf");
+}
+
+void testSavedSourceMisses(const fs::path& path) {
+    using namespace horizon::lod::v2;
+    const auto store = NodeStore::openShared(path);
+    const NodeKey empty{kWorld, 0, 0, 0, 0, 0}, missing{kWorld, 0, 0, -1, 0, 0};
+    const auto air = section(0, 0, 0, "minecraft:air");
+    const auto* ref = &air;
+    store->ingest(kWorld, 0, std::span{&ref, 1});
+    WorldSessionConfig cfg;
+    cfg.worldHash = kWorld;
+    cfg.lodRadiusChunks = 1024;
+    cfg.nodeRequests = [&](auto) { return std::vector{empty, missing}; };
+    cfg.savedColumnsWithoutRecords = [](auto, auto, auto) {};
+    cfg.nodeOutput = [&](auto, auto key, auto*, const auto&, const auto&) { return key != empty; };
+    VoxelStream stream(store, cfg);
+    stream.enableSavedSourceDemand();
+    const Camera camera{1, 0, 0, 16, 0, 0};
+    ColorLut colors;
+    for (int i = 0; i < 20; ++i) stream.publish(camera, colors);
+    std::vector<NodeKey> direct;
+    const auto misses = stream.takeSavedSourceMisses(camera, &direct);
+    check(direct == std::vector{missing}, "Only a direct missing fine page may qualify for host repair");
+    check(!misses.empty() && misses.front().lod != kMaxNodeLod && misses.size() <= 64 &&
+              std::ranges::find(misses, missing) != misses.end() && std::ranges::find(misses, empty) == misses.end(),
+          "Saved demand ignored a real miss or included data rejected by the sink");
+    for (int i = 0; i < 4; ++i) stream.publish(camera, colors);
+    check(stream.takeSavedSourceMisses(camera).empty(), "Repeated negative-cache requests re-enqueued saved demand");
+    // 一次未能开始的补读必须能归还请求，否则读空就永久漏页。
+    stream.restoreSavedSourceMisses(camera, misses);
+    const auto retried = stream.takeSavedSourceMisses(camera);
+    check(retried == misses, "Failed demand must be retryable without losing the original misses");
+    stream.restoreSavedSourceMisses(camera, std::span{misses}.first(std::min<std::size_t>(misses.size(), 2)));
+    stream.restoreSavedSourceMisses(camera, misses);
+    const auto deduped = stream.takeSavedSourceMisses(camera);
+    check(deduped.size() == retried.size(), "Restored demand must stay deduplicated and bounded");
+}
+
+void testAutoColumnRepairPolicy() {
+    using Repair = horizon::lod_engine::AutoColumnRepair;
+    using namespace std::chrono_literals;
+    Repair repair;
+    const Repair::Time t{100s};
+    const Repair::Column center{0, 0}, first{16, -16}, second{12, 0};
+    const auto offer = [&](Repair::Column col, Repair::Time now) { repair.offer(std::array{col}, now, center, 16); };
+    const auto ready = [&](Repair::Time now) { return repair.ready(now, true, center, 16); };
+    offer({17, 0}, t);
+    check(!ready(t), "Off-radius evidence must not start repair");
+    offer(first, t);
+    offer(second, t+1s);
+    check(ready(t+1s) == first, "Pending repair must not be overwritten or consumed by a busy host");
+    repair.accepted(t+1s);
+    offer(first, t+2s);
+    check(!ready(t+12s), "An attempted column must not be retried in its session");
+    offer(second, t+2s);
+    check(!ready(t+10s) && ready(t+11s) == second, "Repair cooldown must start on acceptance");
+    check(!repair.ready(t+11s, true, {-16, 0}, 16) && !ready(t+11s), "Moving out of range must discard the candidate");
+    offer(second, t+12s);
+    check(!ready(t+32s), "Evidence must expire even if no server job could accept it");
+    offer(second, t+33s);
+    check(!repair.ready(t+33s, false, center, 16) && !ready(t+33s), "Disable must discard pending work");
+    repair.stop(t+34s);
+    offer(second, t+35s);
+    check(!ready(t+53s) && ready(t+54s) == second, "Stop must suppress starts for 20 seconds");
+    repair.reset();
+    for (int i = 0; i < 16; ++i) {
+        const Repair::Column column{i, 0};
+        const auto now = t + i * 10s;
+        offer(column, now);
+        check(ready(now) == column, "Fresh session must accept candidates up to its cap");
+        repair.accepted(now);
+    }
+    offer(first, t+160s);
+    check(!ready(t+160s), "Session repair cap must not expand");
+    repair.reset();
+    offer(first, t+161s);
+    check(ready(t+161s) == first, "World switch must reset cooldown, pending work and attempted columns");
+    std::cout << "PASS auto column repair range, expiry, stop, deduplication, session reset and cap\n";
+}
+
+void testExactSavedColumns(const fs::path& path) {
+    const auto world = path / "source";
+    writeWorld(world, false);
+    horizon::leveldb_importer::ImportOptions options;
+    options.worldDir = world;
+    options.outDb = path / "cache.mdb";
+    options.maxRadiusChunks = 1;
+    options.centerChunkX = options.centerChunkZ = 100;
+    options.sectionRange = SectionRange{-4, 1};
+    options.exactColumns = {{-1, 1}, {-1, 1}, {0, 1}};
+    std::vector<int> heights;
+    options.streamSections = [&](auto&& sections, std::stop_token) {
+        for (const auto& s : sections) {
+            check(s.chunkX == -1 && s.chunkZ == 1, "Exact import emitted an unrelated or unsaved column");
+            heights.push_back(s.sectionY);
+        }
+    };
+    const auto result = horizon::leveldb_importer::importBedrockWorld(options);
+    check(result.decodedSubChunks == 3 && heights == std::vector{1, 0, -1, -2, -3, -4},
+          "Exact import did not reuse section completion or respect exact signed coordinates");
+    check(result.exactColumnsWithoutRecords == decltype(result.exactColumnsWithoutRecords){{0, 1}},
+          "Only the absent exact column should be reported");
+    options.streamSections = [](auto&&, std::stop_token) {};
+    options.exactColumns = {{1, 0}, {0, 1}};
+    const auto damaged = horizon::leveldb_importer::importBedrockWorld(options);
+    check(damaged.decodedSubChunks == 0 && damaged.failedSubChunks + damaged.skippedSubChunks == 1 &&
+              damaged.exactColumnsWithoutRecords ==
+              decltype(damaged.exactColumnsWithoutRecords){{0, 1}},
+          "A recorded but undecodable column must not be classified as absent");
+    options.worldDir = path / "incomplete";
+    writeWorld(options.worldDir);
+    options.exactColumns = {{0, 1}};
+    const auto incomplete = horizon::leveldb_importer::importBedrockWorld(options);
+    check(incomplete.levelDb.incompleteWalTails && incomplete.exactColumnsWithoutRecords.empty(),
+          "Incomplete WAL must not produce negative evidence");
+    std::stop_source cancelled;
+    cancelled.request_stop();
+    check(horizon::leveldb_importer::importBedrockWorld(options, cancelled.get_token()).exactColumnsWithoutRecords.empty(),
+          "Cancelled import must not produce negative evidence");
+    std::cout << "PASS exact column evidence separates absent, corrupt, incomplete and cancelled input\n";
 }
 
 void testV2NearbyImport(const fs::path& path) {
     using namespace horizon::lod::v2;
     const auto world = path / "source";
-    writeWorld(world);
+    writeWorld(world, false);
     WorldSessionConfig cfg;
     cfg.worldEpoch = 5;
     cfg.worldHash = kWorld;
@@ -153,19 +920,34 @@ void testV2NearbyImport(const fs::path& path) {
     cfg.singleplayerWorldDir = world;
     cfg.lodRadiusChunks = 32;
     cfg.nodeOutput = [](auto, auto, auto*, const auto&, const auto&) { return true; };
-    std::atomic_bool nearPass{};
+    const NodeKey near{kWorld, 0, 0, -1, -2, 0}, far{kWorld, 0, 0, 0, -1, 0};
+    const NodeKey absentLeaf{kWorld, 0, 0, 0, -1, 1};
+    cfg.nodeRequests = [&](auto) { return std::vector{far, absentLeaf}; };
+    std::atomic_bool nearPass{}, prioritized{}, missingReported{}, invalidMissing{};
+    cfg.savedColumnsWithoutRecords = [&](auto epoch, auto dim, auto columns) {
+        if (epoch != 5 || dim != 0 || columns.size() > 16 ||
+            std::ranges::find(columns, std::pair{1, 1}) != columns.end() ||
+            std::ranges::find(columns, std::pair{1, 2}) != columns.end()) invalidMissing = true;
+        if (std::ranges::find(columns, std::pair{0, 2}) != columns.end()) missingReported = true;
+    };
     cfg.log = [&](std::string_view line) {
         if (line.starts_with("nearby ready tiles=1 ")) nearPass = true;
+        if (line.starts_with("saved demand columns=")) prioritized = !nearPass;
     };
     const auto store = NodeStore::openShared(cfg.dbPath);
     LodEngine engine([](auto, auto) { return true; });
-    until([&]{ return engine.openWorld(cfg); }, "Opening two-pass v2 survey");
-    // The 12-chunk pass includes x=-1. The adjacent tile at x=0..1 straddles its boundary.
-    until([&]{ return engine.updateCamera({5, 0, -192, 64, 0, 0}); }, "Starting two-pass v2 survey");
-    const NodeKey near{kWorld, 0, 0, -1, -2, 0}, far{kWorld, 0, 0, 0, -1, 0};
-    until([&]{ return nearPass && store->contains(near) && store->contains(far); },
-          "Two-pass v2 survey lost the nearby tile or the tile across the first-pass boundary");
-    std::cout << "PASS v2 nearby-first LevelDB import and wider survey boundary\n";
+    until([&]{ return engine.openWorld(cfg); }, "Opening saved-demand v2 survey");
+    until([&]{ return engine.updateLoadedChunks(5, LoadedChunks{{1, 2}}); }, "Mark unsaved column already loaded by host");
+    until([&]{ return engine.stats().loadedChunks == 1; }, "Observe host loaded-column update before demand");
+    // The wider requested leaf straddles the existing nearby survey's first-pass boundary.
+    until([&]{ return engine.updateCamera({5, 0, -192, 64, 0, 0}); }, "Starting saved-demand v2 survey");
+    until([&]{ return prioritized && nearPass && store->contains(near) && store->contains(far); },
+          "Saved demand did not run ahead of the nearby and wider v2 survey");
+    until([&]{ return missingReported.load(); }, "Exact saved miss was not reported to the session consumer");
+    check(!invalidMissing, "Saved miss evidence included a present column or wrong session");
+    check(!engine.wasGenerated(5, 0, {1,1}) && !engine.wasGenerated(5, 0, {0,1}),
+          "Saved or absent columns changed generation provenance");
+    std::cout << "PASS v2 demand-first LevelDB import and wider survey boundary\n";
 }
 
 void testBoundedV2Open(const fs::path& path) {
@@ -1191,8 +1973,33 @@ void testColors() {
 int main(int argc, char** argv) {
     try {
         const Scratch scratch;
+        const auto mode = argc == 2 ? std::string_view{argv[1]} : std::string_view{};
+        if (argc == 3 && std::string_view{argv[1]} == "--stream-bench-world") {
+            testCpuMeshStream(scratch.path / "v2" / "cpu-stream.mdb", 30, false, fs::path(argv[2]));
+            return 0;
+        }
+        if (mode == "--stream-bench" || mode == "--stream-bench-wide") {
+            testCpuMeshStream(scratch.path / "v2" / "cpu-stream.mdb", 30, mode == "--stream-bench-wide");
+            return 0;
+        }
+        testNearestRootFirst(scratch.path / "v2" / "nearest-root.mdb");
+        testProactiveFinePages(scratch.path / "v2" / "proactive.mdb");
+        testGeneratedCommitPreparesNearbyPages(scratch.path / "v2" / "generated-near.mdb");
+        testCommittedColumnBeforeRootRefresh(scratch.path / "v2" / "generated-root-refresh.mdb", false);
+        testCommittedColumnBeforeRootRefresh(scratch.path / "v2" / "generated-root-refresh-async.mdb", true);
+        testRetirementBackpressureAllowsMeshPreparation(scratch.path / "v2" / "retirement-backpressure.mdb");
         testVoxelStream(scratch.path/"v2"/"stream.mdb");
+        testAbsentStreamWake(scratch.path/"v2"/"absent-node.mdb", false);
+        testAbsentStreamWake(scratch.path/"v2"/"absent-mesh.mdb", true);
+        testUnchangedImportRepairsMissingAncestor(scratch.path / "v2" / "missing-ancestor.mdb");
+        testSavedMissPriority(scratch.path / "v2" / "saved-miss-priority.mdb");
+        testLateDemandKeepsPriority(scratch.path / "v2" / "late-demand.mdb");
+        testPendingMeshEdit(scratch.path / "v2" / "pending-edit.mdb");
+        testCpuMeshStream(scratch.path/"v2"/"cpu-stream.mdb");
         testScopedResidency(scratch.path/"v2"/"scoped.mdb");
+        testSavedSourceMisses(scratch.path/"v2"/"saved-misses.mdb");
+        testAutoColumnRepairPolicy();
+        testExactSavedColumns(scratch.path/"exact-saved-columns");
         testV2NearbyImport(scratch.path/"v2-nearby");
         testBoundedV2Open(scratch.path/"v2"/"cold.mdb");
         testGeneratedColumn(scratch.path / "generation.sqlite");

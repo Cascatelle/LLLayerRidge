@@ -1,0 +1,69 @@
+#pragma once
+
+#include "horizon/lod_engine/voxel_stream.hpp"
+#include "horizon/lod_storage/mesh_page_cache.hpp"
+
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <mutex>
+#include <thread>
+
+namespace horizon::lod_engine {
+
+struct VoxelStream::MeshWorkers {
+    using Clock = std::chrono::steady_clock;
+    struct Result {
+        Key key;
+        std::shared_ptr<const lod_storage::MeshPage> page;
+        std::size_t bytes{};
+        bool cacheHit{};
+        Clock::duration read{}, mesh{};
+        Clock::time_point requested;
+        std::exception_ptr error;
+    };
+    struct Job {
+        Key key;
+        Clock::time_point requested;
+    };
+
+    MeshWorkers(std::shared_ptr<lod_storage::NodeStore> store, const WorldSessionConfig& config,
+                const lod::ColorLut& colors, std::function<void()> wake);
+    ~MeshWorkers();
+    bool submit(Key key, Clock::time_point requested);
+    [[nodiscard]] bool ready() const;
+    [[nodiscard]] std::size_t jobSlots() const noexcept { return capacity_ - inFlight.size() - completed.size(); }
+    void collect();
+    void discardQueuedOutside(const std::set<Key>& roots);
+
+    std::set<Key> inFlight;
+    std::map<Key, Result> completed;
+
+private:
+    struct CacheWrite {
+        lod_storage::MeshPageKey key;
+        std::shared_ptr<const lod_storage::MeshPage> page;
+        std::size_t bytes;
+    };
+
+    void run(std::stop_token stop);
+    void writeCache(std::stop_token stop);
+
+    std::shared_ptr<lod_storage::NodeStore> store_;
+    lod::ColorLut colors_;
+    std::function<void()> wake_;
+    std::optional<lod_storage::MeshPageCache> cache_;
+    std::uint64_t fingerprint_{};
+    std::size_t capacity_{};
+    mutable std::mutex mutex_;
+    std::condition_variable_any available_;
+    std::deque<Job> jobs_;
+    std::deque<Result> results_;
+    std::condition_variable_any cacheReady_;
+    std::deque<CacheWrite> cacheWrites_;
+    std::size_t cacheWriteBytes_{};
+    std::jthread cacheWriter_;
+    std::vector<std::jthread> threads_;
+};
+
+} // namespace horizon::lod_engine

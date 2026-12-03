@@ -290,7 +290,7 @@ inline void walPut(Bytes& batch, const Bytes& key, const Bytes& value) {
     prefixed(batch, value);
 }
 
-inline void writeWorld(const fs::path& world) {
+inline void writeWorld(const fs::path& world, bool incompleteWalTail = true) {
     const auto db = world / "db";
     fs::create_directories(db);
     Bytes current;
@@ -355,7 +355,7 @@ inline void writeWorld(const fs::path& world) {
     walPut(batch, chunkKey(1, 1, -1), uniform(9, -1, "minecraft:grass_block"));
     Bytes wal;
     logRecord(wal, batch);
-    wal.push_back(0xff); // Interrupted trailing record may be ignored; complete batches are retained.
+    if (incompleteWalTail) wal.push_back(0xff); // Interrupted trailing record may be ignored.
     save(db / "000010.log", wal);
 }
 

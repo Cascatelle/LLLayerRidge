@@ -45,6 +45,7 @@ struct FrameViewContext {
     float rain{};
     bool enableTerrainOcclusion{true};
     std::optional<std::array<float, 3>> skyHorizonColor; // Linear RGB, defaults to fogColor.
+    std::int64_t depthCameraQpc{}, latestCameraQpc{}; // 诊断：前者实际用于绘制，后者仅供对照。
 };
 
 struct HostFrameAttachments {
@@ -66,6 +67,11 @@ struct HostFrameAttachments {
     UINT hostSampleQuality{};
     std::optional<D3D12_CPU_DESCRIPTOR_HANDLE> hostColorSrv;
     ID3D12Resource* shaderpackTarget{}; // Optional RGBA32F terrain data destination, in RENDER_TARGET state.
+    // 可选诊断：合成后借用两张单采样反向深度，回调须恢复资源状态。
+    using InspectLodDepth = void (*)(ID3D12GraphicsCommandList*, ID3D12Resource* opaque,
+                                    ID3D12Resource* transparent, void*) noexcept;
+    InspectLodDepth inspectLodDepth{};
+    void* inspectLodDepthContext{};
 };
 
 class IRenderBridge {

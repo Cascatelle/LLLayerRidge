@@ -1,13 +1,15 @@
 struct GpuNodeRecord {
     float4 originRelAndScale; // xyz = nodeOrigin - cameraPos, w = float(1 << lod)
     float4 boundsMinAndLod;   // xyz = tight AABB min (camera-relative), w = float(lod)
-    float4 boundsMaxAndErr;   // xyz = tight AABB max (camera-relative), w = geometric error in blocks
+    float4 boundsMaxAndErrorPxSq;   // xyz = tight AABB max (camera-relative), w = radial pixel error squared
     uint4 channelOffsets;     // quad index offset in Mega-Buffer per channel (0..3)
     uint4 channelCounts;      // quad count per channel (0..3)
-    uint4 hierarchy;          // x = flags (bit0=active, bit1=knownEmpty, bit2=parentActive, bit3=hysteresisSubdivided),
+    uint4 hierarchy;          // x = flags (bit0=active, bit1=knownEmpty, bit2=parentActive,
+                              //     bit3=hysteresisSubdivided, bit4=noFallback, bit6=clustered),
                               // y = childMask (8 bits) | (childrenReadyMask << 8),
                               // z = parentSlot (0xFFFFFFFF if root),
-                              // w = nodeEpochLow
+                              // w = diagnostic node key hash
+    uint4 octantStarts[9];    // 逐簇起点：分量 c 是八分区在通道 c 的起始四边形，[8] 为末尾哨兵
 };
 
 struct IndirectDrawArgs {
@@ -34,17 +36,30 @@ struct CullStats {
     uint pageMissCount;
     uint indirectDraws[4];
     uint drawnQuads[4];
+    uint selectedNodesByLod[10];
+    uint selectedKeyFingerprint[2];
+    uint watchedFlags;
+    uint watchedChildren;
 };
 
 cbuffer CullConstants : register(b0) {
-    row_major float4x4 viewProj;
     row_major float4x4 hiZViewProj;
     float4 frustumPlanes[6];
-    float4 viewportAndHiZ;      // xy = viewport WH, zw = hiZ base WH
-    float4 lodParams;           // x = projScaleY, y = subdividePxSq, z = coarsenPxSq, w = maxRadiusBlocks
+    float4 hiZSize;             // xy = hiZ base WH
+    float4 lodParams;           // x = subdividePxSq, y = coarsenPxSq, z = maxRadiusBlocks
     uint4 configFlags;          // x = nodeCount, y = enableHiZ, z = hiZReverseZ, w = hiZMipCount
     uint4 limits;               // x = maxIndirectPerChannel, y = maxPageRequests, z = worldEpochLow, w = enableLodSelect
+    uint requestWindowStart;
+    uint requestWindowSize;
+    uint waitForFineCoverage;
+    uint squareTerrainRadius;
+    uint traceSelectedKeys;
 };
+
+bool insideCullRadius(float2 nearestXZ) {
+    float2 d = abs(nearestXZ);
+    return lodParams.z <= 0.0 || (squareTerrainRadius != 0u ? max(d.x, d.y) : length(d)) <= lodParams.z;
+}
 
 StructuredBuffer<GpuNodeRecord> nodes : register(t0);
 Texture2D<float> hiZPyramid : register(t1);
@@ -72,19 +87,12 @@ bool aabbInFrustum(float3 bmin, float3 bmax) {
     return true;
 }
 
-float nodeProjectedErrorPxSq(float3 bmin, float3 bmax, float geomError) {
-    // Clip W governs projected size, including at the sides of a wide viewport.
-    float3 wAxis = float3(viewProj[0][3], viewProj[1][3], viewProj[2][3]);
-    float closestW = viewProj[3][3] + dot(wAxis, select(wAxis >= 0.0, bmin, bmax));
-    float px = (geomError * lodParams.x * viewportAndHiZ.y * 0.5) / max(1.0, closestW);
-    return px * px;
-}
-
 bool wantsSubdivide(GpuNodeRecord node, float errPxSq) {
     uint lod = uint(node.boundsMinAndLod.w + 0.5);
     if (lod == 0u) return false;
+    if ((node.hierarchy.x & 16u) != 0u) return true;
     bool wasSubdivided = (node.hierarchy.x & 8u) != 0u;
-    float threshold = wasSubdivided ? lodParams.z : lodParams.y;
+    float threshold = wasSubdivided ? lodParams.y : lodParams.x;
     return errPxSq > threshold;
 }
 
@@ -121,10 +129,10 @@ bool hiZOccluded(float3 bmin, float3 bmax) {
     maxUv = saturate(maxUv);
     if (maxUv.x <= minUv.x || maxUv.y <= minUv.y) return false;
 
-    float2 sizePx = (maxUv - minUv) * viewportAndHiZ.zw;
+    float2 sizePx = (maxUv - minUv) * hiZSize.xy;
     float maxExtent = max(sizePx.x, sizePx.y);
     uint mip = min(configFlags.w - 1u, uint(ceil(log2(max(1.0, maxExtent)))));
-    uint2 mipDims = max(uint2(1u, 1u), uint2(viewportAndHiZ.zw) >> mip);
+    uint2 mipDims = max(uint2(1u, 1u), uint2(hiZSize.xy) >> mip);
     uint2 p0 = min(uint2(minUv * float2(mipDims)), mipDims - 1u);
     uint2 p1 = min(uint2(maxUv * float2(mipDims)), mipDims - 1u);
 
@@ -141,7 +149,7 @@ bool hiZOccluded(float3 bmin, float3 bmax) {
     return nearestZ > farthest + 1e-5;
 }
 
-void appendDraw(uint channel, uint nodeSlot, uint quadCount) {
+void appendDraw(uint channel, uint nodeSlot, uint quadCount, uint startQuad) {
     if (quadCount == 0u) return;
     uint index = 0u;
     drawCounts.InterlockedAdd(channel * 4u, 1u, index);
@@ -155,7 +163,8 @@ void appendDraw(uint channel, uint nodeSlot, uint quadCount) {
     cmd.nodeSlot = nodeSlot;
     cmd.vertexCountPerInstance = quadCount * 6u;
     cmd.instanceCount = 1u;
-    cmd.startVertexLocation = 0u;
+    // SV_VertexID 从 startVertexLocation 起算，顶点着色器再叠加通道基址，因此这里直接给簇起点。
+    cmd.startVertexLocation = startQuad * 6u;
     cmd.startInstanceLocation = 0u;
     if (channel == 0u) argsOpaque[index] = cmd;
     else if (channel == 1u) argsCutout[index] = cmd;
@@ -173,50 +182,98 @@ void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
 
     GpuNodeRecord node = nodes[slot];
     uint flags = node.hierarchy.x;
-    if ((flags & 1u) == 0u || (flags & 2u) != 0u) return;
+    if ((flags & 1u) == 0u) return;
+    const bool watched = (flags & 32u) != 0u;
+    const uint watchedOctant = (flags >> 8u) & 255u;
+    if (watchedOctant != 0u) InterlockedOr(cullStats[0].watchedChildren, watchedOctant);
+    if (watched) InterlockedOr(cullStats[0].watchedFlags, 1u | ((node.hierarchy.y & 65535u) << 8u));
+    if ((flags & 2u) != 0u) {
+        if (watched) InterlockedOr(cullStats[0].watchedFlags, 1u << 2u);
+        return;
+    }
 
     InterlockedAdd(cullStats[0].candidateNodes, 1u);
 
     float3 bmin = node.boundsMinAndLod.xyz;
-    float3 bmax = node.boundsMaxAndErr.xyz;
+    float3 bmax = node.boundsMaxAndErrorPxSq.xyz;
 
     // Horizontal radius check (supports up to 4096 chunks = 65536 blocks).
     float2 clampedXZ = clamp(float2(0.0, 0.0), bmin.xz, bmax.xz);
-    if (lodParams.w > 0.0 && length(clampedXZ) > lodParams.w) {
+    if (!insideCullRadius(clampedXZ)) {
+        if (watched) InterlockedOr(cullStats[0].watchedFlags, 2u << 2u);
         InterlockedAdd(cullStats[0].frustumCulled, 1u);
         return;
     }
 
     // Hierarchical LOD selection: walk all resident ancestors (max 9 hops for LOD 0..9)
     // so parent and descendants never double-draw and never punch holes.
+    uint yieldedOctants = 0u; // 已由可画细页接管的子区，本页不再绘制
     if (limits.w != 0u) {
+        bool coveredByAncestor = false;
         uint ancSlot = node.hierarchy.z;
         for (uint hop = 0u; hop < 9u && ancSlot != 0xFFFFFFFFu && ancSlot < configFlags.x; ++hop) {
             GpuNodeRecord anc = nodes[ancSlot];
-            if ((anc.hierarchy.x & 1u) != 0u) {
+            // A meshless ancestor supplies no fallback; only a later drawable
+            // ancestor (or explicit emptiness) may suppress available descendants.
+            float3 ancMin = anc.boundsMinAndLod.xyz;
+            float3 ancMax = anc.boundsMaxAndErrorPxSq.xyz;
+            // 不可见的祖先不能挡住屏幕内已经可绘制的细页。
+            if ((anc.hierarchy.x & 17u) == 1u &&
+                insideCullRadius(clamp(float2(0.0, 0.0), ancMin.xz, ancMax.xz)) &&
+                aabbInFrustum(ancMin, ancMax)) {
                 uint aChildMask = anc.hierarchy.y & 255u;
                 uint aReadyMask = (anc.hierarchy.y >> 8u) & 255u;
-                float aErr = nodeProjectedErrorPxSq(anc.boundsMinAndLod.xyz, anc.boundsMaxAndErr.xyz, anc.boundsMaxAndErr.w);
-                bool ancYields = (aChildMask != 0u) && wantsSubdivide(anc, aErr) && ((aReadyMask & aChildMask) == aChildMask);
-                if (!ancYields) {
-                    InterlockedAdd(cullStats[0].lodSkipped, 1u);
-                    return;
+                float aErr = anc.boundsMaxAndErrorPxSq.w;
+                const bool retainsCoarse = aChildMask == 0u || !wantsSubdivide(anc, aErr);
+                // 祖先让位是逐八分区的：本节点所在的子区已经被接管时，不能再被祖先兜底压掉。
+                // 用两者包围盒中心比较得到本节点在祖先里的八分区，不需要把节点键传进 GPU。
+                const float3 ownCenter = (bmin + bmax) * 0.5;
+                const float3 ancCenter = (ancMin + ancMax) * 0.5;
+                const uint ownOctant = 1u << ((ownCenter.x >= ancCenter.x ? 1u : 0u) |
+                                              (ownCenter.y >= ancCenter.y ? 2u : 0u) |
+                                              (ownCenter.z >= ancCenter.z ? 4u : 0u));
+                const bool needsFallback = waitForFineCoverage == 0u &&
+                    (aReadyMask & aChildMask) != aChildMask &&
+                    ((anc.hierarchy.x & 64u) == 0u || (aReadyMask & ownOctant) == 0u);
+                // 已让位的祖先无需重复采样 Hi-Z；已确认的兜底也不必重复确认。
+                [branch]
+                if (retainsCoarse || (needsFallback && !coveredByAncestor)) {
+                    if (!hiZOccluded(ancMin, ancMax)) {
+                        if (retainsCoarse) {
+                            if (watched) InterlockedOr(cullStats[0].watchedFlags, 3u << 2u);
+                            InterlockedAdd(cullStats[0].lodSkipped, 1u);
+                            return;
+                        }
+                        // 兜底只抑制绘制，不阻断已驻留分支准备细节。
+                        coveredByAncestor = true;
+                    }
                 }
             }
             ancSlot = anc.hierarchy.z;
         }
 
-        float errPxSq = nodeProjectedErrorPxSq(bmin, bmax, node.boundsMaxAndErr.w);
+        float errPxSq = node.boundsMaxAndErrorPxSq.w;
         uint childMask = node.hierarchy.y & 255u;
         uint readyMask = (node.hierarchy.y >> 8u) & 255u;
         if (childMask != 0u && wantsSubdivide(node, errPxSq)) {
+            // 需要细化的八分区里，凡是已有可画细页的就让位；其余继续由本页兜底。
+            // 只有已按簇排序的页面才能局部让位；其余保持整页对整页的旧语义。
+            yieldedOctants = (flags & 64u) != 0u ? (readyMask & childMask) : 0u;
             if ((readyMask & childMask) == childMask) {
                 // All required children (or known-empty octants) are resident; yield to children.
+                if (watched) InterlockedOr(cullStats[0].watchedFlags, 4u << 2u);
                 InterlockedAdd(cullStats[0].lodSkipped, 1u);
                 return;
             }
-            // Keep parent visible as fallback and request missing children from CPU.
-            if (aabbInFrustum(bmin, bmax)) {
+            // 实时视距内主动请求细节；视锥只决定绘制，不决定地形是否加载。
+            const bool streamInRadius = lodParams.z > 0.0;
+            const bool nearbyCoverage = dot(clampedXZ, clampedXZ) <= 256.0 * 256.0;
+            const uint windowOffset = slot >= requestWindowStart ? slot - requestWindowStart
+                : configFlags.x - requestWindowStart + slot;
+            // 被父级覆盖的零面分支仍由既有 CPU 缺页转发处理，避免重复请求。
+            const bool mayRequest = !coveredByAncestor || (flags & 16u) == 0u;
+            if (mayRequest && windowOffset < requestWindowSize &&
+                (streamInRadius || nearbyCoverage || aabbInFrustum(bmin, bmax))) {
                 uint reqIdx = 0u;
                 InterlockedAdd(cullStats[0].pageMissCount, 1u, reqIdx);
                 if (reqIdx < limits.y) {
@@ -228,25 +285,67 @@ void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
                     pageRequests[reqIdx] = req;
                 }
             }
+            // 仍反馈缺页，但不提交已经判定过粗的父网格。
+            if (waitForFineCoverage != 0u) {
+                if (watched) InterlockedOr(cullStats[0].watchedFlags, 5u << 2u);
+                InterlockedAdd(cullStats[0].lodSkipped, 1u);
+                return;
+            }
+        }
+        if (coveredByAncestor) {
+            if (watched) InterlockedOr(cullStats[0].watchedFlags, 6u << 2u);
+            InterlockedAdd(cullStats[0].lodSkipped, 1u);
+            return;
         }
     }
 
     if (!aabbInFrustum(bmin, bmax)) {
+        if (watched) InterlockedOr(cullStats[0].watchedFlags, 7u << 2u);
         InterlockedAdd(cullStats[0].frustumCulled, 1u);
         return;
     }
 
     if (hiZOccluded(bmin, bmax)) {
+        if (watched) InterlockedOr(cullStats[0].watchedFlags, 8u << 2u);
         InterlockedAdd(cullStats[0].hiZCulled, 1u);
         return;
     }
 
     uint totalQuads = node.channelCounts.x + node.channelCounts.y + node.channelCounts.z + node.channelCounts.w;
-    if (totalQuads == 0u) return;
+    if (totalQuads == 0u) {
+        if (watched) InterlockedOr(cullStats[0].watchedFlags, 9u << 2u);
+        return;
+    }
+    if (watched) InterlockedOr(cullStats[0].watchedFlags, 2u);
+    if (watchedOctant != 0u) InterlockedOr(cullStats[0].watchedChildren, watchedOctant << 8u);
+    const uint watchedDeeperOctant = (flags >> 16u) & 255u;
+    if (watchedDeeperOctant != 0u) InterlockedOr(cullStats[0].watchedChildren, watchedDeeperOctant << 16u);
 
+    if (traceSelectedKeys != 0u) {
+        // XOR 与模加法无关线程调度顺序，使用节点键而不是可复用的 GPU 槽号。
+        uint key = node.hierarchy.w;
+        InterlockedXor(cullStats[0].selectedKeyFingerprint[0], key);
+        InterlockedAdd(cullStats[0].selectedKeyFingerprint[1], key * (key | 1u));
+    }
     InterlockedAdd(cullStats[0].drawnNodes, 1u);
-    appendDraw(0u, slot, node.channelCounts.x);
-    appendDraw(1u, slot, node.channelCounts.y);
-    appendDraw(2u, slot, node.channelCounts.z);
-    appendDraw(3u, slot, node.channelCounts.w);
+    InterlockedAdd(cullStats[0].selectedNodesByLod[uint(node.boundsMinAndLod.w)], 1u);
+    // 逐簇上台：已由细页接管的八分区不再画粗页，只画还没被替换的簇。
+    // bit6 表示该页确实按八分区排好序；手工构造或旧缓存的页面退回整通道绘制。
+    if ((flags & 64u) != 0u) {
+        [unroll]
+        for (uint oct = 0u; oct < 8u; ++oct) {
+            if (yieldedOctants & (1u << oct)) continue;
+            [unroll]
+            for (uint channel = 0u; channel < 4u; ++channel) {
+                const uint begin = node.octantStarts[oct][channel];
+                const uint end = node.octantStarts[oct + 1u][channel];
+                appendDraw(channel, slot, end - begin, begin);
+            }
+        }
+    } else {
+        appendDraw(0u, slot, node.channelCounts.x, 0u);
+        appendDraw(1u, slot, node.channelCounts.y, 0u);
+        appendDraw(2u, slot, node.channelCounts.z, 0u);
+        appendDraw(3u, slot, node.channelCounts.w, 0u);
+    }
 }
