@@ -1173,6 +1173,7 @@ struct V2GpuRenderer::Impl {
         const auto count = resident.size();
         records.assign(std::max<std::size_t>(1, count), {});
         std::vector<ClusterRanges> clusters;
+        maxChannelDraws.fill(0);
         // Evaluate each resident subtree once, independent of upload/slot order. A
         // meshless interior can replace the parent only if all required octants
         // have coverage; a zero-quad unknown leaf is still not coverage.
@@ -1242,6 +1243,14 @@ struct V2GpuRenderer::Impl {
                     for (std::size_t ch = 0; ch < kChannelCount; ++ch) ranges[oct][ch] = node.octantStarts[ch][oct];
             }
 
+            // A whole page emits one command per nonempty channel. A partial page can emit
+            // one per octant, and every emitted range contains at least one quad.
+            const UINT maxRanges = r.clusterIndex == UINT_MAX ? 1U : 8U;
+            for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
+                maxChannelDraws[ch] = std::min(kMaxIndirectPerChannel,
+                    maxChannelDraws[ch] + std::min(maxRanges, r.channelCounts[ch]));
+            }
+
             r.hierarchy[1] = node.childMask | (static_cast<std::uint32_t>(readyMask) << 8U) |
                 (parentOctantMask << 16U);
             r.hierarchy[2] = parentSlot;
@@ -1261,7 +1270,7 @@ struct V2GpuRenderer::Impl {
         deferredResources.push_back({std::move(staging), fence});
         if (clusterBuffer) deferredResources.push_back({std::move(clusterBuffer), fence});
         clusterBuffer = std::move(gpu);
-        clusterCount = static_cast<UINT>(clusters.size());
+        clusterRangeCount = static_cast<UINT>(clusters.size() * std::tuple_size_v<ClusterRanges>);
     }
 
     void uploadNodeRecords(ID3D12GraphicsCommandList* list, const FrameViewContext& view,
@@ -1727,7 +1736,7 @@ struct V2GpuRenderer::Impl {
         drawCb.displayBrightness = view.displayBrightness;
         std::memcpy(frameSlot.cbMapped + sizeof(CullConstants), &drawCb, sizeof(drawCb));
 
-        // Bind Select & Cull descriptors (t0=nodes, t1=hiZ; u0..u6).
+        // Bind select/cull descriptors (t0=nodes, t1=Hi-Z, t2=octant ranges, u0..u6).
         const UINT selSrvIdx = allocDesc(3);
         {
             D3D12_SHADER_RESOURCE_VIEW_DESC nSrv{};
@@ -1737,8 +1746,8 @@ struct V2GpuRenderer::Impl {
             nSrv.Buffer.NumElements = static_cast<UINT>(std::max<std::size_t>(1, resident.size()));
             nSrv.Buffer.StructureByteStride = sizeof(GpuNodeRecord);
             device->CreateShaderResourceView(nodeBuffer.Get(), &nSrv, cpuHandle(selSrvIdx + 0));
-            nSrv.Buffer.NumElements = clusterCount;
-            nSrv.Buffer.StructureByteStride = sizeof(ClusterRanges);
+            nSrv.Buffer.NumElements = clusterRangeCount;
+            nSrv.Buffer.StructureByteStride = sizeof(ClusterRanges::value_type);
             device->CreateShaderResourceView(clusterBuffer.Get(), &nSrv, cpuHandle(selSrvIdx + 2));
 
             D3D12_SHADER_RESOURCE_VIEW_DESC hSrv{};
@@ -1899,6 +1908,12 @@ struct V2GpuRenderer::Impl {
         list->SetGraphicsRootSignature(drawRoot.Get());
         list->SetGraphicsRootConstantBufferView(2, frameSlot.cbUpload->GetGPUVirtualAddress() + sizeof(CullConstants));
         list->SetGraphicsRootDescriptorTable(3, gpuHandle(drawSrvIdx));
+        const auto drawChannel = [&](UINT ch) {
+            if (maxChannelDraws[ch] == 0) return;
+            list->SetGraphicsRoot32BitConstant(1, ch, 0);
+            list->ExecuteIndirect(commandSig.Get(), maxChannelDraws[ch], argBuffers[ch].Get(), 0,
+                                  drawCountsBuffer.Get(), ch * sizeof(std::uint32_t));
+        };
 
         if (exportingShaderpack) {
             // ArkeShaderpack RGBA32F export: Opaque + Cutout + non-water Translucent first,
@@ -1913,10 +1928,7 @@ struct V2GpuRenderer::Impl {
                 }};
                 for (const auto [ch, psoKind] : exportOrder) {
                     list->SetPipelineState(getShaderpackPso(psoKind, rightHanded));
-                    list->SetGraphicsRoot32BitConstant(1, ch, 0);
-                    list->ExecuteIndirect(commandSig.Get(), kMaxIndirectPerChannel,
-                                          argBuffers[ch].Get(), 0,
-                                          drawCountsBuffer.Get(), ch * sizeof(std::uint32_t));
+                    drawChannel(ch);
                 }
             }
             const float headerRadius = view.terrainRadius > 0.0F ? view.terrainRadius : options.maxRadiusBlocks;
@@ -1941,19 +1953,13 @@ struct V2GpuRenderer::Impl {
             list->OMSetRenderTargets(1, &rtv0, FALSE, &dsv);
             for (std::uint32_t ch = 0; ch < 3; ++ch) {
                 list->SetPipelineState(psos[ch].Get());
-                list->SetGraphicsRoot32BitConstant(1, ch, 0);
-                list->ExecuteIndirect(commandSig.Get(), kMaxIndirectPerChannel,
-                                      argBuffers[ch].Get(), 0,
-                                      drawCountsBuffer.Get(), ch * sizeof(std::uint32_t));
+                drawChannel(ch);
             }
             // Channel 3 (Translucent) -> 2 RTVs (lodColor + translucentDepth) + read-only depth test
             const std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 2> rtvs{rtv0, rtv1};
             list->OMSetRenderTargets(2, rtvs.data(), FALSE, &dsv);
             list->SetPipelineState(psos[3].Get());
-            list->SetGraphicsRoot32BitConstant(1, 3U, 0);
-            list->ExecuteIndirect(commandSig.Get(), kMaxIndirectPerChannel,
-                                  argBuffers[3].Get(), 0,
-                                  drawCountsBuffer.Get(), 3U * sizeof(std::uint32_t));
+            drawChannel(3U);
         }
 
         if (frameSlot.hasTimestamps) {
@@ -2287,7 +2293,8 @@ struct V2GpuRenderer::Impl {
     std::vector<ResidentNode> resident;
     std::vector<GpuNodeRecord> records;
     ComPtr<ID3D12Resource> clusterBuffer;
-    UINT clusterCount{};
+    UINT clusterRangeCount{};
+    std::array<UINT, kChannelCount> maxChannelDraws{};
     std::optional<std::pair<bool, bool>> cachedHierarchyOptions;
     std::unordered_map<NodeKey, std::uint32_t, NodeKeyHash> keyToSlot;
     std::vector<std::uint32_t> freeNodeSlots;

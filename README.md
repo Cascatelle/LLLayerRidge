@@ -115,7 +115,7 @@ py -3 tools/prepare_photon_arke.py photon_v1.4.zip Photon-v1.4-LLLayerRidge.zip
 | `lod_core` | 将八个 16³ 子区块组合为调色板编码的 32³ 叶节点，保留空洞、群系、光和含水层。沿三轴生成 LOD 0–9，并输出 8 字节 Quad。 |
 | `lod_engine` / `lod_storage` | 按事务将叶节点、祖先和生成进度写入 LMDB，Zstd 压缩节点值。先准备覆盖所需的根节点，再优先处理当前视野内的细节。镜头外近处预取细节，越远越优先保留粗地形。 |
 | `rd_bridge/live` | 根据宿主命令列表选择渲染管线。同一显示帧的多次提交共享网格上传预算，默认 32 个网格、2 MiB。单个超预算的原子批次可以独占一帧。 |
-| `lod_render_d3d12` | Quad 共用分页显存池。GPU 按视锥、可采样的 Hi-Z 深度和投影误差选择节点，按材质通道执行 ExecuteIndirect。 |
+| `lod_render_d3d12` | Quad 共用分页显存池。GPU 按视锥、可采样的 Hi-Z 深度和投影误差选择节点，每个节点的逐帧记录为 100 字节，父节点的八分区范围在驻留层级重建时上传。各材质通道根据驻留页面可产生的绘制数量设置 ExecuteIndirect 上限。 |
 
 ## 构建与测试
 

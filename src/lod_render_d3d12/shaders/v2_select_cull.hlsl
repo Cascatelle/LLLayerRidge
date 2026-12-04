@@ -11,7 +11,6 @@ struct GpuNodeRecord {
                               // w = diagnostic node key hash
     uint clusterIndex;
 };
-struct ClusterRanges { uint4 starts[9]; };
 
 struct IndirectDrawArgs {
     uint nodeSlot;
@@ -64,7 +63,7 @@ bool insideCullRadius(float2 nearestXZ) {
 }
 
 StructuredBuffer<GpuNodeRecord> nodes : register(t0);
-StructuredBuffer<ClusterRanges> clusters : register(t2);
+StructuredBuffer<uint4> clusterStarts : register(t2);
 Texture2D<float> hiZPyramid : register(t1);
 
 RWStructuredBuffer<IndirectDrawArgs> argsOpaque : register(u0);
@@ -336,14 +335,15 @@ void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
     // bit6 表示该页确实按八分区排好序；手工构造或旧缓存的页面退回整通道绘制。
     // An intact page needs only one indirect draw per nonempty channel.
     if (yieldedOctants != 0u) {
-        [unroll]
+        const uint firstRange = 9u * node.clusterIndex;
+        [loop]
         for (uint oct = 0u; oct < 8u; ++oct) {
             if (yieldedOctants & (1u << oct)) continue;
+            const uint4 starts = clusterStarts[firstRange + oct];
+            const uint4 ends = clusterStarts[firstRange + oct + 1u];
             [unroll]
             for (uint channel = 0u; channel < 4u; ++channel) {
-                const uint begin = clusters[node.clusterIndex].starts[oct][channel];
-                const uint end = clusters[node.clusterIndex].starts[oct + 1u][channel];
-                appendDraw(channel, slot, end - begin, begin);
+                appendDraw(channel, slot, ends[channel] - starts[channel], starts[channel]);
             }
         }
     } else {
