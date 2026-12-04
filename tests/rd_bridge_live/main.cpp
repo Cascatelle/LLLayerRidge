@@ -1019,6 +1019,81 @@ void testTrackerLifetime() {
     std::cout << "PASS protected metadata eviction and nested in-flight host callback\n";
 }
 
+void testPartialWallCoverage(GpuHarness& gpu, const FrameViewContext& view,
+                             HostFrameAttachments attachments, const float (&clear)[4],
+                             ID3D12Resource* colorTarget, const ColorLut& colors) {
+    using namespace horizon::lod::v2;
+    using namespace horizon::render::v2;
+    const auto width = static_cast<UINT>(view.viewport.Width);
+    const auto height = static_cast<UINT>(view.viewport.Height);
+    constexpr std::int64_t epoch = 53;
+    for (bool continuous : {true, false}) {
+        QuadStyleTable styles;
+        const auto makeWall = [&](bool fine) {
+            OwnedVoxelNode data;
+            data.key = {0xBABE, 0, static_cast<std::uint8_t>(fine ? 0 : 1), 0, 0, 0};
+            data.childMask = fine ? 0 : 3;
+            data.materialPalette.push_back("minecraft:stone");
+            data.voxels.resize(kNodeVoxelCount);
+            const int scale = 1 << data.key.lod;
+            for (int z = 8 / scale; z < 10 / scale; ++z) {
+                for (int y = 8 / scale; y < 20 / scale; ++y) {
+                    for (int x = 8 / scale; x < std::min(32, 56 / scale); ++x) {
+                        if (continuous || x * scale < 16 || x * scale >= 48)
+                            data.voxels[voxelIndex(x, y, z)] = {.materialId = 1, .skyLight = 15};
+                    }
+                }
+            }
+            return buildNodeQuadMesh(data.view(), colors, styles);
+        };
+        const auto coarse = makeWall(false);
+        const auto leftChild = makeWall(true);
+        V2GpuRenderer renderer(gpu.device.Get(), RenderMode::StandaloneViewer, 4ULL << 20);
+        renderer.setWorldEpoch(epoch);
+        renderer.setStyleTable(styles);
+        V2PassOptions options{};
+        options.enableHiZ = false;
+        options.enableLodSelection = true;
+        const auto render = [&](const NodeQuadMesh* mesh) {
+            check(gpu.alloc->Reset(), "Reset wall test allocator");
+            check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset wall test list");
+            attachments.submissionFence = gpu.nextFence + 1;
+            if (mesh) require(renderer.upsertNode(gpu.list.Get(), epoch, *mesh, attachments.submissionFence), "Upload test wall");
+            gpu.list->ClearRenderTargetView(attachments.rtv, clear, 0, nullptr);
+            renderer.recordPass(gpu.list.Get(), view, attachments, options, gpu.queue.Get());
+            gpu.runAndWait();
+            renderer.collectCompleted(attachments.submissionFence);
+            return readbackRgba(gpu, colorTarget, width, height, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        };
+        auto whole = coarse;
+        whole.octantQuadStarts = {};
+        auto clustered = coarse;
+        ++clustered.revision;
+        const auto empty = render(nullptr);
+        const auto reference = render(&whole);
+        const auto before = render(&clustered);
+        const auto after = render(&leftChild);
+        const auto stats = renderer.lastFrameStats();
+        require(stats.selectedNodesByLod[0] == 1 && stats.selectedNodesByLod[1] == 1,
+                "Partial handoff must select the fine child and its sibling's coarse fallback");
+        std::array<unsigned, 2> covered{};
+        for (UINT y = 0; y < height; ++y) for (UINT x = 0; x < width; ++x) {
+            const std::size_t offset = (std::size_t(y) * width + x) * 4;
+            const auto hasWall = [&](const auto& pixels) {
+                return std::memcmp(pixels.data() + offset, empty.data() + offset, 4) != 0;
+            };
+            const bool expected = hasWall(reference);
+            covered[x >= width / 2] += expected;
+            require(hasWall(before) == expected, "Clustered draws changed whole-channel coverage");
+            require(hasWall(after) == expected, "Loading one child changed visible terrain coverage");
+        }
+        require(covered[0] && covered[1], "Reference wall must cover both sides of the view");
+        std::cout << "PASS " << (continuous ? "continuous" : "split") << " wall partial handoff: "
+                  << covered[0] << " left, " << covered[1] << " right pixels retained\n";
+    }
+}
+
+
 void testV2B1B2B3() {
     using namespace horizon::lod;
     using namespace horizon::lod::v2;
@@ -1394,6 +1469,8 @@ void testV2B1B2B3() {
         renderer.recordPass(gpu.list.Get(), vClose, att, opts, gpu.queue.Get());
         gpu.runAndWait();
         renderer.collectCompleted(fLod1);
+
+        testPartialWallCoverage(gpu, makeV2Cam(32, 24, -65), att, clr.Color, colorTex.Get(), colors);
 
         const auto stPartial = renderer.lastFrameStats();
         const auto reqs = renderer.takePageRequests();

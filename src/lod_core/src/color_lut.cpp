@@ -374,7 +374,7 @@ std::uint64_t ColorLut::meshFingerprint() const {
     };
 
     // 派生网格布局版本：四边形按八分区簇排序后升版，旧缓存必须重建。
-    add(std::uint32_t{5});
+    add(std::uint32_t{6});
     table(defaults_);
     table(overrides_);
     material(fallback_);

@@ -987,12 +987,16 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                         int width = 1;
                         int height = 1;
                         if (base.mergeable) {
-                            while (u + width < hi[uAxis] &&
+                            // Coarse clusters can retire independently at the node midplanes.
+                            const int half = kNodeSize / 2;
+                            const int uEnd = node.key.lod && u < half ? std::min(hi[uAxis], half) : hi[uAxis];
+                            const int vEnd = node.key.lod && v < half ? std::min(hi[vAxis], half) : hi[vAxis];
+                            while (u + width < uEnd &&
                                    mask[static_cast<std::size_t>(v) * kNodeSize + static_cast<std::size_t>(u + width)] == base) {
                                 ++width;
                             }
                             bool canGrow = true;
-                            while (v + height < hi[vAxis] && canGrow) {
+                            while (v + height < vEnd && canGrow) {
                                 for (int du = 0; du < width; ++du) {
                                     if (!(mask[static_cast<std::size_t>(v + height) * kNodeSize +
                                                static_cast<std::size_t>(u + du)] == base)) {
@@ -1084,8 +1088,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                 }
             }
         }
-        // 逐簇绘制要求同簇四边形连续：按最小格所在八分区稳定排序，跨中面的面只归一侧，
-        // 保证每个四边形恰好画一次。
+        // Greedy rectangles stop at octant boundaries, so their origin identifies the owner.
         for (auto& channel : mesh.channels) {
             std::ranges::stable_sort(channel, [](CompactQuad a, CompactQuad b) {
                 return clusterOfQuad(a) < clusterOfQuad(b);

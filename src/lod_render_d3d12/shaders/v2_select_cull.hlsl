@@ -6,7 +6,7 @@ struct GpuNodeRecord {
     uint4 channelCounts;      // quad count per channel (0..3)
     uint4 hierarchy;          // x = flags (bit0=active, bit1=knownEmpty, bit2=parentActive,
                               //     bit3=hysteresisSubdivided, bit4=noFallback, bit6=clustered),
-                              // y = childMask (8 bits) | (childrenReadyMask << 8),
+                              // y = childMask | (childrenReadyMask << 8) | (octantMaskInResidentParent << 16),
                               // z = parentSlot (0xFFFFFFFF if root),
                               // w = diagnostic node key hash
     uint4 octantStarts[9];    // 逐簇起点：分量 c 是八分区在通道 c 的起始四边形，[8] 为末尾哨兵
@@ -14,6 +14,7 @@ struct GpuNodeRecord {
 
 struct IndirectDrawArgs {
     uint nodeSlot;
+    uint firstQuad;
     uint vertexCountPerInstance;
     uint instanceCount;
     uint startVertexLocation;
@@ -161,10 +162,10 @@ void appendDraw(uint channel, uint nodeSlot, uint quadCount, uint startQuad) {
     }
     IndirectDrawArgs cmd;
     cmd.nodeSlot = nodeSlot;
+    cmd.firstQuad = startQuad;
     cmd.vertexCountPerInstance = quadCount * 6u;
     cmd.instanceCount = 1u;
-    // SV_VertexID 从 startVertexLocation 起算，顶点着色器再叠加通道基址，因此这里直接给簇起点。
-    cmd.startVertexLocation = startQuad * 6u;
+    cmd.startVertexLocation = 0u;
     cmd.startInstanceLocation = 0u;
     if (channel == 0u) argsOpaque[index] = cmd;
     else if (channel == 1u) argsCutout[index] = cmd;
@@ -211,6 +212,7 @@ void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
     if (limits.w != 0u) {
         bool coveredByAncestor = false;
         uint ancSlot = node.hierarchy.z;
+        uint ownOctant = node.hierarchy.y >> 16u;
         for (uint hop = 0u; hop < 9u && ancSlot != 0xFFFFFFFFu && ancSlot < configFlags.x; ++hop) {
             GpuNodeRecord anc = nodes[ancSlot];
             // A meshless ancestor supplies no fallback; only a later drawable
@@ -225,13 +227,6 @@ void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
                 uint aReadyMask = (anc.hierarchy.y >> 8u) & 255u;
                 float aErr = anc.boundsMaxAndErrorPxSq.w;
                 const bool retainsCoarse = aChildMask == 0u || !wantsSubdivide(anc, aErr);
-                // 祖先让位是逐八分区的：本节点所在的子区已经被接管时，不能再被祖先兜底压掉。
-                // 用两者包围盒中心比较得到本节点在祖先里的八分区，不需要把节点键传进 GPU。
-                const float3 ownCenter = (bmin + bmax) * 0.5;
-                const float3 ancCenter = (ancMin + ancMax) * 0.5;
-                const uint ownOctant = 1u << ((ownCenter.x >= ancCenter.x ? 1u : 0u) |
-                                              (ownCenter.y >= ancCenter.y ? 2u : 0u) |
-                                              (ownCenter.z >= ancCenter.z ? 4u : 0u));
                 const bool needsFallback = waitForFineCoverage == 0u &&
                     (aReadyMask & aChildMask) != aChildMask &&
                     ((anc.hierarchy.x & 64u) == 0u || (aReadyMask & ownOctant) == 0u);
@@ -249,6 +244,7 @@ void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
                     }
                 }
             }
+            ownOctant = anc.hierarchy.y >> 16u;
             ancSlot = anc.hierarchy.z;
         }
 
@@ -331,7 +327,8 @@ void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
     InterlockedAdd(cullStats[0].selectedNodesByLod[uint(node.boundsMinAndLod.w)], 1u);
     // 逐簇上台：已由细页接管的八分区不再画粗页，只画还没被替换的簇。
     // bit6 表示该页确实按八分区排好序；手工构造或旧缓存的页面退回整通道绘制。
-    if ((flags & 64u) != 0u) {
+    // An intact page needs only one indirect draw per nonempty channel.
+    if (yieldedOctants != 0u) {
         [unroll]
         for (uint oct = 0u; oct < 8u; ++oct) {
             if (yieldedOctants & (1u << oct)) continue;

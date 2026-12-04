@@ -19,6 +19,7 @@ struct GpuQuadStyle {
 
 cbuffer DrawNodeConstants : register(b0) {
     uint nodeSlot;
+    uint firstQuad;
 };
 
 cbuffer DrawChannelConstants : register(b2) {
@@ -93,7 +94,7 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
                     channelIndex == 1u ? node.channelOffsets.y :
                     channelIndex == 2u ? node.channelOffsets.z :
                                          node.channelOffsets.w;
-    uint quadIdx = baseQuad + (vertexId / 6u);
+    uint quadIdx = baseQuad + firstQuad + (vertexId / 6u);
     uint2 packed = megaBuffer.Load2(quadIdx * 8u);
     uint lo = packed.x;
     uint hi = packed.y;

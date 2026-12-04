@@ -198,12 +198,13 @@ static_assert(sizeof(GpuNodeRecord) == 96 + 144);
 
 struct GpuIndirectDrawArgs {
     std::uint32_t nodeSlot{};
+    std::uint32_t firstQuad{};
     std::uint32_t vertexCountPerInstance{};
     std::uint32_t instanceCount{};
     std::uint32_t startVertexLocation{};
     std::uint32_t startInstanceLocation{};
 };
-static_assert(sizeof(GpuIndirectDrawArgs) == 20);
+static_assert(sizeof(GpuIndirectDrawArgs) == 24);
 
 struct GpuPageMissRequest {
     std::uint32_t nodeSlot{};
@@ -492,7 +493,7 @@ struct V2GpuRenderer::Impl {
             D3D12_DESCRIPTOR_RANGE srvRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4, 0, 0, 0};
             std::array<D3D12_ROOT_PARAMETER, 4> params{};
             params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-            params[0].Constants = {0, 0, 1}; // b0: nodeSlot (driven by ExecuteIndirect)
+            params[0].Constants = {0, 0, 2}; // b0: nodeSlot and firstQuad (ExecuteIndirect)
             params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
             params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
             params[1].Constants = {2, 0, 1}; // b2: channelIndex
@@ -510,7 +511,7 @@ struct V2GpuRenderer::Impl {
             args[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
             args[0].Constant.RootParameterIndex = 0;
             args[0].Constant.DestOffsetIn32BitValues = 0;
-            args[0].Constant.Num32BitValuesToSet = 1;
+            args[0].Constant.Num32BitValuesToSet = 2;
             args[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
             D3D12_COMMAND_SIGNATURE_DESC csDesc{};
             csDesc.ByteStride = sizeof(GpuIndirectDrawArgs);
@@ -1227,6 +1228,7 @@ struct V2GpuRenderer::Impl {
             const std::uint8_t readyMask = options.enableLodSelection ? readyChildren(readyChildren, i) : 0;
 
             std::uint32_t parentSlot = 0xFFFFFFFFU;
+            std::uint32_t parentOctantMask = 0;
             // A streaming eviction may leave a leaf and its covering grandparent resident.
             // Connect them so the fallback and the leaf cannot both draw the same surface.
             for (auto branch = node.key; branch.lod < kV2MaxLod; ) {
@@ -1239,6 +1241,7 @@ struct V2GpuRenderer::Impl {
                     const bool faceCoverage = ancestor.quadCapacity != 0 && (ancestor.faceOctants & octant) != 0;
                     if ((ancestor.childMask & octant) || faceCoverage) {
                         parentSlot = it->second;
+                        parentOctantMask = octant;
                         break;
                     }
                 }
@@ -1315,7 +1318,8 @@ struct V2GpuRenderer::Impl {
             if (clustered && (node.quadCapacity != 0)) flags |= 64U;
             r.hierarchy = {
                 flags,
-                static_cast<std::uint32_t>(node.childMask) | (static_cast<std::uint32_t>(readyMask) << 8U),
+                static_cast<std::uint32_t>(node.childMask) | (static_cast<std::uint32_t>(readyMask) << 8U) |
+                    (parentOctantMask << 16U),
                 parentSlot,
                 options.traceSelectedKeys ? static_cast<std::uint32_t>(NodeKeyHash{}(node.key)) : 0u,
             };
