@@ -32,7 +32,6 @@ struct Config {
     bool allowLegacyComposite = true;
     bool allowArkeComposite = false;
     bool lodHiZ = true;
-    bool debugLegacyReady{true};
     bool debugLegacyProjectedError{};
     bool debugDisableCachedPrefetch{};
     bool debugDisableDemandImport{};

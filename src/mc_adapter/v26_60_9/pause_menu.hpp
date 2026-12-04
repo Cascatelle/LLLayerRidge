@@ -10,7 +10,6 @@ namespace horizon::ui {
 enum class PauseMenuAction { Apply, Generate, Stop };
 
 struct PauseMenuDebugOptions {
-    bool debugLegacyReady{true};
     bool debugLegacyProjectedError{};
     bool debugDisableCachedPrefetch{};
     bool debugDisableDemandImport{};

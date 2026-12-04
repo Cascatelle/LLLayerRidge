@@ -1529,16 +1529,11 @@ void testV2B1B2B3() {
         opts.waitForFineCoverage = false;
         std::cout << "PASS fine-first missing coverage feedback without coarse draw\n";
 
-        opts.debugLegacyReady = true;
-        const auto stLegacyReady = drawLodUpdate([](auto) {});
-        require(stLegacyReady.drawnNodes == 7 && stLegacyReady.pageMissCount == 0,
-                "Legacy readiness experiment should allow already uploaded fine siblings to draw");
-        opts.debugLegacyReady = false;
         const auto stRestoredReady = drawLodUpdate([](auto) {});
         require(stRestoredReady.drawnNodes == 1 && stRestoredReady.pageMissCount == 1,
-                "Disabling the experiment must restore unknown coverage protection without reloading nodes");
-        require(renderer.takePageRequests().size() == 1, "Restored coverage rule must request the unresolved octant");
-        std::cout << "PASS live legacy readiness switch and restoration\n";
+                "A resident but unresolved child must keep the coarse cover on the next frame");
+        require(renderer.takePageRequests().size() == 1, "An unresolved octant must continue requesting detail");
+        std::cout << "PASS resident pages cannot retire unresolved coarse coverage\n";
 
         // 升降时缺页不能造成父级提前消失，也不能停止请求缺页。
         for (const double y : {24.0, 48.0, 12.0, 24.0}) {
@@ -1619,8 +1614,10 @@ void testV2B1B2B3() {
         });
         require(stIncompleteDrawable.selectedNodesByLod[1] == 1 && stIncompleteDrawable.selectedNodesByLod[0] == 0,
                 "A drawable child with unresolved boundary must not replace a parent covering that octant");
-        static_cast<void>(renderer.takePageRequests());
-        std::cout << "PASS experimental coverage rejects drawable child with unresolved boundary\n";
+        const auto boundaryRequests = renderer.takePageRequests();
+        require(boundaryRequests.size() == 1 && boundaryRequests.front().missingChildMask == 0x80,
+                "A partially drawable leaf must request its missing source samples");
+        std::cout << "PASS coverage rejects drawable child with unresolved boundary\n";
         ++drawableChild.revision;
         const auto stComplete = drawLodUpdate([&](std::uint64_t fence) {
             require(renderer.upsertNode(gpu.list.Get(), 20, drawableChild, fence), "Replace with drawable LOD0 child");
@@ -1653,7 +1650,7 @@ void testV2B1B2B3() {
             NodeQuadMesh coarse{};
             coarse.key = {0xCAFEULL, 0, 2, 0, 0, 0};
             coarse.revision = 1;
-            coarse.childMask = 0x03; // 八分区 0 与 1 都能细化
+            coarse.childMask = 0x01; // Only octant 0 is indexed, but octant 1 still owns a coarse face.
             coarse.minCell = {0, 0, 0};
             coarse.maxCell = {20, 2, 2};
             coarse.channels[0] = {
@@ -1688,6 +1685,9 @@ void testV2B1B2B3() {
             require(clustered.drawnNodes == 2 && clustered.indirectDraws[0] == 2 &&
                         clustered.drawnQuads[0] == 2,
                     "A yielded octant must stop the coarse page from redrawing that cluster");
+            const auto unmatched = partial.takePageRequests();
+            require(unmatched.size() == 1 && unmatched.front().missingChildMask == 2u,
+                    "The unindexed coarse cluster must remain visible and request its own fine data");
             std::cout << "PASS partial octant yield draws only the unmatched clusters\n";
         }
 
@@ -1737,6 +1737,11 @@ void testV2B1B2B3() {
             rotationOpts.coarsenPxSq = 18.0F;
             require(draw(-100.0, 0.0F) == 2 && draw(-100.0, 0.50F) == 2 && draw(-100.0, 0.0F) == 2,
                     "The screen-edge error bound must retain finer geometry at a fixed camera distance");
+            rotationOpts.subdividePxSq = 100.0F;
+            rotationOpts.coarsenPxSq = 80.0F;
+            require(draw(-100.0, 0.0F) == 1, "Control scene must use the coarse level");
+            rotationOpts.blockDetailDistance = 600.0F;
+            require(draw(-100.0, 0.0F) == 2, "A normal camera must resolve block detail before zoom");
             std::cout << "PASS fixed-camera finer selection and translation through GPU LOD hysteresis\n";
         }
 
@@ -1759,7 +1764,6 @@ void testV2B1B2B3() {
             child.channels[0] = {packQuad(UnpackedQuad{.x=14, .y=12, .z=10, .width=6, .height=8, .face=FaceDir::NegZ})};
             auto edgeOptions = opts;
             edgeOptions.enableHiZ = false;
-            edgeOptions.debugLegacyReady = true;
             edgeOptions.traceSelectedKeys = true;
             edgeOptions.watchedNode = std::array<std::int32_t, 5>{child.key.dimension, child.key.lod,
                 child.key.x, child.key.y, child.key.z};
@@ -1931,7 +1935,6 @@ void testV2B1B2B3() {
             splitAtt.sceneDepthSrv = planeSrv->GetCPUDescriptorHandleForHeapStart();
             splitAtt.submissionFence = fence;
             auto splitOpts = opts;
-            splitOpts.debugLegacyReady = true;
             splitOpts.watchedNode = std::array<std::int32_t, 5>{0, 0, 0, 0, 0};
             auto splitView = makeV2Cam(16., 16., -20.);
             splitView.enableDepthCompare = true;
@@ -2461,7 +2464,7 @@ void testV2B1B2B3() {
             const auto fgWrites = runMsaaCase(fgDsv, occupiedDepth, false);
             require(fgWrites == 0 && skyFilled == 41899,
                     "Classic MSAA sky remainder must fill sky but preserve the last occupied D24 step");
-            vM.classicFogDistance = 0.0F; // 实际 Classic 通道不启用雾带混合。
+            vM.classicFogDistance = 0.0F; // 无有效原版视距时回退到只补天空样本。
             const auto liveSkyFilled = runMsaaCase(skyDsv, 1.0F, false);
             const auto liveFgWrites = runMsaaCase(fgDsv, occupiedDepth, false);
             require(liveFgWrites == 0 && liveSkyFilled == skyFilled,

@@ -71,7 +71,8 @@ struct V2PassOptions {
     float maxRadiusBlocks{65536.0F}; // Up to 4096 chunks
     bool useHostDepthForHiZ{true};
     bool compositeToHost{true};
-    bool debugLegacyReady{};
+    float blockDetailDistance{}; // Target distance for block-sized terrain detail at the default pixel tolerance.
+    bool debugLegacyReady{}; // Standalone viewer comparison with historical captures only.
     bool debugLegacyProjectedError{};
     bool waitForFineCoverage{};
     bool traceSelectedKeys{};

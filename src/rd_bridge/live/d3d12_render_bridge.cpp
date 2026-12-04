@@ -1469,6 +1469,10 @@ struct D3d12RenderBridge::Impl {
                 view.sceneDepthIsReverseZ = false;
                 view.enableDepthCompare = att.sceneDepthSrv.has_value() || att.hostDsv.has_value();
                 view.clearDepthOnly = liveRadius > 0.0F;
+                // Classic terrain already contains native fog at the end of its view range.
+                // Fade in the depth-tested LOD surface before that fog reaches the sky colour.
+                if (view.clearDepthOnly && plan->mode == RenderMode::VanillaClassicDx12 && std::isfinite(cam.renderDistance))
+                    view.classicFogDistance = std::max(0.0F, cam.renderDistance);
                 view.depthEpsilon = 1.25F;
 
                 view.rightHanded = cam.proj[11] < 0.0F;

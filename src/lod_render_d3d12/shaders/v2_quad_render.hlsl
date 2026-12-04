@@ -140,6 +140,7 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
         bMax.y = 1.0 - (1.0 - bMax.y) / node.originRelAndScale.w;
     }
 
+    if ((styleFlags & 1u) != 0u) bMax.y -= float(style.channelAndFlags >> 20u) / node.originRelAndScale.w;
     float3 uAxis = kFaceU[face];
     float3 vAxis = kFaceV[face];
     float3 local = cell;
@@ -244,8 +245,16 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent) {
     if (face != 0u) {
         float2 dx = ddx(uv) * 16.0;
         float2 dy = ddy(uv) * 16.0;
-        float footprint = max(1.0, sqrt(max(dot(dx, dx), dot(dy, dy))));
-        float mip = clamp(log2(footprint), 0.0, 4.0);
+        float2 major = dot(dx, dx) > dot(dy, dy) ? dx : dy;
+        float footprint = max(1.0, length(major));
+        float minor = max(1.0, abs(dx.x * dy.y - dx.y * dy.x) / footprint);
+        bool terrain = !isCutout && !isTranslucent && (input.styleFlags & (1u | 32u)) == 0u;
+        bool twoTaps = terrain && (input.faceTexture & (1u << 28u)) == 0u && footprint > 2.0 * minor && minor < 16.0 && footprint < 32.0;
+        float mip = log2(twoTaps ? max(minor, footprint * 0.5) : footprint);
+        if (terrain) mip -= 0.72 * smoothstep(1.3, 3.5, footprint);
+        mip = clamp(mip, 0.0, 4.0);
+        uint dense = isCutout ? faceAtlas.Load(((face - 1u) * kFaceStride + 1u) * 4u) : 0u;
+        float denseWeight = dense != 0u ? smoothstep(144.0, 160.0, length(input.relativePosition)) : 0.0;
         float blend = 0.0;
         uint next = face;
         if ((input.faceTexture & (1u << 28u)) != 0u) {
@@ -257,8 +266,16 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent) {
             face += frame;
             if ((anim >> 31u) != 0u) blend = float(animationTick % duration) / float(duration);
         }
-        float4 tex = sampleAtlasTrilinear(face, uv, mip);
-        if (blend > 0.0) tex = lerp(tex, sampleAtlasTrilinear(next, uv, mip), blend);
+        float4 tex;
+        if (denseWeight >= 1.0) {
+            tex = sampleAtlasTrilinear(dense, uv, mip);
+        } else {
+            float2 offset = twoTaps ? major / 64.0 : 0.0;
+            tex = sampleAtlasTrilinear(face, uv - offset, mip);
+            if (twoTaps) tex = 0.5 * (tex + sampleAtlasTrilinear(face, uv + offset, mip));
+            if (blend > 0.0) tex = lerp(tex, sampleAtlasTrilinear(next, uv, mip), blend);
+            if (denseWeight > 0.0) tex = lerp(tex, sampleAtlasTrilinear(dense, uv, mip), denseWeight);
+        }
         bool maskedTint = (input.faceTexture & (1u << 17u)) != 0u;
         albedo.rgb = tex.rgb * lerp(1.0, input.color.rgb, maskedTint ? tex.a : 1.0);
         if (isCutout) {

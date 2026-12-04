@@ -936,6 +936,41 @@ void testFrameProbe() {
           dropped.at("evictedRecords") == 0, "actual recording drops mark a capture incomplete");
 }
 
+void testWaterHeightAcrossLods() {
+    using namespace horizon::lod::v2;
+    std::array<VoxelNode, 4> pages;
+    auto& leaf = pages[0];
+    leaf.materialPalette.push_back("minecraft:water");
+    leaf.palette = {{.materialId = 0}, {.materialId = 1}};
+    leaf.bits = 1;
+    leaf.words.assign(kNodeVoxelCount / 64, 0);
+    for (unsigned i = 0; i < 3 * 32 * 32; ++i) leaf.words[i / 64] |= 1ULL << (i % 64);
+    const ColorLut colors;
+    for (unsigned level = 0; level < pages.size(); ++level) {
+        if (level) {
+            std::array<const VoxelNode*, 8> children{};
+            children[0] = &pages[level - 1];
+            pages[level] = downsample(parentKey(children[0]->key), children, level);
+        }
+        NodeMeshOptions options;
+        options.finerNode = [&](NodeKey key) -> const VoxelNode* {
+            return pages[key.lod].key == key ? &pages[key.lod] : nullptr;
+        };
+        QuadStyleTable styles;
+        const auto mesh = buildNodeQuadMesh(pages[level], {}, colors, styles, options);
+        bool found = false;
+        for (auto quad : mesh.channels[static_cast<unsigned>(MaterialChannel::Water)]) {
+            const auto q = unpackQuad(quad);
+            if (q.face != FaceDir::PosY || q.x || q.z) continue;
+            const auto vertices = expandQuadVerticesCpu(quad, styles.entries()[q.styleId], float(1u << level));
+            check(std::abs(vertices[0].localPos[1] - 2.875F) < 0.001F,
+                  "Still water must stay at the observed block height across LOD changes");
+            found = true;
+        }
+        check(found, "Each LOD must draw the sampled water surface");
+    }
+}
+
 void testEnclosedSolidCoverage() {
     using namespace horizon::lod::v2;
     VoxelNode stone;
@@ -1112,6 +1147,7 @@ int main() {
         testScheduler();
         testFrameProbe();
         horizon::tests::testVoxelRay();
+        testWaterHeightAcrossLods();
         testEnclosedSolidCoverage();
         testCoarseContactFacesRestored();
         std::cout << "lod_core_tests: 11 suites passed\n";

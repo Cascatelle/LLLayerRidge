@@ -832,6 +832,15 @@ void testSavedSourceMisses(const fs::path& path) {
     stream.restoreSavedSourceMisses(camera, misses);
     const auto deduped = stream.takeSavedSourceMisses(camera);
     check(deduped.size() == retried.size(), "Restored demand must stay deduplicated and bounded");
+
+    cfg.nodeOutput = [](auto, auto, auto*, const auto&, const auto&) { return true; };
+    stream.publish(camera, colors);
+    stream.publish(camera, colors);
+    const auto residentMisses = stream.takeSavedSourceMisses(camera, &direct);
+    check(std::ranges::find(residentMisses, empty) != residentMisses.end() &&
+          std::ranges::find(direct, empty) != direct.end(), "Unresolved resident leaf must reach the saved source");
+    stream.publish(camera, colors);
+    check(stream.takeSavedSourceMisses(camera).empty(), "Resident source checks must be deduplicated");
 }
 
 void testAutoColumnRepairPolicy() {

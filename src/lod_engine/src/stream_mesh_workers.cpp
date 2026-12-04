@@ -27,6 +27,16 @@ std::uint64_t haloStamp(const lod_storage::NodeStore::ReadBatch& batch, std::spa
     }
     return stamp;
 }
+bool waterSourcesCurrent(const lod_storage::NodeStore& store, std::span<const lod_storage::MeshSource> sources) {
+    if (sources.empty()) return true;
+    std::vector<NodeKey> keys;
+    keys.reserve(sources.size());
+    for (const auto& source : sources) keys.push_back(source.key);
+    auto batch = store.readBatch(keys);
+    return std::ranges::all_of(sources, [&](const auto& source) {
+        return batch.stamp(source.key).value_or(0) == source.stamp;
+    });
+}
 } // namespace
 
 VoxelStream::MeshWorkers::MeshWorkers(std::shared_ptr<lod_storage::NodeStore> store, const WorldSessionConfig& config,
@@ -114,7 +124,7 @@ void VoxelStream::MeshWorkers::run(std::stop_token stop) {
             if (const auto center = batch.stamp(job.key)) {
                 if (cache_ && job.key.lod >= 3) {
                     cacheKey = lod_storage::MeshPageKey{job.key, *center, haloStamp(batch, std::span{keys}.subspan(1)), fingerprint_};
-                    if (auto page = cache_->get(*cacheKey)) {
+                    if (auto page = cache_->get(*cacheKey); page && waterSourcesCurrent(*store_, page->waterSources)) {
                         result.page = std::make_shared<lod_storage::MeshPage>(std::move(*page));
                         result.cacheHit = true;
                         cacheKey.reset();
@@ -132,14 +142,32 @@ void VoxelStream::MeshWorkers::run(std::stop_token stop) {
                         }
                     }
                     QuadStyleTable styles;
-                    auto mesh = buildNodeQuadMesh(*node, halo, colors_, styles);
+                    std::map<Key, lod_storage::NodeStore::ReadBatch> finer;
+                    std::map<Key, std::uint64_t> stamps;
+                    NodeMeshOptions options;
+                    if (node->key.lod && std::ranges::any_of(node->materialPalette, lod::isWaterBlock)) {
+                        options.finerNode = [&](Key key) -> const VoxelNode* {
+                            const auto parent = parentKey(key);
+                            auto it = finer.find(parent);
+                            if (it == finer.end()) {
+                                std::array<Key, 8> children;
+                                for (unsigned oct = 0; oct < children.size(); ++oct)
+                                    children[oct] = childOf(parent, static_cast<std::uint8_t>(oct));
+                                it = finer.emplace(parent, store_->readBatch(children)).first;
+                            }
+                            if (cacheKey && !stamps.contains(key)) stamps.emplace(key, it->second.stamp(key).value_or(0));
+                            return it->second.decode(key);
+                        };
+                    }
+                    auto mesh = buildNodeQuadMesh(*node, halo, colors_, styles, options);
                     auto entries = styles.entries();
-                    result.page = std::make_shared<lod_storage::MeshPage>(lod_storage::MeshPage{
-                        std::move(mesh), {entries.begin(), entries.end()}});
+                    lod_storage::MeshPage page{std::move(mesh), {entries.begin(), entries.end()}};
+                    for (const auto& [key, stamp] : stamps) page.waterSources.push_back({key, stamp});
+                    result.page = std::make_shared<lod_storage::MeshPage>(std::move(page));
                     result.mesh = Clock::now() - meshStart;
                 }
                 result.bytes = sizeof(lod_storage::MeshPage) + result.page->mesh.totalQuads() * sizeof(CompactQuad)
-                    + result.page->styles.size() * sizeof(GpuQuadStyle);
+                    + result.page->styles.size() * sizeof(GpuQuadStyle) + result.page->waterSources.size() * sizeof(lod_storage::MeshSource);
             }
         } catch (...) {
             result.error = std::current_exception();
@@ -172,7 +200,7 @@ void VoxelStream::MeshWorkers::writeCache(std::stop_token stop) {
             write = std::move(cacheWrites_.front());
             cacheWrites_.pop_front();
         }
-        static_cast<void>(cache_->put(write.key, write.page->mesh, write.page->styles));
+        static_cast<void>(cache_->put(write.key, write.page->mesh, write.page->styles, write.page->waterSources));
         std::lock_guard lock{mutex_};
         cacheWriteBytes_ -= write.bytes;
     }

@@ -92,7 +92,7 @@ bool aabbInFrustum(float3 bmin, float3 bmax) {
 bool wantsSubdivide(GpuNodeRecord node, float errPxSq) {
     uint lod = uint(node.boundsMinAndLod.w + 0.5);
     if (lod == 0u) return false;
-    if ((node.hierarchy.x & 16u) != 0u) return true;
+    if ((node.hierarchy.x & (16u | 128u)) != 0u) return true;
     bool wasSubdivided = (node.hierarchy.x & 8u) != 0u;
     float threshold = wasSubdivided ? lodParams.y : lodParams.x;
     return errPxSq > threshold;
@@ -221,7 +221,7 @@ void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
     if (limits.w != 0u) {
         bool coveredByAncestor = false;
         uint ancSlot = node.hierarchy.z;
-        uint ownOctant = node.hierarchy.y >> 16u;
+        uint ownOctant = (node.hierarchy.y >> 16u) & 255u;
         for (uint hop = 0u; hop < 9u && ancSlot != 0xFFFFFFFFu && ancSlot < configFlags.x; ++hop) {
             GpuNodeRecord anc = nodes[ancSlot];
             // A meshless ancestor supplies no fallback; only a later drawable
@@ -229,7 +229,7 @@ void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
             float3 ancMin = anc.boundsMinAndLod.xyz;
             float3 ancMax = anc.boundsMaxAndErrorPxSq.xyz;
             // 不可见的祖先不能挡住屏幕内已经可绘制的细页。
-            if ((anc.hierarchy.x & 17u) == 1u &&
+            if ((((anc.hierarchy.y >> 24u) & ownOctant) != 0u) && (anc.hierarchy.x & 17u) == 1u &&
                 insideCullRadius(clamp(float2(0.0, 0.0), ancMin.xz, ancMax.xz)) &&
                 aabbInFrustum(ancMin, ancMax)) {
                 uint aChildMask = anc.hierarchy.y & 255u;
@@ -253,7 +253,7 @@ void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
                     }
                 }
             }
-            ownOctant = anc.hierarchy.y >> 16u;
+            ownOctant = (anc.hierarchy.y >> 16u) & 255u;
             ancSlot = anc.hierarchy.z;
         }
 

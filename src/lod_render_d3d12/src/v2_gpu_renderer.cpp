@@ -315,6 +315,7 @@ struct ResidentNode {
     bool airWithUnknown{};
     bool hasUnobservedBoundary{};
     std::uint8_t faceOctants{0xff};
+    std::uint8_t uncertainOctants{};
     bool active{};
     std::uint32_t gpuSlot{};
     std::array<std::uint8_t, 3> minCell{0, 0, 0};
@@ -325,10 +326,6 @@ struct ResidentNode {
     std::array<std::uint32_t, kChannelCount> channelCounts{};
     std::array<std::array<std::uint32_t, 9>, kChannelCount> octantStarts{};
     bool wasSubdivided{};
-
-    [[nodiscard]] bool isMeshlessBranch() const noexcept {
-        return !knownEmpty && quadCapacity == 0 && key.lod > 0 && childMask != 0;
-    }
 };
 
 struct FrameReadbackSlot {
@@ -924,11 +921,19 @@ struct V2GpuRenderer::Impl {
         node.key = mesh.key;
         node.revision = mesh.revision;
         node.childMask = mesh.childMask;
+        // In a partially populated octree an emitted cluster can extend into an octant
+        // outside the saved child mask. Keep drawing it and ask for its own replacement.
+        if (mesh.key.lod && mesh.childMask) {
+            for (unsigned oct = 0; oct < 8; ++oct)
+                for (std::size_t ch = 0; ch < kChannelCount; ++ch)
+                    if (mesh.octantQuadCount(ch, oct)) node.childMask |= static_cast<std::uint8_t>(1u << oct);
+        }
         node.knownEmpty = mesh.knownEmpty;
         node.enclosedSolid = mesh.enclosedSolid && totalQuads == 0 && mesh.key.lod == 0;
         node.airWithUnknown = mesh.airWithUnknown && totalQuads == 0;
         node.hasUnobservedBoundary = mesh.hasUnobservedBoundary;
         node.faceOctants = mesh.faceOctants;
+        node.uncertainOctants = mesh.uncertainOctants;
         node.active = true;
         node.gpuSlot = slotIdx;
         node.minCell = mesh.hasGeometry() ? mesh.minCell : std::array<std::uint8_t, 3>{0, 0, 0};
@@ -1192,11 +1197,13 @@ struct V2GpuRenderer::Impl {
                     const auto& child = resident[it->second];
                     // 未知不是空气；但父网格在此区没有任何面，不会因退场撤掉该区覆盖。
                     const bool noParentFaces = node.quadCapacity != 0 && !(node.faceOctants & (1u << oct));
+                    // A coarse cell built from incomplete samples cannot certify the missing child surface.
+                    const bool uncertainParent = (node.uncertainOctants & (1u << oct)) != 0;
                     const bool drawableReplacement = child.quadCapacity != 0 &&
-                        (!child.hasUnobservedBoundary || noParentFaces);
+                        (!child.hasUnobservedBoundary || noParentFaces || uncertainParent);
                     if (child.active && (options.debugLegacyReady || child.knownEmpty || child.enclosedSolid || drawableReplacement ||
                         (child.airWithUnknown && noParentFaces) ||
-                        (child.isMeshlessBranch() && self(self, it->second) == child.childMask))) {
+                        (child.childMask != 0 && self(self, it->second) == child.childMask))) {
                         mask |= static_cast<std::uint8_t>(1U << oct);
                     }
                 }
@@ -1252,7 +1259,7 @@ struct V2GpuRenderer::Impl {
             }
 
             r.hierarchy[1] = node.childMask | (static_cast<std::uint32_t>(readyMask) << 8U) |
-                (parentOctantMask << 16U);
+                (parentOctantMask << 16U) | (static_cast<std::uint32_t>(node.faceOctants) << 24U);
             r.hierarchy[2] = parentSlot;
         }
         // Only clustered parents need ranges. Leaves and camera motion do not add table traffic.
@@ -1338,21 +1345,32 @@ struct V2GpuRenderer::Impl {
                 const float pixels = errorNumerator / std::max(1.0F, closestW);
                 radialErrPxSq = pixels * pixels;
             }
+            // A normal view should already resolve the cached shore before the player zooms.
+            // Pages containing water and land need finer sampling where coarse cells move the bank.
+            if (options.blockDetailDistance > 0.0F && !options.debugLegacyProjectedError) {
+                const bool shoreline = node.channelCounts[2] && (node.channelCounts[0] || node.channelCounts[1]);
+                const float reach = options.blockDetailDistance * (shoreline ? 2.0F : 1.0F);
+                const float error = scale * reach;
+                radialErrPxSq = std::max(radialErrPxSq, error * error / std::max(1.0F, distanceSq));
+            }
             r.boundsMaxAndErrorPxSq[3] = radialErrPxSq;
 
             // 无可绘制的回退面不挡住已就绪的后代；缺页优先级仍使用实际误差。
             const auto readyMask = (r.hierarchy[1] >> 8U) & 255U;
             const bool noFallback = !node.knownEmpty && node.quadCapacity == 0;
+            const bool coveredSubtree = node.childMask && (readyMask & node.childMask) == node.childMask;
+            const bool refineIncomplete = node.hasUnobservedBoundary && coveredSubtree;
             const bool wasSubdivided = node.wasSubdivided;
             const float thresh = wasSubdivided ? effCoarsen : effSubdivide;
             node.wasSubdivided = options.enableLodSelection && node.key.lod > 0 && node.childMask != 0 &&
-                (noFallback || radialErrPxSq > thresh) && ((readyMask & node.childMask) == node.childMask);
+                (noFallback || refineIncomplete || radialErrPxSq > thresh) && coveredSubtree;
 
             std::uint32_t flags = 1U;
             if (node.knownEmpty) flags |= 2U;
             if (r.hierarchy[2] != 0xFFFFFFFFU) flags |= 4U;
             if (wasSubdivided) flags |= 8U;
             if (noFallback) flags |= 16U;
+            if (refineIncomplete) flags |= 128U;
             if (options.watchedNode) {
                 const auto& target = *options.watchedNode;
                 if (target == std::array<std::int32_t, 5>{node.key.dimension, node.key.lod,
@@ -1378,7 +1396,7 @@ struct V2GpuRenderer::Impl {
             const auto planes = extractFrustumPlanes(storeMatrix(XMMatrixMultiply(
                 loadMatrix(view.view), loadMatrix(view.lodProjReverseZ))));
             const auto wants = [&](const GpuNodeRecord& r) {
-                return r.boundsMinAndLod[3] > 0 && ((r.hierarchy[0] & 16u) ||
+                return r.boundsMinAndLod[3] > 0 && ((r.hierarchy[0] & (16u | 128u)) ||
                     r.boundsMaxAndErrorPxSq[3] > ((r.hierarchy[0] & 8u) ? effCoarsen : effSubdivide));
             };
             const auto yields = [&](const GpuNodeRecord& r) {
@@ -1406,13 +1424,18 @@ struct V2GpuRenderer::Impl {
                 bool covered = false;
                 if (options.enableLodSelection) {
                     auto slot = r.hierarchy[2];
+                    auto ownOctant = (r.hierarchy[1] >> 16U) & 255U;
                     for (unsigned hop = 0; hop < kV2MaxLod && slot < count; ++hop) {
                         const auto& ancestor = records[slot];
-                        if ((ancestor.hierarchy[0] & 17u) == 1u && visible(ancestor) && !yields(ancestor) &&
+                        const bool hasFaces = (ancestor.hierarchy[1] >> 24U) & ownOctant;
+                        const bool yieldedOctant = wants(ancestor) && (ancestor.hierarchy[0] & 64u) &&
+                            ((ancestor.hierarchy[1] >> 8U) & ownOctant);
+                        if (hasFaces && !yieldedOctant && (ancestor.hierarchy[0] & 17u) == 1u && visible(ancestor) && !yields(ancestor) &&
                             !(options.waitForFineCoverage && (ancestor.hierarchy[1] & 255u) && wants(ancestor))) {
                             covered = true;
                             break;
                         }
+                        ownOctant = (ancestor.hierarchy[1] >> 16U) & 255U;
                         slot = ancestor.hierarchy[2];
                     }
                 }
@@ -2100,12 +2123,15 @@ struct V2GpuRenderer::Impl {
             if (const auto it = keyToSlot.find(key); it != keyToSlot.end()) {
                 const auto& child = resident[it->second];
                 if (child.active) {
-                    if (child.quadCapacity != 0 || child.knownEmpty || child.enclosedSolid) continue;
-                    if (child.isMeshlessBranch()) {
+                    if (child.knownEmpty || child.enclosedSolid ||
+                        (child.quadCapacity && !child.hasUnobservedBoundary)) continue;
+                    if (child.childMask && child.key.lod > 0) {
                         // The covering ancestor suppresses GPU work below it, and the
                         // streamer ignores a request for an already resident key.
                         // Request the unresolved frontier instead of that interior.
-                        appendPageMisses(key, child.childMask, priority, prefetch);
+                        const auto ready = it->second < records.size()
+                            ? static_cast<std::uint8_t>(records[it->second].hierarchy[1] >> 8U) : 0;
+                        appendPageMisses(key, child.childMask & ~ready, priority, prefetch);
                         continue;
                     }
                 }

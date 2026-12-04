@@ -263,6 +263,12 @@ void VoxelStream::changed(std::span<const Key> keys, const Camera* generatedNear
             }
         }
         refresh(key);
+        for (auto parent = key; parent.lod < kMaxNodeLod && parent.lod - key.lod < 3;) {
+            parent = parentKey(parent);
+            if (residentWater_.contains(parent) || (meshWorkers_ &&
+                (meshWorkers_->inFlight.contains(parent) || meshWorkers_->completed.contains(parent))))
+                refresh(parent);
+        }
         for (unsigned face = 0; face < 6; ++face) refresh(neighbor(key, face));
     }
 }
@@ -317,9 +323,11 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
             if (key.lod > kMaxNodeLod || !roots_.contains(rootOf(key))) continue;
             // 只记直接细页反馈；祖先与预取页仍可补读，但不能触发宿主生成。
             const bool newDirectLeaf = config_.savedColumnsWithoutRecords && savedSourceDemand_ && key.lod == 0 &&
-                !resident_.contains(key) && !deferred_.contains(key) && directLeafRequests_.size() < maxAbsent &&
+                !deferred_.contains(key) && directLeafRequests_.size() < maxAbsent &&
                 directLeafRequests_.insert(key).second;
-            if (newDirectLeaf && absent_.contains(key)) offerSavedMiss(RankingView(camera), key);
+            // A resident mesh can still be missing source samples at a shore or chunk edge.
+            if (newDirectLeaf && (absent_.contains(key) || resident_.contains(key)))
+                offerSavedMiss(RankingView(camera), key);
             while (!resident_.contains(key)) {
                 if (absent_.contains(key)) {
                     // 首次 GPU 需求可提升已确认的预取缺键，但重复反馈不重开存档补读。
@@ -350,6 +358,7 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         const bool accepted = meshWorkers_ ? config_.meshOutput(config_.worldEpoch, key, nullptr, {}, colors)
                                            : config_.nodeOutput(config_.worldEpoch, key, nullptr, {}, colors);
         if (!accepted) return false;
+        residentWater_.erase(key);
         if (auto entry = resident_.extract(key); entry) {
             bytes_ -= entry.mapped();
             if (rankingView_) {
@@ -460,6 +469,10 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
                 }
                 if (!config_.nodeOutput(config_.worldEpoch, key, &*node, halo, colors)) return false;
                 forgetWaiting(candidate);
+            }
+            if (built && key.lod) {
+                if (!built->page->mesh.channels[static_cast<unsigned>(MaterialChannel::Water)].empty()) residentWater_.insert(key);
+                else residentWater_.erase(key);
             }
             auto& prior = resident_[key];
             bytes_ -= prior;

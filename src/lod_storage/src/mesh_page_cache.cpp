@@ -19,9 +19,9 @@ using Buffer = std::vector<std::uint8_t>;
 using Environment = std::unique_ptr<MDB_env, decltype(&mdb_env_close)>;
 using Transaction = std::unique_ptr<MDB_txn, decltype(&mdb_txn_abort)>;
 
-constexpr std::uint32_t kMagic = 0x334d4248;
+constexpr std::uint32_t kMagic = 0x354d4248;
 constexpr std::size_t kHeaderBytes = 4 + 3 * 8;
-constexpr std::size_t kMeshHeaderBytes = 8 + 3 + 6 + 4 + kChannelCount * 4;
+constexpr std::size_t kMeshHeaderBytes = 8 + 2 + 4 + 6 + 4 + kChannelCount * 4;
 constexpr std::size_t kMaxPageBytes = 16u << 20;
 constexpr std::size_t kMaxCacheBytes = 256u << 20;
 constexpr std::size_t kMaxStyles = 1u << 16;
@@ -100,10 +100,20 @@ bool validStyle(const GpuQuadStyle& style) {
            std::all_of(style.sideColor.begin(), style.sideColor.end(), finite);
 }
 
-Buffer encode(const MeshPageKey& key, const NodeQuadMesh& mesh, std::span<const GpuQuadStyle> styles) {
-    if (mesh.key != key.node || key.node.lod > kV2MaxLod || styles.size() > kMaxStyles)
+constexpr std::size_t maxWaterSources = 8 + 64 + 512;
+constexpr std::size_t sourceBytes = 1 + 3 * 4 + 8;
+
+bool validWaterSource(NodeKey source, NodeKey parent) {
+    if (source.lod >= parent.lod || parent.lod - source.lod > 3) return false;
+    while (source.lod < parent.lod) source = parentKey(source);
+    return source == parent;
+}
+
+Buffer encode(const MeshPageKey& key, const NodeQuadMesh& mesh, std::span<const GpuQuadStyle> styles,
+              std::span<const MeshSource> sources) {
+    if (mesh.key != key.node || key.node.lod > kV2MaxLod || styles.size() > kMaxStyles || sources.size() > maxWaterSources)
         return {};
-    auto bytes = kMeshHeaderBytes + styles.size() * sizeof(GpuQuadStyle);
+    auto bytes = kMeshHeaderBytes + sources.size() * sourceBytes + styles.size() * sizeof(GpuQuadStyle);
     for (const auto& channel : mesh.channels) {
         if (channel.size() > (kMaxPageBytes - bytes) / sizeof(CompactQuad))
             return {};
@@ -119,6 +129,16 @@ Buffer encode(const MeshPageKey& key, const NodeQuadMesh& mesh, std::span<const 
     appendLe(raw, static_cast<std::uint8_t>((mesh.knownEmpty ? 1u : 0u) | (mesh.airWithUnknown ? 2u : 0u) |
         (mesh.hasUnobservedBoundary ? 4u : 0u)));
     appendLe(raw, mesh.faceOctants);
+    appendLe(raw, mesh.uncertainOctants);
+    appendLe(raw, static_cast<std::uint16_t>(sources.size()));
+    for (const auto& [node, stamp] : sources) {
+        if (!validWaterSource(node, key.node)) return {};
+        appendLe(raw, node.lod);
+        appendLe(raw, node.x);
+        appendLe(raw, node.y);
+        appendLe(raw, node.z);
+        appendLe(raw, stamp);
+    }
     raw.insert(raw.end(), mesh.minCell.begin(), mesh.minCell.end());
     raw.insert(raw.end(), mesh.maxCell.begin(), mesh.maxCell.end());
     appendLe(raw, static_cast<std::uint32_t>(styles.size()));
@@ -185,6 +205,18 @@ std::optional<MeshPage> decode(const MeshPageKey& key, Bytes bytes) {
     mesh.knownEmpty = (coverage & 1u) != 0;
     mesh.airWithUnknown = (coverage & 2u) != 0;
     mesh.faceOctants = c.le<std::uint8_t>();
+    mesh.uncertainOctants = c.le<std::uint8_t>();
+    const auto sourceCount = c.le<std::uint16_t>();
+    if (sourceCount > maxWaterSources || sourceCount * sourceBytes > c.remaining()) return {};
+    for (unsigned i = 0; i < sourceCount; ++i) {
+        auto source = key.node;
+        source.lod = c.le<std::uint8_t>();
+        source.x = c.le<std::int32_t>();
+        source.y = c.le<std::int32_t>();
+        source.z = c.le<std::int32_t>();
+        if (!validWaterSource(source, key.node)) return {};
+        page.waterSources.push_back({source, c.le<std::uint64_t>()});
+    }
     for (auto& cell : mesh.minCell)
         cell = c.le<std::uint8_t>();
     for (auto& cell : mesh.maxCell)
@@ -291,9 +323,9 @@ std::optional<MeshPage> MeshPageCache::get(const MeshPageKey& key) const noexcep
 }
 
 bool MeshPageCache::put(const MeshPageKey& key, const NodeQuadMesh& mesh,
-                       std::span<const GpuQuadStyle> styles) const noexcept {
+                       std::span<const GpuQuadStyle> styles, std::span<const MeshSource> sources) const noexcept {
     try {
-        const auto record = encode(key, mesh, styles);
+        const auto record = encode(key, mesh, styles, sources);
         if (record.empty())
             return false;
         const auto impl = open(true);

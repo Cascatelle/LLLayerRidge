@@ -139,6 +139,7 @@ struct SampledVoxel {
     bool hasMain{};
     bool mainOpaqueFull{};
     bool provenFullSolid{};
+    bool partial{};
     bool mainWater{};
     bool mainTranslucent{};
     bool mainCutout{};
@@ -159,6 +160,7 @@ template<class Cell>
 SampledVoxel classifyVoxel(const VoxelNodeView& node, const Cell& cell, const ColorLut& colors) {
     SampledVoxel out{};
     out.owner = &node;
+    if constexpr (requires { cell.partial; }) out.partial = cell.partial;
     if (cell.materialId == kUnknownMaterialId) {
         out.boundary = BoundaryState::Unsampled;
         return out;
@@ -183,9 +185,7 @@ SampledVoxel classifyVoxel(const VoxelNodeView& node, const Cell& cell, const Co
             bool nonFull = false;
             (void)boxForShape(name, out.mainShape, nonFull);
             out.mainOpaqueFull = (ch == MaterialChannel::Opaque && !nonFull);
-            bool partial = false;
-            if constexpr (requires { cell.partial; }) partial = cell.partial;
-            out.provenFullSolid = node.key.lod == 0 && !partial && out.mainOpaqueFull && !out.mainStair &&
+            out.provenFullSolid = node.key.lod == 0 && !out.partial && out.mainOpaqueFull && !out.mainStair &&
                 isFullBlockShape(out.mainShape) && cell.extraMaterialId == kAirMaterialId &&
                 style.alpha == 1.0F && !colors.model(name) &&
                 std::ranges::none_of(style.faces, [](auto tex) { return (tex & (kFaceCutout | kFaceGlass)) != 0; });
@@ -587,6 +587,8 @@ std::array<ExpandedQuadVertex, 6> expandQuadVerticesCpu(
         bMaxY = 1.0F - (1.0F - bMaxY) / nodeScale;
     }
 
+    if (isWater) bMaxY -= static_cast<float>(style.channelAndFlags >> 20U) / nodeScale;
+
     const float w = static_cast<float>(uq.width);
     const float h = static_cast<float>(uq.height);
     std::array<float, 3> boxMin{bMinX, bMinY, bMinZ};
@@ -771,6 +773,38 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
         entry.styleId = styles.waterTopStyle(entry.styleId,tints);
         if (!std::ranges::all_of(tints,[&](auto value){return value == tints[0];})) entry.mergeable = false;
     };
+    // Follow the centre column into the actual finer samples. Only known air above
+    // observed water may lower its surface. Three levels bound the lookups per mesh.
+    const auto waterStyle = [&](std::uint16_t base, int x, int y, int z) {
+        if (!node.key.lod || !options.finerNode) return base;
+        const int scale = 1 << node.key.lod;
+        const int bx = x * scale + scale / 2, bz = z * scale + scale / 2;
+        auto key = node.key;
+        unsigned inset = 0;
+        for (unsigned level = 0; key.lod && level < 3; ++level) {
+            const int cx = (bx >> key.lod) & 31, cz = (bz >> key.lod) & 31;
+            const unsigned oct = (cx >= 16) | ((y >= 16) << 1) | ((cz >= 16) << 2);
+            key = childOf(key, static_cast<std::uint8_t>(oct));
+            const auto* finer = options.finerNode(key);
+            if (!finer) break;
+            const unsigned fx = (bx >> key.lod) & 31, fz = (bz >> key.lod) & 31;
+            y = (y & 15) * 2 + 1;
+            const auto wet = [&](const Voxel& cell) {
+                const auto& names = finer->materialPalette;
+                return (cell.materialId < names.size() && isWaterBlock(names[cell.materialId])) ||
+                       (cell.extraMaterialId < names.size() && isWaterBlock(names[cell.extraMaterialId]));
+            };
+            const auto& upper = finer->at(fx, y, fz);
+            if (wet(upper)) continue;
+            if (upper.partial || upper.coverage() != Coverage::KnownAir || !wet(finer->at(fx, y - 1, fz))) break;
+            --y;
+            inset += 1u << key.lod;
+        }
+        if (!inset) return base;
+        auto style = styles.entries()[base];
+        style.channelAndFlags |= inset << 20U;
+        return styles.internRaw(style);
+    };
     // Water has no corner AO. Use those eight bits for the liquid column thickness in blocks.
     const auto waterColumn = [&](int x, int y, int z) {
         int cells = 1;
@@ -842,6 +876,10 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                     const bool adjUnobserved = (adj.boundary == BoundaryState::Unsampled ||
                                                 adj.boundary == BoundaryState::NotResident);
                     const bool connected = isPaneShape(cur.mainShape) || (isFenceShape(cur.mainShape) && cur.mainShape != 0x94);
+                    if ((adjUnobserved || cur.partial || adj.partial) && node.key.lod != 0) {
+                        const unsigned oct = (x >= 16) | ((y >= 16) << 1) | ((z >= 16) << 2);
+                        mesh.uncertainOctants |= static_cast<std::uint8_t>(1u << oct);
+                    }
                     if (adjUnobserved) {
                         // 未采到的邻区不能证明这个网格能完整接住父页。
                         mesh.hasUnobservedBoundary = true;
@@ -940,6 +978,8 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                                     ? static_cast<std::uint8_t>(std::min<unsigned>(14U, 2U + 2U * (cur.mainShape & 7U)))
                                     : std::uint8_t{2};
                             }
+                            if (ch == MaterialChannel::Water && f != static_cast<std::size_t>(FaceDir::NegY))
+                                entry.styleId = waterStyle(entry.styleId, x, y, z);
                             used[static_cast<std::size_t>(ch)] = true;
                             masks[static_cast<std::size_t>(ch)][static_cast<std::size_t>(v) * kNodeSize +
                                                                 static_cast<std::size_t>(u)] = entry;
@@ -964,6 +1004,8 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                                 tintSurface(entry,x,y,z);
                             }
                             entry.aux = (f == static_cast<std::size_t>(FaceDir::PosY)) ? std::uint8_t{2} : std::uint8_t{0};
+                            if (f != static_cast<std::size_t>(FaceDir::NegY))
+                                entry.styleId = waterStyle(entry.styleId, x, y, z);
                             used[static_cast<std::size_t>(MaterialChannel::Water)] = true;
                             masks[static_cast<std::size_t>(MaterialChannel::Water)][
                                 static_cast<std::size_t>(v) * kNodeSize + static_cast<std::size_t>(u)] = entry;

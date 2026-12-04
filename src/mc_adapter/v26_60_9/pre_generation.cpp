@@ -51,6 +51,7 @@ struct PreGeneration::Job {
     ChunkPos center;
     unsigned radius, total, firstSide;
     bool background{}; // 单列补洞：不占用用户可见的预生成进度
+    bool existingOnly{};
     ChunkPos target(unsigned i) const { return targetAt(center,i,firstSide); }
     std::shared_ptr<std::atomic_uint> committed{std::make_shared<std::atomic_uint>(0)};
     std::atomic<State> state{State::Running};
@@ -79,9 +80,46 @@ void PreGeneration::request(Level* server, std::int64_t epoch, int dimension, Ch
 bool PreGeneration::requestColumn(Level* server, std::int64_t epoch, int dimension, ChunkPos target) {
     if (!server || epoch <= 0) return false;
     std::lock_guard lock(mutex_);
-    if (job_ && job_->state == State::Running) return false;
+    if (job_ && job_->state == State::Running && !job_->existingOnly) return false;
     job_.reset(new Job{server, epoch, dimension, target, 0, 1, 0, true});
     return true;
+}
+
+void PreGeneration::sampleAvailable(Level& server, std::int64_t epoch, int dim, ChunkPos center,
+                                    unsigned side, unsigned nativeRadius, unsigned detailRadius,
+                                    lod_engine::LodEngine& engine) {
+    if (nativeRadius >= detailRadius) return;
+    std::lock_guard lock(mutex_);
+    if (job_ && (!job_->background || job_->state == State::Running)) return;
+    // A completed manual batch retains its progress display. Native chunks inside the
+    // fully visible inner ring already arrive through the client capture path.
+    const unsigned inner = nativeRadius > 2 ? nativeRadius - 2 : 0;
+    const unsigned start = (2 * inner + 1) * (2 * inner + 1);
+    const unsigned end = (2 * detailRadius + 1) * (2 * detailRadius + 1);
+    if (scanEpoch_ != epoch || scanSide_ != side || scanInner_ != inner ||
+        std::abs(std::int64_t{center.x} - scanCenter_.x) >= 4 ||
+        std::abs(std::int64_t{center.z} - scanCenter_.z) >= 4) {
+        scanEpoch_ = epoch;
+        scanCenter_ = center;
+        scanSide_ = side;
+        scanInner_ = inner;
+        scanCursor_ = start;
+    }
+    auto dimension = server.getDimension(dim).lock();
+    if (!dimension) return;
+    auto& source = dimension->getBlockSourceFromMainChunkSource().mChunkSource;
+    // A missing chunk is just a lookup miss. No disk read or world generation is requested.
+    for (unsigned probe = 0; probe < 8; ++probe) {
+        if (scanCursor_ >= end) scanCursor_ = start;
+        const auto pos = targetAt(scanCenter_, scanCursor_++, side);
+        const auto chunk = source.getExistingChunk(pos);
+        if (!chunk) continue;
+        const auto state = chunk->mLoadState->load();
+        if (state != ChunkState::Loaded && state != ChunkState::LightingFinished && state != ChunkState::NeedsLighting) continue;
+        if (engine.wasGenerated(epoch, dim, {pos.x, pos.z})) continue;
+        job_.reset(new Job{&server, epoch, dim, pos, 0, 1, 0, true, true});
+        break;
+    }
 }
 
 void PreGeneration::cancel() {
@@ -129,6 +167,10 @@ bool PreGeneration::retire(Level* currentServer) {
 }
 
 void PreGeneration::ensureArea(Level& level, ChunkPos pos) {
+    if (active_->existingOnly) {
+        active_->state = State::Cancelled;
+        return;
+    }
     // The native manager can return a valid pending ticket before activation.
     // Retry only after 10 seconds of server ticks without terrain or commit progress.
     if (area_ && (!idleTicks_ || idleTicks_ % 200 != 0)) return;
@@ -167,7 +209,10 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
         return;
     }
     if (!active_) {
-        if (auto mod = ll::mod::NativeMod::current()) mod->getLogger().info("LLLayerRidge Terrain generation attached to integrated server");
+        if (!job->existingOnly) {
+            if (auto mod = ll::mod::NativeMod::current())
+                mod->getLogger().info("LLLayerRidge Terrain generation attached to integrated server");
+        }
         active_ = job;
         owner_ = &level;
         serverThread_ = std::this_thread::get_id();
@@ -184,7 +229,7 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
     } publishSubmitted{*job, next_};
     const unsigned done = job->committed->load();
     const unsigned pct = static_cast<unsigned>(std::uint64_t{done} * 100 / job->total);
-    if (pct / 10 > job->loggedPercent / 10) {
+    if (!job->existingOnly && pct / 10 > job->loggedPercent / 10) {
         job->loggedPercent = pct;
         if (auto mod = ll::mod::NativeMod::current()) mod->getLogger().info("LLLayerRidge Terrain generation committed {}/{} ({}%)", done,job->total,pct);
     }
@@ -192,6 +237,11 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
     auto running = State::Running;
     if (done == job->total) {
         job->state.compare_exchange_strong(running,State::Complete);
+        release(&level);
+        return;
+    }
+    if (job->existingOnly && idleTicks_ >= 40 && !next_) {
+        job->state.compare_exchange_strong(running,State::Cancelled);
         release(&level);
         return;
     }

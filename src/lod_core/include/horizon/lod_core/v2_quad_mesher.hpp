@@ -295,6 +295,7 @@ struct NodeQuadMesh {
     bool enclosedSolid{}; // 六面都被已知实心遮住；不是空气。
     bool airWithUnknown{}; // 仅存有空气和未知体素，不能视为完整空气。
     bool hasUnobservedBoundary{}; // 面被邻区未知抑制，不能作为完整替代。
+    std::uint8_t uncertainOctants{}; // Coarse samples or suppressed boundaries with incomplete source coverage.
     std::uint8_t faceOctants{0xff}; // 缺少几何证明时，不放行任何未知子区。
     /// 逐簇绘制：LOD>0 页面的每个通道按"四边形最小格所在八分区"分桶并排序，
     /// octantQuadStarts[ch][o]..[o+1] 就是该簇在通道里的区间。叶页不分簇。
@@ -319,6 +320,7 @@ void remapQuadStyles(NodeQuadMesh& mesh, std::span<const GpuQuadStyle> localStyl
 
 struct NodeMeshOptions {
     bool emitUnobservedBoundaries{false};
+    std::function<const VoxelNode*(NodeKey)> finerNode{};
 };
 
 // Direct overload consuming Codex A1's VoxelNode + NodeNeighbors via readVoxel().

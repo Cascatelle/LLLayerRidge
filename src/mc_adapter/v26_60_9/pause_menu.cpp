@@ -44,11 +44,9 @@ struct DebugField {
     const char* zh;
     const char* en;
     bool PauseMenuDebugOptions::*member;
-    bool inverted{};
 };
 
 constexpr std::array fields{
-    DebugField{"button.3lr_debug_ready", "#3lr_debug_ready", "实验：新版覆盖就绪规则", "Experimental: new coverage readiness", &PauseMenuDebugOptions::debugLegacyReady, true},
     DebugField{"button.3lr_debug_error", "#3lr_debug_error", "旧版投影误差", "Legacy projected error", &PauseMenuDebugOptions::debugLegacyProjectedError},
     DebugField{"button.3lr_debug_prefetch", "#3lr_debug_prefetch", "禁用缓存预取", "Disable cache prefetch", &PauseMenuDebugOptions::debugDisableCachedPrefetch},
     DebugField{"button.3lr_debug_import", "#3lr_debug_import", "禁用按需存档导入", "Disable demand import", &PauseMenuDebugOptions::debugDisableDemandImport},
@@ -422,7 +420,7 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
         for (const auto field : fields) {
             label(field.label, [state, field] {
                 return std::string(state->tr(field.zh, field.en)) + ": " +
-                       state->onOff((state->draft.debug.*field.member) != field.inverted);
+                       state->onOff(state->draft.debug.*field.member);
             });
             button(field.action, [state, field] {
                 if (state->active(Section::Diagnostics) && callbacks.submitDebug) {

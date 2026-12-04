@@ -164,7 +164,6 @@
                 "visible": false,
                 "bindings": [{"binding_type": "global", "binding_name": "#3lr_debug_controls", "binding_name_override": "#visible", "binding_condition": "always"}],
                 "controls": [
-                  {"ready@three_lr.debug_button": {"$button_text": "#3lr_debug_ready", "$pressed_button_name": "button.3lr_debug_ready"}},
                   {"error@three_lr.debug_button": {"$button_text": "#3lr_debug_error", "$pressed_button_name": "button.3lr_debug_error"}},
                   {"prefetch@three_lr.debug_button": {"$button_text": "#3lr_debug_prefetch", "$pressed_button_name": "button.3lr_debug_prefetch"}},
                   {"import@three_lr.debug_button": {"$button_text": "#3lr_debug_import", "$pressed_button_name": "button.3lr_debug_import"}}

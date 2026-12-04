@@ -13,11 +13,13 @@ inline void testMeshPageCache(const std::filesystem::path& root) {
 
     const auto dir = root / "mesh-pages";
     const MeshPageKey key{{31, -1, 2, -19, 3, -7}, 111, 222, 333};
+    const std::array sources{MeshSource{childOf(key.node, 1), 25}, MeshSource{childOf(key.node, 6), 0}};
     NodeQuadMesh mesh;
     mesh.key = key.node;
     mesh.revision = 17;
     mesh.childMask = 0xa1;
     mesh.hasUnobservedBoundary = true;
+    mesh.uncertainOctants = 0x21;
     mesh.minCell = {1, 2, 3};
     mesh.maxCell = {8, 10, 12};
     std::array<GpuQuadStyle, 2> styles{};
@@ -33,7 +35,7 @@ inline void testMeshPageCache(const std::filesystem::path& root) {
     {
         MeshPageCache cache(dir);
         check(!cache.get(key) && !fs::exists(dir), "A cold mesh lookup should not create a cache");
-        check(cache.put(key, mesh, styles), "Could not store mesh page");
+        check(cache.put(key, mesh, styles, sources), "Could not store mesh page");
         MeshPageCache shared(dir);
         check(shared.get(key).has_value(), "A second cache handle should see a committed mesh page");
     }
@@ -43,10 +45,16 @@ inline void testMeshPageCache(const std::filesystem::path& root) {
         check(hit && hit->mesh.key == mesh.key && hit->mesh.revision == mesh.revision &&
               hit->mesh.childMask == mesh.childMask && !hit->mesh.knownEmpty &&
               hit->mesh.hasUnobservedBoundary == mesh.hasUnobservedBoundary &&
+              hit->mesh.uncertainOctants == mesh.uncertainOctants &&
               hit->mesh.minCell == mesh.minCell && hit->mesh.maxCell == mesh.maxCell &&
               hit->mesh.channels == mesh.channels &&
               hit->styles == std::vector<GpuQuadStyle>(styles.begin(), styles.end()),
               "Reopening the mesh cache should preserve geometry and local IDs");
+        check(hit->waterSources.size() == sources.size() && hit->waterSources[0].key == sources[0].key &&
+              hit->waterSources[0].stamp == 25 && hit->waterSources[1].stamp == 0,
+              "Water surface cache must retain present and missing finer dependencies");
+        check(!cache.put(key, mesh, styles, std::array{MeshSource{key.node, 0}}) && cache.get(key),
+              "A non-descendant source must not poison the existing mesh cache");
         auto wrong = key;
         ++wrong.node.x;
         check(!cache.get(wrong) && !cache.put(wrong, mesh, styles), "Mesh page accepted a mismatched node");

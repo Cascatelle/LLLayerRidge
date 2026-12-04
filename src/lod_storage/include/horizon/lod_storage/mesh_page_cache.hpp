@@ -13,9 +13,15 @@ struct MeshPageKey {
     std::uint64_t contentRevision{}, haloRevision{}, fingerprint{};
 };
 
+struct MeshSource {
+    lod::v2::NodeKey key;
+    std::uint64_t stamp{};
+};
+
 struct MeshPage {
     lod::v2::NodeQuadMesh mesh;
     std::vector<lod::v2::GpuQuadStyle> styles;
+    std::vector<MeshSource> waterSources{};
 };
 
 class MeshPageCache {
@@ -24,7 +30,7 @@ class MeshPageCache {
 
     [[nodiscard]] std::optional<MeshPage> get(const MeshPageKey& key) const noexcept;
     bool put(const MeshPageKey& key, const lod::v2::NodeQuadMesh& mesh,
-             std::span<const lod::v2::GpuQuadStyle> styles) const noexcept;
+             std::span<const lod::v2::GpuQuadStyle> styles, std::span<const MeshSource> sources = {}) const noexcept;
 
   private:
     struct Impl;

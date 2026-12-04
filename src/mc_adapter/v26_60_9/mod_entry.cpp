@@ -261,6 +261,11 @@ public:
                         autoRepair_.accepted(now);
                     }
                 }
+                if (sampleAvailable_ && liveEnabled_ && showLive_ && epoch && generationEpoch_ == epoch &&
+                    generationServer_ == &level && hostWork < std::chrono::milliseconds(35)) {
+                    generation_.sampleAvailable(level, epoch, generationDimension_, generationCenter_, generationSide_,
+                        nativeRadius_, std::min(64u, radiusChunks_.load()), *engine_);
+                }
             }
             generation_.tick(level,epoch,*engine_,revision_,hostWork);
         });
@@ -316,7 +321,8 @@ private:
     bool acceptingGeneration_{true}; // protected by targetMutex_
     std::string generationSavePath_;
     ChunkPos generationCenter_{0,0};
-    unsigned generationSide_{};
+    unsigned generationSide_{}, nativeRadius_{};
+    std::atomic_bool sampleAvailable_{};
     std::int64_t generationEpoch_{};
     int generationDimension_{};
     lod_engine::AutoColumnRepair autoRepair_; // 由 targetMutex_ 保护。
@@ -336,7 +342,7 @@ private:
                 config.allowArkeComposite});
             auto pass = renderBridge_->v2PassOptions();
             pass.enableHiZ = config.lodHiZ;
-            pass.debugLegacyReady = config.debugLegacyReady;
+            pass.blockDetailDistance = 64.0F * 16.0F;
             // 缺页仍优先加载；移动触发细化时不能在细页到齐前撤掉已有地表。
             pass.waitForFineCoverage = false;
             pass.debugLegacyProjectedError = config.debugLegacyProjectedError;
@@ -350,6 +356,7 @@ private:
                                (config.debugDisableDemandImport ? 2u : 0u));
         applyRadius(config.lodRadiusChunks);
         liveEnabled_ = config.enableLiveLod;
+        sampleAvailable_ = config.enableSingleplayerPreImport && !config.debugDisableDemandImport;
         autoRepairEnabled_ = config.experimentalAutoRepairColumns && config.enableSingleplayerPreImport && !config.debugDisableDemandImport;
         panelEnglish_ = config.panelEnglish;
         loadingHudPosition_ = config.loadingHudPosition;
@@ -695,7 +702,7 @@ bool HorizonMod::enable() noexcept {
                     const auto pass = self.renderBridge_->v2PassOptions();
                     return ui::PauseMenuSnapshot{{self.liveEnabled_.load(), self.radiusChunks_.load(), pass.enableHiZ,
                         pass.subdividePxSq, pass.coarsenPxSq, self.panelEnglish_.load(), self.loadingHudPosition_.load()}, self.generation_.progress(), self.liveEpoch_.load(),
-                        {pass.debugLegacyReady, pass.debugLegacyProjectedError,
+                        {pass.debugLegacyProjectedError,
                          (self.debugStreamMask_.load() & 1u) != 0, (self.debugStreamMask_.load() & 2u) != 0}};
                 },
                 [](ui::PauseMenuAction action, const ui::PanelSettings& settings, std::int64_t epoch) {
@@ -747,13 +754,12 @@ bool HorizonMod::enable() noexcept {
                     if (debug) {
                         try {
                             saveLodSettings(configPath_, {
-                                {"experimentalCoverageReadiness", !debug->debugLegacyReady},
                                 {"debugLegacyProjectedError", debug->debugLegacyProjectedError},
                                 {"debugDisableCachedPrefetch", debug->debugDisableCachedPrefetch},
                                 {"debugDisableDemandImport", debug->debugDisableDemandImport}});
                             applyLiveConfig(loadConfig(configPath_, true));
-                            logger.info("LLLayerRidge debug applied: legacyReady={} legacyError={} disablePrefetch={} disableDemand={}; streaming changes require world re-entry",
-                                debug->debugLegacyReady, debug->debugLegacyProjectedError,
+                            logger.info("LLLayerRidge debug applied: legacyError={} disablePrefetch={} disableDemand={}; streaming changes require world re-entry",
+                                debug->debugLegacyProjectedError,
                                 debug->debugDisableCachedPrefetch, debug->debugDisableDemandImport);
                         } catch (const std::exception& e) {
                             logger.error("LLLayerRidge debug settings save failed: {}", e.what());
@@ -1363,6 +1369,8 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
     {
         std::lock_guard target(targetMutex_);
         generationCenter_ = ChunkPos(player->getPosition());
+        nativeRadius_ = std::isfinite(view.renderDistance)
+            ? static_cast<unsigned>(std::clamp(std::ceil(view.renderDistance / 16.0F), 2.0F, 96.0F)) : 8u;
         const float sign = std::copysign(1.0F,camera.proj[11]);
         const float x = camera.view[2]*sign, z = camera.view[10]*sign;
         if (std::max(std::abs(x),std::abs(z)) > 0.05F)
@@ -1423,10 +1431,10 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
     const lod_engine::Camera lodCamera{camera.worldEpoch, dim, view.cameraPos[0],
         view.cameraPos[1], view.cameraPos[2], view.renderDistance,
         std::isfinite(projectionScale) ? std::round(projectionScale * 16.0F) / 16.0F : 0.0F, renderBridge_->needsContinuousSurface(),
-        projectionScale > 3.0F ? std::round(camera.view[2] * std::copysign(1.0F, camera.proj[11]) * 128.0F) / 128.0F : 0.0F,
-        projectionScale > 3.0F ? std::round(camera.view[10] * std::copysign(1.0F, camera.proj[11]) * 128.0F) / 128.0F : 0.0F,
+        std::round(camera.view[2] * std::copysign(1.0F, camera.proj[11]) * 128.0F) / 128.0F,
+        std::round(camera.view[10] * std::copysign(1.0F, camera.proj[11]) * 128.0F) / 128.0F,
         std::abs(camera.proj[0]) > 0.0001F ? projectionScale / std::abs(camera.proj[0]) : 1.78F,
-        projectionScale > 3.0F ? std::round(camera.view[6] * std::copysign(1.0F, camera.proj[11]) * 128.0F) / 128.0F : 0.0F,
+        std::round(camera.view[6] * std::copysign(1.0F, camera.proj[11]) * 128.0F) / 128.0F,
         region.getMinHeight(), region.getMaxHeight()};
     static_cast<void>(engine_->updateCamera(lodCamera));
     if (const auto epoch = renderBridge_->takeReuploadEpoch()) engine_->reuploadVisibleTiles(epoch);
