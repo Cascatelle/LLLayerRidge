@@ -111,6 +111,10 @@ void testSplicePlannerAllModes() {
         std::array<const CommandListSummary*, 3> lists{&clPrep, &clArke, &clHud};
         const auto plan = planSplice({lists, swap, 0}, W, H);
         require(!plan, "Unadapted Arke must not receive an unshaded late composite");
+        const auto fallback = planSplice({lists, swap, 0}, W, H, true, true);
+        require(fallback && fallback->mode == RenderMode::ArkeL1Composite && fallback->insertBeforeIndex == 2 &&
+                    fallback->hostSkyColor && fallback->hostSkyColor->identity == arkeFinal.identity,
+                "Opted-in unadapted pack must composite after Arke with its readable sky");
         require(!planSplice({lists, swap, 0}, W, H, false), "Strict mode must also reject late Arke composition");
 
         auto input = fakeAtt(0x3020, 4, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
@@ -134,6 +138,8 @@ void testSplicePlannerAllModes() {
         clArke.shaderpackInput->name = AttachmentName::Colortex16Main;
         clArke.shaderpackInput->width /= 2;
         require(!planned(), "Scaled pack input must not fall back to a late composite");
+        require(!planSplice({lists, swap, 0}, W, H, true, true),
+                "An incompatible marked input must not draw an extra late composite");
         clArke.shaderpackInput = input;
         clArke.shaderpackInput->viewFormat = DXGI_FORMAT_R32_FLOAT;
         require(!planned(), "Incompatible pack input must not fall back to a late composite");
@@ -2114,7 +2120,7 @@ void testV2B1B2B3() {
         const auto offscreenRequests = renderer.takePageRequests();
         require(outsideView.drawnNodes == 0 && outsideView.frustumCulled == 1 &&
                     offscreenRequests.size() == 1 && offscreenRequests[0].nodeKey == behind.key &&
-                    offscreenRequests[0].missingChildMask == 1,
+                    offscreenRequests[0].missingChildMask == 1 && offscreenRequests[0].prefetch,
                 "Live radius must request fine coverage behind a stationary camera without drawing off-screen");
         opts.maxRadiusBlocks = 256.0F;
         const auto outsideRadius = drawLodUpdate([](std::uint64_t) {});
@@ -2671,6 +2677,29 @@ void testV2BridgeQueueAndFeedback() {
 
     const ColorLut colors;
     const auto fixture = makeJointV2FixtureScene(colors, 0x7777ULL);
+
+    {
+        V2TransferQueue transfers;
+        transfers.setActive(true);
+        transfers.setEpoch(1);
+        auto mesh = fixture.meshes.front();
+        const auto first = mesh.key;
+        require(transfers.tryEnqueueNode(1, mesh), "Queue first frame upload");
+        auto drain = [&](std::uint64_t present) { return transfers.drainForFrame(1, 0, 0, 1, 4, 1, present); };
+        require(drain(10).updates.size() == 1, "An oversized single mesh must make progress");
+        ++mesh.key.x;
+        require(transfers.tryEnqueueNode(1, mesh), "Queue second upload after first submission");
+        require(drain(10).updates.empty() && drain(11).updates.size() == 1,
+                "Multiple submissions must share the displayed frame's upload budget");
+        transfers.publishFeedback(1, {{1, first, 1, 10000.F, true}, {1, mesh.key, 1, 1.F, false}}, {}, {}, {});
+        const auto requests = transfers.takePageRequests();
+        require(requests.size() == 2 && requests.front().nodeKey == mesh.key,
+                "Visible terrain must precede higher-error off-screen prefetch");
+        transfers.publishFeedback(1, {{1, first, 1, 10000.F, true}, {1, first, 2, 1.F, false}}, {}, {}, {});
+        const auto merged = transfers.takePageRequests();
+        require(merged.size() == 1 && merged[0].missingChildMask == 3 && !merged[0].prefetch &&
+                    merged[0].priorityPxSq == 1.F, "Promoting a page must use the on-screen error and retain both children");
+    }
 
     // 1) D3d12RenderBridge public v2 API contract (inactive/stale-epoch rejection & diagnostics).
     {

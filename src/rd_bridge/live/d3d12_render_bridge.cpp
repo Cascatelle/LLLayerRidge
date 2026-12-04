@@ -374,6 +374,7 @@ struct D3d12RenderBridge::Impl {
     std::unordered_map<IDXGISwapChain*, Swap> swaps;
     std::unordered_map<const void*, IDXGISwapChain*> swapAliases;
     IDXGISwapChain* mainSwap{};
+    std::uint64_t mainPresentCount{};
     std::condition_variable_any queueSpace;
     std::deque<std::vector<lod::TileUpdate>> pending;
     std::size_t pendingCount{};
@@ -385,7 +386,7 @@ struct D3d12RenderBridge::Impl {
     std::shared_ptr<const CameraState> camera{std::make_shared<const CameraState>()};
     std::uint64_t metadataUse{};
     Recording untrackedList;
-    std::array<std::uint64_t, 2> lastTargets{};
+    std::array<std::uint64_t, 3> lastTargets{};
     unsigned lastSamples{};
     DXGI_FORMAT lastDepthFormat{DXGI_FORMAT_UNKNOWN};
     DXGI_FORMAT lastDepthViewFormat{DXGI_FORMAT_UNKNOWN};
@@ -997,6 +998,7 @@ struct D3d12RenderBridge::Impl {
             mainSwap = key;
         swap.lastPresent = stamp;
         if (key != mainSwap) return;
+        ++mainPresentCount;
         InternalScope scope;
         ComPtr<IDXGISwapChain3> current;
         if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&current)))) swap.backBuffer = current->GetCurrentBackBufferIndex();
@@ -1107,6 +1109,7 @@ struct D3d12RenderBridge::Impl {
         std::vector<lod::TileUpdate> toUpload;
         std::uint64_t resGen{};
         std::uint64_t curTileGen{};
+        std::uint64_t present{};
         UINT swapW{}, swapH{};
         bool needClearTiles{};
         bool useV2ThisFrame{};
@@ -1158,6 +1161,7 @@ struct D3d12RenderBridge::Impl {
                 origin(queue, count, lists);
                 return;
             }
+            present = state->mainPresentCount;
             const auto qpcNow = now();
             { std::lock_guard cameraLock(state->cameraMutex); cam = *state->camera; }
             const bool camFresh = cam.inLevel && cam.worldEpoch == state->worldEpoch &&
@@ -1184,7 +1188,7 @@ struct D3d12RenderBridge::Impl {
                 summaries.push_back(it == state->recordings.end() ? nullptr : &it->second.summary);
             }
             const SubmissionSummary sub{summaries, state->mainSwap, swapIt->second.backBuffer};
-            plan = planSplice(sub, swapW, swapH, state->settings.allowLegacyComposite);
+            plan = planSplice(sub, swapW, swapH, state->settings.allowLegacyComposite, state->settings.allowArkeComposite);
             if (plan) {
                 auto recordedCamera = plan->depthCamera;
                 if (plan->mode == RenderMode::ArkeShaderpack) {
@@ -1221,7 +1225,8 @@ struct D3d12RenderBridge::Impl {
                     const auto it = state->resources.find(a.resource);
                     return it != state->resources.end() && it->second.identity == a.identity;
                 };
-                if (!known(plan->colorTarget) || !known(plan->depthTarget)) plan.reset();
+                if (!known(plan->colorTarget) || !known(plan->depthTarget) ||
+                    (plan->hostSkyColor && !known(*plan->hostSkyColor))) plan.reset();
             }
             if (plan && !hasGeometry) {
                 // Classic needs an overlapping terrain surface. Tell the scheduler even when its first cut is empty.
@@ -1351,7 +1356,7 @@ struct D3d12RenderBridge::Impl {
                 auto& v2 = ctx.ensureV2Renderer(plan->mode);
                 v2Opts = state->v2Queue.consumeToRenderer(
                     cmd, v2, cam.worldEpoch, completed, nextFenceValue,
-                    ctx.v2Generation, ctx.v2StyleRevision, ctx.v2AtlasRevision, queue);
+                    ctx.v2Generation, ctx.v2StyleRevision, ctx.v2AtlasRevision, queue, present);
                 v2ResidentNow = v2.residentNodeCount();
             } else {
                 for (const auto& item : toUpload) {
@@ -1414,6 +1419,12 @@ struct D3d12RenderBridge::Impl {
                     makeSrv(ctx.device.Get(), plan->depthTarget.resource, depthSrvFmt, srvBase);
                     att.sceneDepthSrv = srvBase;
                     att.sceneDepthComputeReadable = wantComputeDepth;
+                    if (plan->hostSkyColor) {
+                        const auto step = ctx.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                        const D3D12_CPU_DESCRIPTOR_HANDLE skySrv{srvBase.ptr + step};
+                        makeSrv(ctx.device.Get(), plan->hostSkyColor->resource, plan->hostSkyColor->viewFormat, skySrv);
+                        att.hostColorSrv = skySrv;
+                    }
                 }
 
                 const float liveRadius = (cam.liveRadiusBlocks > 0.0F && std::isfinite(cam.liveRadiusBlocks))
@@ -1461,6 +1472,11 @@ struct D3d12RenderBridge::Impl {
                 view.depthEpsilon = 1.25F;
 
                 view.rightHanded = cam.proj[11] < 0.0F;
+                view.useHostSkyFog = plan->hostSkyColor.has_value();
+                view.hostSkySrgb = plan->hostSkyColor &&
+                    (plan->hostSkyColor->viewFormat == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                     plan->hostSkyColor->viewFormat == DXGI_FORMAT_B8G8R8A8_UNORM);
+                view.flipHostTexturesY = plan->mode == RenderMode::ArkeL1Composite;
                 view.outputSrgbEncode = plan->outputSrgbEncode && !plan->outputHdr10;
                 view.outputHdr10 = plan->outputHdr10;
                 view.outputRadianceScale = (plan->mode == RenderMode::VanillaDeferredHdr) ? cfg.hdrRadianceScale : 1.0F;
@@ -1544,7 +1560,8 @@ struct D3d12RenderBridge::Impl {
             state->lastDepthShaderReadable = plan->depthTarget.shaderReadable;
             state->lastHardwareDepth = plan->useHardwareDepthTest;
             state->lastDepthContractFence = nextFenceValue;
-            state->lastTargets = {plan->colorTarget.identity, plan->depthTarget.identity};
+            state->lastTargets = {plan->colorTarget.identity, plan->depthTarget.identity,
+                                  plan->hostSkyColor ? plan->hostSkyColor->identity : 0};
             state->lastMode = plan->mode;
             state->lastSplice = now();
             state->continuousSurface = packInput || plan->mode == RenderMode::VanillaClassicDx12;

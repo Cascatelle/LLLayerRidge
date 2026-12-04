@@ -768,6 +768,15 @@ void testScopedResidency(const fs::path& path) {
     for(int i=0;i<8;++i) stream.publish(camera,colors);
     check(!live.contains(farLeaf) && live.contains(nearLeaf),"Retargeting the scope must allow detail to migrate");
 
+    camera.verticalProjectionScale = 1.4F;
+    camera.forwardZ = 1;
+    for (int i = 0; i < 8; ++i) stream.publish(camera, colors);
+    check(live.contains(farLeaf) && !live.contains(nearLeaf), "Normal FOV must prioritize visible terrain under pressure");
+    camera.forwardZ = -1;
+    for (int i = 0; i < 8; ++i) stream.publish(camera, colors);
+    check(live.contains(nearLeaf) && !live.contains(farLeaf), "Turning without zoom must reprioritize pending detail");
+    camera.verticalProjectionScale = 19;
+
     auto behind = section(32,-24,3,"minecraft:stone");
     const std::array<const SubChunkSnapshot*,1> behindSnapshot{&behind};
     store->ingest(kWorld,0,behindSnapshot);

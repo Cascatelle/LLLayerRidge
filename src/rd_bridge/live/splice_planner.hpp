@@ -67,9 +67,11 @@ struct SplicePlan {
     bool useHardwareDepthTest{};
     bool outputHdr10{};
     std::shared_ptr<const CameraState> depthCamera;
+    std::optional<Attachment> hostSkyColor{};
 };
 
 [[nodiscard]] std::optional<SplicePlan> planSplice(
-    const SubmissionSummary& sub, UINT swapW, UINT swapH, bool allowLegacyComposite = true);
+    const SubmissionSummary& sub, UINT swapW, UINT swapH, bool allowLegacyComposite = true,
+    bool allowArkeComposite = false);
 
 } // namespace horizon::rd::live

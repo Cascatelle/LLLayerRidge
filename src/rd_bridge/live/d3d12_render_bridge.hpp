@@ -43,6 +43,7 @@ struct BridgeSettings {
     float lodFogStart{280.0F}, lodFogEnd{2400.0F};
     float hdrRadianceScale{0.24F};
     bool allowLegacyComposite{false};
+    bool allowArkeComposite{false};
 };
 
 struct ClassicClearCapture {

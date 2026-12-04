@@ -43,7 +43,7 @@ LLLayerRidge（3LR）在 Minecraft 基岩版的原版视距之外绘制地形和
 | 原版 Classic DX12 | 可用兼容路径绘制远景，使用原版深度缓冲遮挡，支持 1× 和 2× MSAA。 |
 | 原版灵动视效（Vibrant Visuals） | 可用旧 HDR 兼容路径，尚未接入原生地形通道。 |
 | Arke 0.1.0 + Photon 1.4 适配包 | 优先使用配对相机的材质与深度输入；它不是原生地形提交。 |
-| Arke 0.1.0 + 其他光影包 | 未适配的包不显示 3LR 远景，不再叠加未着色网格。 |
+| Arke 0.1.0 + 其他光影包 | 没有远景输入的包可手动开启末端合成。远景沿用模组着色，使用光影包的深度和天空采样。 |
 | 原版光追（DXR） | 未接入宿主光追场景，不标为支持。 |
 
 **使用 Photon 1.4。** 在 Arke 中选择 `Photon-v1.4-LLLayerRidge.zip`。从自己的 Photon 原包生成这个文件时，在仓库根目录运行下面的命令，再把生成的 ZIP 放进实例的 `mods/arke/shaderpacks/`。生成器保留原包。
@@ -78,7 +78,8 @@ py -3 tools/prepare_photon_arke.py photon_v1.4.zip Photon-v1.4-LLLayerRidge.zip
 | --- | --- | --- |
 | `enableLiveLod` | `true` | F10。启停实时世界会话，要求渲染桥开启且 `pocMode` 为 `off`。 |
 | `lodRadiusChunks` | `128` | 暂停菜单或 F10。范围 16–4,096。更改后按新半径重新调度和预导入。 |
-| `allowCompatibilityFallback` | `true` | F10。仅允许原版 Classic／灵动视效兼容合成；Arke 无匹配输入时不回退。 |
+| `allowCompatibilityFallback` | `true` | F10。允许原版 Classic／灵动视效兼容合成。 |
+| `allowArkeComposite` | `false` | F10。为没有远景输入的 Arke 包启用末端合成，需要可读取的深度、对应相机和天空颜色。适配包继续使用自己的远景输入。 |
 | `lodHiZ` | `true` | 暂停菜单或 F10。控制可用宿主深度路径的远景 Hi-Z；不关闭原有深度遮挡。 |
 | `panelLanguage` | `zh-CN` | 在暂停菜单里切换语言并应用；也可设为 `en-US` 后按 F10。 |
 | `traceNativeTerrainBuild` | `false` | 重启。仅供隔离调试，记录少量原版区块建网格样本，不提交 3LR 地形。 |
@@ -112,8 +113,8 @@ py -3 tools/prepare_photon_arke.py photon_v1.4.zip Photon-v1.4-LLLayerRidge.zip
 | `mc_adapter/v26_60_9` | 从客户端采集子区块快照、相机与特殊雾状态，通过本地服务获取单人存储路径。Minecraft / LeviLamina 头文件只出现在适配层。 |
 | `leveldb_importer` | 只读处理当前有效的 LevelDB 表及日志。Data3D 的位打包群系按 section 采样，旧 Data2D 按列采样。损坏的可选群系数据降级，地形继续导入。 |
 | `lod_core` | 将八个 16³ 子区块组合为调色板编码的 32³ 叶节点，保留空洞、群系、光和含水层。沿三轴生成 LOD 0–9，并输出 8 字节 Quad。 |
-| `lod_engine` / `lod_storage` | 按事务将叶节点、祖先和生成进度写入 LMDB，Zstd 压缩节点值。按相机范围读根节点，按 GPU 缺页请求读取后代。 |
-| `rd_bridge/live` | 根据宿主命令列表选择渲染管线，按世界会话处理瓦片上传、移除、配置和特殊雾暂停。 |
+| `lod_engine` / `lod_storage` | 按事务将叶节点、祖先和生成进度写入 LMDB，Zstd 压缩节点值。先准备覆盖所需的根节点，再优先处理当前视野内的细节。镜头外的请求保留作预取。 |
+| `rd_bridge/live` | 根据宿主命令列表选择渲染管线。同一显示帧的多次提交共享网格上传预算，默认 32 个网格、2 MiB。单个超预算的原子批次可以独占一帧。 |
 | `lod_render_d3d12` | Quad 共用分页显存池。GPU 按视锥、可采样的 Hi-Z 深度和投影误差选择节点，按材质通道执行 ExecuteIndirect。 |
 
 ## 构建与测试

@@ -919,6 +919,7 @@ struct V2GpuRenderer::Impl {
         // after recording the replacement upload successfully.
         if (node.active) retireQuads(node.quadOffset, node.quadCapacity, submissionFence);
         if (!node.active) ++megaStats.residentNodes;
+        cachedHierarchyOptions.reset();
         node.key = mesh.key;
         node.revision = mesh.revision;
         node.childMask = mesh.childMask;
@@ -953,6 +954,7 @@ struct V2GpuRenderer::Impl {
             retireQuads(node.quadOffset, node.quadCapacity, submissionFence);
             --megaStats.residentNodes;
         }
+        cachedHierarchyOptions.reset();
         node = {};
         freeNodeSlots.push_back(slotIdx);
         keyToSlot.erase(it);
@@ -966,6 +968,8 @@ struct V2GpuRenderer::Impl {
             node = {};
         }
         resident.clear();
+        records.clear();
+        cachedHierarchyOptions.reset();
         keyToSlot.clear();
         freeNodeSlots.clear();
         megaStats.residentNodes = 0;
@@ -1163,26 +1167,10 @@ struct V2GpuRenderer::Impl {
         }
     }
 
-    void uploadNodeRecords(ID3D12GraphicsCommandList* list, const FrameViewContext& view,
-                           const V2PassOptions& options, std::uint64_t fence,
-                           std::vector<NodeKey>& outSlotKeys, bool squareTerrainRadius) {
-        const std::size_t count = resident.size();
-        outSlotKeys.resize(count);
-        std::vector<GpuNodeRecord> records(std::max<std::size_t>(1, count));
-
-        const float projX = std::abs(view.lodProjReverseZ[0]);
-        const float projY = std::abs(view.lodProjReverseZ[5]);
-        const float focalLengthPx = projY * view.viewport.Height * 0.5F;
-        // 按视口角落的斜距/轴深比估算像素误差，不让同一地形因转头而换级。
-        const float edgeX = (1.0F + std::abs(view.lodProjReverseZ[8])) / std::max(projX, 0.01F);
-        const float edgeY = (1.0F + std::abs(view.lodProjReverseZ[9])) / std::max(projY, 0.01F);
-        const float screenErrorScale = 1.0F + edgeX * edgeX + edgeY * edgeY;
-        Matrix4 legacyClip{};
-        if (options.debugLegacyProjectedError) legacyClip = storeMatrix(XMMatrixMultiply(
-            loadMatrix(view.view), loadMatrix(view.lodProjReverseZ)));
-        const float effSubdivide = options.subdividePxSq * budgetInfo.errorScale;
-        const float effCoarsen = options.coarsenPxSq * budgetInfo.errorScale;
-
+    // Slot ownership, coverage and quad ranges only change when a resident mesh changes.
+    void rebuildNodeHierarchy(const V2PassOptions& options) {
+        const auto count = resident.size();
+        records.assign(std::max<std::size_t>(1, count), {});
         // Evaluate each resident subtree once, independent of upload/slot order. A
         // meshless interior can replace the parent only if all required octants
         // have coverage; a zero-quad unknown leaf is still not coverage.
@@ -1215,16 +1203,8 @@ struct V2GpuRenderer::Impl {
         };
 
         for (std::size_t i = 0; i < count; ++i) {
-            auto& node = resident[i];
-            outSlotKeys[i] = node.key;
+            const auto& node = resident[i];
             if (!node.active) continue;
-
-            const auto origin = nodeOriginBlock(node.key);
-            const float relX = static_cast<float>(static_cast<double>(origin[0]) - view.cameraPosDouble[0]);
-            const float relY = static_cast<float>(static_cast<double>(origin[1]) - view.cameraPosDouble[1]);
-            const float relZ = static_cast<float>(static_cast<double>(origin[2]) - view.cameraPosDouble[2]);
-            const float scale = static_cast<float>(1ULL << node.key.lod);
-
             const std::uint8_t readyMask = options.enableLodSelection ? readyChildren(readyChildren, i) : 0;
 
             std::uint32_t parentSlot = 0xFFFFFFFFU;
@@ -1249,6 +1229,53 @@ struct V2GpuRenderer::Impl {
             }
 
             auto& r = records[i];
+            r.channelOffsets = node.channelOffsets;
+            r.channelCounts = node.channelCounts;
+            for (std::size_t oct = 0; oct < r.octantStarts.size(); ++oct)
+                for (std::size_t ch = 0; ch < 4; ++ch) r.octantStarts[oct][ch] = node.octantStarts[ch][oct];
+
+            r.hierarchy[1] = node.childMask | (static_cast<std::uint32_t>(readyMask) << 8U) |
+                (parentOctantMask << 16U);
+            r.hierarchy[2] = parentSlot;
+        }
+    }
+
+    void uploadNodeRecords(ID3D12GraphicsCommandList* list, const FrameViewContext& view,
+                           const V2PassOptions& options, std::uint64_t fence,
+                           std::vector<NodeKey>& outSlotKeys, bool squareTerrainRadius) {
+        const std::size_t count = resident.size();
+        outSlotKeys.resize(count);
+        const auto hierarchyOptions = std::pair{options.enableLodSelection, options.debugLegacyReady};
+        if (cachedHierarchyOptions != hierarchyOptions || records.size() != std::max<std::size_t>(1, count)) {
+            rebuildNodeHierarchy(options);
+            cachedHierarchyOptions = hierarchyOptions;
+        }
+
+        const float projX = std::abs(view.lodProjReverseZ[0]);
+        const float projY = std::abs(view.lodProjReverseZ[5]);
+        const float focalLengthPx = projY * view.viewport.Height * 0.5F;
+        // 按视口角落的斜距/轴深比估算像素误差，不让同一地形因转头而换级。
+        const float edgeX = (1.0F + std::abs(view.lodProjReverseZ[8])) / std::max(projX, 0.01F);
+        const float edgeY = (1.0F + std::abs(view.lodProjReverseZ[9])) / std::max(projY, 0.01F);
+        const float screenErrorScale = 1.0F + edgeX * edgeX + edgeY * edgeY;
+        Matrix4 legacyClip{};
+        if (options.debugLegacyProjectedError) legacyClip = storeMatrix(XMMatrixMultiply(
+            loadMatrix(view.view), loadMatrix(view.lodProjReverseZ)));
+        const float effSubdivide = options.subdividePxSq * budgetInfo.errorScale;
+        const float effCoarsen = options.coarsenPxSq * budgetInfo.errorScale;
+
+        for (std::size_t i = 0; i < count; ++i) {
+            auto& node = resident[i];
+            outSlotKeys[i] = node.key;
+            if (!node.active) continue;
+
+            const auto origin = nodeOriginBlock(node.key);
+            const float relX = static_cast<float>(static_cast<double>(origin[0]) - view.cameraPosDouble[0]);
+            const float relY = static_cast<float>(static_cast<double>(origin[1]) - view.cameraPosDouble[1]);
+            const float relZ = static_cast<float>(static_cast<double>(origin[2]) - view.cameraPosDouble[2]);
+            const float scale = static_cast<float>(1ULL << node.key.lod);
+
+            auto& r = records[i];
             r.originRelAndScale = {relX, relY, relZ, scale};
             r.boundsMinAndLod = {
                 relX + static_cast<float>(node.minCell[0]) * scale,
@@ -1261,11 +1288,6 @@ struct V2GpuRenderer::Impl {
                 relY + static_cast<float>(node.maxCell[1]) * scale,
                 relZ + static_cast<float>(node.maxCell[2]) * scale,
             };
-            r.channelOffsets = node.channelOffsets;
-            r.channelCounts = node.channelCounts;
-            for (std::size_t oct = 0; oct < r.octantStarts.size(); ++oct)
-                for (std::size_t ch = 0; ch < 4; ++ch) r.octantStarts[oct][ch] = node.octantStarts[ch][oct];
-
             // 用相机到包围盒的距离，避免原地转头触发细分；CPU 与 GPU 共用同一个误差值。
             float distanceSq = 0.0F;
             for (std::size_t axis = 0; axis < 3; ++axis) {
@@ -1286,6 +1308,7 @@ struct V2GpuRenderer::Impl {
             r.boundsMaxAndErrorPxSq[3] = radialErrPxSq;
 
             // 无可绘制的回退面不挡住已就绪的后代；缺页优先级仍使用实际误差。
+            const auto readyMask = (r.hierarchy[1] >> 8U) & 255U;
             const bool noFallback = !node.knownEmpty && node.quadCapacity == 0;
             const bool wasSubdivided = node.wasSubdivided;
             const float thresh = wasSubdivided ? effCoarsen : effSubdivide;
@@ -1294,7 +1317,7 @@ struct V2GpuRenderer::Impl {
 
             std::uint32_t flags = 1U;
             if (node.knownEmpty) flags |= 2U;
-            if (parentSlot != 0xFFFFFFFFU) flags |= 4U;
+            if (r.hierarchy[2] != 0xFFFFFFFFU) flags |= 4U;
             if (wasSubdivided) flags |= 8U;
             if (noFallback) flags |= 16U;
             if (options.watchedNode) {
@@ -1316,13 +1339,8 @@ struct V2GpuRenderer::Impl {
                 std::array<std::size_t, 4>{0, 1, 2, 3},
                 [&](std::size_t ch) { return node.octantStarts[ch][8] == node.channelCounts[ch]; });
             if (clustered && (node.quadCapacity != 0)) flags |= 64U;
-            r.hierarchy = {
-                flags,
-                static_cast<std::uint32_t>(node.childMask) | (static_cast<std::uint32_t>(readyMask) << 8U) |
-                    (parentOctantMask << 16U),
-                parentSlot,
-                options.traceSelectedKeys ? static_cast<std::uint32_t>(NodeKeyHash{}(node.key)) : 0u,
-            };
+            r.hierarchy[0] = flags;
+            r.hierarchy[3] = options.traceSelectedKeys ? static_cast<std::uint32_t>(NodeKeyHash{}(node.key)) : 0u;
         }
 
         if (std::exchange(traceCut, false)) {
@@ -2044,7 +2062,7 @@ struct V2GpuRenderer::Impl {
         }
     }
 
-    void appendPageMisses(const NodeKey& parent, std::uint8_t mask, float priority) {
+    void appendPageMisses(const NodeKey& parent, std::uint8_t mask, float priority, bool prefetch) {
         std::uint8_t missing = 0;
         for (std::uint8_t oct = 0; oct < 8; ++oct) {
             if ((mask & (1U << oct)) == 0) continue;
@@ -2057,14 +2075,14 @@ struct V2GpuRenderer::Impl {
                         // The covering ancestor suppresses GPU work below it, and the
                         // streamer ignores a request for an already resident key.
                         // Request the unresolved frontier instead of that interior.
-                        appendPageMisses(key, child.childMask, priority);
+                        appendPageMisses(key, child.childMask, priority, prefetch);
                         continue;
                     }
                 }
             }
             missing |= static_cast<std::uint8_t>(1U << oct);
         }
-        if (missing != 0) pendingRequests.push_back({worldEpoch, parent, missing, priority});
+        if (missing != 0) pendingRequests.push_back({worldEpoch, parent, missing, priority, prefetch});
     }
 
     void collectCompleted(std::uint64_t completedFence) {
@@ -2165,7 +2183,8 @@ struct V2GpuRenderer::Impl {
                             float prio{};
                             std::memcpy(&prio, &raw[i].priorityBits, sizeof(float));
                             appendPageMisses(slot.slotKeysSnapshot[raw[i].nodeSlot],
-                                            static_cast<std::uint8_t>(raw[i].missingChildMask & 0xFFU), prio);
+                                            static_cast<std::uint8_t>(raw[i].missingChildMask & 0xFFU), prio,
+                                            (raw[i].missingChildMask & 256U) != 0);
                         }
                     }
                     const D3D12_RANGE none{0, 0};
@@ -2181,6 +2200,8 @@ struct V2GpuRenderer::Impl {
         }
         completed = std::max(completed, completedFence);
         resident.clear();
+        records.clear();
+        cachedHierarchyOptions.reset();
         keyToSlot.clear();
         freeNodeSlots.clear();
         retiredSpans.clear();
@@ -2239,6 +2260,8 @@ struct V2GpuRenderer::Impl {
     D3D12_RESOURCE_STATES cullStatsState{D3D12_RESOURCE_STATE_COMMON};
 
     std::vector<ResidentNode> resident;
+    std::vector<GpuNodeRecord> records;
+    std::optional<std::pair<bool, bool>> cachedHierarchyOptions;
     std::unordered_map<NodeKey, std::uint32_t, NodeKeyHash> keyToSlot;
     std::vector<std::uint32_t> freeNodeSlots;
 

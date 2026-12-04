@@ -30,9 +30,9 @@ class V2TransferQueue {
 public:
     static constexpr std::size_t kPendingNodes = 4096;
     static constexpr std::size_t kRemovalHeadroom = 1024;
-    static constexpr std::size_t kDefaultUploadsPerFrame = 128;
-    static constexpr std::size_t kDefaultChangesPerFrame = 512;
-    static constexpr std::uint64_t kDefaultUploadBytesPerFrame = 8ULL * 1024ULL * 1024ULL;
+    static constexpr std::size_t kDefaultUploadsPerFrame = 32;
+    static constexpr std::size_t kDefaultChangesPerFrame = 128;
+    static constexpr std::uint64_t kDefaultUploadBytesPerFrame = 2ULL * 1024ULL * 1024ULL;
     static constexpr std::size_t kMaxFeedbackRequests = 512;
 
     struct UploadFrameStats {
@@ -166,7 +166,8 @@ public:
                                            std::uint64_t appliedAtlasRevision,
                                            std::size_t maxUploads = kDefaultUploadsPerFrame,
                                            std::size_t maxChanges = kDefaultChangesPerFrame,
-                                           std::uint64_t maxBytes = kDefaultUploadBytesPerFrame) {
+                                           std::uint64_t maxBytes = kDefaultUploadBytesPerFrame,
+                                           std::optional<std::uint64_t> present = std::nullopt) {
         DrainBatch out{};
         std::lock_guard lock(mutex_);
         out.epoch = epoch_;
@@ -185,9 +186,12 @@ public:
             return out;
         }
 
-        std::size_t uploads = 0;
-        std::size_t changes = 0;
-        std::uint64_t bytes = 0;
+        // A host frame can contain multiple submissions. Standalone callers drain once per frame.
+        if (!present || present != budgetPresent_) {
+            budgetPresent_ = present;
+            frameUploads_ = frameChanges_ = 0;
+            frameBytes_ = 0;
+        }
         while (!pending_.empty()) {
             auto& batch = pending_.front();
             std::size_t batchUploads = 0;
@@ -198,15 +202,16 @@ public:
                     batchBytes += static_cast<std::uint64_t>(item.mesh->totalQuads()) * sizeof(lod::v2::CompactQuad);
                 }
             }
-            if (changes > 0 &&
-                (uploads + batchUploads > maxUploads ||
-                 changes + batch.size() > maxChanges ||
-                 bytes + batchBytes > maxBytes)) {
+            // An indivisible oversized first batch gets one frame to itself.
+            if (frameChanges_ > 0 &&
+                (frameUploads_ + batchUploads > maxUploads ||
+                 frameChanges_ + batch.size() > maxChanges ||
+                 frameBytes_ + batchBytes > maxBytes)) {
                 break;
             }
-            uploads += batchUploads;
-            changes += batch.size();
-            bytes += batchBytes;
+            frameUploads_ += batchUploads;
+            frameChanges_ += batch.size();
+            frameBytes_ += batchBytes;
             pendingCount_ = pendingCount_ >= batch.size() ? pendingCount_ - batch.size() : 0;
             std::move(batch.begin(), batch.end(), std::back_inserter(out.updates));
             pending_.pop_front();
@@ -237,12 +242,15 @@ public:
             auto it = pageRequests_.find(req.nodeKey);
             if (it != pageRequests_.end()) {
                 it->second.missingChildMask |= req.missingChildMask;
-                it->second.priorityPxSq = std::max(it->second.priorityPxSq, req.priorityPxSq);
+                if (req.rank() > it->second.rank()) {
+                    it->second.prefetch = req.prefetch;
+                    it->second.priorityPxSq = req.priorityPxSq;
+                }
             } else {
                 if (pageRequests_.size() >= kMaxFeedbackRequests) {
                     auto lowest = std::ranges::min_element(pageRequests_, {},
-                        [](const auto& kv) { return kv.second.priorityPxSq; });
-                    if (lowest != pageRequests_.end() && lowest->second.priorityPxSq < req.priorityPxSq) {
+                        [](const auto& kv) { return kv.second.rank(); });
+                    if (lowest != pageRequests_.end() && lowest->second.rank() < req.rank()) {
                         pageRequests_.erase(lowest);
                     } else {
                         continue;
@@ -264,7 +272,7 @@ public:
         std::uint64_t& appliedGeneration,
         std::uint64_t& appliedStyleRevision,
         std::uint64_t& appliedAtlasRevision,
-        ID3D12CommandQueue* budgetQueue = nullptr) {
+        ID3D12CommandQueue* budgetQueue = nullptr, std::optional<std::uint64_t> present = std::nullopt) {
         renderer.collectCompleted(completedFence);
         const auto completedEpoch = renderer.worldEpoch();
         publishFeedback(completedEpoch, renderer.takePageRequests(),
@@ -272,7 +280,8 @@ public:
                         renderer.refreshBudget(budgetQueue));
 
         const auto start = std::chrono::steady_clock::now();
-        auto drained = drainForFrame(expectedEpoch, appliedStyleRevision, appliedAtlasRevision);
+        auto drained = drainForFrame(expectedEpoch, appliedStyleRevision, appliedAtlasRevision,
+            kDefaultUploadsPerFrame, kDefaultChangesPerFrame, kDefaultUploadBytesPerFrame, present);
         if (drained.epoch == expectedEpoch) {
             const auto uploadedBefore = renderer.megaBufferStats().uploadedBytesTotal;
             if (appliedGeneration != drained.generation || renderer.worldEpoch() != expectedEpoch) {
@@ -344,7 +353,7 @@ public:
             }
         }
         pageRequests_.clear();
-        std::ranges::sort(out, std::greater{}, &render::v2::PageMissRequest::priorityPxSq);
+        std::ranges::sort(out, std::greater{}, &render::v2::PageMissRequest::rank);
         return out;
     }
 
@@ -363,7 +372,7 @@ public:
             }
             pageRequests_.clear();
         }
-        std::ranges::sort(reqs, std::greater{}, &render::v2::PageMissRequest::priorityPxSq);
+        std::ranges::sort(reqs, std::greater{}, &render::v2::PageMissRequest::rank);
         std::vector<lod::v2::NodeKey> children;
         children.reserve(reqs.size() * 4);
         std::unordered_set<lod::v2::NodeKey> seen;
@@ -456,6 +465,7 @@ private:
         if (bumpGeneration) ++generation_;
         pending_.clear();
         pendingCount_ = 0;
+        budgetPresent_.reset();
         pageRequests_.clear();
         uploadFrame_ = {};
         uploadedNodes_.store(0, std::memory_order_release);
@@ -501,6 +511,9 @@ private:
     render::v2::V2PassOptions passOptions_{};
     std::deque<std::vector<V2NodeUpdate>> pending_;
     std::size_t pendingCount_{};
+    std::optional<std::uint64_t> budgetPresent_;
+    std::size_t frameUploads_{}, frameChanges_{};
+    std::uint64_t frameBytes_{};
     std::unordered_map<lod::v2::NodeKey, render::v2::PageMissRequest> pageRequests_;
     render::v2::GpuFrameStats frameStats_{};
     render::v2::MegaBufferStats megaStats_{};

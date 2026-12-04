@@ -84,7 +84,7 @@ struct ArkeMatch {
     std::optional<SplicePlan> plan;
 };
 
-ArkeMatch arkePlan(const SubmissionSummary& sub, UINT w, UINT h) {
+ArkeMatch arkePlan(const SubmissionSummary& sub, UINT w, UINT h, bool allowComposite) {
     std::unordered_map<std::uint64_t, std::shared_ptr<const CameraState>> depthCameras;
     for (std::size_t i = 0; i < sub.lists.size(); ++i) {
         const auto* list = sub.lists[i];
@@ -113,7 +113,6 @@ ArkeMatch arkePlan(const SubmissionSummary& sub, UINT w, UINT h) {
         const auto& backBuffer = lastDraw->colors[0];
         if (!hostColor(backBuffer, w, h) || backBuffer.samples != 1 || !swapColor(sub, backBuffer)) continue;
         const auto depthCamera = depthCameras.find(depth->identity);
-        // 保留末端状态校验以识别宿主管线，但不生成末端合成计划。
         auto plan = makePlan(sub, i + 1, RenderMode::ArkeShaderpack, backBuffer, *depth, false, kDepthWrite,
                              depthCamera == depthCameras.end() ? nullptr : depthCamera->second);
         if (!plan) continue;
@@ -125,6 +124,13 @@ ArkeMatch arkePlan(const SubmissionSummary& sub, UINT w, UINT h) {
             plan->insertBeforeIndex = i; // Produce this frame before Arke consumes its marked input.
             plan->colorTarget = *input;
             plan->outputSrgbEncode = false;
+            return {true, std::move(plan)};
+        }
+        if (allowComposite && final && final->identity != backBuffer.identity &&
+            (stateAt(sub, i + 1, *final, kRenderTarget).value_or(kRenderTarget) & kPixelResource) &&
+            std::ranges::none_of(sub.lists, [](const auto* cl) { return cl && cl->shaderpackInput; })) {
+            plan->mode = RenderMode::ArkeL1Composite;
+            plan->hostSkyColor = *final;
             return {true, std::move(plan)};
         }
         return {true, {}};
@@ -229,11 +235,12 @@ std::optional<SplicePlan> classicPlan(const SubmissionSummary& sub, UINT w, UINT
 
 } // namespace
 
-std::optional<SplicePlan> planSplice(const SubmissionSummary& sub, UINT swapW, UINT swapH, bool allowLegacyComposite) {
+std::optional<SplicePlan> planSplice(const SubmissionSummary& sub, UINT swapW, UINT swapH, bool allowLegacyComposite,
+                                     bool allowArkeComposite) {
     if (!swapW || !swapH || std::ranges::any_of(sub.lists, [](const auto* list) {
             return list && !list->complete;
         })) return {};
-    if (auto arke = arkePlan(sub, swapW, swapH); arke.recognized) return std::move(arke.plan);
+    if (auto arke = arkePlan(sub, swapW, swapH, allowArkeComposite); arke.recognized) return std::move(arke.plan);
     if (!allowLegacyComposite) return {};
     auto deferred = deferredPlan(sub, swapW, swapH);
     if (deferred) return deferred;

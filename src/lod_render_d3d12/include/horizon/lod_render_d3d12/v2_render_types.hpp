@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <utility>
 
 namespace horizon::render::v2 {
 
@@ -58,6 +59,8 @@ struct PageMissRequest {
     lod::v2::NodeKey nodeKey{};
     std::uint8_t missingChildMask{};
     float priorityPxSq{};
+    bool prefetch{};
+    [[nodiscard]] auto rank() const noexcept { return std::pair{!prefetch, priorityPxSq}; }
 };
 
 struct V2PassOptions {

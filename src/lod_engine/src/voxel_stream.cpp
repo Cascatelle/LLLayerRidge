@@ -41,10 +41,10 @@ bool priorityChanged(const Camera& old, const Camera& camera) {
     const bool scoped = camera.verticalProjectionScale > 3.0F;
     return oldScoped != scoped ||
         std::hypot(camera.x - old.x, camera.y - old.y, camera.z - old.z) > 8 ||
-        (scoped && (std::abs(camera.verticalProjectionScale - old.verticalProjectionScale) > 0.1 ||
-                    std::abs(camera.aspectRatio - old.aspectRatio) > 0.01 ||
-                    std::hypot(camera.forwardX - old.forwardX, camera.forwardY - old.forwardY,
-                               camera.forwardZ - old.forwardZ) > 0.015));
+        std::abs(camera.verticalProjectionScale - old.verticalProjectionScale) > 0.1 ||
+        std::abs(camera.aspectRatio - old.aspectRatio) > 0.01 ||
+        std::hypot(camera.forwardX - old.forwardX, camera.forwardY - old.forwardY,
+                   camera.forwardZ - old.forwardZ) > (scoped ? 0.015 : 0.25);
 }
 
 // 留给新请求和编辑修补各自的槽位，空余容量可以借用。
@@ -71,7 +71,7 @@ bool VoxelStream::meshResultsReady() const {
 
 VoxelStream::RankingView::RankingView(const Camera& view)
     : camera(view), forward(std::hypot(camera.forwardX, camera.forwardY, camera.forwardZ)),
-      coneScale(camera.verticalProjectionScale > 3.0F && forward > 0.01
+      coneScale(camera.verticalProjectionScale > 0.01F && forward > 0.01
                     ? std::hypot(1.0, double(camera.aspectRatio)) / camera.verticalProjectionScale : 0) {}
 
 VoxelStream::Candidate VoxelStream::RankingView::rank(Key key) const {
@@ -97,8 +97,8 @@ bool VoxelStream::CandidateOrder::operator()(const Candidate& a, const Candidate
     // 有界的显式补列不能一直排在反复刷新的根页之后。
     if (a.committedDemand != b.committedDemand) return a.committedDemand;
     if (aRoot != bRoot) return aRoot;
-    if (a.requested != b.requested) return a.requested;
     if (a.outsideView != b.outsideView) return !a.outsideView;
+    if (a.requested != b.requested) return a.requested;
     if (a.distance != b.distance) return a.distance < b.distance;
     if (a.key.lod != b.key.lod) return a.key.lod > b.key.lod;
     // 同优先级的邻区先按父页成组，让工作线程合力完成一次接管。

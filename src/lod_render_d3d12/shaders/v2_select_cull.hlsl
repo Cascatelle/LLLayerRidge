@@ -208,6 +208,13 @@ void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
 
     // Hierarchical LOD selection: walk all resident ancestors (max 9 hops for LOD 0..9)
     // so parent and descendants never double-draw and never punch holes.
+    const bool inView = aabbInFrustum(bmin, bmax);
+    // Out-of-view leaves have neither draws nor child requests. Avoid walking their ancestors.
+    if (!inView && (node.hierarchy.y & 255u) == 0u) {
+        if (watched) InterlockedOr(cullStats[0].watchedFlags, 7u << 2u);
+        InterlockedAdd(cullStats[0].frustumCulled, 1u);
+        return;
+    }
     uint yieldedOctants = 0u; // 已由可画细页接管的子区，本页不再绘制
     if (limits.w != 0u) {
         bool coveredByAncestor = false;
@@ -269,13 +276,14 @@ void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
             // 被父级覆盖的零面分支仍由既有 CPU 缺页转发处理，避免重复请求。
             const bool mayRequest = !coveredByAncestor || (flags & 16u) == 0u;
             if (mayRequest && windowOffset < requestWindowSize &&
-                (streamInRadius || nearbyCoverage || aabbInFrustum(bmin, bmax))) {
+                (streamInRadius || nearbyCoverage || inView)) {
                 uint reqIdx = 0u;
                 InterlockedAdd(cullStats[0].pageMissCount, 1u, reqIdx);
                 if (reqIdx < limits.y) {
                     PageMissRequest req;
                     req.nodeSlot = slot;
-                    req.missingChildMask = childMask & (~readyMask);
+                    // Bits 0..7 identify children. Bit 8 marks speculative off-screen work.
+                    req.missingChildMask = (childMask & (~readyMask)) | (inView ? 0u : 256u);
                     req.priorityBits = asuint(errPxSq);
                     req.worldEpochLow = limits.z;
                     pageRequests[reqIdx] = req;
@@ -295,7 +303,7 @@ void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    if (!aabbInFrustum(bmin, bmax)) {
+    if (!inView) {
         if (watched) InterlockedOr(cullStats[0].watchedFlags, 7u << 2u);
         InterlockedAdd(cullStats[0].frustumCulled, 1u);
         return;

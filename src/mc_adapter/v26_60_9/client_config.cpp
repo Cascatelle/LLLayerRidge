@@ -118,6 +118,7 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
     config.allowLegacyComposite = json.value(json.contains("allowCompatibilityFallback")
         ? "allowCompatibilityFallback" : "allowLegacyComposite", config.allowLegacyComposite);
     config.lodHiZ = json.value("lodHiZ", config.lodHiZ);
+    config.allowArkeComposite = json.value("allowArkeComposite", config.allowArkeComposite);
     // 旧版本自动写入 false；不能把那个默认值迁移成主动启用实验。
     config.debugLegacyReady = !json.value("experimentalCoverageReadiness", false);
     config.debugLegacyProjectedError = json.value("debugLegacyProjectedError", false);
@@ -170,6 +171,7 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
     json["meshWorkers"] = config.meshWorkers;
     json.erase("extendVanillaFog");
     json["allowCompatibilityFallback"] = config.allowLegacyComposite;
+    json["allowArkeComposite"] = config.allowArkeComposite;
     json.erase("allowLegacyComposite");
     json["lodHiZ"] = config.lodHiZ;
     json.erase("debugLegacyReady");

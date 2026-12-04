@@ -332,7 +332,8 @@ private:
     void applyLiveConfig(const Config& config) {
         if (renderBridge_) {
             renderBridge_->updateSettings({config.lodNear, config.lodFar,
-                config.lodFogStart, config.lodFogEnd, config.hdrRadianceScale, config.allowLegacyComposite});
+                config.lodFogStart, config.lodFogEnd, config.hdrRadianceScale, config.allowLegacyComposite,
+                config.allowArkeComposite});
             auto pass = renderBridge_->v2PassOptions();
             pass.enableHiZ = config.lodHiZ;
             pass.debugLegacyReady = config.debugLegacyReady;
