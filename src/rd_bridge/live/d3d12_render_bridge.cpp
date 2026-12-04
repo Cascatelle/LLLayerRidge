@@ -60,6 +60,7 @@ const char* modeName(std::optional<RenderMode> mode) {
     case RenderMode::VanillaDeferredHdr: return "VanillaDeferredHdr";
     case RenderMode::VanillaClassicDx12: return "VanillaClassicDx12";
     case RenderMode::ArkeShaderpack: return "ArkeShaderpack";
+    case RenderMode::VanillaRayTracedComposite: return "VanillaRayTracedComposite";
     case RenderMode::StandaloneViewer: return "StandaloneViewer";
     }
     return "unknown";
@@ -78,6 +79,7 @@ bool trackedState(DXGI_FORMAT format) {
         format == DXGI_FORMAT_R10G10B10A2_UNORM || format == DXGI_FORMAT_R10G10B10A2_TYPELESS ||
         format == DXGI_FORMAT_R16G16B16A16_FLOAT || format == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
         format == DXGI_FORMAT_R11G11B10_FLOAT ||
+        format == DXGI_FORMAT_R32_TYPELESS || format == DXGI_FORMAT_D32_FLOAT ||
         format == DXGI_FORMAT_D24_UNORM_S8_UINT || format == DXGI_FORMAT_R24G8_TYPELESS;
 }
 
@@ -705,6 +707,7 @@ struct D3d12RenderBridge::Impl {
         record.consumesInput = false;
         record.shaderpack.reset();
         record.summary.shaderpackInput.reset();
+        record.summary.resolvedHdrWidth = record.summary.resolvedHdrHeight = 0;
         record.summary.passes.clear();
         record.summary.endStates.clear();
         record.summary.complete = true;
@@ -865,9 +868,18 @@ struct D3d12RenderBridge::Impl {
             const auto found = resources.find(transition.pResource);
             if (found == resources.end() || !trackedState(found->second.desc.Format)) continue;
             const auto& desc = found->second.desc;
-            auto& state = recording(list).summary.endStates[found->second.identity];
+            auto& summary = recording(list).summary;
+            auto& state = summary.endStates[found->second.identity];
             const bool whole = transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
-                (transition.Subresource == 0 && desc.MipLevels == 1 && !(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
+                (transition.Subresource == 0 && desc.MipLevels == 1 && desc.DepthOrArraySize == 1 &&
+                    (!(desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) || desc.Format == DXGI_FORMAT_R32_TYPELESS));
+            if (whole && !(barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) &&
+                desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
+                transition.StateBefore == D3D12_RESOURCE_STATE_UNORDERED_ACCESS &&
+                (transition.StateAfter & D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) {
+                summary.resolvedHdrWidth = static_cast<UINT>(desc.Width);
+                summary.resolvedHdrHeight = desc.Height;
+            }
             if (whole && !(barrier.Flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY)) {
                 state = transition.StateAfter;
             } else {
@@ -1188,7 +1200,7 @@ struct D3d12RenderBridge::Impl {
                 summaries.push_back(it == state->recordings.end() ? nullptr : &it->second.summary);
             }
             const SubmissionSummary sub{summaries, state->mainSwap, swapIt->second.backBuffer};
-            plan = planSplice(sub, swapW, swapH, state->settings.allowLegacyComposite, state->settings.allowArkeComposite);
+            plan = planSplice(sub, swapW, swapH, state->settings.allowLegacyComposite, state->settings.allowArkeComposite, cam.rayTraced);
             if (plan) {
                 auto recordedCamera = plan->depthCamera;
                 if (plan->mode == RenderMode::ArkeShaderpack) {
@@ -1435,7 +1447,8 @@ struct D3d12RenderBridge::Impl {
                     }
                     const bool canRunHostHiZ = plan->mode != RenderMode::VanillaClassicDx12 &&
                         !plan->useHardwareDepthTest && att.hostSampleCount == 1 &&
-                        att.sceneDepthSrv.has_value() && att.sceneDepthComputeReadable;
+                        att.sceneDepthSrv.has_value() && att.sceneDepthComputeReadable &&
+                        plan->depthTarget.width == plan->colorTarget.width && plan->depthTarget.height == plan->colorTarget.height;
                     if (!canRunHostHiZ) {
                         v2Opts.enableHiZ = false;
                     }
@@ -1469,10 +1482,15 @@ struct D3d12RenderBridge::Impl {
                 view.sceneDepthIsReverseZ = false;
                 view.enableDepthCompare = att.sceneDepthSrv.has_value() || att.hostDsv.has_value();
                 view.clearDepthOnly = liveRadius > 0.0F;
+                view.scaledSceneDepth = plan->depthTarget.width != plan->colorTarget.width ||
+                    plan->depthTarget.height != plan->colorTarget.height;
                 // Classic terrain already contains native fog at the end of its view range.
                 // Fade in the depth-tested LOD surface before that fog reaches the sky colour.
                 if (view.clearDepthOnly && plan->mode == RenderMode::VanillaClassicDx12 && std::isfinite(cam.renderDistance))
                     view.classicFogDistance = std::max(0.0F, cam.renderDistance);
+                if (view.clearDepthOnly && cam.distanceFogAtNativeEdge &&
+                    (plan->mode == RenderMode::VanillaDeferredHdr || plan->mode == RenderMode::ArkeL1Composite))
+                    view.shadedFogDistance = std::max(0.0F, cam.renderDistance);
                 view.depthEpsilon = 1.25F;
 
                 view.rightHanded = cam.proj[11] < 0.0F;

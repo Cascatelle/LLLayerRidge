@@ -30,7 +30,7 @@ struct Config {
     std::optional<std::array<std::int32_t, 5>> debugWatchedLodNode;
     unsigned meshWorkers = 2;
     bool allowLegacyComposite = true;
-    bool allowArkeComposite = false;
+    bool allowArkeComposite = true;
     bool lodHiZ = true;
     bool debugLegacyProjectedError{};
     bool debugDisableCachedPrefetch{};

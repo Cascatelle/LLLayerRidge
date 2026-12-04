@@ -41,10 +41,10 @@ LLLayerRidge（3LR）在 Minecraft 基岩版的原版视距之外绘制地形和
 | 宿主管线 | 远景如何融入画面 |
 | --- | --- |
 | 原版 Classic DX12 | 可用兼容路径绘制远景，使用原版深度缓冲遮挡，支持 1× 和 2× MSAA。 |
-| 原版灵动视效（Vibrant Visuals） | 可用旧 HDR 兼容路径，尚未接入原生地形通道。 |
+| 原版灵动视效（Vibrant Visuals） | 在 HDR 场景中按原版深度绘制远景，在原版视距末端过渡以减少地面白雾。 |
 | Arke 0.1.0 + Photon 1.4 适配包 | 优先使用配对相机的材质与深度输入；它不是原生地形提交。 |
-| Arke 0.1.0 + 其他光影包 | 没有远景输入的包可手动开启末端合成。远景沿用模组着色，使用光影包的深度和天空采样。 |
-| 原版光追（DXR） | 未接入宿主光追场景，不标为支持。 |
+| Arke 0.1.0 + 其他光影包 | 提供可读场景深度和最终颜色的包可以自动使用末端合成。远景使用模组着色和光影包的天空采样。 |
+| 原版光追（DXR） | 在光追场景完成调色后、绘制界面前合成远景，原版近景通过主视角深度遮挡远景。远景使用模组着色；光追反射、阴影和间接照明仍由原版场景几何决定。 |
 
 **使用 Photon 1.4。** 在 Arke 中选择 `Photon-v1.4-LLLayerRidge.zip`。从自己的 Photon 原包生成这个文件时，在仓库根目录运行下面的命令，再把生成的 ZIP 放进实例的 `mods/arke/shaderpacks/`。生成器保留原包。
 
@@ -78,8 +78,8 @@ py -3 tools/prepare_photon_arke.py photon_v1.4.zip Photon-v1.4-LLLayerRidge.zip
 | --- | --- | --- |
 | `enableLiveLod` | `true` | F10。启停实时世界会话，要求渲染桥开启且 `pocMode` 为 `off`。 |
 | `lodRadiusChunks` | `128` | 暂停菜单或 F10。范围 16–4,096。更改后按新半径重新调度和预导入。 |
-| `allowCompatibilityFallback` | `true` | F10。允许原版 Classic／灵动视效兼容合成。 |
-| `allowArkeComposite` | `false` | F10。为没有远景输入的 Arke 包启用末端合成，需要可读取的深度、对应相机和天空颜色。适配包继续使用自己的远景输入。 |
+| `allowCompatibilityFallback` | `true` | F10。允许原版 Classic、灵动视效和 RTX 的远景合成。 |
+| `allowArkeComposite` | `true` | F10。为没有远景输入的 Arke 包启用末端合成，需要可读取的深度、对应相机和天空颜色。适配包继续使用自己的远景输入。 |
 | `lodHiZ` | `true` | 暂停菜单或 F10。控制可用宿主深度路径的远景 Hi-Z；不关闭原有深度遮挡。 |
 | `panelLanguage` | `zh-CN` | 在暂停菜单里切换语言并应用；也可设为 `en-US` 后按 F10。 |
 | `traceNativeTerrainBuild` | `false` | 重启。仅供隔离调试，记录少量原版区块建网格样本，不提交 3LR 地形。 |

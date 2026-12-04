@@ -1,6 +1,7 @@
 #include "rd_bridge/live/splice_planner.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <unordered_set>
 #include <utility>
@@ -187,6 +188,56 @@ std::optional<SplicePlan> deferredPlan(const SubmissionSummary& sub, UINT w, UIN
     return fallback;
 }
 
+// The DXR world has a rasterized primary-visibility depth prepass. Its D32 depth
+// survives ray dispatch, bloom and the scene resolve. The later D24 surface is
+// for the fullscreen resolve and UI, and must never be used for world occlusion.
+std::optional<SplicePlan> rayTracedPlan(const SubmissionSummary& sub, UINT w, UINT h) {
+    const PassSummary* world{};
+    std::uint64_t clearedDepth{};
+    std::uint64_t resolvedColor{};
+    bool hdrResolved{};
+    for (std::size_t i = 0; i < sub.lists.size(); ++i) {
+        if (!sub.lists[i]) continue;
+        const auto& list = *sub.lists[i];
+        if (world && resolvedColor && ((list.resolvedHdrWidth == w && list.resolvedHdrHeight == h) ||
+            (list.resolvedHdrWidth == world->depth.width && list.resolvedHdrHeight == world->depth.height))) hdrResolved = true;
+        for (const auto& pass : list.passes) {
+            const auto& depth = pass.depth;
+            const bool viewportShape = depth.width && depth.height && depth.width <= w && depth.height <= h &&
+                std::abs(double(depth.width) * h - double(depth.height) * w) <= std::max(w, h);
+            const bool sceneDepth = depth.resource && depth.identity && viewportShape && depth.samples == 1 && depth.shaderReadable &&
+                depth.format == DXGI_FORMAT_R32_TYPELESS && depth.viewFormat == DXGI_FORMAT_D32_FLOAT;
+            if (sceneDepth && pass.clearDepth) {
+                clearedDepth = *pass.clearDepth == 1.0F ? depth.identity : 0;
+                world = nullptr;
+                resolvedColor = 0;
+                hdrResolved = false;
+            }
+            if (!pass.draws) continue;
+            if (!pass.colorCount && sceneDepth && depth.identity == clearedDepth && !depth.depthReadOnly) {
+                world = &pass;
+                continue;
+            }
+            if (!world || pass.colorCount != 1) continue;
+            const auto& color = pass.colors[0];
+            if (depth.identity == clearedDepth && hostColor(color, depth.width, depth.height)) {
+                resolvedColor = color.identity;
+                continue;
+            }
+            if (!resolvedColor) continue;
+            if (hdrResolved && hostColor(color, w, h) && color.identity != resolvedColor &&
+                fullSize(depth, w, h) && depth.viewFormat == DXGI_FORMAT_D24_UNORM_S8_UINT &&
+                (!color.swapChainIndex || swapColor(sub, color))) {
+                // Require the scene resolve to occupy its own list, before the HUD.
+                if (sub.lists[i]->passes.size() != 1) return {};
+                return makePlan(sub, i + 1, RenderMode::VanillaRayTracedComposite, color,
+                    world->depth, false, kDepthWrite, world->camera);
+            }
+        }
+    }
+    return {};
+}
+
 std::optional<SplicePlan> classicPlan(const SubmissionSummary& sub, UINT w, UINT h) {
     struct SceneDraws {
         const Attachment* color{};
@@ -236,12 +287,13 @@ std::optional<SplicePlan> classicPlan(const SubmissionSummary& sub, UINT w, UINT
 } // namespace
 
 std::optional<SplicePlan> planSplice(const SubmissionSummary& sub, UINT swapW, UINT swapH, bool allowLegacyComposite,
-                                     bool allowArkeComposite) {
+                                     bool allowArkeComposite, bool rayTraced) {
     if (!swapW || !swapH || std::ranges::any_of(sub.lists, [](const auto* list) {
             return list && !list->complete;
         })) return {};
     if (auto arke = arkePlan(sub, swapW, swapH, allowArkeComposite); arke.recognized) return std::move(arke.plan);
     if (!allowLegacyComposite) return {};
+    if (rayTraced) return rayTracedPlan(sub, swapW, swapH);
     auto deferred = deferredPlan(sub, swapW, swapH);
     if (deferred) return deferred;
     return classicPlan(sub, swapW, swapH);

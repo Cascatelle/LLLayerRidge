@@ -8,7 +8,7 @@
 
 namespace horizon::render {
 
-enum class RenderMode { VanillaClassicDx12, VanillaDeferredHdr, ArkeL1Composite, ArkeShaderpack, StandaloneViewer };
+enum class RenderMode { VanillaClassicDx12, VanillaDeferredHdr, ArkeL1Composite, ArkeShaderpack, StandaloneViewer, VanillaRayTracedComposite };
 
 // Row-major storage, row vectors, D3D clip-space Z in [0, 1].
 using Matrix4 = std::array<float, 16>;
@@ -28,12 +28,14 @@ struct FrameViewContext {
     bool enableDepthCompare{true};
     bool clearDepthOnly{};
     float terrainRadius{}; // Horizontal extent of live terrain, zero for unbounded previews.
+    float shadedFogDistance{}; // Depth-tested transition into the host HDR or shaderpack fog band.
     float classicFogDistance{}; // Classic MSAA's native fog band, in blocks. Zero keeps clear samples only.
     float depthEpsilon{0.05F}; // Positive view-space units.
     std::optional<bool> rightHanded; // Defaults to RH in Bedrock modes and LH in StandaloneViewer.
     bool outputSrgbEncode{};
     bool outputHdr10{};
     bool hostSkySrgb{true};
+    bool scaledSceneDepth{}; // Full-view scene depth at a different internal rendering resolution.
     bool useHostSkyFog{};
     bool flipHostTexturesY{};
     float outputRadianceScale{1.0F};

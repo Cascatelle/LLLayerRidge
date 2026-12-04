@@ -35,6 +35,8 @@ static const uint FlipHostTexturesY = 64u;
 static const uint ClassicSkyRemainder = 128u;
 static const uint OutputHdr10 = 256u;
 static const uint HostSkySrgb = 512u;
+static const uint ScaledSceneDepth = 1024u;
+static const uint ShadedFogBand = 2048u;
 
 float4 VSMain(uint index : SV_VertexID) : SV_Position {
     float2 uv = float2((index << 1u) & 2u, index & 2u);
@@ -79,7 +81,7 @@ float4 terrainColor(int2 pixel, float depth) {
     // Moonlit stone lies below the daylight threshold in linear color. Preserve
     // its texture while fading the filter to zero in complete darkness.
     float moonlight = 1.0 - smoothstep(0.05, 0.24, skyLightScale);
-    if (classicFogDistance > 0.0) strength *= 1.0 - moonlight;
+    if (classicFogDistance > 0.0 && (depthFlags & ShadedFogBand) == 0u) strength *= 1.0 - moonlight;
     else strength = max(strength, moonlight * smoothstep(0.00045, 0.0028, value));
     if (strength == 0) return center;
     const int2 offsets[4] = {int2(-1,0),int2(1,0),int2(0,-1),int2(0,1)};
@@ -105,7 +107,9 @@ bool insideTerrainRadius(float3 pos) {
 
 float classicCoverage(float3 viewPosition) {
     // Hold the foreground at native depth, then crossfade before the final fogged samples.
-    return smoothstep(0.72, 0.97, length(viewPosition) / classicFogDistance);
+    float fraction = length(viewPosition) / classicFogDistance;
+    if ((depthFlags & ShadedFogBand) != 0u) return smoothstep(0.38, 0.68, fraction);
+    return smoothstep(0.72, 0.97, fraction);
 }
 
 float4 PSMain(float4 position : SV_Position) : SV_Target0 {
@@ -123,7 +127,13 @@ float4 PSMain(float4 position : SV_Position) : SV_Target0 {
         hostPixel.y = int(viewport.y + viewport.w) - 1 - int(local.y);
     }
     if ((depthFlags & HasSceneDepth) != 0u) {
-        float scene = sceneDepth.Load(int3(hostPixel, 0));
+        int2 depthPixel = hostPixel;
+        if ((depthFlags & ScaledSceneDepth) != 0u) {
+            uint width, height;
+            sceneDepth.GetDimensions(width, height);
+            depthPixel = min(int2(local / viewport.zw * float2(width, height)), int2(width, height) - 1);
+        }
+        float scene = sceneDepth.Load(int3(depthPixel, 0));
         // 本帧原版已写入的最远深度也属于原版。实时覆盖必须与硬件深度路径一致，
         // 不能把清屏值附近的一整段 D24 深度当成天空。
         if ((depthFlags & ClearDepthOnly) != 0u) {
@@ -136,7 +146,11 @@ float4 PSMain(float4 position : SV_Position) : SV_Target0 {
             float zLod = viewSpaceZ(ndc, lod, inverseLodProjection);
             float zScene = viewSpaceZ(ndc, scene, inverseSceneProjection);
             if ((depthFlags & ClearDepthOnly) != 0u) {
-                if (classicFogDistance <= 0.0 || zLod - min(0.125,viewEpsilon) > zScene) discard;
+                // Deferred jitter can shift a sloped native surface within one pixel.
+                // Keep the allowance bounded so nearer objects still own their depth.
+                float tolerance = (depthFlags & ShadedFogBand) != 0u
+                    ? clamp(fwidth(zScene), 0.125, 0.5) : 0.125;
+                if (classicFogDistance <= 0.0 || zLod - min(tolerance,viewEpsilon) > zScene) discard;
                 float4 view = mul(float4(ndc,lod,1.0),inverseLodProjection);
                 coverage = classicCoverage(view.xyz / view.w);
                 if (coverage <= 0.0) discard;

@@ -45,6 +45,7 @@ struct CommandListSummary {
     // A null value means a split barrier is pending or the whole-resource state is ambiguous.
     std::unordered_map<std::uint64_t, std::optional<D3D12_RESOURCE_STATES>> endStates;
     std::optional<Attachment> shaderpackInput; // Full-target clear with the Horizon protocol signature.
+    UINT resolvedHdrWidth{}, resolvedHdrHeight{}; // FP16 ray output transitioned from UAV to shader input.
     bool complete{true};
     bool suspendsRenderPass{};
     bool resumesRenderPass{};
@@ -72,6 +73,6 @@ struct SplicePlan {
 
 [[nodiscard]] std::optional<SplicePlan> planSplice(
     const SubmissionSummary& sub, UINT swapW, UINT swapH, bool allowLegacyComposite = true,
-    bool allowArkeComposite = false);
+    bool allowArkeComposite = false, bool rayTraced = false);
 
 } // namespace horizon::rd::live

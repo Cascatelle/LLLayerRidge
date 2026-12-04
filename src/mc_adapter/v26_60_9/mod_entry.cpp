@@ -13,6 +13,7 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 #include "loading_hud.hpp"
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/options/IOptionRegistry.h"
+#include "mc/options/GraphicsMode.h"
 #include "pre_generation.hpp"
 #include "mc/server/ServerLevel.h"
 #include "snapshot_adapter.hpp"
@@ -96,6 +97,30 @@ namespace probe = rd::probe;
 
 using Registry = ll::mod::ModManagerRegistry;
 using ModEvent = Registry::ModCallbackType;
+
+// Bedrock can update these during the draw (for example during a biome transition).
+// Restore only the value borrowed by this call, preserving new values from the host.
+template <typename T>
+struct ScopedFogOffset {
+    T& value;
+    T original, adjusted;
+    ScopedFogOffset(T& destination, T offset)
+        : value(destination), original(value), adjusted(value + offset) { value = adjusted; }
+    ~ScopedFogOffset() { if (value == adjusted) value = original; }
+};
+
+bool isNativeDistanceFog(const LevelRendererPlayer& player) {
+    const auto& fog = *player.mCurrentDistanceFog;
+    const float native = player.mRenderDistance;
+    const auto& control = *player.mFogControl;
+    // Bedrock can resolve a render-relative setting into blocks before renderLevel.
+    // A pack's shorter, fixed fog should keep its own visibility range.
+    const float endBlocks = fog.mType == FogDistanceSetting::DistanceType::Render ? fog.mEnd * native : fog.mEnd;
+    return std::isfinite(native) && native > 0.0F && std::abs(endBlocks - native) <= 0.5F &&
+        std::isfinite(fog.mStart) && fog.mEnd >= fog.mStart &&
+        std::isfinite(player.mBaseFogStart) && std::isfinite(player.mBaseFogEnd) &&
+        std::isfinite(control.x) && std::isfinite(control.y);
+}
 
 bool hasSpecialFog(const LevelRendererPlayer& player) {
     return player.mFogWasUnderwaterLastCheck || player.mFogWasUnderLavaLastCheck ||
@@ -232,7 +257,7 @@ public:
     bool unload() noexcept;
 
     [[nodiscard]] std::optional<probe::SampleStamp> setupCameraStamp() noexcept;
-    void onRenderLevel(const LevelRenderer& renderer, const FrameRenderObject& frame) noexcept;
+    float onRenderLevel(const LevelRenderer& renderer, const FrameRenderObject& frame) noexcept;
     void onSetupCamera(probe::SampleStamp stamp, const LevelRendererPlayer& player, float argument) noexcept;
     void onSetupFog(LevelRendererPlayer& player, float intensity) noexcept;
     void onWillChangeDimension() noexcept;
@@ -422,7 +447,23 @@ private:
 LL_TYPE_INSTANCE_HOOK(RenderLevelHook, ll::memory::HookPriority::High, LevelRenderer,
                       &LevelRenderer::renderLevel, void, ScreenContext& screen, const FrameRenderObject& frame) {
     probe::HookActivity activity;
-    HorizonMod::instance().onRenderLevel(*this, frame);
+    auto& mod = HorizonMod::instance();
+    const float offset = mod.onRenderLevel(*this, frame);
+    const auto& player = mLevelRendererPlayer;
+    if (offset <= 0.0F) {
+        origin(screen, frame);
+        return;
+    }
+    // The biome setting can already be resolved to blocks while shader fog control
+    // is still relative to the native radius. Borrow both representations for this view.
+    auto& setting = *player->mCurrentDistanceFog;
+    const float relative = offset / player->mRenderDistance;
+    const float distanceOffset = setting.mType == FogDistanceSetting::DistanceType::Render ? relative : offset;
+    const float baseOffset = player->mBaseFogEnd <= 2.0F ? relative : offset;
+    auto& control = *player->mFogControl;
+    ScopedFogOffset start(setting.mStart, distanceOffset), end(setting.mEnd, distanceOffset);
+    ScopedFogOffset baseStart(player->mBaseFogStart, baseOffset), baseEnd(player->mBaseFogEnd, baseOffset);
+    ScopedFogOffset shaderControl(control, glm::vec2(control.y <= 2.0F ? relative : offset));
     origin(screen, frame);
 }
 
@@ -1060,7 +1101,8 @@ std::optional<probe::SampleStamp> HorizonMod::setupCameraStamp() noexcept {
     return probe::stamp(probe_->worldEpoch());
 }
 
-void HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRenderObject& frame) noexcept {
+float HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRenderObject& frame) noexcept {
+    float airFogOffset{};
     observe([&] {
 
         const bool reloadDown = (GetAsyncKeyState(config_.reloadConfigHotkeyVk) & 0x8000) != 0;
@@ -1116,12 +1158,24 @@ void HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRenderO
             cs.skyHorizonColor = {toLin(mainView.skyHorizonColor[0]), toLin(mainView.skyHorizonColor[1]), toLin(mainView.skyHorizonColor[2])};
             cs.renderDistance = mainView.renderDistance;
             cs.inLevel = true;
+            cs.rayTraced = renderer.mClientInstance.getOptions().getGraphicsMode() == GraphicsMode::RayTraced;
             cs.worldEpoch = sample.stamp.worldEpoch;
             cs.qpc = sample.stamp.qpc;
             const bool restricted = mainView.cameraUnderLiquid || hasSpecialFog(player);
             if (restricted) renderBridge_->suspendDrawing();
             if (engine_) updateLiveWorld(renderer, mainView, cs);
             if (restricted) cs.drawLod = false;
+            if (cs.inLevel && cs.drawLod && !restricted && liveEnabled_ && liveDimension_ == 0 &&
+                cs.rain <= 0.001F && cs.rainTarget <= 0.001F) {
+                cs.distanceFogAtNativeEdge = isNativeDistanceFog(player);
+                if (cs.distanceFogAtNativeEdge && renderBridge_->usingVanillaPipeline()) {
+                    const auto draw = renderBridge_->v2FrameStats();
+                    const float native = player.mRenderDistance;
+                    if (draw.worldEpoch == cs.worldEpoch && draw.drawnNodes) {
+                        airFogOffset = std::clamp(cs.liveRadiusBlocks - native, 0.0F, std::min(2.0F * native, 160.0F));
+                    }
+                }
+            }
             renderBridge_->publishCamera(cs);
 
             if (config_.pocMode != "off") {
@@ -1137,6 +1191,7 @@ void HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRenderO
         probe_->recordFrame(std::move(sample));
         pollCapture(frameSeq, renderer, camera);
     });
+    return airFogOffset;
 }
 
 void HorizonMod::onSetupCamera(probe::SampleStamp stamp, const LevelRendererPlayer& player, float argument) noexcept {
@@ -1693,6 +1748,14 @@ void HorizonMod::pollCapture(std::uint64_t frame, const LevelRenderer& renderer,
         sampleNearby(renderer, *camera, probe_->worldEpoch());
     }
 
+    if (const auto& player = renderer.mLevelRendererPlayer) {
+        const auto& air = *player->mCurrentDistanceFog;
+        const auto& control = *player->mFogControl;
+        if (auto mod = ll::mod::NativeMod::current()) mod->getLogger().info(
+            "LLLayerRidge capture fog type={} start={} end={} base=({},{}) control=({},{}) native={}",
+            static_cast<int>(air.mType), air.mStart, air.mEnd, player->mBaseFogStart,
+            player->mBaseFogEnd, control.x, control.y, player->mRenderDistance);
+    }
     const auto reason = armed_ == Trigger::File ? "trigger_file" :
                         armed_ == Trigger::Hotkey ? "hotkey" : "auto_after_frames";
     std::optional<probe::FrameProbe::CompletedLodDraw> completedDraw;

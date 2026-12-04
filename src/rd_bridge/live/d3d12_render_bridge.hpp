@@ -28,7 +28,7 @@ struct CameraState {
     std::array<double, 3> cameraPosDouble{};
     std::array<float, 3> fogColor{}, skyHorizonColor{};
     float renderDistance{}, liveRadiusBlocks{};
-    bool inLevel{};
+    bool inLevel{}, rayTraced{}, distanceFogAtNativeEdge{};
     std::int64_t worldEpoch{}, qpc{};
     std::array<float, 3> sunDirection{-0.45F, 0.8F, -0.35F};
     float skyLightScale{1.0F}, ambientLight{0.18F};

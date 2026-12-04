@@ -146,6 +146,8 @@ constexpr std::uint32_t kFlipHostTexturesY = 64;
 constexpr std::uint32_t kClassicSkyRemainder = 128;
 constexpr std::uint32_t kOutputHdr10 = 256;
 constexpr std::uint32_t kHostSkySrgb = 512;
+constexpr std::uint32_t kScaledSceneDepth = 1024;
+constexpr std::uint32_t kShadedFogBand = 2048;
 
 D3D12_ROOT_PARAMETER constants(UINT shaderRegister, UINT count, D3D12_SHADER_VISIBILITY visibility) {
     D3D12_ROOT_PARAMETER parameter{};
@@ -861,7 +863,7 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
         compositeConstants.viewport = {view.viewport.TopLeftX, view.viewport.TopLeftY,
                                        view.viewport.Width, view.viewport.Height};
         compositeConstants.sceneClearValue = view.sceneDepthClearValue;
-        compositeConstants.classicFogDistance = view.classicFogDistance;
+        compositeConstants.classicFogDistance = std::max(view.classicFogDistance, view.shadedFogDistance);
         compositeConstants.skyLightScale = view.skyLightScale;
         compositeConstants.terrainRadius = view.terrainRadius;
         compositeConstants.worldXInView = {view.view[0],view.view[1],view.view[2],0.0F};
@@ -870,6 +872,7 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
             (view.sceneDepthIsReverseZ ? kSceneReverseZ : 0U) | (view.clearDepthOnly ? kClearDepthOnly : 0U) |
             (rightHanded ? kRightHanded : 0U) | (view.outputSrgbEncode ? kOutputSrgbEncode : 0U) |
             (view.outputHdr10 ? kOutputHdr10 : 0U) | (view.hostSkySrgb ? kHostSkySrgb : 0U) |
+            (view.scaledSceneDepth ? kScaledSceneDepth : 0U) | (view.shadedFogDistance > 0 ? kShadedFogBand : 0U) |
             (hostColor ? kUseHostSkyFog : 0U) | (view.flipHostTexturesY ? kFlipHostTexturesY : 0U);
         compositeConstants.fogEnd = view.fogEnd;
         compositeConstants.fogColorStart = {view.fogColor[0], view.fogColor[1], view.fogColor[2], view.fogStart};

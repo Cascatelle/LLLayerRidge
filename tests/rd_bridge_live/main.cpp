@@ -88,6 +88,43 @@ void testSplicePlannerAllModes() {
     const void* swap = reinterpret_cast<const void*>(0x1000);
     const auto sc0 = fakeAtt(0x2000, 1, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, W, H, 1, AttachmentName::Other, swap, 0);
 
+    {
+        const auto worldDepth = fakeAtt(0x3400, 31, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_D32_FLOAT, W, H);
+        const auto worldColor = fakeAtt(0x3500, 32, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, W, H);
+        const auto uiDepth = fakeAtt(0x3600, 33, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D24_UNORM_S8_UINT, W, H, 2);
+        auto final = worldColor;
+        final.identity = 34;
+        final.samples = 2;
+        std::array<CommandListSummary, 6> frame{};
+        auto& clear = frame[0].passes.emplace_back();
+        clear.depth = worldDepth; clear.clearDepth = 1.0F;
+        auto& terrain = frame[1].passes.emplace_back();
+        terrain.depth = worldDepth; terrain.draws = 74; terrain.hasDepthBinding = true;
+        auto& color = frame[2].passes.emplace_back();
+        color = terrain; color.colors[0] = worldColor; color.colorCount = 1;
+        frame[3].resolvedHdrWidth = W; frame[3].resolvedHdrHeight = H;
+        auto& resolve = frame[4].passes.emplace_back();
+        resolve.colors[0] = final; resolve.colorCount = 1; resolve.depth = uiDepth;
+        resolve.hasDepthBinding = true; resolve.draws = 1;
+        frame[5].passes.push_back(resolve);
+        const std::array<const CommandListSummary*,6> lists{&frame[0],&frame[1],&frame[2],&frame[3],&frame[4],&frame[5]};
+        const auto match = [&] { return planSplice({lists,swap,0},W,H,true,false,true); };
+        const auto plan = match();
+        require(plan && plan->mode == RenderMode::VanillaRayTracedComposite && plan->insertBeforeIndex == 5 &&
+            plan->depthTarget.identity == worldDepth.identity && !plan->useHardwareDepthTest,
+            "DXR must preserve primary scene depth and composite before HUD");
+        for (auto* pass : {&clear,&terrain,&color}) { pass->depth.width /= 2; pass->depth.height /= 2; }
+        color.colors[0].width /= 2; color.colors[0].height /= 2;
+        require(match().has_value(), "DXR must accept the matching scaled scene depth");
+        frame[3].resolvedHdrWidth = 0;
+        require(!match(), "Missing ray output must not match a UI resolve");
+        frame[3].resolvedHdrWidth = W;
+        clear.clearDepth = 0.0F;
+        require(!match(), "Reverse-Z must not be interpreted as clear at one");
+        clear.clearDepth = 1.0F;
+        frame[3].endStates[worldDepth.identity] = std::nullopt;
+        require(!match(), "DXR must reject incomplete world depth transitions");
+    }
     std::array<CommandListSummary, 3> arkeFrame;
     // 1. Arke + Photon 1.4 topology (CL[6] Arke Iris -> CL[7..9] Bedrock HUD)
     {
@@ -315,7 +352,8 @@ struct GpuHarness {
     // Draw the near half of the synthetic scene. A second rectangle clear with a
     // different depth would itself violate the resource's optimized clear value.
     auto drawOccluder(D3D12_CPU_DESCRIPTOR_HANDLE dsv, UINT w, UINT h, UINT samples,
-                      std::optional<float> recessedDepth = {}, UINT sampleMask = UINT_MAX) {
+                      std::optional<float> recessedDepth = {}, UINT sampleMask = UINT_MAX,
+                      DXGI_FORMAT depthFormat = DXGI_FORMAT_D24_UNORM_S8_UINT) {
         constexpr char shader[] = R"(float4 main(uint i : SV_VertexID) : SV_Position {
             float2 uv = float2((i << 1) & 2, i & 2);
             return float4(uv * float2(2, -2) + float2(-1, 1), 0.5, 1);
@@ -338,7 +376,7 @@ struct GpuHarness {
         desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
         desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
         desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        desc.DSVFormat = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        desc.DSVFormat = depthFormat;
         desc.SampleMask = sampleMask;
         desc.SampleDesc.Count = samples;
         ComPtr<ID3D12PipelineState> pso;
@@ -743,6 +781,41 @@ void testGpuRhWindingAndOcclusion(UINT& nextAdapter) {
         require(rightPx[0] > 120 && rightPx[1] > 90, "SRV test: right half (sky=1.0) must show RH gold LOD monolith");
         std::cout << "PASS GPU RH winding + SRV Standard-Z occlusion (left=" << (int)leftPx[0] << "," << (int)leftPx[1] << "," << (int)leftPx[2]
                   << " right=" << (int)rightPx[0] << "," << (int)rightPx[1] << "," << (int)rightPx[2] << ")\n";
+
+        {
+            D3D12_CLEAR_VALUE clear{DXGI_FORMAT_D32_FLOAT, {}};
+            clear.DepthStencil.Depth = 1.0F;
+            auto lowDepth = makeTex(gpu.device.Get(), W/2, H/2, DXGI_FORMAT_R32_TYPELESS, 1,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, &clear);
+            ComPtr<ID3D12DescriptorHeap> dsv, srv;
+            check(gpu.device->CreateDescriptorHeap(&dsvHd,IID_PPV_ARGS(&dsv)), "scaled D32 DSV");
+            check(gpu.device->CreateDescriptorHeap(&srvHd,IID_PPV_ARGS(&srv)), "scaled R32 SRV");
+            D3D12_DEPTH_STENCIL_VIEW_DESC dd{};
+            dd.Format = DXGI_FORMAT_D32_FLOAT; dd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+            D3D12_SHADER_RESOURCE_VIEW_DESC sd{};
+            sd.Format = DXGI_FORMAT_R32_FLOAT; sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; sd.Texture2D.MipLevels = 1;
+            const auto dsvHandle = dsv->GetCPUDescriptorHandleForHeapStart();
+            gpu.device->CreateDepthStencilView(lowDepth.Get(),&dd,dsvHandle);
+            gpu.device->CreateShaderResourceView(lowDepth.Get(),&sd,srv->GetCPUDescriptorHandleForHeapStart());
+            check(gpu.alloc->Reset(),"scaled allocator");
+            check(gpu.list->Reset(gpu.alloc.Get(),nullptr),"scaled list");
+            gpu.list->ClearRenderTargetView(att.rtv,clrColor.Color,0,nullptr);
+            gpu.list->ClearDepthStencilView(dsvHandle,D3D12_CLEAR_FLAG_DEPTH,1,0,0,nullptr);
+            const auto scaledOccluder = gpu.drawOccluder(dsvHandle,W/2,H/2,1,{},UINT_MAX,DXGI_FORMAT_D32_FLOAT);
+            auto ready = toSrv;
+            ready.Transition.pResource = lowDepth.Get();
+            gpu.list->ResourceBarrier(1,&ready);
+            auto scaled = view; scaled.scaledSceneDepth = true; scaled.clearDepthOnly = true;
+            auto output = att; output.sceneDepthSrv = srv->GetCPUDescriptorHandleForHeapStart();
+            output.submissionFence = gpu.nextFence + 1;
+            renderer.recordLodPass(gpu.list.Get(),scaled,output);
+            gpu.runAndWait(); renderer.collectCompleted(output.submissionFence);
+            const auto frame = readbackRgba(gpu,colorTex.Get(),W,H,D3D12_RESOURCE_STATE_RENDER_TARGET);
+            require(frame[(H/2*W+3*W/8)*4] == leftPx[0] && frame[(H/2*W+5*W/8)*4] > 120,
+                "Scaled D32 scene depth must protect the left foreground at output resolution");
+            std::cout << "PASS scaled DXR primary visibility protects native foreground\n";
+        }
 
         check(gpu.alloc->Reset(), "Reset clear-depth-only allocator");
         check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset clear-depth-only list");

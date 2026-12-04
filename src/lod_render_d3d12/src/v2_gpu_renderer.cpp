@@ -289,6 +289,8 @@ constexpr std::uint32_t kCompFlipHostTexturesY = 64;
 constexpr std::uint32_t kCompClassicSkyRemainder = 128;
 constexpr std::uint32_t kCompOutputHdr10 = 256;
 constexpr std::uint32_t kCompHostSkySrgb = 512;
+constexpr std::uint32_t kCompScaledSceneDepth = 1024;
+constexpr std::uint32_t kCompShadedFogBand = 2048;
 
 struct FreeSpan {
     std::uint32_t offsetQuads{};
@@ -1751,7 +1753,7 @@ struct V2GpuRenderer::Impl {
         drawCb.viewProjection = lodViewProj;
         drawCb.fogColorStart = {view.fogColor[0], view.fogColor[1], view.fogColor[2], view.fogStart};
         drawCb.fogEndPadding = {view.fogEnd, view.ambientLight,
-                                mode == RenderMode::VanillaClassicDx12 ? view.classicFogDistance : 0.0F, view.rain};
+                                view.classicFogDistance, view.rain};
         drawCb.sunAndSkyLight = {view.sunDirection[0], view.sunDirection[1], view.sunDirection[2], view.skyLightScale};
         const auto refl = view.skyHorizonColor.value_or(view.fogColor);
         drawCb.reflectionSky = refl;
@@ -2066,7 +2068,7 @@ struct V2GpuRenderer::Impl {
             comp.fogEnd = view.fogEnd;
             comp.fogColorStart = {view.fogColor[0], view.fogColor[1], view.fogColor[2], view.fogStart};
             comp.outputRadianceScale = view.outputRadianceScale;
-            comp.classicFogDistance = view.classicFogDistance;
+            comp.classicFogDistance = std::max(view.classicFogDistance, view.shadedFogDistance);
             comp.skyLightScale = view.skyLightScale;
             comp.terrainRadius = view.terrainRadius;
             if (hasSrvDepth) comp.depthFlags |= kCompHasSceneDepth;
@@ -2077,6 +2079,8 @@ struct V2GpuRenderer::Impl {
             if (view.outputHdr10) comp.depthFlags |= kCompOutputHdr10;
             if (view.useHostSkyFog && attachments.hostColorSrv) comp.depthFlags |= kCompUseHostSkyFog;
             if (view.hostSkySrgb) comp.depthFlags |= kCompHostSkySrgb;
+            if (view.scaledSceneDepth) comp.depthFlags |= kCompScaledSceneDepth;
+            if (view.shadedFogDistance > 0) comp.depthFlags |= kCompShadedFogBand;
             if (view.flipHostTexturesY) comp.depthFlags |= kCompFlipHostTexturesY;
 
             auto* compPso = getCompositePso(attachments.rtvFormat,
