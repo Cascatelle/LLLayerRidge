@@ -9,8 +9,9 @@ struct GpuNodeRecord {
                               // y = childMask | (childrenReadyMask << 8) | (octantMaskInResidentParent << 16),
                               // z = parentSlot (0xFFFFFFFF if root),
                               // w = diagnostic node key hash
-    uint4 octantStarts[9];    // 逐簇起点：分量 c 是八分区在通道 c 的起始四边形，[8] 为末尾哨兵
+    uint clusterIndex;
 };
+struct ClusterRanges { uint4 starts[9]; };
 
 struct IndirectDrawArgs {
     uint nodeSlot;
@@ -63,6 +64,7 @@ bool insideCullRadius(float2 nearestXZ) {
 }
 
 StructuredBuffer<GpuNodeRecord> nodes : register(t0);
+StructuredBuffer<ClusterRanges> clusters : register(t2);
 Texture2D<float> hiZPyramid : register(t1);
 
 RWStructuredBuffer<IndirectDrawArgs> argsOpaque : register(u0);
@@ -209,8 +211,9 @@ void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
     // Hierarchical LOD selection: walk all resident ancestors (max 9 hops for LOD 0..9)
     // so parent and descendants never double-draw and never punch holes.
     const bool inView = aabbInFrustum(bmin, bmax);
-    // Out-of-view leaves have neither draws nor child requests. Avoid walking their ancestors.
-    if (!inView && (node.hierarchy.y & 255u) == 0u) {
+    // Prepare a nearby ring for turns, progressively coarser coverage farther away.
+    const float prefetchReach = lodParams.z > 0.0 ? 256.0 * node.originRelAndScale.w : 256.0;
+    if (!inView && ((node.hierarchy.y & 255u) == 0u || dot(clampedXZ, clampedXZ) > prefetchReach * prefetchReach)) {
         if (watched) InterlockedOr(cullStats[0].watchedFlags, 7u << 2u);
         InterlockedAdd(cullStats[0].frustumCulled, 1u);
         return;
@@ -268,15 +271,11 @@ void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
                 InterlockedAdd(cullStats[0].lodSkipped, 1u);
                 return;
             }
-            // 实时视距内主动请求细节；视锥只决定绘制，不决定地形是否加载。
-            const bool streamInRadius = lodParams.z > 0.0;
-            const bool nearbyCoverage = dot(clampedXZ, clampedXZ) <= 256.0 * 256.0;
             const uint windowOffset = slot >= requestWindowStart ? slot - requestWindowStart
                 : configFlags.x - requestWindowStart + slot;
             // 被父级覆盖的零面分支仍由既有 CPU 缺页转发处理，避免重复请求。
             const bool mayRequest = !coveredByAncestor || (flags & 16u) == 0u;
-            if (mayRequest && windowOffset < requestWindowSize &&
-                (streamInRadius || nearbyCoverage || inView)) {
+            if (mayRequest && windowOffset < requestWindowSize) {
                 uint reqIdx = 0u;
                 InterlockedAdd(cullStats[0].pageMissCount, 1u, reqIdx);
                 if (reqIdx < limits.y) {
@@ -342,8 +341,8 @@ void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
             if (yieldedOctants & (1u << oct)) continue;
             [unroll]
             for (uint channel = 0u; channel < 4u; ++channel) {
-                const uint begin = node.octantStarts[oct][channel];
-                const uint end = node.octantStarts[oct + 1u][channel];
+                const uint begin = clusters[node.clusterIndex].starts[oct][channel];
+                const uint end = clusters[node.clusterIndex].starts[oct + 1u][channel];
                 appendDraw(channel, slot, end - begin, begin);
             }
         }

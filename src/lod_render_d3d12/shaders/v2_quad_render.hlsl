@@ -5,7 +5,7 @@ struct GpuNodeRecord {
     uint4 channelOffsets;
     uint4 channelCounts;
     uint4 hierarchy;
-    uint4 octantStarts[9]; // per-octant start quad, one component per channel; [8] is the end sentinel
+    uint clusterIndex;
 };
 
 struct GpuQuadStyle {

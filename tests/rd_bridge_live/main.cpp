@@ -2126,6 +2126,20 @@ void testV2B1B2B3() {
         const auto outsideRadius = drawLodUpdate([](std::uint64_t) {});
         require(outsideRadius.drawnNodes == 0 && renderer.takePageRequests().empty(),
                 "Off-screen prefetch must respect the configured radius");
+        opts.maxRadiusBlocks = 4096.0F;
+        drawLodUpdate([&](std::uint64_t fence) {
+            renderer.clearNodes(fence);
+            behind.key.z = -16;
+            require(renderer.upsertNode(gpu.list.Get(), 23, behind, fence), "Upload distant off-screen fine parent");
+        });
+        require(renderer.takePageRequests().empty(), "Distant fine prefetch must leave capacity for the current view");
+        drawLodUpdate([&](std::uint64_t fence) {
+            renderer.clearNodes(fence);
+            behind.key.lod = 3;
+            behind.key.z = -4;
+            require(renderer.upsertNode(gpu.list.Get(), 23, behind, fence), "Upload coarse parent at the same distance");
+        });
+        require(!renderer.takePageRequests().empty(), "Distant coarse coverage must still prefetch for turns");
         std::cout << "PASS stationary off-screen refinement request inside live radius\n";
 
         renderer.setWorldEpoch(24);
@@ -2135,7 +2149,7 @@ void testV2B1B2B3() {
         const auto flood = drawLodUpdate([&](std::uint64_t fence) {
             renderer.clearNodes(fence);
             for (int i = 0; i < requestCount; ++i) {
-                behind.key = {0xCAFEULL, 0, 1, i % 23, 0, i / 23};
+                behind.key = {0xCAFEULL, 0, 1, i % 8 - 4, i / 64 - 4, (i / 8) % 8 - 4};
                 require(renderer.upsertNode(gpu.list.Get(), 24, behind, fence), "Upload request saturation fixture");
             }
         });

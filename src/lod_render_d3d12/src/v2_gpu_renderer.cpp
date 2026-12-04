@@ -191,10 +191,11 @@ struct GpuNodeRecord {
     std::array<std::uint32_t, 4> channelOffsets{};
     std::array<std::uint32_t, 4> channelCounts{};
     std::array<std::uint32_t, 4> hierarchy{};
-    /// 逐簇起始四边形：元素 o 的分量 c 是八分区 o 在通道 c 的起点，下标 8 为末尾哨兵。
-    std::array<std::array<std::uint32_t, 4>, 9> octantStarts{};
+    std::uint32_t clusterIndex{UINT_MAX};
 };
-static_assert(sizeof(GpuNodeRecord) == 96 + 144);
+static_assert(sizeof(GpuNodeRecord) == 100);
+using ClusterRanges = std::array<std::array<std::uint32_t, kChannelCount>, 9>;
+static_assert(sizeof(ClusterRanges) == 144);
 
 struct GpuIndirectDrawArgs {
     std::uint32_t nodeSlot{};
@@ -467,7 +468,7 @@ struct V2GpuRenderer::Impl {
 
         // 2. Select & Cull Root Signature & PSO
         {
-            D3D12_DESCRIPTOR_RANGE srvRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
+            D3D12_DESCRIPTOR_RANGE srvRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0};
             D3D12_DESCRIPTOR_RANGE uavRange{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 7, 0, 0, 0};
             std::array<D3D12_ROOT_PARAMETER, 3> params{};
             params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -1168,9 +1169,10 @@ struct V2GpuRenderer::Impl {
     }
 
     // Slot ownership, coverage and quad ranges only change when a resident mesh changes.
-    void rebuildNodeHierarchy(const V2PassOptions& options) {
+    void rebuildNodeHierarchy(ID3D12GraphicsCommandList* list, const V2PassOptions& options, std::uint64_t fence) {
         const auto count = resident.size();
         records.assign(std::max<std::size_t>(1, count), {});
+        std::vector<ClusterRanges> clusters;
         // Evaluate each resident subtree once, independent of upload/slot order. A
         // meshless interior can replace the parent only if all required octants
         // have coverage; a zero-quad unknown leaf is still not coverage.
@@ -1231,13 +1233,35 @@ struct V2GpuRenderer::Impl {
             auto& r = records[i];
             r.channelOffsets = node.channelOffsets;
             r.channelCounts = node.channelCounts;
-            for (std::size_t oct = 0; oct < r.octantStarts.size(); ++oct)
-                for (std::size_t ch = 0; ch < 4; ++ch) r.octantStarts[oct][ch] = node.octantStarts[ch][oct];
+            if (node.key.lod && node.quadCapacity && std::ranges::all_of(
+                    std::array<std::size_t, 4>{0, 1, 2, 3},
+                    [&](auto ch) { return node.octantStarts[ch][8] == node.channelCounts[ch]; })) {
+                r.clusterIndex = static_cast<std::uint32_t>(clusters.size());
+                auto& ranges = clusters.emplace_back();
+                for (std::size_t oct = 0; oct < ranges.size(); ++oct)
+                    for (std::size_t ch = 0; ch < kChannelCount; ++ch) ranges[oct][ch] = node.octantStarts[ch][oct];
+            }
 
             r.hierarchy[1] = node.childMask | (static_cast<std::uint32_t>(readyMask) << 8U) |
                 (parentOctantMask << 16U);
             r.hierarchy[2] = parentSlot;
         }
+        // Only clustered parents need ranges. Leaves and camera motion do not add table traffic.
+        if (clusters.empty()) clusters.emplace_back();
+        const auto bytes = clusters.size() * sizeof(ClusterRanges);
+        auto staging = makeBuffer(device, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
+        auto gpu = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COPY_DEST);
+        void* mapped = nullptr;
+        check(staging->Map(0, nullptr, &mapped), "Map cluster ranges");
+        std::memcpy(mapped, clusters.data(), bytes);
+        staging->Unmap(0, nullptr);
+        list->CopyBufferRegion(gpu.Get(), 0, staging.Get(), 0, bytes);
+        const auto barrier = transition(gpu.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        list->ResourceBarrier(1, &barrier);
+        deferredResources.push_back({std::move(staging), fence});
+        if (clusterBuffer) deferredResources.push_back({std::move(clusterBuffer), fence});
+        clusterBuffer = std::move(gpu);
+        clusterCount = static_cast<UINT>(clusters.size());
     }
 
     void uploadNodeRecords(ID3D12GraphicsCommandList* list, const FrameViewContext& view,
@@ -1247,7 +1271,7 @@ struct V2GpuRenderer::Impl {
         outSlotKeys.resize(count);
         const auto hierarchyOptions = std::pair{options.enableLodSelection, options.debugLegacyReady};
         if (cachedHierarchyOptions != hierarchyOptions || records.size() != std::max<std::size_t>(1, count)) {
-            rebuildNodeHierarchy(options);
+            rebuildNodeHierarchy(list, options, fence);
             cachedHierarchyOptions = hierarchyOptions;
         }
 
@@ -1335,10 +1359,7 @@ struct V2GpuRenderer::Impl {
                     }
                 }
             }
-            const bool clustered = node.key.lod > 0 && std::ranges::all_of(
-                std::array<std::size_t, 4>{0, 1, 2, 3},
-                [&](std::size_t ch) { return node.octantStarts[ch][8] == node.channelCounts[ch]; });
-            if (clustered && (node.quadCapacity != 0)) flags |= 64U;
+            if (r.clusterIndex != UINT_MAX) flags |= 64U;
             r.hierarchy[0] = flags;
             r.hierarchy[3] = options.traceSelectedKeys ? static_cast<std::uint32_t>(NodeKeyHash{}(node.key)) : 0u;
         }
@@ -1707,7 +1728,7 @@ struct V2GpuRenderer::Impl {
         std::memcpy(frameSlot.cbMapped + sizeof(CullConstants), &drawCb, sizeof(drawCb));
 
         // Bind Select & Cull descriptors (t0=nodes, t1=hiZ; u0..u6).
-        const UINT selSrvIdx = allocDesc(2);
+        const UINT selSrvIdx = allocDesc(3);
         {
             D3D12_SHADER_RESOURCE_VIEW_DESC nSrv{};
             nSrv.Format = DXGI_FORMAT_UNKNOWN;
@@ -1716,6 +1737,9 @@ struct V2GpuRenderer::Impl {
             nSrv.Buffer.NumElements = static_cast<UINT>(std::max<std::size_t>(1, resident.size()));
             nSrv.Buffer.StructureByteStride = sizeof(GpuNodeRecord);
             device->CreateShaderResourceView(nodeBuffer.Get(), &nSrv, cpuHandle(selSrvIdx + 0));
+            nSrv.Buffer.NumElements = clusterCount;
+            nSrv.Buffer.StructureByteStride = sizeof(ClusterRanges);
+            device->CreateShaderResourceView(clusterBuffer.Get(), &nSrv, cpuHandle(selSrvIdx + 2));
 
             D3D12_SHADER_RESOURCE_VIEW_DESC hSrv{};
             hSrv.Format = DXGI_FORMAT_R32_FLOAT;
@@ -2217,6 +2241,7 @@ struct V2GpuRenderer::Impl {
         megaStats.residentQuads = 0;
         surfaces = {};
         atlasBuffer.Reset();
+        clusterBuffer.Reset();
         hasPrevFrameDepth = false;
         return true;
     }
@@ -2261,6 +2286,8 @@ struct V2GpuRenderer::Impl {
 
     std::vector<ResidentNode> resident;
     std::vector<GpuNodeRecord> records;
+    ComPtr<ID3D12Resource> clusterBuffer;
+    UINT clusterCount{};
     std::optional<std::pair<bool, bool>> cachedHierarchyOptions;
     std::unordered_map<NodeKey, std::uint32_t, NodeKeyHash> keyToSlot;
     std::vector<std::uint32_t> freeNodeSlots;
