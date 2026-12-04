@@ -253,7 +253,8 @@ struct alignas(256) DrawFrameConstants {
     std::array<float, 3> reflectionSky{};
     std::uint32_t animationTick{};
     float displayBrightness{0.5F};
-    std::array<float, 3> padFrame{};
+    float shaderpackRadius{};
+    std::array<float, 2> padFrame{};
 };
 
 constexpr std::size_t kPackHeaderOffset =
@@ -1759,6 +1760,7 @@ struct V2GpuRenderer::Impl {
         drawCb.reflectionSky = refl;
         drawCb.animationTick = view.animationTick;
         drawCb.displayBrightness = view.displayBrightness;
+        drawCb.shaderpackRadius = view.terrainRadius > 0.0F ? view.terrainRadius : options.maxRadiusBlocks;
         std::memcpy(frameSlot.cbMapped + sizeof(CullConstants), &drawCb, sizeof(drawCb));
 
         // Bind select/cull descriptors (t0=nodes, t1=Hi-Z, t2=octant ranges, u0..u6).

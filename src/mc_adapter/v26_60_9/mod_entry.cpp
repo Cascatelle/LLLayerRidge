@@ -367,7 +367,7 @@ private:
                 config.allowArkeComposite});
             auto pass = renderBridge_->v2PassOptions();
             pass.enableHiZ = config.lodHiZ;
-            pass.blockDetailDistance = 64.0F * 16.0F;
+            pass.blockDetailDistance = 128.0F * 16.0F;
             // 缺页仍优先加载；移动触发细化时不能在细页到齐前撤掉已有地表。
             pass.waitForFineCoverage = false;
             pass.debugLegacyProjectedError = config.debugLegacyProjectedError;

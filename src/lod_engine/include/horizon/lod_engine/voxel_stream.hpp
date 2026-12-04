@@ -58,7 +58,7 @@ class VoxelStream {
     struct Candidate {
         Key key;
         bool outsideView;
-        double distance;
+        double distanceInCellsSq;
         bool requested{};
         bool committedDemand{};
     };

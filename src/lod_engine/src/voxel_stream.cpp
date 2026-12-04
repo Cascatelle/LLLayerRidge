@@ -80,7 +80,10 @@ VoxelStream::Candidate VoxelStream::RankingView::rank(Key key) const {
     const double width = 32u << group.lod;
     const auto gap = [width](double eye, double lo) { return eye - std::clamp(eye, lo, lo + width); };
     const double dx = gap(camera.x, start[0]), dy = gap(camera.y, start[1]), dz = gap(camera.z, start[2]);
-    Candidate candidate{key, false, dx*dx + dy*dy + dz*dz};
+    // Rank the detail a replacement restores. Raw distance starves entire ridges
+    // behind nearer single-block pages in a wide field of view.
+    const double cellArea = double(1u << (2u * key.lod));
+    Candidate candidate{key, false, (dx*dx + dy*dy + dz*dz) / cellArea};
     if (coneScale > 0) {
         const double x = start[0] + width*0.5 - camera.x, y = start[1] + width*0.5 - camera.y;
         const double z = start[2] + width*0.5 - camera.z;
@@ -99,7 +102,7 @@ bool VoxelStream::CandidateOrder::operator()(const Candidate& a, const Candidate
     if (aRoot != bRoot) return aRoot;
     if (a.outsideView != b.outsideView) return !a.outsideView;
     if (a.requested != b.requested) return a.requested;
-    if (a.distance != b.distance) return a.distance < b.distance;
+    if (a.distanceInCellsSq != b.distanceInCellsSq) return a.distanceInCellsSq < b.distanceInCellsSq;
     if (a.key.lod != b.key.lod) return a.key.lod > b.key.lod;
     // 同优先级的邻区先按父页成组，让工作线程合力完成一次接管。
     if (a.requested && !aRoot) {
@@ -386,11 +389,11 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         return (!deliveryBlocked && !retiring_.empty()) || (meshWorkers_ && meshWorkers_->ready());
 
     const RankingView view(camera);
-    // 同一视区优先保留粗覆盖；瞄准时，视锥外的细分不能挤掉视锥内的细节。
+    // An ancestor covers its descendants at a lower distance in cell units and wins ties.
     const auto evictionPriority = [](const Candidate& a, const Candidate& b) {
         if (a.outsideView != b.outsideView) return !a.outsideView;
-        if (a.key.lod != b.key.lod) return a.key.lod > b.key.lod;
-        return a.distance < b.distance;
+        if (a.distanceInCellsSq != b.distanceInCellsSq) return a.distanceInCellsSq < b.distanceInCellsSq;
+        return a.key.lod > b.key.lod;
     };
     bool rankedVictims = false;
     std::vector<Candidate> victims;

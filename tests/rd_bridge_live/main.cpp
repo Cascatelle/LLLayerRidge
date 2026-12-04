@@ -2751,6 +2751,26 @@ void testV2B1B2B3() {
                     "ArkeShaderpack counts low: opaquePx={} cutoutPx={} waterOverBedPx={} header=({},{},{},{})",
                     opaquePx, cutoutPx, waterOverBedPx, px[0][0], px[0][1], px[0][2], px[0][3]));
             }
+            // Leave node culling wide open so this also checks pages that straddle the stream edge.
+            vSp.terrainRadius = 40.0F;
+            check(gpu.alloc->Reset(), "Reset radius allocator");
+            check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset radius list");
+            attSp.submissionFence = gpu.nextFence + 1;
+            spRenderer.recordPass(gpu.list.Get(), vSp, attSp, oSp, gpu.queue.Get());
+            gpu.runAndWait();
+            spRenderer.collectCompleted(attSp.submissionFence);
+            const auto limited = readbackRgba(gpu, spTarget.Get(), W, H, D3D12_RESOURCE_STATE_RENDER_TARGET, 16);
+            std::vector<std::array<float, 4>> rim(W * H);
+            std::memcpy(rim.data(), limited.data(), rim.size() * sizeof(rim.front()));
+            unsigned removed{}, retained{}, removedWater{};
+            for (unsigned i = 4; i < W*H; ++i) {
+                if (px[i][3] > 0.0F) {
+                    if (rim[i][3] > 0.0F) ++retained;
+                    else ++removed;
+                }
+                if (px[i][2] < 0.0F && rim[i][2] >= 0.0F) ++removedWater;
+            }
+            require(removed && retained && removedWater, "A straddling page must export only in-range land and water");
             std::cout << "PASS B3 ArkeShaderpack RGBA32F Export (header=" << px[0][0]
                       << ", opaquePx=" << opaquePx << ", cutoutPx=" << cutoutPx
                       << ", waterOverBedPx=" << waterOverBedPx << ", restore=ok)\n";

@@ -34,7 +34,8 @@ cbuffer FrameConstants : register(b1) {
     float3 reflectionSky;
     uint animationTick;
     float displayBrightness;
-    float3 padFrame;
+    float shaderpackRadius;
+    float2 padFrame;
 };
 
 StructuredBuffer<GpuNodeRecord> nodes : register(t0);
@@ -365,7 +366,13 @@ TranslucentOutput PSTranslucent(VSOutput input) {
 }
 
 // ArkeShaderpack RGBA32F export ABI (matches docs/ARKE_SHADERPACK.md & lod_opaque.hlsl bit-for-bit).
+void clipShaderpackRadius(float2 relativeXZ) {
+    // A coarse page can span thousands of blocks past the streamable disk.
+    if (shaderpackRadius > 0.0) clip(shaderpackRadius * shaderpackRadius - dot(relativeXZ, relativeXZ));
+}
+
 float4 packShaderpackSurface(VSOutput input, bool isCutout) {
+    clipShaderpackRadius(input.relativePosition.xz);
     bool isTranslucent = (input.styleFlags & 4u) != 0u;
     float4 albedo = sampleQuadAlbedo(input, isCutout, isTranslucent);
     uint3 rgb = uint3(round(saturate(toSrgb(albedo.rgb)) * 255.0));
@@ -397,6 +404,7 @@ float4 PSShaderpackCutout(VSOutput input) : SV_Target0 {
 
 // Only blue is written (D3D12_COLOR_WRITE_ENABLE_BLUE) so the submerged bed's R/G/A survive.
 float4 PSShaderpackWater(VSOutput input) : SV_Target0 {
+    clipShaderpackRadius(input.relativePosition.xz);
     float3 tint = saturate(toSrgb(input.color.rgb));
     uint3 rgb = uint3(round(tint * float3(7.0, 15.0, 7.0)));
     uint tint10 = rgb.x | (rgb.y << 3u) | (rgb.z << 7u);

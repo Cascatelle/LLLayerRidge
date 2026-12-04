@@ -728,6 +728,33 @@ void testCpuMeshStream(const fs::path& path, unsigned repeats = 1, bool wide = f
     }
 }
 
+void testWideViewRefinement(const fs::path& path) {
+    using namespace horizon::lod::v2;
+    auto store = NodeStore::openShared(path);
+    auto near = section(0, 25, 3, "minecraft:stone");
+    auto ridge = section(0, 60, 3, "minecraft:stone");
+    const std::array<const SubChunkSnapshot*, 2> snapshots{&near, &ridge};
+    store->ingest(kWorld, 0, snapshots);
+    const auto nearLeaf = leafKey(kWorld, 0, near);
+    const auto ridgeChild = parentKey(parentKey(leafKey(kWorld, 0, ridge)));
+    WorldSessionConfig config;
+    config.worldHash = kWorld;
+    config.worldEpoch = 1;
+    config.lodRadiusChunks = 128;
+    config.nodeRequests = [&](auto) { return std::vector{nearLeaf, ridgeChild}; };
+    std::vector<NodeKey> delivered;
+    config.nodeOutput = [&](auto, NodeKey key, const auto* node, const auto&, const auto&) {
+        if (node && (key == nearLeaf || key == ridgeChild)) delivered.push_back(key);
+        return true;
+    };
+    VoxelStream stream(store, config);
+    const Camera camera{.epoch=1, .dimension=0, .x=8, .y=55, .z=0, .verticalProjectionScale=1.4F, .forwardZ=1};
+    ColorLut colors;
+    for (int i = 0; i < 16; ++i) stream.publish(camera, colors);
+    check(delivered == std::vector{ridgeChild, nearLeaf},
+          "An unzoomed ridge must refine before a nearer leaf with smaller screen-space error");
+}
+
 void testScopedResidency(const fs::path& path) {
     using namespace horizon::lod::v2;
     auto store = NodeStore::openShared(path);
@@ -2014,6 +2041,7 @@ int main(int argc, char** argv) {
         testLateDemandKeepsPriority(scratch.path / "v2" / "late-demand.mdb");
         testPendingMeshEdit(scratch.path / "v2" / "pending-edit.mdb");
         testCpuMeshStream(scratch.path/"v2"/"cpu-stream.mdb");
+        testWideViewRefinement(scratch.path/"v2"/"wide-view.mdb");
         testScopedResidency(scratch.path/"v2"/"scoped.mdb");
         testSavedSourceMisses(scratch.path/"v2"/"saved-misses.mdb");
         testAutoColumnRepairPolicy();
