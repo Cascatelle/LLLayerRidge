@@ -328,6 +328,8 @@ void testPackBlockModels() {
     const auto fern = colors.lookup("minecraft:fern").faces[0] & 65535u;
     const auto& canopy = *colors.atlas();
     const auto pairedFace = canopy.distantLeaves.at(leaf);
+    check(canopy.faces.at(leaf-1).back() == 0x80800080U && canopy.faces.at(fern-1).back() == 0x800000ffU,
+          "Leaf mips filter authored RGB and coverage independently even when a fern shares the sprite");
     check(!canopy.distantLeaves.contains(fern) && (canopy.faces.at(leaf-1)[15] >> 24) == 0 &&
           canopy.faces.at(pairedFace-1)[15] == 0xffff0000,
           "Only the leaf pairs its near cutout with the pack's opaque blue texel");

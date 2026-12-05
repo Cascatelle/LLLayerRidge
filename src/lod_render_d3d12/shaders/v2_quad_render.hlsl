@@ -297,6 +297,11 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent) {
         if (blend > 0.0) tex = lerp(tex, sampleAtlasTrilinear(next, uv, mip), blend);
         bool maskedTint = (input.faceTexture & (1u << 17u)) != 0u;
         albedo.rgb = tex.rgb * lerp(1.0, input.color.rgb, maskedTint ? tex.a : 1.0);
+        if ((input.styleFlags & 2048u) != 0u) {
+            // The native terrain pass multiplies the leaf sprite and biome tint before sRGB decoding.
+            float3 tint = lerp(1.0, toSrgb(input.color.rgb), maskedTint ? tex.a : 1.0);
+            albedo.rgb = fromSrgb(toSrgb(tex.rgb) * tint);
+        }
         if (isCutout) {
             // 草叶缩成少量像素时，mip 平均透明度会吞掉整株；近处保持原阈值。
             const bool grass = (input.styleFlags & 256u) != 0u;
@@ -416,6 +421,7 @@ float4 packShaderpackSurface(VSOutput input, bool isCutout) {
     uint2 normalEnc = uint2(round(saturate(oct * 0.5 + 0.5) * 255.0));
     uint2 lightEnc = uint2(round(saturate(input.light) * 15.0));
     uint material = (input.styleFlags & 16u) != 0u ? 3u :
+                    (input.styleFlags & 2048u) != 0u ? 4u :
                     (isCutout || ((input.styleFlags & 2u) != 0u) || ((input.faceTexture & (1u << 18u)) != 0u)) ? 1u : 0u;
     uint coverage = uint(round(saturate(albedo.a) * 255.0));
     uint occlusion = uint(round(saturate(input.ao) * 255.0));

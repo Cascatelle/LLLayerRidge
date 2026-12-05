@@ -208,6 +208,7 @@ inline constexpr std::uint32_t kStyleFlagGrass = 1U << 8U;
 // slot 4 the normal, slot 5 the texture. boxMinMax / textureTintRgb store four UV pairs.
 inline constexpr std::uint32_t kStyleFlagModelFace = 1U << 9U;
 inline constexpr std::uint32_t kStyleFlagSingleSidedCutout = 1U << 10U;
+inline constexpr std::uint32_t kStyleFlagFoliage = 1U << 11U;
 inline constexpr std::uint32_t kStyleFlagCrossedPlant = 1U << 5U;
 inline constexpr std::uint32_t kStyleFlagNonFullBox = 1U << 3U;
 

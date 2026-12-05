@@ -84,7 +84,7 @@ struct TexelSum {
     }
 };
 
-TextureSample bakeFrame(const unsigned char* pixels, int w, int h, bool tintMask) {
+TextureSample bakeFrame(const unsigned char* pixels, int w, int h, bool tintMask, bool foliage = false) {
     static const auto linear = [] {
         std::array<double, 256> lut{};
         for (std::size_t i = 0; i < lut.size(); ++i) {
@@ -105,11 +105,14 @@ TextureSample bakeFrame(const unsigned char* pixels, int w, int h, bool tintMask
                 for (int sx = int(x0); sx < x1; ++sx) {
                     const double area = dy * (std::min(x1, sx + 1.0) - std::max(x0, double(sx)));
                     const auto* p = pixels + 4 * (sy * w + sx);
-                    const double weight = area * (tintMask ? 255 : p[3]);
+                    // The native foliage atlas filters straight RGBA. Bedrock leaf sprites
+                    // carry shaded RGB even in transparent texels; alpha still controls coverage.
+                    const double weight = area * (tintMask || foliage ? 255 : p[3]);
                     sum.area += area;
                     sum.alpha += area * p[3];
                     sum.weight += weight;
-                    for (int c = 0; c < 3; ++c) sum.rgb[c] += linear[p[c]] * weight;
+                    for (int c = 0; c < 3; ++c)
+                        sum.rgb[c] += (foliage ? p[c] / 255.0 : linear[p[c]]) * weight;
                 }
             }
         }
@@ -124,9 +127,10 @@ TextureSample bakeFrame(const unsigned char* pixels, int w, int h, bool tintMask
             if (sum.weight > 0) {
                 for (int c = 0; c < 3; ++c) {
                     const auto value = std::clamp(sum.rgb[c] / sum.weight, 0.0, 1.0);
-                    const auto srgb = value <= 0.0031308 ? value * 12.92 : 1.055 * std::pow(value, 1 / 2.4) - 0.055;
-                    pixel |= static_cast<std::uint32_t>(std::lround(srgb * 255)) << (8 * c);
-                    if (n == 1) sample.average[c] = float(value);
+                    const auto srgb = foliage ? value : value <= 0.0031308 ? value * 12.92 : 1.055 * std::pow(value, 1 / 2.4) - 0.055;
+                    const auto channel = static_cast<std::uint32_t>(std::lround(srgb * 255));
+                    pixel |= channel << (8 * c);
+                    if (n == 1) sample.average[c] = float(foliage ? linear[channel] : value);
                 }
             }
             sample.mips[offset++] = pixel;
@@ -146,7 +150,8 @@ TextureSample bakeFrame(const unsigned char* pixels, int w, int h, bool tintMask
     return sample;
 }
 
-std::vector<TextureSample> readTexture(std::span<const unsigned char> bytes, bool tintMask, bool animated) {
+std::vector<TextureSample> readTexture(std::span<const unsigned char> bytes, bool tintMask, bool animated,
+                                       std::vector<TextureSample>* foliageFrames) {
     if (bytes.empty()) return {};
     int w{}, h{}, channels{};
     const auto size = static_cast<int>(bytes.size());
@@ -160,8 +165,11 @@ std::vector<TextureSample> readTexture(std::span<const unsigned char> bytes, boo
     const int count = animated ? h / frameHeight : 1;
     std::vector<TextureSample> frames;
     frames.reserve(count);
-    for (int i = 0; i < count; ++i)
-        frames.push_back(bakeFrame(pixels.get() + std::size_t(i) * frameHeight * w * 4, w, frameHeight, tintMask));
+    for (int i = 0; i < count; ++i) {
+        const auto* frame = pixels.get() + std::size_t(i) * frameHeight * w * 4;
+        frames.push_back(bakeFrame(frame, w, frameHeight, tintMask));
+        if (foliageFrames) foliageFrames->push_back(bakeFrame(frame, w, frameHeight, false, true));
+    }
     return frames;
 }
 
@@ -428,6 +436,15 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
         }
     }
     // Declarations and image overrides may come from different pack layers.
+    std::set<std::string> foliagePaths;
+    std::map<std::string, std::vector<TextureSample>> foliageSamples;
+    for (const auto& [id, keys] : faces) {
+        if (!isLeafBlock(id)) continue;
+        for (const auto& key : keys) {
+            if (auto it = paths.find(key); it != paths.end()) foliagePaths.insert(it->second);
+            if (auto it = flipbooks.find(key); it != flipbooks.end()) foliagePaths.insert(it->second.path);
+        }
+    }
     std::set<std::string> external;
     for (const auto& [_, path] : paths)
         if (!path.empty() && !path.starts_with("textures/blocks/")) external.insert(path);
@@ -440,11 +457,14 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
         const auto archivePath = layer / "__brarchive" / "textures" / "blocks.brarchive";
         const auto loose = layer / "textures" / "blocks";
         const auto accept = [&](const std::string& key, const fs::path& file, const std::string& entry, std::span<const unsigned char> data) {
-            auto frames = readTexture(data, key == "textures/blocks/grass_side", animatedPaths.contains(key));
+            std::vector<TextureSample> foliage;
+            auto frames = readTexture(data, key == "textures/blocks/grass_side", animatedPaths.contains(key),
+                                      foliagePaths.contains(key) ? &foliage : nullptr);
             if (!frames.empty() && (frames.front().tintMask || std::ranges::any_of(frames, [](const auto& frame) {
                     return (frame.mips.back() >> 24) || std::ranges::any_of(frame.mips, [](auto rgba) { return rgba >> 24; });
                 }))) {
                 samples[key] = std::move(frames);
+                if (!foliage.empty()) foliageSamples[key] = std::move(foliage);
                 sources[key] = {file,entry,layerIndex};
             }
         };
@@ -482,7 +502,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
         result.faces = {};
         if (result.surface == SpanFlags::None) continue;
         const bool grass = id == "minecraft:grass" || id == "minecraft:grass_block";
-        const bool leaves = id == "minecraft:leaves" || id == "minecraft:leaves2" || id.ends_with("_leaves") || id.ends_with("_leaves_flowered");
+        const bool leaves = isLeafBlock(id);
         for (unsigned face = 0; face < keys.size(); ++face) {
             const auto path = paths.find(keys[face]);
             if (path == paths.end()) continue;
@@ -497,7 +517,8 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
             const auto dense = leaves && opaqueEntry != opaquePaths.end() ? samples.find(opaqueEntry->second) : samples.end();
             if (found == samples.end()) found = dense;
             if (found == samples.end()) continue;
-            const auto& frames = found->second;
+            const auto leaf = leaves ? foliageSamples.find(found->first) : foliageSamples.end();
+            const auto& frames = leaf != foliageSamples.end() ? leaf->second : found->second;
             if (anim && std::ranges::any_of(anim->order, [&](unsigned i) { return i >= frames.size(); })) anim = nullptr;
             const auto& sample = frames[anim && !anim->order.empty() ? anim->order.front() : 0];
             std::optional<std::string> opaquePath;

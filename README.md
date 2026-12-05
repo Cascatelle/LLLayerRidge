@@ -70,6 +70,12 @@ py -3 tools/prepare_photon_arke.py photon_v1.4.zip Photon-v1.4-LLLayerRidge.zip
 
 各宿主保留原生天空、天气粒子和近景光照。需要运行时执行 Molang、由方块状态切换几何的排列，以及多边形网格，仍缺少通用远景烘焙。Voxy 的模型烘焙实现可供对照。[Voxy 模型烘焙](https://github.com/MCRcortex/voxy/blob/59b62bee821518e06612e1d5c2c58c487bda761d/src/main/java/me/cortex/voxy/client/core/model/bakery/SoftwareModelTextureBakery.java)
 
+### 远景画质对照
+
+画质基准取自原版高视距下的同一处景物。先关闭 3LR，调高原版视距，确认目标区块已经由游戏绘制。再调低原版视距并启用 3LR，让同一目标落入远景。两次拍摄固定存档、机位、朝向、视野、天气、游戏时间、资源包和光影设置。使用 Arke 时，原版组加载原始光影包，远景组使用由它生成的适配包。
+
+树冠对照同时查看向阳面、背光面和树叶间隙。比较颜色时只取两组都属于树叶的像素，并分别记录上午和正午的结果。对照图应标明两组的原版视距和光影模式，以便复测。
+
 ## 配置参考
 
 距离以方块计，`lodRadiusChunks` 单位为区块。快捷键采用 Windows 虚拟键码。诊断开关适用于开发和故障定位。

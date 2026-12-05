@@ -161,6 +161,33 @@ float horizonContactShadow(vec3 origin, vec3 worldNormal, vec3 rayDir) {
     }
     return 1.0 - shade;
 }
+
+// Follow the initial translucent leaf layer separately from the next blocker,
+// as Photon does for native foliage. Distances here are in view-space blocks.
+float horizonLeafShadow(vec3 origin, vec3 lightRay, out float sssDepth) {
+    float pixel = max(0.10, -origin.z * 2.0 * view_pixel_size.y / abs(gbufferProjection[1][1]));
+    float reach = max(0.25, pixel);
+    bool leftSurface = false;
+    float transmissionPath = 0.0;
+    float occlusion = 0.0;
+    for (int i = 0; i < 9; ++i) {
+        vec2 uv; float gap; bool dry;
+        if (!horizonRaySample(origin + reach * lightRay, uv, gap, dry)) break;
+        float inside = dry ? smoothstep(0.0, pixel, gap) * (1.0 - smoothstep(16.0, 20.0, gap)) : 0.0;
+        occlusion = max(occlusion, inside);
+        if (leftSurface && inside > 0.5) {
+            sssDepth = -1.0;
+            return 1.0 - occlusion;
+        }
+        if (!leftSurface) {
+            transmissionPath = reach;
+            leftSurface = inside < 0.5;
+        }
+        reach = reach * 1.65 + 0.25;
+    }
+    sssDepth = transmissionPath * 0.2;
+    return 1.0 - occlusion;
+}
 """
 
 ZOOM_AA_GLSL = """
@@ -299,6 +326,10 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
         bool inside = depth != 0.0 && depth < dithered_pos.z
 #endif
 """.rstrip())
+    if name == "include/fog/overworld/raymarched.glsl":
+        # Native lookups use the host's far plane. Exported terrain has a known endpoint beyond it.
+        source = replace_one(source, "    bool sky,\n    float skylight,", "    bool sky,\n    bool exportedSurface,\n    float skylight,")
+        return replace_one(source, "    float fog_end = far;", "    float fog_end = exportedSurface ? max(far, ray_length) : far;")
     anchor = "void main() {"
     if name == "program/c4_taa_exposure.fsh":
         anchor = "vec3 get_closest_fragment("
@@ -412,6 +443,7 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
     float depth = texelFetch(depthtex0, texel, 0).x;""")
         return replace_one(source, "    if (depth < hand_depth) {", "    if (hb.frontZ > 0.0 || depth < hand_depth) {")
     if name == "program/c0_vl.fsh":
+        source = replace_one(source, "                depth0 == 1.0,\n                skylight,", "                depth0 == 1.0,\n                hb.frontZ > 0.0,\n                skylight,")
         source = replace_one(source, "    vec4 gbuffer_data_0 =", """    float axialScale;
     vec4 surface = horizonSurface(view_texel, axialScale);
     HorizonLayers hb = horizonLayers(depth0, depth1, surface, axialScale);
@@ -427,7 +459,10 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
         view_back_pos = horizonAtZ(screen_to_view_space(vec3(uv, 0.5), true), hb.solidZ);
     vec3 scene_back_pos = view_to_scene_space(view_back_pos);""")
     if name == "program/d4_deferred_shading.fsh":
-        source = replace_one(source, "                shadow_distant = get_screen_space_shadows(", """                if (hbVisible && -position_view.z >= far) {
+        source = replace_one(source, "                shadow_distant = get_screen_space_shadows(", """                if (hbLeaf) {
+                    shadow_distant = horizonLeafShadow(position_view, view_light_dir, sss_depth_distant)
+                        * get_lightmap_light_leak_prevention(light_levels.y);
+                } else if (hbVisible && -position_view.z >= far) {
                     shadow_distant = horizonContactShadow(position_view, flat_normal, view_light_dir)
                         * smoothstep(2.0 / 15.0, 14.0 / 15.0, light_levels.y);
                 } else shadow_distant = get_screen_space_shadows(""")
@@ -436,6 +471,7 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
     vec4 hb = vec4(0.0);
     if (depth >= 1.0) hb = horizonSurface(texel, hbScale, hbTexel);
     bool hbVisible = depth >= 1.0 && hb.w > 0.0;
+    bool hbLeaf = hbVisible && (uint(max(hb.z, 0.0)) & 255u) == 4u;
     if (hbVisible) depth = max(hand_depth, horizonDepth(depth, hb.w));
 
     // Check for LoD terrain""")
@@ -446,7 +482,7 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
             albedo = horizonAlbedo(hb, hbTexel, hbScale);
             flat_normal = decode_unit_vector(vec2(nl & 255u, (nl >> 8) & 255u) / 255.0);
             light_levels = vec2((nl >> 20) & 15u, (nl >> 16) & 15u) / 15.0;
-            material_mask = kind == 1u ? 5u : kind == 3u ? 36u : 0u;
+            material_mask = (kind == 1u || hbLeaf) ? 5u : kind == 3u ? 36u : 0u;
             overlays = vec4(0.0);
         }
         uint overlay_id =""")
@@ -511,7 +547,7 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
     raise ValueError("Unsupported shader " + name)
 
 
-FILES = {"include/misc/distant_water.glsl", "include/lighting/specular_lighting.glsl", "program/gbuffers_all_translucent.fsh", "include/buffers.glsl", "include/lighting/shadows/ssrt.glsl", "program/d4_deferred_shading.fsh", "program/c0_vl.fsh",
+FILES = {"include/misc/distant_water.glsl", "include/lighting/specular_lighting.glsl", "program/gbuffers_all_translucent.fsh", "include/buffers.glsl", "include/lighting/shadows/ssrt.glsl", "include/fog/overworld/raymarched.glsl", "program/d4_deferred_shading.fsh", "program/c0_vl.fsh",
          "program/c1_blend_layers.fsh", "program/c2_dof.fsh", "program/c4_taa_exposure.fsh"}
 
 

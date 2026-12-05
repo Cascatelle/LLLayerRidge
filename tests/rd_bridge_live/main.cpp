@@ -1280,6 +1280,30 @@ void testV2B1B2B3() {
     }
 
     {
+        OwnedVoxelNode canopy{};
+        canopy.materialPalette = {"minecraft:air", "minecraft:oak_leaves", "minecraft:copper_grate"};
+        canopy.voxels.resize(kNodeVoxelCount);
+        // The upper leaf meets one edge of each target's top face.
+        for (unsigned x : {4u, 12u}) {
+            canopy.voxels[voxelIndex(x, 5, 5)].materialId = x == 4 ? 1 : 2;
+            canopy.voxels[voxelIndex(x + 1, 6, 5)].materialId = 1;
+        }
+        QuadStyleTable styles;
+        const auto mesh = buildNodeQuadMesh(canopy.view(), colors, styles);
+        unsigned checked{};
+        for (const auto packed : mesh.channels[unsigned(MaterialChannel::Cutout)]) {
+            const auto q = unpackQuad(packed);
+            if (q.face != FaceDir::PosY || q.y != 5) continue;
+            const auto flags = styles.entries()[q.styleId].channelAndFlags >> 8U;
+            require(bool(flags & kStyleFlagFoliage) == (q.x == 4), "Only leaf cubes carry the foliage material");
+            require((std::ranges::max(q.cornerAo) > 0) == (q.x == 4),
+                    "A leaf must shade the canopy without making the neighboring grate opaque");
+            ++checked;
+        }
+        require(checked == 2, "Both cutout top faces must remain visible");
+    }
+
+    {
         OwnedVoxelNode meadow{};
         meadow.materialPalette = {"minecraft:air", "minecraft:tall_grass", "minecraft:sunflower", "minecraft:water"};
         meadow.voxels.resize(kNodeVoxelCount);
@@ -2770,7 +2794,7 @@ void testV2B1B2B3() {
                     require(rgb24 <= 0xFFFFFFU && normLight <= 0xFFFFFFU && a > 1.0F && a < 256.0F,
                             "ArkeShaderpack surface pixel must pack valid 24-bit R/G and positive viewDepth A");
                     if (mat == 0U) ++opaquePx;
-                    else if (mat == 1U) ++cutoutPx;
+                    else if (mat == 4U) ++cutoutPx; // The cutout geometry in this scene is an oak canopy.
                 }
             }
             if (!(opaquePx > 2000 && cutoutPx > 10 && waterOverBedPx > 50)) {

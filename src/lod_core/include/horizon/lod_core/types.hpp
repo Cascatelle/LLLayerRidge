@@ -75,6 +75,11 @@ inline bool isFenceShape(std::uint8_t shape) noexcept {
 
 inline bool isPortalShape(std::uint8_t shape) noexcept { return (shape & 0xfe) == 0x92; }
 
+inline bool isLeafBlock(std::string_view name) noexcept {
+    return name.ends_with("_leaves") || name.ends_with("_leaves_flowered") ||
+           name == "minecraft:leaves" || name == "minecraft:leaves2";
+}
+
 inline bool isGrassPlant(std::string_view name) noexcept {
     return name == "minecraft:short_grass" || name == "minecraft:tallgrass" || name == "minecraft:fern" ||
            name == "minecraft:tall_grass" || name == "minecraft:large_fern";

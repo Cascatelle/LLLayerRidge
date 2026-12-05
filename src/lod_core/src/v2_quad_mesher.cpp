@@ -52,7 +52,7 @@ bool isCutoutMaterial(std::string_view name, const MaterialStyle& style) noexcep
     for (const auto faceTex : style.faces) {
         if ((faceTex & kFaceCutout) != 0U) return true;
     }
-    return name.ends_with("_leaves") || name == "minecraft:leaves" || name == "minecraft:leaves2" ||
+    return isLeafBlock(name) ||
            isGrassPlant(name) || isSingleFlower(name) || name == "minecraft:bamboo" ||
            isReeds(name) || name == "minecraft:seagrass" || name == "minecraft:tall_seagrass" ||
            name == "minecraft:kelp" || name == "minecraft:kelp_plant" ||
@@ -263,6 +263,7 @@ struct SampledVoxel {
     bool mainWater{};
     bool mainTranslucent{};
     bool mainCutout{};
+    bool foliage{};
     bool mainPlant{};
     bool mainStair{};
     const BlockModel* model{};
@@ -305,6 +306,7 @@ SampledVoxel classifyVoxel(const VoxelNodeView& node, const Cell& cell, const Co
             out.mainWater = (ch == MaterialChannel::Water);
             out.mainTranslucent = (ch == MaterialChannel::Translucent);
             out.mainCutout = (ch == MaterialChannel::Cutout);
+            out.foliage = out.mainCutout && isLeafBlock(name);
             out.mainStair = stairModel(name, out.mainShape);
             out.mainPlant = out.mainCutout && crossedPlant(name);
             bool nonFull = false;
@@ -544,7 +546,7 @@ std::array<std::uint8_t,4> cornerOcclusion(const Solid& solid) {
 }
 
 std::array<std::uint8_t, 4> computeFaceAo(const VoxelNodeView& node, int x, int y, int z,
-                                          std::size_t face, const MeshSamples& center) {
+                                          std::size_t face, const MeshSamples& center, bool foliage) {
     const auto& n = kFaceNormal[face];
     const auto& u = kFaceU[face];
     const auto& v = kFaceV[face];
@@ -556,7 +558,7 @@ std::array<std::uint8_t, 4> computeFaceAo(const VoxelNodeView& node, int x, int 
                                 fx + du * u[0] + dv * v[0],
                                 fy + du * u[1] + dv * v[1],
                                 fz + du * u[2] + dv * v[2], center);
-        return s.mainOpaqueFull;
+        return s.mainOpaqueFull || (foliage && s.foliage);
     };
     return cornerOcclusion(solid);
 }
@@ -663,6 +665,8 @@ std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view
     std::uint32_t flags = channel == MaterialChannel::Water ? 0u : emissionFlags(colors.emission(material));
     if (channel == MaterialChannel::Water) flags |= kStyleFlagWater;
     if (channel == MaterialChannel::Cutout) flags |= kStyleFlagCutout;
+    if (channel == MaterialChannel::Cutout && isLeafBlock(material))
+        flags |= kStyleFlagFoliage | kStyleFlagSingleSidedCutout;
     if (channel == MaterialChannel::Translucent) flags |= kStyleFlagTranslucent;
     if (stairModel(material, shape)) flags |= kStyleFlagStair;
     if (nonFull || compoundBoxShape(shape)) flags |= kStyleFlagNonFullBox;
@@ -1228,7 +1232,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                             entry.blockLight = faceBlock;
                             entry.cornerAo = (ch == MaterialChannel::Water)
                                 ? std::array<std::uint8_t, 4>{0, 0, 0, 0}
-                                : computeFaceAo(node, x, y, z, f, center);
+                                : computeFaceAo(node, x, y, z, f, center, cur.foliage);
                             if (ch == MaterialChannel::Water && f == static_cast<std::size_t>(FaceDir::PosY)) {
                                 entry.cornerAo = waterColumn(x, y, z);
                                 tintSurface(entry,x,y,z);
