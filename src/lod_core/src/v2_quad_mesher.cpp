@@ -272,6 +272,7 @@ struct SampledVoxel {
     std::uint8_t mainShape{};
     std::uint8_t skyLight{};
     std::uint8_t blockLight{};
+    std::uint8_t emission{};
     bool hasExtraWater{};
     std::uint16_t extraMaterialId{};
     std::uint8_t extraShape{};
@@ -292,6 +293,7 @@ SampledVoxel classifyVoxel(const VoxelNodeView& node, const Cell& cell, const Co
     out.mainBiomeId = cell.biomeId;
     if (cell.materialId != kAirMaterialId && cell.materialId < node.materialPalette.size()) {
         const auto& name = node.materialPalette[cell.materialId];
+        out.emission = colors.emission(name);
         const auto style = colors.lookup(name);
         if (style.surface != SpanFlags::None) {
             out.boundary = BoundaryState::Occupied;
@@ -332,6 +334,7 @@ SampledVoxel classifyVoxel(const VoxelNodeView& node, const Cell& cell, const Co
 struct MeshSamples {
     std::array<std::vector<SampledVoxel>, 7> classified;
     std::vector<std::uint16_t> indices;
+    std::array<std::vector<std::uint8_t>, 7> inferredLight;
     const VoxelNodeView& node;
     const ColorLut& colors;
 
@@ -360,11 +363,11 @@ struct MeshSamples {
         }
     }
 
-    const SampledVoxel& operator[](std::size_t i) const {
+    const SampledVoxel& rawCenter(std::size_t i) const {
         return classified[0][node.packed ? (indices.empty() ? 0 : indices[i]) : i];
     }
 
-    SampledVoxel neighbor(std::size_t face, unsigned i) const {
+    SampledVoxel rawNeighbor(std::size_t face, unsigned i) const {
         const auto& view = *node.neighbors[face];
         if (view.packed) return classified[face + 1].at(view.packed->paletteIndex(i));
         if (!view.knownEmpty && !view.voxels.empty()) return classifyVoxel(view, view.voxels[i], colors);
@@ -372,6 +375,64 @@ struct MeshSamples {
         air.owner = &view;
         return air;
     }
+
+    // Saved subchunks carry block states but can have no light layer. Work in mesh-local
+    // storage so older recorded nodes benefit without touching the player's world/cache.
+    void restoreLight() {
+        if (node.key.lod >= 4) return;
+        const int step = 1 << node.key.lod;
+        std::array<std::vector<unsigned>, 16> buckets;
+        auto add = [&](unsigned slot, unsigned index, unsigned level) {
+            auto& field = inferredLight[slot];
+            if (field.empty()) field.resize(kNodeVoxelCount);
+            if (field[index] >= level) return;
+            field[index] = static_cast<std::uint8_t>(level);
+            if (level > unsigned(step)) buckets[level].push_back(slot * kNodeVoxelCount + index);
+        };
+        for (unsigned slot = 0; slot < 7; ++slot) {
+            const auto* view = slot ? node.neighbors[slot-1] : &node;
+            if (!view || view->knownEmpty) continue;
+            if (!classified[slot].empty()) {
+                if (std::ranges::none_of(classified[slot], [&](const auto& s) { return s.emission > step; })) continue;
+            } else if (std::ranges::none_of(view->materialPalette, [&](const auto& id) { return colors.emission(id) > step; })) continue;
+            for (unsigned i = 0; i < kNodeVoxelCount; ++i) {
+                if (slot) {
+                    const unsigned face = slot - 1, shift = face < 2 ? 0 : face < 4 ? 10 : 5;
+                    const int axis = (i >> shift) & 31;
+                    if (((face & 1) ? axis : 31-axis) * step >= 15) continue;
+                }
+                const auto s = slot ? rawNeighbor(slot-1,i) : rawCenter(i);
+                if (s.emission > step) add(slot,i,s.emission);
+            }
+        }
+        constexpr int strides[]{1,1024,32};
+        for (int level=15; level>step; --level) for (auto pos : buckets[level]) {
+            const unsigned slot=pos/kNodeVoxelCount, i=pos%kNodeVoxelCount;
+            if (inferredLight[slot][i] != level) continue;
+            for (unsigned face=0; face<6; ++face) {
+                const int stride=strides[face/2], axis=(i/stride)&31, dir=(face&1)?1:-1;
+                unsigned nextSlot=slot;
+                int next=int(i)+dir*stride;
+                if (axis+dir<0 || axis+dir>=32) {
+                    if (slot && slot-1 != (face^1u)) continue;
+                    nextSlot=slot ? 0 : face+1;
+                    next-=dir*32*stride;
+                }
+                if (!inferredLight[nextSlot].empty() && inferredLight[nextSlot][next]>=level-step) continue;
+                if (nextSlot && !node.neighbors[nextSlot-1] && node.neighborState[nextSlot-1]!=BoundaryState::KnownAir) continue;
+                if (!nextSlot || node.neighbors[nextSlot-1]) {
+                    const auto s=nextSlot ? rawNeighbor(nextSlot-1,next) : rawCenter(next);
+                    if (s.boundary==BoundaryState::Unsampled || s.mainOpaqueFull) continue;
+                }
+                add(nextSlot,next,level-step);
+            }
+        }
+    }
+    SampledVoxel lit(SampledVoxel sample, unsigned slot, unsigned i) const {
+        if (!inferredLight[slot].empty()) sample.blockLight=std::max(sample.blockLight,inferredLight[slot][i]);
+        return sample;
+    }
+    SampledVoxel operator[](unsigned i) const { return lit(rawCenter(i),0,i); }
 };
 
 SampledVoxel sampleAt(const VoxelNodeView& node, int x, int y, int z, const MeshSamples& center) {
@@ -391,11 +452,12 @@ SampledVoxel sampleAt(const VoxelNodeView& node, int x, int y, int z, const Mesh
             const int nx = (x + static_cast<int>(kNodeSize)) & 31;
             const int ny = (y + static_cast<int>(kNodeSize)) & 31;
             const int nz = (z + static_cast<int>(kNodeSize)) & 31;
-            return center.neighbor(face, voxelIndex(nx, ny, nz));
+            const auto i = voxelIndex(nx,ny,nz);
+            return center.lit(center.rawNeighbor(face,i),face+1,i);
         }
         SampledVoxel out{};
         out.boundary = state;
-        return out;
+        return center.lit(out,face+1,voxelIndex((x+32)&31,(y+32)&31,(z+32)&31));
     }
     // Diagonal edge/corner outside node: treat as air for AO so boundary faces stay bright.
     SampledVoxel out{};
@@ -835,6 +897,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
     };
 
     MeshSamples center(node, colors);
+    center.restoreLight();
     std::unordered_map<const BlockModel*,CompiledModel> modelDraws;
     std::unordered_map<unsigned,unsigned> stairMasks;
     auto stairMask = [&](int x, int y, int z, unsigned shape) {
@@ -870,9 +933,9 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
         for (int y = 0; y < 32; ++y) for (int z = 0; z < 32; ++z) {
             int first = 0, end = 32;
             const auto row = voxelIndex(0, y, z);
-            while (first < end && !occupied(center[row + first])) ++first;
+            while (first < end && !occupied(center.rawCenter(row + first))) ++first;
             if (first == end) continue;
-            while (!occupied(center[row + end - 1])) --end;
+            while (!occupied(center.rawCenter(row + end - 1))) --end;
             lo = {std::min(lo[0],first), std::min(lo[1],y), std::min(lo[2],z)};
             hi = {std::max(hi[0],end), std::max(hi[1],y+1), std::max(hi[2],z+1)};
         }
@@ -1266,7 +1329,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                     p[axis] = plane;
                     p[(axis + 1) % 3] = u;
                     p[(axis + 2) % 3] = v;
-                    if (!center.neighbor(face, voxelIndex(p[0], p[1], p[2])).provenFullSolid) {
+                    if (!center.rawNeighbor(face, voxelIndex(p[0], p[1], p[2])).provenFullSolid) {
                         mesh.enclosedSolid = false;
                         break;
                     }

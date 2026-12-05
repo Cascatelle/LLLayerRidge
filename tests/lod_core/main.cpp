@@ -286,6 +286,29 @@ void testPackBlockModels() {
     }
     check(pageMesh.channels[unsigned(MaterialChannel::Opaque)].empty(),"No solid proxy may cover a mixed-material model");
 
+    // No engine light samples on either page. The source is in the adjacent page,
+    // and its light must reach only the exposed side of an opaque partition.
+    OwnedVoxelNode room, lamps;
+    room.materialPalette.push_back("minecraft:stone");
+    lamps.materialPalette.push_back("qa:signal");
+    room.voxels.resize(kNodeVoxelCount);
+    lamps.voxels.resize(kNodeVoxelCount);
+    lamps.voxels[voxelIndex(0,16,16)].materialId = 1;
+    for (int y=0; y<32; ++y) for (int z=0; z<32; ++z)
+        room.voxels[voxelIndex(29,y,z)].materialId = 1;
+    auto lampView = lamps.view();
+    auto roomView = room.view();
+    roomView.neighborState[1] = BoundaryState::Occupied;
+    roomView.neighbors[1] = &lampView;
+    const auto litRoom = buildNodeQuadMesh(roomView,colors,styles);
+    int toward{}, away{};
+    for (auto quad : litRoom.channels[unsigned(MaterialChannel::Opaque)]) {
+        const auto q = unpackQuad(quad);
+        if (q.face == FaceDir::PosX) toward = std::max(toward,int(q.blockLight));
+        if (q.face == FaceDir::NegX) away = std::max(away,int(q.blockLight));
+    }
+    check(toward==11 && away==0, "Saved emitters must light across page boundaries and respect opaque walls");
+
     // A plant can reuse the same cutout pixels as a leaf without changing at distance.
     std::ofstream(rp/"blocks.json") << R"({"oak_leaves":{"textures":"leaf"},"fern":{"textures":"plain"}})";
     std::ofstream(rp/"textures"/"terrain_texture.json") << R"({"texture_data":{

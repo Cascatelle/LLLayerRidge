@@ -15,8 +15,9 @@ vec3 horizonAxis(vec4 row) {
                           (signs & 2u) != 0u ? -1.0 : 1.0,
                           (signs & 4u) != 0u ? -1.0 : 1.0);
 }
-vec4 horizonSurface(ivec2 pixel, out float axialScale) {
+vec4 horizonSurface(ivec2 pixel, out float axialScale, out vec2 exportTexel) {
     axialScale = 1.0;
+    exportTexel = vec2(0.0);
     ivec2 extent = textureSize(colortex15, 0);
     vec2 center = vec2(pixel) + 0.5;
 #if defined TAA && defined TAAU
@@ -39,12 +40,17 @@ vec4 horizonSurface(ivec2 pixel, out float axialScale) {
     }
     ivec2 p = ivec2(floor(uv * vec2(extent)));
     p.y = extent.y - 1 - p.y;
+    exportTexel = vec2(uv.x, 1.0 - uv.y) * vec2(extent) - 0.5;
     if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, extent))) return vec4(0.0);
     vec4 sampleData = texelFetch(colortex15, p, 0);
     if (sampleData.w < 0.0) return vec4(0.0);
     sampleData.w /= axialScale;
     // Keep packed water tint and sky light untouched. Convert water distance separately.
     return sampleData;
+}
+vec4 horizonSurface(ivec2 pixel, out float axialScale) {
+    vec2 exportTexel;
+    return horizonSurface(pixel, axialScale, exportTexel);
 }
 vec4 horizonSurface(ivec2 pixel) {
     float axialScale;
@@ -57,6 +63,126 @@ float horizonDepth(float scene, float distanceZ) {
     if (scene < 1.0 || distanceZ <= 0.0) return scene;
     vec4 clip = gbufferProjection * vec4(0.0, 0.0, -distanceZ, 1.0);
     return clamp(clip.z / clip.w * 0.5 + 0.5, 0.0, 0.99999994);
+}
+"""
+
+# Probe actual axial depth, which stays valid beyond the native far plane.
+RAY_GLSL = """
+bool horizonRaySample(vec3 p, out vec2 uv, out float gap, out bool dry) {
+    gap = -1.0;
+    dry = false;
+    if (p.z >= -near) return false;
+    uv = view_to_screen_space(gbufferProjection, p, true).xy;
+    if (any(lessThan(uv, vec2(0.0))) || any(greaterThanEqual(uv, vec2(1.0)))) return false;
+    ivec2 pixel = ivec2(uv * view_res * taau_render_scale);
+    float native = texelFetch(depthtex1, pixel, 0).r;
+    float z;
+    if (native < 1.0) {
+        z = screen_to_view_space_depth(gbufferProjectionInverse, native);
+        dry = true;
+    } else {
+        float scale;
+        vec4 surface = horizonSurface(pixel, scale);
+        z = surface.w;
+        dry = surface.z >= 0.0;
+    }
+    if (z > 0.0) gap = -p.z - z;
+    return true;
+}
+"""
+
+REFLECTION_GLSL = """
+#define HORIZON_WATER_REFLECTIONS
+vec4 horizonReflectedScene(vec3 origin, vec3 worldDir) {
+    if (worldDir.y <= 0.0) return vec4(0.0);
+    vec3 dir = mat3(gbufferModelView) * worldDir;
+    origin += mat3(gbufferModelView) * vec3(0.0, 0.4, 0.0);
+    float lo = 0.0, hi = max(1.0, -origin.z * 0.003);
+    vec2 uv;
+    float gap;
+    bool dry;
+    for (int i = 0; i < 17; ++i) {
+        if (!horizonRaySample(origin + hi * dir, uv, gap, dry)) break;
+        if (dry && gap >= 0.0) {
+            for (int j = 0; j < 5; ++j) {
+                float mid = 0.5 * (lo + hi);
+                horizonRaySample(origin + mid * dir, uv, gap, dry);
+                if (dry && gap >= 0.0) hi = mid; else lo = mid;
+            }
+            horizonRaySample(origin + hi * dir, uv, gap, dry);
+            float thickness = max(1.0, -(origin.z + hi * dir.z) * 0.004);
+            float border = min(min(uv.x, uv.y), min(1.0 - uv.x, 1.0 - uv.y));
+            float confidence = (1.0 - smoothstep(thickness, 3.0 * thickness, gap)) * smoothstep(0.0, 0.025, border);
+            return vec4(textureLod(colortex0, uv * taau_render_scale, 0.0).rgb, confidence);
+        }
+        lo = hi;
+        hi = 1.48 * hi + 1.0;
+    }
+    return vec4(0.0);
+}
+"""
+
+SHADOW_GLSL = """
+vec3 horizonAlbedo(vec4 center, vec2 pos, float scale) {
+    // Decode each tap independently. Never blend depth, material IDs, or the integer-packed RGB word.
+    ivec2 base = ivec2(floor(pos)), extent = textureSize(colortex15, 0);
+    vec3 sum = vec3(0.0);
+    float total = 0.0;
+    for (int y = 0; y <= 1; ++y) for (int x = 0; x <= 1; ++x) {
+        ivec2 p = clamp(base + ivec2(x,y), ivec2(0), extent - 1);
+        vec4 tap = texelFetch(colortex15, p, 0);
+        if (tap.w <= 0.0 || abs(tap.w - center.w * scale) > max(0.4, tap.w * 0.0015) ||
+            (uint(tap.y) & 65535u) != (uint(center.y) & 65535u) ||
+            (tap.z < 0.0) != (center.z < 0.0) ||
+            (uint(max(tap.z,0.0)) & 65535u) != (uint(max(center.z,0.0)) & 65535u)) continue;
+        vec2 w = 1.0 - abs(fract(pos) - vec2(x,y));
+        uint rgb = uint(tap.x);
+        sum += (w.x * w.y) * vec3(rgb & 255u, (rgb >> 8) & 255u, rgb >> 16);
+        total += w.x * w.y;
+    }
+    return sum / max(255.0 * total, 0.00001);
+}
+
+// A stable finite footprint in world units avoids flickering binary contact shadows
+// when the host projection can no longer represent the exported depth.
+float horizonContactShadow(vec3 origin, vec3 worldNormal, vec3 rayDir) {
+    float footprint = max(0.15, -origin.z * view_pixel_size.y / abs(gbufferProjection[1][1]));
+    origin += mat3(gbufferModelView) * worldNormal * max(0.18, footprint);
+    float shade = 0.0;
+    float reach = max(0.65, footprint);
+    for (int i = 0; i < 8; ++i) {
+        vec2 uv; float gap; bool dry;
+        if (!horizonRaySample(origin + reach * rayDir, uv, gap, dry)) break;
+        float bias = max(0.12, footprint);
+        float thickness = max(1.5, reach * 0.25);
+        shade = max(shade, smoothstep(bias, bias + max(0.65, footprint), gap) *
+                           (1.0 - smoothstep(thickness, thickness + max(1.5, footprint), gap)));
+        reach = reach * 1.55 + 0.45;
+    }
+    return 1.0 - shade;
+}
+"""
+
+ZOOM_AA_GLSL = """
+// Filter diagonal high-contrast features in the shaded image. Packed material IDs and depths
+// are discrete and must never be interpolated. Work in bounded colour space to retain lit edges.
+vec3 horizonZoomEdge(ivec2 pixel, vec3 center) {
+    vec2 size = vec2(textureSize(colortex0, 0));
+    vec2 hi = (ceil(size * taau_render_scale - 0.5) - 0.5) / size;
+    vec2 uv = (vec2(pixel) + 0.5) / size, px = 1.0 / size;
+    vec2 lo = 0.5 * px;
+    vec3 lum = vec3(0.299,0.587,0.114);
+    float nw = dot(reinhard(textureLod(colortex0, clamp(uv - px, lo, hi), 0.0).rgb), lum);
+    float se = dot(reinhard(textureLod(colortex0, clamp(uv + px, lo, hi), 0.0).rgb), lum);
+    float ne = dot(reinhard(textureLod(colortex0, clamp(uv + vec2(px.x,-px.y), lo, hi), 0.0).rgb), lum);
+    float sw = dot(reinhard(textureLod(colortex0, clamp(uv + vec2(-px.x,px.y), lo, hi), 0.0).rgb), lum);
+    float low = min(min(nw,se), min(ne,sw)), high = max(max(nw,se), max(ne,sw));
+    if (high - low < max(0.025, 0.1 * high)) return center;
+    vec2 dir = vec2(sw + se - nw - ne, nw + sw - ne - se);
+    dir = clamp(dir / (min(abs(dir.x),abs(dir.y)) + 0.04), vec2(-4.0), vec2(4.0)) * px / 3.0;
+    vec3 a = reinhard(textureLod(colortex0, clamp(uv + dir,lo,hi), 0.0).rgb);
+    vec3 b = reinhard(textureLod(colortex0, clamp(uv - dir,lo,hi), 0.0).rgb);
+    return mix(center, 0.5 * (a + b), 0.5);
 }
 """
 
@@ -137,6 +263,17 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
     if name == "include/misc/distant_water.glsl":
         # Horizon's surface already includes the Bedrock fluid height offset.
         source = replace_one(source, "position_world - vec3(0.0, rcp(8.0), 0.0)", "position_world")
+        source = replace_one(source, "    mat3 new_tbn = get_tbn_matrix(normal);", """    mat3 new_tbn = get_tbn_matrix(normal);
+    vec4 reflected = vec4(0.0);
+#if defined HORIZON_WATER_REFLECTIONS && defined ENVIRONMENT_REFLECTIONS
+    if (position_screen.z < 0.0) {
+        reflected = horizonReflectedScene(position_view, reflect(direction_world, normal));
+        reflected.rgb *= fresnel_dielectric(clamp01(dot(normal, -direction_world)), water_material.f0.x);
+        position_screen.z = view_to_screen_space(gbufferProjection, position_view, true).z;
+    }
+#endif""")
+        source = replace_one(source, "        += get_specular_reflections(", "        += mix(get_specular_reflections(")
+        source = replace_one(source, "               true\n           )", "               true\n           ), reflected.rgb, reflected.a)")
         return replace_one(source, "(1.0 - light_levels.y) + brightness_control * light_levels.y",
                            "brightness_control * max(light_levels.x, light_levels.y)")
     if name == "include/lighting/specular_lighting.glsl":
@@ -167,10 +304,15 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
         anchor = "vec3 get_closest_fragment("
     elif name == "program/d4_deferred_shading.fsh":
         anchor = '#include "/include/lighting/shadows/ssrt.glsl"'
+    elif name == "program/c1_blend_layers.fsh":
+        anchor = '#ifdef LOD_MOD_ACTIVE\n#include "/include/misc/distant_water.glsl"'
     post_translucent = name != "program/d4_deferred_shading.fsh"
     layers = LAYER_GLSL if post_translucent else ""
     border_fog = BORDER_FOG_GLSL if name in {"program/d4_deferred_shading.fsh", "program/c1_blend_layers.fsh"} else ""
-    source = replace_one(source, anchor, "#define HORIZON_TERRAIN_INPUT\n" + GLSL + layers + border_fog + "\n" + anchor)
+    rays = {"program/c1_blend_layers.fsh": RAY_GLSL + REFLECTION_GLSL,
+            "program/d4_deferred_shading.fsh": RAY_GLSL + SHADOW_GLSL,
+            "program/c4_taa_exposure.fsh": ZOOM_AA_GLSL}.get(name, "")
+    source = replace_one(source, anchor, "#define HORIZON_TERRAIN_INPUT\n" + GLSL + layers + border_fog + rays + "\n" + anchor)
     if name in {"program/c2_dof.fsh", "program/c4_taa_exposure.fsh"}:
         source = replace_one(source, "uniform sampler2D depthtex0;",
                              "uniform sampler2D depthtex0;\nuniform sampler2D depthtex1;")
@@ -213,6 +355,7 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
     bool onScreenLod = horizonCurrentFrame && all(greaterThanEqual(previous_uv, vec2(0.0))) &&
         all(lessThan(previous_uv, vec2(1.0)));
     bool validLodHistory = onScreenLod;
+    bool centerMatches = false;
     vec4 matchingHistory = vec4(0.0);
     if (onScreenLod || !horizonCurrentFrame) {
         float expectedZ = -transform(gbufferPreviousModelView, closest_scene + cameraPosition - previousCameraPosition).z;
@@ -230,6 +373,7 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
                     bool matches = tag < 0.0 && (tag > -1.0) == water &&
                         abs(prevZ - expectedZ) <= max(1.0, expectedZ * 0.015);
                     validLodHistory = validLodHistory && matches;
+                    if (all(equal(p, historyCenter))) centerMatches = matches;
                     if (matches && x >= 0 && x <= 1 && y >= 0 && y <= 1) {
                         vec2 weight = 1.0 - abs(fract(historyPos - 0.5) - vec2(x,y));
                         matchingHistory += vec4(previousSample.rgb, 1.0) * (weight.x * weight.y);
@@ -239,14 +383,17 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
         }
     }""")
         source = replace_one(source, "    current_color = mix(history_color, current_color, alpha);", """    if (horizonCurrentFrame) {
-        if (validLodHistory)
-            current_color = mix(history_color, current_color, 1.0 - 0.80 * offcenter_rejection);
+        if (abs(gbufferProjection[1][1]) > 4.0 && horizonDepthTag <= -1.0)
+            current_color = horizonZoomEdge(horizonColorTexel, current_color);
+        bool stationary = length((previous_uv - uv) * view_res) < 0.2;
+        if (validLodHistory || (stationary && centerMatches))
+            current_color = mix(history_color, current_color, 1.0 - (stationary ? 0.90 : 0.80) * offcenter_rejection);
         else if (matchingHistory.a > 0.0) {
             // On silhouettes only reuse the bilinear taps on this surface. A full Catmull-Rom footprint crosses layers.
             vec3 edge = reinhard(max0(matchingHistory.rgb / matchingHistory.a));
             edge = clamp(edge, current_color - 0.10, current_color + 0.10);
             current_color = mix(current_color, edge, 0.60 * matchingHistory.a * offcenter_rejection);
-        } else
+        } else if (abs(gbufferProjection[1][1]) <= 4.0 || horizonDepthTag > -1.0)
             current_color = reinhard(texelFetch(colortex0, horizonColorTexel, 0).rgb);
         pixel_age = horizonDepthTag;
         offcenter_rejection = 1.0;
@@ -280,7 +427,14 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
         view_back_pos = horizonAtZ(screen_to_view_space(vec3(uv, 0.5), true), hb.solidZ);
     vec3 scene_back_pos = view_to_scene_space(view_back_pos);""")
     if name == "program/d4_deferred_shading.fsh":
-        source = replace_one(source, "    // Check for LoD terrain", """    vec4 hb = horizonSurface(texel);
+        source = replace_one(source, "                shadow_distant = get_screen_space_shadows(", """                if (hbVisible && -position_view.z >= far) {
+                    shadow_distant = horizonContactShadow(position_view, flat_normal, view_light_dir)
+                        * smoothstep(2.0 / 15.0, 14.0 / 15.0, light_levels.y);
+                } else shadow_distant = get_screen_space_shadows(""")
+        source = replace_one(source, "    // Check for LoD terrain", """    float hbScale;
+    vec2 hbTexel;
+    vec4 hb = vec4(0.0);
+    if (depth >= 1.0) hb = horizonSurface(texel, hbScale, hbTexel);
     bool hbVisible = depth >= 1.0 && hb.w > 0.0;
     if (hbVisible) depth = max(hand_depth, horizonDepth(depth, hb.w));
 
@@ -288,8 +442,8 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
         source = replace_one(source, "    vec3 position_scene = view_to_scene_space(position_view);", """    if (hbVisible) position_view = horizonAtZ(screen_to_view_space(vec3(uv, 0.5), true), hb.w);
     vec3 position_scene = view_to_scene_space(position_view);""")
         source = replace_one(source, "        uint overlay_id =", """        if (hbVisible) {
-            uint rgb = uint(hb.x), nl = uint(hb.y), kind = uint(max(hb.z, 0.0)) & 255u;
-            albedo = vec3(rgb & 255u, (rgb >> 8) & 255u, rgb >> 16) / 255.0;
+            uint nl = uint(hb.y), kind = uint(max(hb.z, 0.0)) & 255u;
+            albedo = horizonAlbedo(hb, hbTexel, hbScale);
             flat_normal = decode_unit_vector(vec2(nl & 255u, (nl >> 8) & 255u) / 255.0);
             light_levels = vec2((nl >> 20) & 15u, (nl >> 16) & 15u) / 15.0;
             material_mask = kind == 1u ? 5u : kind == 3u ? 36u : 0u;
@@ -336,7 +490,7 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
             tint = vec3((packedWater >> 1) & 3u, (packedWater >> 4) & 7u, (packedWater >> 8) & 3u) / vec3(3.0,7.0,3.0);
         float thickness = is_sky ? 64.0 : max(0.0, length(back_position_view) - view_distance);
         vec3 reflectionScreen = front_position_screen;
-        if (-front_position_view.z >= far) reflectionScreen.z = 1.0;
+        reflectionScreen.z = -1.0; // This water has a valid exported ray origin.
         vec4 water = draw_distant_water(reflectionScreen, front_position_view, front_position_world,
             direction_world, vec3(0.0,1.0,0.0), tint, horizonWaterLight(surface), view_distance, thickness);
         // Retain native translucent contributions that do not write depth (e.g. weather).

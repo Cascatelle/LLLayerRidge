@@ -92,6 +92,17 @@ private:
 } // namespace
 
 void applyOfflineSky(std::span<SubChunkSnapshot> snapshots, std::int32_t dimension, const ColorLut& colors) {
+    // Bedrock's saved block palette is sufficient to recover source light before
+    // the first client visit. Store it before coarser nodes take their light maximum.
+    for (auto& section : snapshots) {
+        std::vector<std::uint8_t> levels;
+        for (const auto& name : section.materialPalette) levels.push_back(colors.emission(name));
+        if (std::ranges::none_of(levels, [](auto n) { return n != 0; })) continue;
+        for (std::size_t i = 0; i < section.mainLayer.size(); ++i) {
+            const auto id = section.mainLayer[i];
+            if (id < levels.size()) section.blockLight[i] = std::max(section.blockLight[i], levels[id]);
+        }
+    }
     if (dimension != 0) {
         return;
     }
