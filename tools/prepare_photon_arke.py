@@ -223,7 +223,7 @@ float horizonBorderFog(vec3 scenePos, vec3 worldDir) {
 
     // 近景和远景共用帧头半径，不能按像素归属切换雾曲线。
     float distanceXZ = length((scenePos - gbufferModelViewInverse[3].xyz).xz);
-    float fog = 1.0 - smoothstep(0.70 * header.r, header.r, distanceXZ);
+    float fog = exp2(-2.4 * distanceXZ * distanceXZ / (header.r * header.r));
 #if defined WORLD_OVERWORLD || defined WORLD_END
     fog = mix(fog, 1.0, 0.75 * dampen(linear_step(0.0, 0.2, worldDir.y)));
 #endif
@@ -327,58 +327,6 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
         bool inside = depth != 0.0 && depth < dithered_pos.z
 #endif
 """.rstrip())
-    if name == "include/fog/overworld/raymarched.glsl":
-        # Native lookups use the host's far plane. Exported terrain has a known endpoint beyond it.
-        source = replace_one(source, "    bool sky,\n    float skylight,", "    bool sky,\n    bool exportedSurface,\n    float skylight,")
-        return replace_one(source, "    float fog_end = far;", "    float fog_end = exportedSurface ? max(far, ray_length) : far;")
-    if name == "program/d3_ao.fsh":
-        anchor = "#if SHADER_AO == SHADER_AO_SSAO"
-        source = replace_one(source, anchor + '\n#include "/include/lighting/ao/ssao.glsl"',
-                             GLSL + '\n' + anchor + '\n#include "/include/lighting/ao/ssao.glsl"')
-        anchor = "    float depth = texelFetch(combined_depth_tex, view_texel, 0).x;"
-        source = replace_one(source, anchor, anchor + """
-    vec4 hb = depth >= 1.0 ? horizonSurface(view_texel) : vec4(0.0);
-    if (hb.w > 0.0) depth = max(hand_depth, horizonDepth(depth, hb.w));""")
-        source = replace_one(source, "    vec3 scene_pos = view_to_scene_space(view_pos);",
-                             "    if (hb.w > 0.0) view_pos = horizonAtZ(screen_to_view_space(vec3(uv, 0.5), true), hb.w);\n    vec3 scene_pos = view_to_scene_space(view_pos);")
-        source = replace_one(source, "    vec3 view_normal =", """    if (hb.w > 0.0) {
-        uint nl = uint(hb.y);
-        world_normal = decode_unit_vector(vec2(nl & 255u, (nl >> 8) & 255u) / 255.0);
-    }
-    vec3 view_normal =""")
-        anchor = "    vec2 history_data = max0(texture(colortex14, previous_screen_pos.xy).xy);"
-        source = replace_one(source, anchor, anchor + """
-    // Age is signed only for a 3LR surface. Preserve Photon filtering on native history.
-    ivec2 historySize = textureSize(colortex14, 0);
-    vec2 hbHistory = texelFetch(colortex14, clamp(ivec2(previous_screen_pos.xy * historySize),
-                                                 ivec2(0), historySize - 1), 0).xy;
-    if (hb.w > 0.0 || hbHistory.y < 0.0) history_data = hbHistory;""")
-        source = replace_one(source, "        float history_weight = pixel_age / (pixel_age + 1.0);", """        float history_weight = pixel_age / (pixel_age + 1.0);
-        if (hb.w > 0.0 || history_data.y < 0.0) {
-            history_weight = hb.w > 0.0 && history_data.y < 0.0
-                ? 0.72 * exp2(-abs(hb.w + history_data.y) / max(0.25, hb.w * 0.002)) : 0.0;
-        }""")
-        return replace_one(source, "    if (is_hand) {", """    if (hb.w > 0.0) ambient_history_data = vec2(1.0 - depth, -hb.w);
-    if (is_hand) {""")
-    if name in {"include/lighting/ao/gtao.glsl", "include/lighting/ao/ssao.glsl"}:
-        gtao = name.endswith("/gtao.glsl")
-        uv, center, screen, offset = (("ray_pos", "view_pos", "screen_pos", "offset") if gtao else
-                                      ("sample_uv", "position_view", "position_screen", "offset_view"))
-        start = "        if (depth == 1.0 || depth < hand_depth || depth == " + screen + ".z)"
-        end = "            - " + center + ";"
-        a = source.index(start)
-        b = source.index(end, a) + len(end)
-        original = source[a:b]
-        return replace_one(source, original, f"""        vec3 {offset};
-        if (depth == 1.0) {{
-            float axial = horizonSurface(texel).w;
-            if (axial <= 0.0) continue;
-            {offset} = horizonAtZ(screen_to_view_space(vec3({uv}, 0.5), true), axial) - {center};
-        }} else {{
-            if (depth < hand_depth || depth == {screen}.z) continue;
-            {offset} = screen_to_view_space(combined_projection_matrix_inverse, vec3({uv}, depth), true) - {center};
-        }}
-        if (dot({offset}, {offset}) < 1e-6) continue;""")
     anchor = "void main() {"
     if name == "program/c4_taa_exposure.fsh":
         anchor = "vec3 get_closest_fragment("
@@ -492,21 +440,17 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
     float depth = texelFetch(depthtex0, texel, 0).x;""")
         return replace_one(source, "    if (depth < hand_depth) {", "    if (hb.frontZ > 0.0 || depth < hand_depth) {")
     if name == "program/c0_vl.fsh":
-        source = replace_one(source, "                depth0 == 1.0,\n                skylight,", "                depth0 == 1.0,\n                hb.frontZ > 0.0,\n                skylight,")
         source = replace_one(source, "    vec4 gbuffer_data_0 =", """    float axialScale;
     vec4 surface = horizonSurface(view_texel, axialScale);
     HorizonLayers hb = horizonLayers(depth0, depth1, surface, axialScale);
     if (hb.frontZ > 0.0) depth0 = horizonDepth(1.0, hb.frontZ);
     if (hb.solidZ > 0.0) depth1 = horizonDepth(1.0, hb.solidZ);
     vec4 gbuffer_data_0 =""")
-        source = replace_one(source, "    vec3 scene_pos = view_to_scene_space(view_pos);", """    if (hb.frontZ > 0.0) {
-        view_pos = horizonAtZ(screen_to_view_space(vec3(uv, 0.5), true), hb.frontZ);
-        skylight = hb.water ? horizonWaterLight(surface).y : float((uint(surface.y) >> 16) & 15u) / 15.0;
-    }
-    vec3 scene_pos = view_to_scene_space(view_pos);""")
-        return replace_one(source, "    vec3 scene_back_pos = view_to_scene_space(view_back_pos);", """    if (hb.solidZ > 0.0)
-        view_back_pos = horizonAtZ(screen_to_view_space(vec3(uv, 0.5), true), hb.solidZ);
-    vec3 scene_back_pos = view_to_scene_space(view_back_pos);""")
+        # Keep Photon's projected fog endpoints; only exported front surfaces supply skylight.
+        skylight = "    float skylight = unpack_unorm_2x8(gbuffer_data_0.w).y;"
+        return replace_one(source, skylight, skylight + """
+    if (hb.frontZ > 0.0)
+        skylight = hb.water ? horizonWaterLight(surface).y : float((uint(surface.y) >> 16) & 15u) / 15.0;""")
     if name == "program/d4_deferred_shading.fsh":
         source = replace_one(source, "            // Calculate distant shadows",
                              "#ifdef SHADOW_SSRT\n            if (hbVisible) shadow_distance_fade = 1.0;\n#endif\n            // Calculate distant shadows")
@@ -545,23 +489,8 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
         // Rain puddles""")
         source = replace_one(source, "= border_fog(position_scene, direction_world);",
                              "= horizonBorderFog(position_scene, direction_world);")
-        # The AO pass tags exported samples with negative axial distance in history.y.
-        # Reject sky and unrelated depths when upsampling across the native/LOD silhouette.
-        for suffix, coord in (("00", "i"), ("10", "p10"), ("01", "p01"), ("11", "p11")):
-            before = f"float ambient_depth_{suffix} = texelFetch(colortex14, {coord}, 0).x;"
-            source = replace_one(source, before, before.replace("float ", "vec2 ").replace(".x;", ".xy;"))
-            weight = f"depth_weight(ambient_depth_{suffix})"
-            tap = f"ambient_depth_{suffix}"
-            source = replace_one(source, weight,
-                f"(hbVisible ? ({tap}.y < 0.0 ? exp2(-abs(-{tap}.y - hb.w) / max(0.25, hb.w * 0.002)) : 0.0)"
-                f" : ({tap}.y < 0.0 ? 0.0 : depth_weight({tap}.x)))")
-        source = replace_one(source, "            ambient_upscaled = ambient_00;",
-                             "            ambient_upscaled = hbVisible || ambient_depth_00.y < 0.0 ? vec4(1.0, 0.0, 0.5, 0.5) : ambient_00;")
-        source = replace_one(source, "        // No AO/bent normal on hand", """        if (hbVisible) {
-            ao *= 1.0 - 0.58 * float(uint(max(hb.z, 0.0)) >> 16) / 255.0;
-            if (weight_sum <= eps) bent_normal = normal;
-        }
-        // No AO/bent normal on hand""")
+        source = replace_one(source, "        if (is_hand) {\n            ao = 1.0;", """        if (is_hand || hbVisible) {
+            ao = hbVisible ? 1.0 - 0.58 * float(uint(max(hb.z, 0.0)) >> 16) / 255.0 : 1.0;""")
         return source
     if name == "program/c1_blend_layers.fsh":
         # Decide ownership using the native transparent and solid depths before injecting LOD depth.
@@ -613,8 +542,7 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
     raise ValueError("Unsupported shader " + name)
 
 
-FILES = {"program/d3_ao.fsh", "include/lighting/ao/gtao.glsl", "include/lighting/ao/ssao.glsl",
-         "include/misc/distant_water.glsl", "include/lighting/specular_lighting.glsl", "program/gbuffers_all_translucent.fsh", "include/buffers.glsl", "include/lighting/shadows/ssrt.glsl", "include/fog/overworld/raymarched.glsl", "program/d4_deferred_shading.fsh", "program/c0_vl.fsh",
+FILES = {"include/misc/distant_water.glsl", "include/lighting/specular_lighting.glsl", "program/gbuffers_all_translucent.fsh", "include/buffers.glsl", "include/lighting/shadows/ssrt.glsl", "program/d4_deferred_shading.fsh", "program/c0_vl.fsh",
          "program/c1_blend_layers.fsh", "program/c2_dof.fsh", "program/c4_taa_exposure.fsh"}
 
 
