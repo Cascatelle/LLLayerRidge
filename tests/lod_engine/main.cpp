@@ -1821,6 +1821,23 @@ void testResourceColors(const fs::path& root) {
         << R"({/* fixture */"biomes":{"minecraft:ocean":{"water_surface_color":"#0000ff"}}})";
     ColorLut colors;
     check(colors.loadResourcePack(root) == 1, "Pack texture lookup failed");
+    // A 1-bit climate map: the dry savanna corner is white, the temperate region is black.
+    constexpr unsigned char climatePng[] = {
+        137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,1,0,
+        0,0,1,0,1,0,0,0,0,116,9,149,203,0,0,0,35,73,68,65,
+        84,120,218,237,201,161,1,0,0,12,2,32,79,247,116,79,88,93,128,74,
+        2,0,0,0,0,0,0,0,240,91,143,31,49,0,0,129,250,194,195,145,
+        0,0,0,0,73,69,78,68,174,66,96,130
+    };
+    const auto climate = root / "climate-overlay";
+    fs::create_directories(climate / "textures/colormap");
+    std::ofstream(climate / "textures/colormap/grass.png", std::ios::binary)
+        .write(reinterpret_cast<const char*>(climatePng), sizeof(climatePng));
+    ColorLut climateColors;
+    climateColors.loadResourcePack(root, std::array{climate});
+    check(climateColors.tinted("minecraft:grass_block","minecraft:savanna").textureTint[0] == 1.0F &&
+          climateColors.tinted("minecraft:grass_block","minecraft:forest").textureTint[0] == 0.0F &&
+          climateColors.meshFingerprint() != colors.meshFingerprint(), "Climate texture must recolor grass and invalidate derived meshes");
     const auto foliage = root / "leaf-variants";
     const auto textures = foliage / "textures" / "blocks";
     fs::create_directories(textures);

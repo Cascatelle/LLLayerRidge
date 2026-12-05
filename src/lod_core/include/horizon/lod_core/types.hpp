@@ -198,6 +198,12 @@ inline std::uint8_t staticModelShape(std::string_view name) noexcept {
 }
 
 inline bool isPaneShape(std::uint8_t shape) noexcept { return shape == 0xd0 || shape == 0xd1; }
+inline bool crossedPlant(std::string_view name) noexcept {
+    return name == "minecraft:wheat" || isGrassPlant(name) || isTallFlower(name) || isSingleFlower(name) || isReeds(name) ||
+           name == "minecraft:seagrass" || name == "minecraft:tall_seagrass" ||
+           name == "minecraft:kelp" || name == "minecraft:kelp_plant";
+}
+
 inline bool isPlantShape(std::uint8_t shape) noexcept { return isWheatShape(shape) || (shape >= 0xc0 && shape <= kReedsShape); }
 
 inline bool isTrapdoor(std::string_view name) noexcept {

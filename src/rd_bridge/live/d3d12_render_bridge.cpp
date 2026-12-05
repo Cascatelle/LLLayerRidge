@@ -1468,15 +1468,10 @@ struct D3d12RenderBridge::Impl {
                 view.viewport = {0.0F, 0.0F, static_cast<float>(plan->colorTarget.width), static_cast<float>(plan->colorTarget.height), 0.0F, 1.0F};
                 view.fogColor = cam.fogColor;
                 view.skyHorizonColor = cam.skyHorizonColor;
-                const float fogFloor = plan->mode == RenderMode::VanillaClassicDx12 ? 208.0F : 64.0F;
-                view.fogStart = liveRadius > 0.0F ? std::max(fogFloor, cam.renderDistance * 0.75F) * (cfg.lodFogStart / 280.0F) : cfg.lodFogStart;
-                view.fogEnd = cfg.lodFogEnd;
-                if (liveRadius > 0.0F) {
-                    view.terrainRadius = liveRadius;
-                    // 实时远景不额外加距离雾；原版及光影包的环境雾不受影响。
-                    view.fogStart = 1.0e9F;
-                    view.fogEnd = 2.0e9F;
-                }
+                setTerrainFog(view, cfg, cam.renderDistance, liveRadius);
+                view.deferredLighting = plan->mode == RenderMode::VanillaDeferredHdr;
+                view.skyLightColor = cam.skyLightColor;
+                view.sunriseColor = cam.sunriseColor;
                 view.sceneDepthClearValue = 1.0F;
                 view.sceneDepthIsReverseZ = false;
                 view.enableDepthCompare = att.sceneDepthSrv.has_value() || att.hostDsv.has_value();
@@ -1718,6 +1713,18 @@ struct D3d12RenderBridge::Impl {
         hookExport("CreateDXGIFactory2", L"dxgi.dll", "CreateDXGIFactory2", reinterpret_cast<void*>(&detourFactory2), dxgiFactory2Origin);
     }
 };
+
+void setTerrainFog(render::FrameViewContext& view, const BridgeSettings& settings,
+                   float nativeDistance, float liveRadius) {
+    view.terrainRadius = liveRadius;
+    view.fogStart = settings.lodFogStart;
+    view.fogEnd = settings.lodFogEnd;
+    if (liveRadius <= 0.0F) return;
+    // Start the default veil just beyond native terrain; closer presets approach the seam gently.
+    const float edge = std::max(64.0F, nativeDistance);
+    view.fogStart = edge * (0.85F + 0.25F * settings.lodFogStart / 280.0F);
+    view.fogEnd = std::max(view.fogStart + 64.0F, liveRadius * (settings.lodFogEnd / 2400.0F));
+}
 
 D3d12RenderBridge::D3d12RenderBridge() : impl_(std::make_unique<Impl>()) {}
 D3d12RenderBridge::~D3d12RenderBridge() { static_cast<void>(stop()); }

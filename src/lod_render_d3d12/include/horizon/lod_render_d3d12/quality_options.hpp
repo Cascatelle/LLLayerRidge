@@ -5,8 +5,10 @@ namespace horizon::render::v2 {
 enum class VramBudgetMode { Low, Auto, High };
 enum class UploadBudgetMode { Smooth, Balanced, Fast };
 
+inline constexpr float kStandardAoStrength = 0.58F;
+
 struct QualityOptions {
-    float aoStrength{0.45F};
+    float aoStrength{kStandardAoStrength};
     bool twoTapTerrainFilter{true};
     bool detailSharpen{true};
     bool fancyWater{true};

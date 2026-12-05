@@ -29,7 +29,7 @@ struct ThresholdPair {
 };
 inline constexpr std::array<ThresholdPair, 4> detailLevels{{{16, 9}, {4, 2.25F}, {2, 1.25F}, {1, 0.65F}}};
 inline constexpr std::array<ThresholdPair, 4> fogLevels{{{180, 1200}, {280, 2400}, {420, 3800}, {640, 6000}}};
-inline constexpr std::array<float, 4> aoLevels{0, 0.25F, 0.45F, 0.65F};
+inline constexpr std::array<float, 4> aoLevels{0, 0.30F, render::v2::kStandardAoStrength, 0.78F};
 
 struct PanelSettings {
     bool enabled{true};
@@ -61,7 +61,7 @@ inline void applyPreset(PanelSettings& s, QualityPreset preset) {
     if (preset == QualityPreset::Low) {
         s.quality = {0.0F, false, false, false, VramBudgetMode::Low, UploadBudgetMode::Smooth};
     } else if (preset == QualityPreset::High) {
-        s.quality.aoStrength = 0.65F;
+        s.quality.aoStrength = aoLevels.back();
         s.quality.vramBudgetMode = VramBudgetMode::High;
         s.quality.uploadBudgetMode = UploadBudgetMode::Fast;
     }

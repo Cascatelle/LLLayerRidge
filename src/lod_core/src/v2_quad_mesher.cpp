@@ -41,11 +41,6 @@ constexpr std::array<std::array<int, 3>, 6> kFaceV{{
 constexpr std::array<int, 6> kFaceAxis{0, 0, 1, 1, 2, 2};
 constexpr std::array<bool, 6> kFacePositive{false, true, false, true, false, true};
 
-bool crossedPlant(std::string_view name) noexcept {
-    return name == "minecraft:wheat" || isGrassPlant(name) || isTallFlower(name) || isSingleFlower(name) || isReeds(name) ||
-           name == "minecraft:seagrass" || name == "minecraft:tall_seagrass" ||
-           name == "minecraft:kelp" || name == "minecraft:kelp_plant";
-}
 
 bool isCutoutMaterial(std::string_view name, const MaterialStyle& style) noexcept {
     if (style.surface == SpanFlags::Water || style.surface == SpanFlags::Translucent) return false;

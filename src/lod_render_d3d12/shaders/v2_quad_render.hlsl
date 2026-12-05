@@ -1,3 +1,5 @@
+#include "terrain_fog.hlsli"
+
 struct GpuNodeRecord {
     float4 originRelAndScale;
     float4 boundsMinAndLod;
@@ -38,6 +40,8 @@ cbuffer FrameConstants : register(b1) {
     float shaderpackRadius;
     float aoStrength;
     uint renderFlags;
+    float4 skyLightColor;
+    float4 sunriseColor;
 };
 
 StructuredBuffer<GpuNodeRecord> nodes : register(t0);
@@ -298,8 +302,8 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent) {
         if (blend > 0.0) tex = lerp(tex, sampleAtlasTrilinear(next, uv, mip), blend);
         bool maskedTint = (input.faceTexture & (1u << 17u)) != 0u;
         albedo.rgb = tex.rgb * lerp(1.0, input.color.rgb, maskedTint ? tex.a : 1.0);
-        if ((input.styleFlags & 2048u) != 0u) {
-            // The native terrain pass multiplies the leaf sprite and biome tint before sRGB decoding.
+        if ((input.faceTexture & (1u << 16u)) != 0u && (input.styleFlags & 1u) == 0u) {
+            // Bedrock multiplies vegetation sprites and the (possibly masked) biome tint in sRGB.
             float3 tint = lerp(1.0, toSrgb(input.color.rgb), maskedTint ? tex.a : 1.0);
             albedo.rgb = fromSrgb(toSrgb(tex.rgb) * tint);
         }
@@ -337,42 +341,102 @@ float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent
     if ((input.styleFlags & 32u) != 0u) { dirShade = 1.0; sun = saturate(sunDir.y); }
     float hemi = 0.5 + 0.5 * n.y;
     float3 sky = lerp(float3(0.48, 0.52, 0.60), float3(0.60, 0.64, 0.70), hemi);
-    float3 daylight = input.light.x * sunAndSkyLight.w * (sky + float3(0.33, 0.30, 0.25) * sun * step(0.0, sunDir.y));
-    if (isWater && fogEndPadding.z > 0.0) daylight *= lerp(1.0, float3(0.48,0.51,0.70), saturate(fogEndPadding.w));
-    float3 blockLight = pow(input.light.y, 2.0) * float3(0.96, 0.76, 0.52);
-    float3 lighting = dirShade * (fogEndPadding.y + max(daylight, blockLight));
-    if (!isWater) {
-        lighting *= 1.0 - aoStrength * input.ao;
+    if ((input.styleFlags & 32u) != 0u) sky = float3(0.60,0.64,0.70);
+    float3 daylight = input.light.x * sunAndSkyLight.w *
+        (sky + float3(0.33,0.30,0.25) * sun * step(0.0, sunDir.y));
+    float rain = saturate(fogEndPadding.w);
+    if ((renderFlags & 8u) != 0u && (skyLightColor.a > 0 || sunriseColor.a > 0)) {
+        // Keep the engine's daylight intensity; use the measured sky for its chromaticity.
+        float3 skyTint = skyLightColor.rgb / max(dot(skyLightColor.rgb, float3(0.2126,0.7152,0.0722)), 0.04);
+        sky *= lerp(1.0, clamp(skyTint, 0.60, 1.45), 0.32 * skyLightColor.a);
+        float twilight = (1.0 - smoothstep(0.03, 0.48, abs(sunDir.y))) * (1.0 - rain);
+        float3 warm = sunriseColor.rgb / max(max(sunriseColor.r, sunriseColor.g), max(sunriseColor.b, 0.001));
+        float3 sunTint = lerp(1.0, lerp(float3(1.0,0.62,0.34), warm, sunriseColor.a), twilight * 0.8);
+        sky *= lerp(0.88, 1.0, sun);
+        daylight = input.light.x * sunAndSkyLight.w *
+            (sky + float3(0.38,0.35,0.30) * sunTint * sun * step(0.0, sunDir.y));
+    }
+    daylight *= lerp(1.0, float3(0.48,0.51,0.70), rain);
+    float night = 1.0 - smoothstep(0.05, 0.28, sunAndSkyLight.w);
+    float classicNight = fogEndPadding.z > 0.0 ? night : 0.0;
+    float classicDay = fogEndPadding.z > 0.0 ? (1.0 - night) * sunAndSkyLight.w : 0.0;
+    if (!isWater) daylight *= 1.0 - 0.14 * classicDay;
+    // Classic cutout foliage transmits skylight on shaded faces of the canopy.
+    if ((input.styleFlags & 2048u) != 0u)
+        dirShade = lerp(dirShade, 1.0, 0.45 * classicDay * input.light.x);
+    float lamp = pow(input.light.y, lerp(2.4,1.5,classicNight));
+    float3 blockLight = lamp * lerp(float3(0.92,0.68,0.43),float3(1.02,0.87,0.66),classicNight);
+    if (!isWater) blockLight *= 1.0 + 0.24 * classicNight * (1.0 - input.light.y * input.light.y);
+    float3 moonTint = lerp(1.0, float3(0.82,0.92,1.38), night);
+    // Match Classic's SDR night light on sky-lit terrain. Keep block light,
+    // underground ambient and the deferred renderer on their own light curves.
+    float skyGain = fogEndPadding.z > 0.0 ? 1.0 + 2.0 * night * input.light.x : 1.0;
+    // Match the host's scene-referred HDR illumination before its tone mapping. Keep
+    // the menu's radiance multiplier downstream and keep the exposure gain off local lamps.
+    float irradiance = (renderFlags & 8u) != 0u && skyLightColor.a > 0
+        ? lerp(1.45, 6.0, night) : 1.0;
+    float3 skyLight = daylight * moonTint * skyGain * irradiance;
+    float3 direct = lerp(max(skyLight,blockLight),skyLight + blockLight * (1.0 - saturate(skyLight)),classicNight);
+    float3 lighting = dirShade * (moonTint * fogEndPadding.y * skyGain * lerp(1.0, irradiance, input.light.x) + direct);
+    if (!isWater) lighting *= 1.0 - aoStrength * input.ao;
+    float3 surface = albedo.rgb * lighting;
+    // The Classic lightmap modulates display-space color. On open ground its
+    // midnight/noon ratio is linear in the user's brightness setting.
+    float3 moonlightRatio = lerp(float3(0.167,0.167,0.283),float3(0.468,0.468,0.710),displayBrightness);
+    if (classicNight > 0.0 && !isWater) {
+        float3 noonSky = (sky + float3(0.33,0.30,0.25) * ((input.styleFlags & 32u) != 0u ? 1.0 : saturate(n.y))) * 0.86;
+        float3 noonSurface = albedo.rgb * dirShade * (0.18 + noonSky) * (1.0 - aoStrength * input.ao);
+        float skylit = input.light.x * input.light.x;
+        float3 moonlit = fromSrgb(toSrgb(noonSurface) * moonlightRatio) * skylit;
+        float3 directLamp = albedo.rgb * dirShade * blockLight * (1.0 - aoStrength * input.ao);
+        surface = lerp(surface, moonlit + directLamp * (1.0 - saturate(moonlit)), classicNight * skylit);
     }
 
-    float3 surface = albedo.rgb * lighting;
     if ((input.styleFlags & 16u) != 0u)
         surface = max(surface, albedo.rgb * (float((input.styleFlags >> 12u) & 15u) / 15.0));
-    if (isWater && (renderFlags & 2u) == 0u) {
-        float dist = max(length(input.relativePosition), 0.001);
-        float cosine = saturate(dot(n, -input.relativePosition / dist));
-        float fresnel = 0.02 + 0.98 * pow(1.0 - cosine, 5.0);
-        bool classic = fogEndPadding.z > 0.0;
-        float thickness = max(1.0, input.ao);
-        float refractedCosine = sqrt(1.0 - (1.0 - cosine*cosine) / (1.333*1.333));
-        float opticalDepth = classic ? 0.21 * thickness + 1.30 * exp2(-0.36 * (thickness - 1.0)) : 0.10 * thickness;
-        albedo.a = 1.0 - pow(max(0.001, 1.0 - albedo.a), opticalDepth / refractedCosine);
-        // A deep column loses the bed contribution, but still reflects the sky at the air/water interface.
-        float reflectionStrength = 0.075;
-        if (classic) {
-            float rain = saturate(fogEndPadding.w);
-            float farWeight = smoothstep(0.8, 1.8, length(input.relativePosition.xz) / fogEndPadding.z);
-            float3 tint = lerp(float3(0.13,0.98,0.68), float3(0.20,0.98,0.70), farWeight);
-            float3 clearGain = (input.faceTexture & 65535u) != 0u ? float3(1.45,0.75,1.10) : float3(0.52,0.27,0.40);
-            surface *= lerp(clearGain * tint, 0.80, rain);
-            reflectionStrength = lerp(0.005, 1.0, rain);
-        }
-        surface = lerp(surface, reflectionSky, reflectionStrength * fresnel);
-    }
 
-    float fogRange = saturate((length(input.relativePosition) - fogColorStart.w) /
-                              max(fogEndPadding.x - fogColorStart.w, 0.001));
-    float fog = 1.0 - exp2(-5.5 * fogRange * fogRange);
+    float fogRange = terrainFogRange(length(input.relativePosition), fogColorStart.w, fogEndPadding.x, (renderFlags & 16u) != 0u);
+    float fog = terrainFogOpacity(fogRange);
+    if (isWater && (renderFlags & 2u) == 0u) {
+        float cosine = saturate(dot(n, -input.relativePosition / max(length(input.relativePosition), 0.001)));
+        float fresnel = 0.02 + 0.98 * pow(1.0 - cosine, 5.0);
+        // The biome value is a tint. At grazing angles the longer optical path
+        // hides the bed; blending a fixed alpha over the sky bleaches deep water.
+        surface *= (input.faceTexture & 65535u) != 0u ? float3(1.45, 0.75, 1.10) : float3(0.52, 0.27, 0.40);
+        surface *= lerp(1.0, float3(1.22,1.03,1.24), night);
+        float thickness = max(1.0, input.ao);
+        // Snell's law bounds the length of the light path beneath a flat water
+        // surface. Even at a grazing view the refracted ray can reach submerged leaves.
+        float refractedCosine = sqrt(1.0 - (1.0 - cosine*cosine) * (1.0 / (1.333 * 1.333)));
+        // Even one source block has a colored surface. A shallow pond
+        // must not expose the dry bed, while deeper water retains seabed detail.
+        bool classicWater = fogEndPadding.z > 0.0;
+        float opticalDepth = classicWater ? 0.21 * thickness + 1.30 * exp2(-0.36 * (thickness - 1.0)) : 0.10 * thickness;
+        float transmission = pow(max(0.001, 1.0 - albedo.a), opticalDepth / refractedCosine);
+        albedo.a = 1.0 - transmission;
+        // Classic blends into its more saturated native water at the near range.
+        float farWater = fogEndPadding.z > 0 ? smoothstep(0.8, 1.8,
+            length(input.relativePosition.xz) / fogEndPadding.z) : 1.0;
+        if (classicWater) {
+            float3 tint = lerp(float3(0.13,0.98,0.68),float3(0.20,0.98,0.70),farWater);
+            surface *= tint * lerp(1.0,1.35,night);
+            // The reference night water retains a small red component even away from lamp light.
+            surface.r += classicNight * 0.005 * surface.b;
+            // Keep local lamps visible through the biome tint at night.
+            surface += night * albedo.rgb * dirShade * blockLight * (1.0 - tint);
+            float3 waterGain = moonlightRatio / float3(0.3175,0.3175,0.4965);
+            if (waterGain.b > 1.0) waterGain.b = lerp(1.0,waterGain.b,0.7);
+            surface = lerp(surface,fromSrgb(toSrgb(surface) * waterGain),classicNight * input.light.x * (1.0 - lamp));
+        }
+        float reflectionStrength = classicWater ? lerp(0.002, lerp(0.018,0.005,classicDay), farWater) : 0.075;
+        surface = lerp(surface, reflectionSky.rgb, reflectionStrength * fresnel);
+    } else if (!isWater && (renderFlags & 4u) == 0u) {
+        float distanceWeight = smoothstep(max(240.0, fogColorStart.w), max(1024.0, 2.0 * fogColorStart.w), length(input.relativePosition));
+        float aerial = 0.011 * distanceWeight * ((renderFlags & 16u) != 0u ? fogRange : 1.0);
+        surface *= 1.0 + 0.10 * distanceWeight * sunAndSkyLight.w;
+        surface = lerp(surface, fogColorStart.rgb,
+                       1.0 - (1.0 - aerial) * exp2(-0.36 * fogRange));
+    }
     float3 rgb = lerp(surface, fogColorStart.rgb, fog);
     return float4(rgb * albedo.a, albedo.a);
 }
@@ -425,7 +489,8 @@ float4 packShaderpackSurface(VSOutput input, bool isCutout) {
                     (input.styleFlags & 2048u) != 0u ? 4u :
                     (isCutout || ((input.styleFlags & 2u) != 0u) || ((input.faceTexture & (1u << 18u)) != 0u)) ? 1u : 0u;
     uint coverage = uint(round(saturate(albedo.a) * 255.0));
-    uint occlusion = uint(round(saturate(input.ao) * 255.0));
+    // Default strength exports the original AO byte. Only the blue word's high byte is scaled.
+    uint occlusion = uint(round(saturate(input.ao * (aoStrength / 0.58)) * 255.0));
     return float4(
         float(rgb.x | (rgb.y << 8u) | (rgb.z << 16u)),
         float(normalEnc.x | (normalEnc.y << 8u) | (lightEnc.x << 16u) | (lightEnc.y << 20u)),

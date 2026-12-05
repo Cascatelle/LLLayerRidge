@@ -1145,6 +1145,15 @@ float HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRender
             };
             cs.fogColor = {toLin(mainView.fogColor[0]), toLin(mainView.fogColor[1]), toLin(mainView.fogColor[2])};
             cs.skyHorizonColor = {toLin(mainView.skyHorizonColor[0]), toLin(mainView.skyHorizonColor[1]), toLin(mainView.skyHorizonColor[2])};
+            const auto skySample = [&](const probe::Float4& rgba, bool sunrise) -> std::array<float,4> {
+                if (!std::ranges::all_of(rgba, [](float c) { return std::isfinite(c); }) ||
+                    std::max({rgba[0], rgba[1], rgba[2]}) <= 0.002F) return {};
+                return {toLin(rgba[0]), toLin(rgba[1]), toLin(rgba[2]),
+                        sunrise ? std::clamp(rgba[3], 0.0F, 1.0F) : 1.0F};
+            };
+            cs.skyLightColor = skySample(mainView.skyZenithColor, false);
+            if (cs.skyLightColor[3] == 0) cs.skyLightColor = skySample(mainView.skyColor, false);
+            cs.sunriseColor = skySample(mainView.sunriseColor, true);
             cs.renderDistance = mainView.renderDistance;
             cs.inLevel = true;
             cs.rayTraced = renderer.mClientInstance.getOptions().getGraphicsMode() == GraphicsMode::RayTraced;
@@ -1445,6 +1454,7 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
     camera.drawLod = showLive_;
     camera.animationTick = static_cast<std::uint32_t>(level.getCurrentTick().tickID);
     if (dim == 1 || dim == 2) {
+        camera.skyLightColor = camera.sunriseColor = {};
         camera.sunDirection = {0.0F, -1.0F, 0.0F};
         camera.skyLightScale = dim == 1 ? 0.32F : 0.48F;
         camera.ambientLight = dim == 1 ? 0.48F : 0.43F;
@@ -1462,12 +1472,13 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         const auto brightness = std::isfinite(view.skyBrightnessScalar) ?
             std::clamp(view.skyBrightnessScalar, 0.0F, 1.0F) : 1.0F;
         const auto* weather = dim == 0 ? dimension->mWeather.get() : nullptr;
-        camera.rain = weather && std::isfinite(weather->mRainLevel) ? std::clamp(float(weather->mRainLevel), 0.0F, 1.0F) : 0.0F;
         if (dim == 0) {
             camera.rainTarget = weather ? float(weather->mTargetRainLevel) : 0.0F;
             const auto savedRain = level.getLevelData().mRainLevel;
             camera.savedRain = std::isfinite(savedRain) ? std::clamp(savedRain, 0.0F, 1.0F) : 0.0F;
-            if (camera.rain == 0.0F) camera.rain = camera.savedRain;
+            // Zero is a valid live reading after /weather clear, even before level.dat is saved.
+            camera.rain = weather && std::isfinite(weather->mRainLevel)
+                ? std::clamp(float(weather->mRainLevel), 0.0F, 1.0F) : camera.savedRain;
         }
         camera.skyLightScale = std::clamp(0.042F + 0.958F * daylight * brightness, 0.042F, 1.0F);
         camera.ambientLight = dim == 0 ? 0.0085F + 0.1715F * camera.skyLightScale : 0.18F;

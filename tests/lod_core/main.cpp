@@ -988,6 +988,32 @@ void testFrameProbe() {
           dropped.at("evictedRecords") == 0, "actual recording drops mark a capture incomplete");
 }
 
+void testExposedCoarseSurfaces() {
+    using namespace horizon::lod::v2;
+    VoxelNode leaf;
+    leaf.materialPalette = {"minecraft:air", "minecraft:dirt", "minecraft:grass_block",
+                            "minecraft:oak_leaves", "minecraft:short_grass", "minecraft:snow", "minecraft:sand"};
+    leaf.palette.clear();
+    for (std::uint16_t id = 0; id < leaf.materialPalette.size(); ++id) leaf.palette.push_back({.materialId=id});
+    leaf.bits = 4;
+    leaf.words.assign(kNodeVoxelCount / 16, 0);
+    const std::array<std::array<unsigned, 4>, 7> tops{{
+        {2,2,2,2}, {2,0,2,0}, {3,3,0,0}, {4,0,0,0}, {2,4,0,0}, {5,0,0,0}, {0,6,0,0}
+    }};
+    const std::array<unsigned, 7> expected{2,2,3,1,2,5,6};
+    for (unsigned col=0; col<tops.size(); ++col)
+        for (unsigned i=0; i<8; ++i) {
+            const auto pos = voxelIndex(2*col+(i&1), (i>>1)&1, i>>2);
+            const auto id = (i&2) ? tops[col][(i&1)+2*(i>>2)] : 1u;
+            leaf.words[pos / 16] |= std::uint64_t{id} << (4*(pos % 16));
+        }
+    std::array<const VoxelNode*, 8> children{&leaf};
+    auto coarse = downsample(parentKey(leaf.key), children, 1);
+    for (unsigned col=0; col<expected.size(); ++col)
+        check(coarse.materialPalette.at(coarse.at(col,0,0).materialId) == leaf.materialPalette[expected[col]],
+              "Coarse cell lost exposed soil cover or promoted a sparse plant");
+}
+
 void testWaterHeightAcrossLods() {
     using namespace horizon::lod::v2;
     std::array<VoxelNode, 4> pages;
@@ -1243,6 +1269,8 @@ int main() {
         testScheduler();
         testFrameProbe();
         horizon::tests::testVoxelRay();
+        testExposedCoarseSurfaces();
+        std::cout << "PASS exposed grass, sand, snow and canopy during voxel downsampling\n";
         testWaterHeightAcrossLods();
         testStreamedPartialShapes();
         testEnclosedSolidCoverage();

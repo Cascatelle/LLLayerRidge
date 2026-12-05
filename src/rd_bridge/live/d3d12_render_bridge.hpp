@@ -14,6 +14,8 @@
 struct IDXGISwapChain3;
 struct ID3D12CommandQueue;
 
+namespace horizon::render { struct FrameViewContext; }
+
 namespace horizon::rd::live {
 
 struct V2NodeUpdate {
@@ -36,6 +38,8 @@ struct CameraState {
     std::uint32_t animationTick{};
     float rain{}, rainTarget{}, savedRain{};
     float displayBrightness{0.5F};
+    // Linear RGB; alpha indicates a valid sky sample or the host sunrise blend.
+    std::array<float, 4> skyLightColor{}, sunriseColor{};
 };
 
 struct BridgeSettings {
@@ -46,6 +50,9 @@ struct BridgeSettings {
     bool allowArkeComposite{false};
     render::v2::UploadBudgetMode uploadBudgetMode{render::v2::UploadBudgetMode::Balanced};
 };
+
+void setTerrainFog(render::FrameViewContext& view, const BridgeSettings& settings,
+                   float nativeDistance, float liveRadius);
 
 struct ClassicClearCapture {
     std::uint64_t fence{};

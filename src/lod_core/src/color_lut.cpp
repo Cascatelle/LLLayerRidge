@@ -327,6 +327,10 @@ MaterialStyle ColorLut::tinted(std::string_view material, std::string_view biome
     } else {
         if (material == "minecraft:spruce_leaves") vegetation = 0x619961;
         if (material == "minecraft:birch_leaves") vegetation = 0x80a755;
+        if (!leaves) {
+            const auto it = grassColors_.find(vegetation);
+            if (it != grassColors_.end()) vegetation = it->second;
+        }
         const auto tint = linearRgb(vegetation);
         result.textureTint = tint;
         const auto plains = linearRgb(0x91bd59);
@@ -383,12 +387,14 @@ std::uint64_t ColorLut::meshFingerprint() const {
     };
 
     // Mesh generation revision. Rebuild derived pages while retaining recorded voxels.
-    add(std::uint32_t{10});
+    add(std::uint32_t{11});
     size(emissions_);
     for (const auto& [id, level] : emissions_) { text(id); add(level); }
     table(defaults_);
     table(overrides_);
     material(fallback_);
+    size(grassColors_);
+    for (const auto& [biomeColor, rgb] : grassColors_) { add(biomeColor); add(rgb); }
     size(waterColors_);
     for (const auto& [biome, rgb] : waterColors_) {
         text(biome);

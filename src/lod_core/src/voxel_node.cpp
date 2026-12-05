@@ -75,7 +75,16 @@ std::vector<std::uint16_t> remap(detail::PaletteBuilder& builder, const std::vec
     return ids;
 }
 
-Voxel representative(const VoxelNode& child, unsigned x, unsigned y, unsigned z) {
+enum class SampleKind { Surface, FluidOrAir, Plant };
+
+SampleKind sampleKind(std::string_view name) {
+    if (crossedPlant(name)) return SampleKind::Plant;
+    if (name == "minecraft:air" || isWaterBlock(name) || name == "minecraft:lava" || name == "minecraft:flowing_lava")
+        return SampleKind::FluidOrAir;
+    return SampleKind::Surface;
+}
+
+Voxel representative(const VoxelNode& child, const std::vector<SampleKind>& kinds, unsigned x, unsigned y, unsigned z) {
     const unsigned first = voxelIndex(x*2, y*2, z*2);
     std::array<unsigned, 8> indices;
     for (unsigned i = 0; i < 8; ++i)
@@ -86,9 +95,8 @@ Voxel representative(const VoxelNode& child, unsigned x, unsigned y, unsigned z)
             return {};
         return value;
     }
-    std::array<Voxel, 8> occupied{};
-    unsigned count{}, votes{}, best{};
-    bool incomplete{};
+    unsigned occupied{}, nonPlant{}, upperSurface{};
+    bool incomplete{}, hasAir{};
     std::uint8_t sky{}, light{};
     Voxel air;
     for (unsigned i = 0; i < 8; ++i) {
@@ -96,26 +104,36 @@ Voxel representative(const VoxelNode& child, unsigned x, unsigned y, unsigned z)
         incomplete |= v.partial || v.coverage() == Coverage::Unsampled;
         sky = std::max(sky, v.skyLight);
         light = std::max(light, v.blockLight);
-        if (v.coverage() == Coverage::Occupied)
-            occupied[count++] = v;
-        if (v.coverage() == Coverage::KnownAir)
+        if (v.coverage() == Coverage::KnownAir) {
+            hasAir = true;
             air = v;
-    }
-    if (!count && incomplete)
-        return {};
-    // Select the most frequent observed surface. Deterministic octant order breaks ties.
-    for (unsigned i = 0; i < count; ++i) {
-        unsigned score{};
-        for (unsigned j = 0; j < count; ++j)
-            score += occupied[i].materialId == occupied[j].materialId &&
-                     occupied[i].extraMaterialId == occupied[j].extraMaterialId;
-        if (score > votes) {
-            votes = score;
-            best = i;
-            if (votes > count / 2) break;
+        } else if (v.coverage() == Coverage::Occupied) {
+            occupied |= 1u << i;
+            const auto kind = kinds.at(v.materialId);
+            if (kind != SampleKind::Plant) nonPlant |= 1u << i;
+            if ((i & 2u) && kind == SampleKind::Surface) upperSurface |= 1u << i;
         }
     }
-    auto result = count ? occupied[best] : air;
+    if (!occupied && incomplete) return {};
+    // An exposed top layer owns the surface. In filled cells count all material votes,
+    // using the upper layer only to break ties. Crossed sprites never displace ground.
+    const unsigned candidates = hasAir && upperSurface ? upperSurface : (nonPlant ? nonPlant : occupied);
+    auto result = air;
+    std::pair<int, int> bestScore{};
+    for (unsigned remaining = candidates; remaining;) {
+        const auto& v = child.palette[indices[std::countr_zero(remaining)]];
+        unsigned matches{};
+        for (unsigned peers = remaining; peers; peers &= peers - 1) {
+            const unsigned j = std::countr_zero(peers);
+            const auto& other = child.palette[indices[j]];
+            if (other.materialId == v.materialId && other.extraMaterialId == v.extraMaterialId)
+                matches |= 1u << j;
+        }
+        constexpr unsigned upperLayerMask = 0xcc;
+        const std::pair score{std::popcount(matches), std::popcount(matches & upperLayerMask)};
+        if (score > bestScore) { bestScore = score; result = v; }
+        remaining &= ~matches;
+    }
     result.skyLight = sky;
     result.blockLight = light;
     result.partial = incomplete;
@@ -270,10 +288,14 @@ VoxelNode downsample(NodeKey parent, const std::array<const VoxelNode*, 8>& chil
                 for (unsigned z = 0; z < 16; ++z)
                     std::fill_n(&cells[voxelIndex(dx, dy + y, dz + z)], 16, uniform);
         } else {
+            std::vector<SampleKind> kinds;
+            kinds.reserve(child->materialPalette.size());
+            for (const auto& name : child->materialPalette)
+                kinds.push_back(sampleKind(name));
             for (unsigned y = 0; y < 16; ++y)
                 for (unsigned z = 0; z < 16; ++z)
                     for (unsigned x = 0; x < 16; ++x)
-                        cells[voxelIndex(dx+x,dy+y,dz+z)] = remapVoxel(representative(*child,x,y,z));
+                        cells[voxelIndex(dx+x,dy+y,dz+z)] = remapVoxel(representative(*child,kinds,x,y,z));
         }
     }
     pack(node, cells);

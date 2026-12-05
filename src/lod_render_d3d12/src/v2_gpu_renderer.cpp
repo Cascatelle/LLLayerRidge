@@ -279,12 +279,16 @@ struct alignas(256) DrawFrameConstants {
     std::uint32_t animationTick{};
     float displayBrightness{0.5F};
     float shaderpackRadius{};
-    float aoStrength{0.45F};
+    float aoStrength{kStandardAoStrength};
     std::uint32_t renderFlags{};
+    std::array<float, 4> skyLightColor{}, sunriseColor{};
 };
 static_assert(sizeof(DrawFrameConstants) == 256);
 static_assert(offsetof(DrawFrameConstants, aoStrength) == 136);
 static_assert(offsetof(DrawFrameConstants, renderFlags) == 140);
+static_assert(offsetof(DrawFrameConstants, skyLightColor) == 144);
+static_assert(offsetof(DrawFrameConstants, sunriseColor) == 160);
+static_assert(DrawFrameConstants{}.aoStrength == kStandardAoStrength);
 
 constexpr std::size_t kPackHeaderOffset =
     (sizeof(CullConstants) + sizeof(DrawFrameConstants) + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) &
@@ -325,6 +329,9 @@ constexpr std::uint32_t kCompDisableDetailSharpen = 4096;
 constexpr std::uint32_t kCompDisableWaterReflection = 8192;
 constexpr std::uint32_t kDisableTwoTap = 1;
 constexpr std::uint32_t kSimpleWater = 2;
+constexpr std::uint32_t kHostAerial = 4;
+constexpr std::uint32_t kDeferredLighting = 8;
+constexpr std::uint32_t kLiveFog = 16;
 
 struct FreeSpan {
     std::uint32_t offsetQuads{};
@@ -1811,7 +1818,12 @@ struct V2GpuRenderer::Impl {
         DrawFrameConstants drawCb{};
         drawCb.aoStrength = options.quality.aoStrength;
         drawCb.renderFlags = (options.quality.twoTapTerrainFilter ? 0u : kDisableTwoTap) |
-                             (options.quality.fancyWater ? 0u : kSimpleWater);
+                             (options.quality.fancyWater ? 0u : kSimpleWater) |
+                             (view.useHostSkyFog && attachments.hostColorSrv ? kHostAerial : 0u) |
+                             (view.deferredLighting ? kDeferredLighting : 0u) |
+                             (view.terrainRadius > 0 ? kLiveFog : 0u);
+        drawCb.skyLightColor = view.skyLightColor;
+        drawCb.sunriseColor = view.sunriseColor;
         drawCb.viewProjection = lodViewProj;
         drawCb.fogColorStart = {view.fogColor[0], view.fogColor[1], view.fogColor[2], view.fogStart};
         drawCb.fogEndPadding = {view.fogEnd, view.ambientLight,

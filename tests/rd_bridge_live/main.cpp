@@ -2761,7 +2761,7 @@ void testV2B1B2B3() {
             std::vector<std::array<float, 4>> px(W * H);
             std::memcpy(px.data(), raw.data(), px.size() * sizeof(std::array<float, 4>));
 
-            // AO scales native shading. The external pack still receives unmodified raw occlusion and water.
+            // Disabling AO may clear only the occlusion byte on non-water surface pixels.
             check(gpu.alloc->Reset(), "Reset Arke quality allocator");
             check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset Arke quality list");
             attSp.submissionFence = gpu.nextFence + 1;
@@ -2771,8 +2771,17 @@ void testV2B1B2B3() {
             spRenderer.recordPass(gpu.list.Get(), vSp, attSp, oSp, gpu.queue.Get());
             gpu.runAndWait();
             spRenderer.collectCompleted(attSp.submissionFence);
-            require(raw == readbackRgba(gpu, spTarget.Get(), W, H, D3D12_RESOURCE_STATE_RENDER_TARGET, 16),
-                    "Native AO, water and composite quality must leave the Arke export byte-identical");
+            const auto aoOff = readbackRgba(gpu, spTarget.Get(), W, H, D3D12_RESOURCE_STATE_RENDER_TARGET, 16);
+            auto expected = px;
+            unsigned shadedPixels{};
+            for (auto& pixel : expected) {
+                if (pixel[3] <= 0 || pixel[2] < 0) continue; // header, sky or packed water
+                const auto bits = static_cast<unsigned>(pixel[2]);
+                shadedPixels += (bits >> 16) != 0;
+                pixel[2] = static_cast<float>(bits & 65535u);
+            }
+            require(shadedPixels > 0 && std::memcmp(expected.data(), aoOff.data(), aoOff.size()) == 0,
+                    "AO off must clear occlusion and preserve every other Arke byte");
             oSp.quality = {};
 
             // 1) Header texel (0, 0) = (terrainRadius, 0, 0, 0)
@@ -2904,7 +2913,28 @@ void testPanelQualitySettings() {
     std::ofstream(path) << R"({"privateOption":73,"lodSubdividePxSq":7.25,"lodCoarsenPxSq":3.5,"lodFogStart":321,"lodFogEnd":4321})";
     const auto old = loadConfig(path);
     const auto initial = panelSettings(old);
+    saveLodSettings(path, {{"aoStrength", 0.45F}});
+    require(loadConfig(path, true).quality.aoStrength == 0.45F,
+            "An explicit pre-calibration AO value must survive reload");
+    saveLodSettings(path, {{"aoStrength", kStandardAoStrength}});
     const PanelSettings defaults{};
+    require(aoLevels == std::array{0.0F,0.30F,0.58F,0.78F} &&
+            old.quality.aoStrength == aoLevels[2], "Menu and config must agree on calibrated AO");
+    {
+        auto cfg = bridgeSettings(Config{});
+        horizon::render::FrameViewContext view{};
+        horizon::rd::live::setTerrainFog(view, cfg, 256, 2048);
+        require(view.fogStart >= 256 && view.fogStart < 300 && view.fogEnd == 2048 &&
+                view.terrainRadius == 2048, "Live terrain fog must start near the native edge");
+        const auto originalStart = view.fogStart;
+        cfg.lodFogStart = 420; cfg.lodFogEnd = 3800;
+        horizon::rd::live::setTerrainFog(view, cfg, 256, 2048);
+        require(view.fogStart > originalStart && view.fogEnd > 2048, "Menu fog settings must reach the live view");
+        horizon::rd::live::setTerrainFog(view, cfg, 512, 256);
+        require(view.fogEnd >= view.fogStart + 64, "Small radii must leave a positive fog interval");
+        horizon::rd::live::setTerrainFog(view, cfg, 256, 0);
+        require(view.fogStart == 420 && view.fogEnd == 3800 && !view.terrainRadius, "Preview fog uses block units");
+    }
     require(panelSettings(Config{}) == defaults && qualityPreset(defaults) == QualityPreset::Balanced,
             "Missing fields must preserve the balanced configuration");
     require(initial.quality == defaults.quality && initial.leavesMode == LeavesMode::Follow &&
@@ -2939,7 +2969,7 @@ void testPanelQualitySettings() {
                     draft.leavesMode == LeavesMode::Opaque && draft.quality == QualityOptions{0,false,false,false,VramBudgetMode::Low,UploadBudgetMode::Smooth}, "Low preset");
         if (preset == QualityPreset::High)
             require(draft.radius == 256 && draft.subdividePxSq == 2 && draft.coarsenPxSq == 1.25F &&
-                    draft.leavesMode == LeavesMode::Transparent && draft.quality == QualityOptions{0.65F,true,true,true,VramBudgetMode::High,UploadBudgetMode::Fast}, "High preset");
+                    draft.leavesMode == LeavesMode::Transparent && draft.quality == QualityOptions{0.78F,true,true,true,VramBudgetMode::High,UploadBudgetMode::Fast}, "High preset");
         draft.quality.fancyWater = !draft.quality.fancyWater;
         require(qualityPreset(draft) == QualityPreset::Custom, "Manual changes must detach the preset");
     }

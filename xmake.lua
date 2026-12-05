@@ -95,6 +95,10 @@ rule("hlsl_dxc")
         for _, item in ipairs(shaders) do
             local source = path.join(root, "src", "lod_render_d3d12", "shaders", item.source .. ".hlsl")
             local header = path.join(output, item.name .. ".hpp")
+            local inputs = {source, dxc, path.join(root, "xmake.lua")}
+            if item.source == "v2_quad_render" or item.source == "lod_composite" then
+                table.insert(inputs, path.join(path.directory(source), "terrain_fog.hlsli"))
+            end
             depend.on_changed(function ()
                 local dxil = path.join(output, item.name .. ".dxil")
                 os.vrunv(dxc, {"-T", item.stage .. "_6_0", "-E", item.entry, "-HV", "2021",
@@ -102,7 +106,7 @@ rule("hlsl_dxc")
                     "-Fo", dxil, "-Fh", header, "-Vn", "horizon_" .. item.name, source})
             end, {
                 dependfile = target:dependfile(header),
-                files = {source, dxc, path.join(root, "xmake.lua")},
+                files = inputs,
                 lastmtime = os.mtime(header),
                 changed = not os.isfile(header) or target:is_rebuilt()
             })

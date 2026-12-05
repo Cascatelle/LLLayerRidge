@@ -48,6 +48,9 @@ struct FrameViewContext {
     bool enableTerrainOcclusion{true};
     std::optional<std::array<float, 3>> skyHorizonColor; // Linear RGB, defaults to fogColor.
     std::int64_t depthCameraQpc{}, latestCameraQpc{}; // 诊断：前者实际用于绘制，后者仅供对照。
+    // Linear RGB; alpha indicates a valid sky sample or the host sunrise blend.
+    std::array<float, 4> skyLightColor{}, sunriseColor{};
+    bool deferredLighting{};
 };
 
 struct HostFrameAttachments {

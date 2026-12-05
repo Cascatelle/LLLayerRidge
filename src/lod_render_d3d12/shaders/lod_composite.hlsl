@@ -1,3 +1,5 @@
+#include "terrain_fog.hlsli"
+
 Texture2D<float4> lodColor : register(t0);
 Texture2D<float> lodDepth : register(t1);
 Texture2D<float> sceneDepth : register(t2);
@@ -163,15 +165,15 @@ float4 PSMain(float4 position : SV_Position) : SV_Target0 {
     if (background && (depthFlags & UseHostSkyFog) != 0u) {
         float4 view = mul(float4(ndc, lod, 1.0), inverseLodProjection);
         float distance = length(view.xyz / view.w);
-        float fog = saturate((distance - fogColorStart.w) / max(fogEnd - fogColorStart.w, 0.001));
-        fog = 1.0 - exp2(-5.5 * fog * fog);
+        float fogRange = terrainFogRange(distance, fogColorStart.w, fogEnd, terrainRadius > 0.0);
+        float fog = terrainFogOpacity(fogRange);
         float3 sky = hostColor.Load(int3(hostPixel, 0)).rgb;
         if ((depthFlags & HostSkySrgb) != 0u) {
             sky = max(sky,0.0);
             sky = lerp(sky / 12.92,pow((sky+0.055)/1.055,2.4),step(0.04045,sky));
         }
         color.rgb = max(color.rgb + (sky - fogColorStart.rgb) * (fog * color.a), 0.0);
-        float aerial = 0.10 * smoothstep(0.8 * fogColorStart.w, max(3.2 * fogColorStart.w,0.8 * fogColorStart.w + 0.001), distance);
+        float aerial = 0.10 * smoothstep(fogColorStart.w, max(fogEnd, fogColorStart.w + 0.001), distance);
         if ((depthFlags & DisableWaterReflection) == 0u) {
             float reflection = waterReflection.Load(int3(pixel, 0)).r;
             aerial += (1.0 - aerial) * reflection * lerp(0.34, 0.72, smoothstep(64.0, 480.0, distance));

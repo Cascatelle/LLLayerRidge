@@ -367,6 +367,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
     struct ImageSource { fs::path path; std::string entry; std::size_t layer; };
     std::map<std::string, ImageSource> sources;
     waterColors_.clear();
+    grassColors_.clear();
     wheatFaces_.fill(0);
     for (const auto& layer : layers) {
         const auto terrain = jsonFile(layer / "textures" / "terrain_texture.json");
@@ -454,6 +455,32 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
         if (!path.starts_with("textures/blocks/")) external.insert(path);
     for (std::size_t layerIndex = 0; layerIndex < layers.size(); ++layerIndex) {
         const auto& layer = layers[layerIndex];
+        const Archive colormaps(layer / "__brarchive" / "textures" / "colormap.brarchive");
+        auto looseGrass = read(layer / "textures" / "colormap" / "grass.png");
+        std::span<const unsigned char> grass = looseGrass;
+        if (grass.empty()) {
+            const auto entry = colormaps.entries.find("grass.png");
+            if (entry != colormaps.entries.end()) grass = entry->second;
+        }
+        int w{}, h{}, channels{};
+        if (!grass.empty() && stbi_info_from_memory(grass.data(), static_cast<int>(grass.size()), &w, &h, &channels)
+            && w == 256 && h == 256) {
+            std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
+                stbi_load_from_memory(grass.data(), static_cast<int>(grass.size()), &w, &h, &channels, 3), stbi_image_free);
+            if (pixels) {
+                const auto sample = [&](unsigned fallback, float temperature, float rainfall) {
+                    const unsigned x = static_cast<unsigned>(255 * (1 - temperature));
+                    const unsigned y = static_cast<unsigned>(255 * (1 - rainfall * temperature));
+                    const auto* c = pixels.get() + 3 * (256 * y + x);
+                    grassColors_[fallback] = (unsigned(c[0]) << 16) | (unsigned(c[1]) << 8) | c[2];
+                };
+                sample(0x91bd59, 0.8F, 0.4F);   // plains
+                sample(0xbfb755, 1.0F, 0.0F);   // dry climate
+                sample(0x79b453, 0.7F, 0.8F);   // forest
+                sample(0x88bb67, 0.6F, 0.6F);   // birch forest
+                sample(0x59c93c, 0.95F, 0.9F);  // jungle
+            }
+        }
         const auto archivePath = layer / "__brarchive" / "textures" / "blocks.brarchive";
         const auto loose = layer / "textures" / "blocks";
         const auto accept = [&](const std::string& key, const fs::path& file, const std::string& entry, std::span<const unsigned char> data) {

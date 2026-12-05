@@ -92,6 +92,8 @@ public:
 private:
     std::shared_ptr<const FaceTextureAtlas> atlas_;
     std::map<std::string, std::uint32_t, std::less<>> waterColors_;
+    // Fallback biome grass color -> sampled color at that biome's climate coordinates.
+    std::map<std::uint32_t, std::uint32_t> grassColors_;
     std::array<std::uint32_t,8> wheatFaces_{};
     Table defaults_;
     Table overrides_;
