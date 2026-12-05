@@ -216,12 +216,12 @@ vec3 horizonZoomEdge(ivec2 pixel, vec3 center) {
 
 BORDER_FOG_GLSL = """
 #ifdef BORDER_FOG
-float horizonBorderFog(vec3 scenePos, vec3 worldDir) {
+float horizonBorderFog(vec3 scenePos, vec3 worldDir, bool exportedFront) {
+    if (!exportedFront) return border_fog(scenePos, worldDir);
     vec4 header = texelFetch(colortex15, ivec2(0), 0);
     if (header.r <= 1.0 || any(notEqual(header.gba, vec3(0.0))))
         return border_fog(scenePos, worldDir);
 
-    // 近景和远景共用帧头半径，不能按像素归属切换雾曲线。
     float distanceXZ = length((scenePos - gbufferModelViewInverse[3].xyz).xz);
     float fog = exp2(-2.4 * distanceXZ * distanceXZ / (header.r * header.r));
 #if defined WORLD_OVERWORLD || defined WORLD_END
@@ -306,27 +306,32 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
                            "brightness_control * max(light_levels.x, light_levels.y)")
     if name == "include/lighting/specular_lighting.glsl":
         return replace_one(source, "    vec3 hit_pos;\n    bool hit = raymarch_depth_buffer(",
-                           "    vec3 hit_pos = vec3(0.0);\n    bool hit = screen_pos.z < 1.0 && raymarch_depth_buffer(")
+                           """#ifdef HORIZON_WATER_REFLECTIONS
+    vec3 hit_pos = vec3(0.0);
+    bool hit = screen_pos.z < 1.0 && raymarch_depth_buffer(
+#else
+    vec3 hit_pos;
+    bool hit = raymarch_depth_buffer(
+#endif""")
     if name == "program/gbuffers_all_translucent.fsh":
         # The native water mesh can extend past the native opaque bed at a chunk boundary.
         fetch = GLSL
         source = replace_one(source, "void main() {", "#define HORIZON_TERRAIN_INPUT\n" + fetch + "\nvoid main() {")
-        source = replace_one(source, "    vec3 scene_back_pos = view_to_scene_space(view_back_pos);", """    if (depth1 >= 1.0) {
+        source = replace_one(source, "    vec3 scene_back_pos = view_to_scene_space(view_back_pos);", """    bool horizonBed = false;
+    if (depth1 >= 1.0) {
         float bedZ = horizonSurface(ivec2(gl_FragCoord.xy)).w;
-        if (bedZ > -position_view.z) view_back_pos *= bedZ / max(-view_back_pos.z, 0.00001);
+        horizonBed = bedZ > -position_view.z;
+        if (horizonBed) view_back_pos *= bedZ / max(-view_back_pos.z, 0.00001);
     }
     vec3 scene_back_pos = view_to_scene_space(view_back_pos);""")
-        return replace_one(source, "#ifdef LOD_MOD_ACTIVE\n            mat3 tbn_fixed", "#if defined(LOD_MOD_ACTIVE) || defined(HORIZON_TERRAIN_INPUT)\n            mat3 tbn_fixed")
-    if name == "include/lighting/shadows/ssrt.glsl":
-        return replace_one(source, "        bool inside = depth != 0.0 && depth < dithered_pos.z", """#ifdef HORIZON_TERRAIN_INPUT
-        ivec2 hbTexel = ivec2(dithered_pos.xy * view_res * taau_render_scale);
-        float hbSampleZ = depth >= 1.0 ? horizonSurface(hbTexel).w : 0.0;
-        if (hbSampleZ > 0.0) z_sample = hbSampleZ;
-        bool inside = depth != 0.0 && z_sample < z_ray
+        # Keep Photon's native tangent frame unless the water meets an exported bed.
+        return replace_one(source, "#ifdef LOD_MOD_ACTIVE\n            mat3 tbn_fixed = tbn;\n            if (normal.y > 0.99) {", """#if defined(LOD_MOD_ACTIVE) || defined(HORIZON_TERRAIN_INPUT)
+            mat3 tbn_fixed = tbn;
+#ifdef LOD_MOD_ACTIVE
+            if (normal.y > 0.99) {
 #else
-        bool inside = depth != 0.0 && depth < dithered_pos.z
-#endif
-""".rstrip())
+            if (horizonBed && normal.y > 0.99) {
+#endif""")
     anchor = "void main() {"
     if name == "program/c4_taa_exposure.fsh":
         anchor = "vec3 get_closest_fragment("
@@ -443,13 +448,31 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
         source = replace_one(source, "    vec4 gbuffer_data_0 =", """    float axialScale;
     vec4 surface = horizonSurface(view_texel, axialScale);
     HorizonLayers hb = horizonLayers(depth0, depth1, surface, axialScale);
-    if (hb.frontZ > 0.0) depth0 = horizonDepth(1.0, hb.frontZ);
-    if (hb.solidZ > 0.0) depth1 = horizonDepth(1.0, hb.solidZ);
+    // c1 smooth_filter can read this fog texel from up to one fog texel away.
+    // A shared tap must retain the native ray, even if its center is a 3LR pixel.
+    vec2 nativeExtent = view_res * taau_render_scale;
+    vec2 center = uv * nativeExtent, radius = fwidth(uv) * nativeExtent;
+    bool exportedFog = hb.frontZ > 0.0 || hb.solidZ > 0.0;
+    if (exportedFog) {
+        ivec2 last = min(textureSize(depthtex0, 0) - 1, ivec2(ceil(nativeExtent - 0.5)) - 1);
+        ivec2 lo = clamp(ivec2(ceil(center - radius - 0.5)), ivec2(0), last);
+        ivec2 hi = clamp(ivec2(floor(center + radius - 0.5)), ivec2(0), last);
+        for (int y = lo.y; y <= hi.y && exportedFog; ++y) {
+            for (int x = lo.x; x <= hi.x; ++x) {
+                if (texelFetch(depthtex0, ivec2(x, y), 0).x < 1.0) {
+                    exportedFog = false;
+                    break;
+                }
+            }
+        }
+        if (exportedFog && hb.frontZ > 0.0) depth0 = horizonDepth(1.0, hb.frontZ);
+        if (exportedFog && hb.solidZ > 0.0) depth1 = horizonDepth(1.0, hb.solidZ);
+    }
     vec4 gbuffer_data_0 =""")
         # Keep Photon's projected fog endpoints; only exported front surfaces supply skylight.
         skylight = "    float skylight = unpack_unorm_2x8(gbuffer_data_0.w).y;"
         return replace_one(source, skylight, skylight + """
-    if (hb.frontZ > 0.0)
+    if (exportedFog && hb.frontZ > 0.0)
         skylight = hb.water ? horizonWaterLight(surface).y : float((uint(surface.y) >> 16) & 15u) / 15.0;""")
     if name == "program/d4_deferred_shading.fsh":
         source = replace_one(source, "            // Calculate distant shadows",
@@ -488,7 +511,7 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
 
         // Rain puddles""")
         source = replace_one(source, "= border_fog(position_scene, direction_world);",
-                             "= horizonBorderFog(position_scene, direction_world);")
+                             "= horizonBorderFog(position_scene, direction_world, hbVisible);")
         source = replace_one(source, "        if (is_hand) {\n            ao = 1.0;", """        if (is_hand || hbVisible) {
             ao = hbVisible ? 1.0 - 0.58 * float(uint(max(hb.z, 0.0)) >> 16) / 255.0 : 1.0;""")
         return source
@@ -505,7 +528,7 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
     if (hb.solidZ <= 0.0) back_depth = nativeSolid;""")
         source = replace_one(source, "    bool is_translucent = front_depth != back_depth;", """    // Depth values can coincide after projection, particularly beyond the far plane.
     bool is_translucent = hb.water || nativeFront != nativeSolid;""")
-        source = replace_one(source, "            front_position_world,\n            is_sky,", "            front_position_world,\n            front_depth == 1.0 && front_depth_lod == 1.0,")
+        source = replace_one(source, "            front_position_world,\n            is_sky,", "            front_position_world,\n            is_sky && hb.frontZ <= 0.0,")
         source = replace_one(source, "    if (is_translucent && refraction_data != vec4(0.0)) {",
                              "    if (!hb.water && is_translucent && refraction_data != vec4(0.0)) {")
         source = replace_one(source, "#define SSRT_LOD", "// Reflections use Arke's scene depth.")
@@ -538,11 +561,11 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
         = view_to_scene_space(back_position_view)""")
         # c0 已使用远景深度，保留 c1 原版大气／体积光混合，不按像素归属跳过。
         return replace_one(source, "        border_fog(front_position_scene, direction_world)",
-                           "        horizonBorderFog(front_position_scene, direction_world)")
+                           "        horizonBorderFog(front_position_scene, direction_world, hb.frontZ > 0.0)")
     raise ValueError("Unsupported shader " + name)
 
 
-FILES = {"include/misc/distant_water.glsl", "include/lighting/specular_lighting.glsl", "program/gbuffers_all_translucent.fsh", "include/buffers.glsl", "include/lighting/shadows/ssrt.glsl", "program/d4_deferred_shading.fsh", "program/c0_vl.fsh",
+FILES = {"include/misc/distant_water.glsl", "include/lighting/specular_lighting.glsl", "program/gbuffers_all_translucent.fsh", "include/buffers.glsl", "program/d4_deferred_shading.fsh", "program/c0_vl.fsh",
          "program/c1_blend_layers.fsh", "program/c2_dof.fsh", "program/c4_taa_exposure.fsh"}
 
 
