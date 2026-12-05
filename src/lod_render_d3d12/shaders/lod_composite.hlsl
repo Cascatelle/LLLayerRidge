@@ -37,6 +37,8 @@ static const uint OutputHdr10 = 256u;
 static const uint HostSkySrgb = 512u;
 static const uint ScaledSceneDepth = 1024u;
 static const uint ShadedFogBand = 2048u;
+static const uint DisableDetailSharpen = 4096u;
+static const uint DisableWaterReflection = 8192u;
 
 float4 VSMain(uint index : SV_VertexID) : SV_Position {
     float2 uv = float2((index << 1u) & 2u, index & 2u);
@@ -72,7 +74,7 @@ float4 terrainColor(int2 pixel, float depth) {
         float3 rgb = layers.rgb / max(layers.a, 1e-6);
         return float4(rgb * mask.a, mask.a) + center * (1.0 - mask.a);
     }
-    if (center.a < 0.995) return center;
+    if (center.a < 0.995 || (depthFlags & DisableDetailSharpen) != 0u) return center;
     // Retain one-pixel stone and grass detail after mip filtering. Never borrow
     // contrast from the sky, an object at another depth, or a water silhouette.
     const float3 luma = float3(0.2126, 0.7152, 0.0722);
@@ -170,8 +172,10 @@ float4 PSMain(float4 position : SV_Position) : SV_Target0 {
         }
         color.rgb = max(color.rgb + (sky - fogColorStart.rgb) * (fog * color.a), 0.0);
         float aerial = 0.10 * smoothstep(0.8 * fogColorStart.w, max(3.2 * fogColorStart.w,0.8 * fogColorStart.w + 0.001), distance);
-        float reflection = waterReflection.Load(int3(pixel, 0)).r;
-        aerial += (1.0 - aerial) * reflection * lerp(0.34, 0.72, smoothstep(64.0, 480.0, distance));
+        if ((depthFlags & DisableWaterReflection) == 0u) {
+            float reflection = waterReflection.Load(int3(pixel, 0)).r;
+            aerial += (1.0 - aerial) * reflection * lerp(0.34, 0.72, smoothstep(64.0, 480.0, distance));
+        }
         color.rgb = lerp(color.rgb, sky * color.a, aerial);
     }
     if (terrainRadius > 0.0) {

@@ -44,6 +44,7 @@ struct BridgeSettings {
     float hdrRadianceScale{0.24F};
     bool allowLegacyComposite{false};
     bool allowArkeComposite{false};
+    render::v2::UploadBudgetMode uploadBudgetMode{render::v2::UploadBudgetMode::Balanced};
 };
 
 struct ClassicClearCapture {

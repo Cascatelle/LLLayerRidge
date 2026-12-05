@@ -36,7 +36,8 @@ cbuffer FrameConstants : register(b1) {
     uint animationTick;
     float displayBrightness;
     float shaderpackRadius;
-    float2 padFrame;
+    float aoStrength;
+    uint renderFlags;
 };
 
 StructuredBuffer<GpuNodeRecord> nodes : register(t0);
@@ -275,7 +276,7 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent) {
         float footprint = max(1.0, length(major));
         float minor = max(1.0, abs(dx.x * dy.y - dx.y * dy.x) / footprint);
         bool terrain = !isCutout && !isTranslucent && (input.styleFlags & (1u | 32u)) == 0u;
-        bool twoTaps = terrain && (input.faceTexture & (1u << 28u)) == 0u && footprint > 2.0 * minor && minor < 16.0 && footprint < 32.0;
+        bool twoTaps = (renderFlags & 1u) == 0u && terrain && (input.faceTexture & (1u << 28u)) == 0u && footprint > 2.0 * minor && minor < 16.0 && footprint < 32.0;
         float mip = log2(twoTaps ? max(minor, footprint * 0.5) : footprint);
         if (terrain) mip -= 0.72 * smoothstep(1.3, 3.5, footprint);
         mip = clamp(mip, 0.0, 4.0);
@@ -289,7 +290,7 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent) {
             uint frame = (animationTick / duration) % count;
             next = face + (frame + 1u) % count;
             face += frame;
-            if ((anim >> 31u) != 0u) blend = float(animationTick % duration) / float(duration);
+            if ((anim >> 31u) != 0u && ((renderFlags & 2u) == 0u || (input.styleFlags & 1u) == 0u)) blend = float(animationTick % duration) / float(duration);
         }
         float2 offset = twoTaps ? major / 64.0 : 0.0;
         float4 tex = sampleAtlasTrilinear(face, uv - offset, mip);
@@ -341,13 +342,13 @@ float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent
     float3 blockLight = pow(input.light.y, 2.0) * float3(0.96, 0.76, 0.52);
     float3 lighting = dirShade * (fogEndPadding.y + max(daylight, blockLight));
     if (!isWater) {
-        lighting *= 1.0 - 0.45 * input.ao;
+        lighting *= 1.0 - aoStrength * input.ao;
     }
 
     float3 surface = albedo.rgb * lighting;
     if ((input.styleFlags & 16u) != 0u)
         surface = max(surface, albedo.rgb * (float((input.styleFlags >> 12u) & 15u) / 15.0));
-    if (isWater) {
+    if (isWater && (renderFlags & 2u) == 0u) {
         float dist = max(length(input.relativePosition), 0.001);
         float cosine = saturate(dot(n, -input.relativePosition / dist));
         float fresnel = 0.02 + 0.98 * pow(1.0 - cosine, 5.0);

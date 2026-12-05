@@ -24,6 +24,18 @@ namespace {
 using Json = nlohmann::json;
 namespace probe = rd::probe;
 
+constexpr std::array vramNames{"low", "auto", "high"};
+constexpr std::array uploadNames{"smooth", "balanced", "fast"};
+constexpr std::array leavesNames{"follow", "transparent", "opaque"};
+
+template<class Enum, std::size_t N>
+Enum readMode(const Json& json, const char* key, Enum fallback, const std::array<const char*, N>& names) {
+    const auto name = json.value(key, std::string{names[static_cast<unsigned>(fallback)]});
+    const auto entry = std::ranges::find(names, name);
+    if (entry == names.end()) throw std::invalid_argument(std::string("Unknown ") + key + ": " + name);
+    return static_cast<Enum>(entry - names.begin());
+}
+
 std::uint64_t readUnsigned(const Json& json, const char* key, std::uint64_t fallback) {
     const auto entry = json.find(key);
     if (entry == json.end()) {
@@ -73,6 +85,52 @@ Config::Config()
       hdrRadianceScale(rd::live::BridgeSettings{}.hdrRadianceScale),
       maxSampledSubChunksPerCapture(probe::kSubChunkCapacity) {}
 
+rd::live::BridgeSettings bridgeSettings(const Config& c) {
+    return {c.lodNear, c.lodFar, c.lodFogStart, c.lodFogEnd, c.hdrRadianceScale, c.allowLegacyComposite,
+            c.allowArkeComposite, c.quality.uploadBudgetMode};
+}
+
+render::v2::V2PassOptions passSettings(const Config& config, render::v2::V2PassOptions pass) {
+    pass.quality = config.quality;
+    pass.enableHiZ = config.lodHiZ;
+    pass.blockDetailDistance = 128.0F * 16.0F;
+    // 缺页仍优先加载；移动触发细化时不能在细页到齐前撤掉已有地表。
+    pass.waitForFineCoverage = false;
+    pass.debugLegacyProjectedError = config.debugLegacyProjectedError;
+    pass.traceSelectedKeys = config.traceLodStreaming;
+    pass.watchedNode = config.debugWatchedLodNode;
+    pass.subdividePxSq = config.lodSubdividePxSq;
+    pass.coarsenPxSq = config.lodCoarsenPxSq;
+    return pass;
+}
+
+ui::PanelSettings panelSettings(const Config& c) {
+    return {c.enableLiveLod, c.lodRadiusChunks, c.lodHiZ, c.lodSubdividePxSq, c.lodCoarsenPxSq,
+            c.panelEnglish, c.loadingHudPosition, c.quality, c.leavesMode, c.lodFogStart,
+            c.lodFogEnd, c.hdrRadianceScale, c.meshWorkers};
+}
+
+nlohmann::json panelValues(const ui::PanelSettings& s) {
+    const auto& q = s.quality;
+    return {{"enableLiveLod", s.enabled}, {"lodRadiusChunks", s.radius}, {"lodHiZ", s.hiZ},
+            {"lodSubdividePxSq", s.subdividePxSq}, {"lodCoarsenPxSq", s.coarsenPxSq},
+            {"lodFogStart", s.fogStart}, {"lodFogEnd", s.fogEnd}, {"hdrRadianceScale", s.hdrRadianceScale},
+            {"meshWorkers", s.meshWorkers}, {"loadingHudPosition", unsigned(s.loadingHudPosition)},
+            {"panelLanguage", s.english ? "en-US" : "zh-CN"}, {"leavesMode", leavesNames[unsigned(s.leavesMode)]},
+            {"aoStrength", q.aoStrength}, {"twoTapTerrainFilter", q.twoTapTerrainFilter},
+            {"detailSharpen", q.detailSharpen}, {"fancyWater", q.fancyWater},
+            {"vramBudgetMode", vramNames[unsigned(q.vramBudgetMode)]},
+            {"uploadBudgetMode", uploadNames[unsigned(q.uploadBudgetMode)]}};
+}
+
+nlohmann::json panelChanges(const ui::PanelSettings& before, const ui::PanelSettings& after) {
+    const auto oldValues = panelValues(before);
+    auto changes = panelValues(after);
+    for (const auto& [key, value] : oldValues.items())
+        if (changes.at(key) == value) changes.erase(key);
+    return changes;
+}
+
 void saveLodSettings(const std::filesystem::path& path, const Json& changes) {
     Json settings = Json::object();
     if (std::filesystem::exists(path)) {
@@ -114,6 +172,16 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
         const auto key = it->get<std::array<std::int32_t, 5>>();
         if (key[1] >= 0 && key[1] <= 9) config.debugWatchedLodNode = key;
     }
+    auto& q = config.quality;
+    q.aoStrength = json.value("aoStrength", q.aoStrength);
+    if (!std::isfinite(q.aoStrength) || q.aoStrength < 0 || q.aoStrength > 1)
+        throw std::invalid_argument("aoStrength must be between 0 and 1");
+    q.twoTapTerrainFilter = json.value("twoTapTerrainFilter", q.twoTapTerrainFilter);
+    q.detailSharpen = json.value("detailSharpen", q.detailSharpen);
+    q.fancyWater = json.value("fancyWater", q.fancyWater);
+    q.vramBudgetMode = readMode(json, "vramBudgetMode", q.vramBudgetMode, vramNames);
+    q.uploadBudgetMode = readMode(json, "uploadBudgetMode", q.uploadBudgetMode, uploadNames);
+    config.leavesMode = readMode(json, "leavesMode", config.leavesMode, leavesNames);
     config.meshWorkers = static_cast<unsigned>(std::clamp<std::uint64_t>(readUnsigned(json, "meshWorkers", config.meshWorkers), 1, 4));
     config.allowLegacyComposite = json.value(json.contains("allowCompatibilityFallback")
         ? "allowCompatibilityFallback" : "allowLegacyComposite", config.allowLegacyComposite);
@@ -167,6 +235,13 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
     json["cacheCoarseMeshes"] = config.cacheCoarseMeshes;
     json["traceLodStreaming"] = config.traceLodStreaming;
     if (config.debugWatchedLodNode) json["debugWatchedLodNode"] = *config.debugWatchedLodNode;
+    json["aoStrength"] = q.aoStrength;
+    json["twoTapTerrainFilter"] = q.twoTapTerrainFilter;
+    json["detailSharpen"] = q.detailSharpen;
+    json["fancyWater"] = q.fancyWater;
+    json["vramBudgetMode"] = vramNames[unsigned(q.vramBudgetMode)];
+    json["uploadBudgetMode"] = uploadNames[unsigned(q.uploadBudgetMode)];
+    json["leavesMode"] = leavesNames[unsigned(config.leavesMode)];
     json["meshWorkers"] = config.meshWorkers;
     json.erase("extendVanillaFog");
     json["allowCompatibilityFallback"] = config.allowLegacyComposite;

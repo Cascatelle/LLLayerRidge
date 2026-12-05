@@ -84,21 +84,18 @@ struct ControlForm {
     enum class Notice { Draft, Queued, Partial, Busy, Unchanged };
     enum class GenerationNotice { None, GenerateQueued, StopQueued, Busy, NoWorld, AlreadyRunning, NotRunning };
     enum class Section { Lod, Display, Generation, Diagnostics };
-    struct Draft {
-        bool enabled{};
-        bool hiZ{};
-        unsigned radius{kMinRadiusChunks};
-        LoadingHudPosition hud{LoadingHudPosition::UpperLeft};
+    struct Draft : PanelSettings {
         PauseMenuDebugOptions debug{};
     } initial{}, draft{};
+    QualityPreset preset{QualityPreset::Balanced};
     Notice notice{};
     GenerationNotice generationNotice{};
     std::chrono::steady_clock::time_point generationNoticeUntil{};
     Section section{};
     std::string radiusText;
-    bool registered{}, open{}, english{}, queuedAny{}, radiusValid{true};
+    bool registered{}, open{}, queuedAny{}, radiusValid{true};
 
-    const char* tr(const char* zh, const char* en) const { return english ? en : zh; }
+    const char* tr(const char* zh, const char* en) const { return draft.english ? en : zh; }
     const char* onOff(bool value) const { return value ? tr("开", "On") : tr("关", "Off"); }
     bool available() const { return registered && callbacks.read && (callbacks.submit || callbacks.submitDebug); }
     bool active(Section target) const { return available() && open && section == target; }
@@ -106,13 +103,11 @@ struct ControlForm {
     void show() {
         if (!available() || open) return;
         if (const auto snapshot = read()) {
-            initial = draft = {snapshot->settings.enabled, snapshot->settings.hiZ,
-                std::clamp(snapshot->settings.radius, kMinRadiusChunks, kMaxRadiusChunks),
-                snapshot->settings.loadingHudPosition, snapshot->debug};
+            initial = draft = {snapshot->settings, snapshot->debug};
+            preset = qualityPreset(draft);
             radiusText = std::to_string(draft.radius);
             radiusValid = true;
             section = callbacks.submit ? Section::Lod : Section::Diagnostics;
-            english = snapshot->settings.english;
             notice = Notice::Draft;
             generationNotice = GenerationNotice::None;
             queuedAny = false;
@@ -122,7 +117,7 @@ struct ControlForm {
 
     std::size_t hudIndex() const {
         const auto it = std::find_if(hudPositions.begin(), hudPositions.end(),
-            [this](const HudPosition& choice) { return choice.position == draft.hud; });
+            [this](const HudPosition& choice) { return choice.position == draft.loadingHudPosition; });
         return it == hudPositions.end() ? 1u : static_cast<std::size_t>(it - hudPositions.begin());
     }
 
@@ -134,6 +129,7 @@ struct ControlForm {
         if (radiusValid && radius == draft.radius) return;
         radiusText = std::to_string(radius);
         draft.radius = radius;
+        preset = QualityPreset::Custom;
         radiusValid = true;
         notice = Notice::Draft;
     }
@@ -143,17 +139,16 @@ struct ControlForm {
         radiusText = std::move(input);
         const auto radius = parseRadius(radiusText);
         radiusValid = radius.has_value();
-        if (radius) draft.radius = *radius;
+        if (radius && *radius != draft.radius) {
+            draft.radius = *radius;
+            preset = QualityPreset::Custom;
+        }
         notice = Notice::Draft;
     }
 
     void apply() noexcept {
         if (!available() || !open || !radiusValid || notice == Notice::Queued) return;
-        const bool enabledChanged = draft.enabled != initial.enabled;
-        const bool hiZChanged = draft.hiZ != initial.hiZ;
-        const bool radiusChanged = draft.radius != initial.radius;
-        const bool hudChanged = draft.hud != initial.hud;
-        const bool settingsChanged = enabledChanged || hiZChanged || radiusChanged || hudChanged;
+        const bool settingsChanged = static_cast<const PanelSettings&>(draft) != initial;
         const bool debugChanged = draft.debug != initial.debug;
         if (!settingsChanged && !debugChanged) {
             notice = queuedAny ? Notice::Queued : Notice::Unchanged;
@@ -165,18 +160,10 @@ struct ControlForm {
         if (auto snapshot = read()) {
             // 只把本页改动合入最新快照，不回写打开页面时的隐藏设置。
             if (settingsChanged && callbacks.submit) {
-                if (enabledChanged) snapshot->settings.enabled = draft.enabled;
-                if (hiZChanged) snapshot->settings.hiZ = draft.hiZ;
-                if (radiusChanged) snapshot->settings.radius = draft.radius;
-                if (hudChanged) snapshot->settings.loadingHudPosition = draft.hud;
-                try { settingsAccepted = callbacks.submit(PauseMenuAction::Apply, snapshot->settings, 0); }
+                try { settingsAccepted = callbacks.submit(PauseMenuAction::Apply, initial, draft, 0); }
                 catch (...) {}
                 if (settingsAccepted) {
-                    // 仅标记本次已受理字段；保留其他草稿与独立队列重试。
-                    initial.enabled = draft.enabled;
-                    initial.hiZ = draft.hiZ;
-                    initial.radius = draft.radius;
-                    initial.hud = draft.hud;
+                    static_cast<PanelSettings&>(initial) = draft;
                     queuedAny = true;
                 }
             }
@@ -214,7 +201,7 @@ struct ControlForm {
         if (!stop && running) return reportGeneration(GenerationNotice::AlreadyRunning);
         // Generate 使用已应用的设置，不提交草稿。
         bool accepted = false;
-        try { accepted = callbacks.submit(action, snapshot->settings, snapshot->generationEpoch); }
+        try { accepted = callbacks.submit(action, snapshot->settings, snapshot->settings, snapshot->generationEpoch); }
         catch (...) {}
         reportGeneration(!accepted ? GenerationNotice::Busy :
             stop ? GenerationNotice::StopQueued : GenerationNotice::GenerateQueued);
@@ -347,7 +334,7 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
             return std::string(state->tr("启用远景", "Enable LOD")) + ": " + state->onOff(state->draft.enabled);
         });
         label("#3lr_tab_lod", [state] { return state->tr("远景", "LOD"); });
-        label("#3lr_tab_display", [state] { return state->tr("显示", "Display"); });
+        label("#3lr_tab_display", [state] { return state->tr("画质", "Quality"); });
         label("#3lr_tab_generation", [state] { return state->tr("预生成", "Pre-gen"); });
         label("#3lr_tab_diagnostics", [state] { return state->tr("诊断", "Diagnostics"); });
         label("#3lr_settings_hiz", [state] {
@@ -379,7 +366,7 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
         label("#3lr_debug_status", [state] { return state->status(); });
         label("#3lr_debug_apply", [state] { return state->tr("应用", "Apply"); });
         label("#3lr_debug_close", [state] { return state->tr("返回", "Back"); });
-        const auto lodToggle = [&button, state](const char* action, bool ControlForm::Draft::*member) {
+        const auto lodToggle = [&button, state](const char* action, bool PanelSettings::*member) {
             button(action, [state, member] {
                 if (state->active(Section::Lod) && callbacks.submit) {
                     auto& value = state->draft.*member;
@@ -391,9 +378,93 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
         };
         lodToggle("button.3lr_settings_enabled", &ControlForm::Draft::enabled);
         lodToggle("button.3lr_settings_hiz", &ControlForm::Draft::hiZ);
+        struct Choice { const char* zh; const char* en; };
+        const auto choice = [&](Section section, const char* id, Choice title, auto choices,
+                                auto index, auto select, bool presetMember = false) {
+            const auto binding = std::string("#3lr_") + id;
+            const auto action = std::string("button.3lr_") + id;
+            label(binding.c_str(), [state, title, choices, index] {
+                const auto i = index(*state);
+                const Choice value = i < choices.size() ? choices[i] : Choice{"自定义", "Custom"};
+                return std::string(state->tr(title.zh, title.en)) + ": " + state->tr(value.zh, value.en);
+            });
+            button(action.c_str(), [state, section, choices, index, select, presetMember] {
+                if (state->active(section) && callbacks.submit) {
+                    const auto i = index(*state);
+                    select(*state, i < choices.size() ? (i + 1) % choices.size() : 0);
+                    if (presetMember) state->preset = QualityPreset::Custom;
+                    state->notice = ControlForm::Notice::Draft;
+                }
+                return refresh();
+            });
+        };
+        const auto indexOf = [](const auto& choices, auto value) {
+            return static_cast<std::size_t>(std::ranges::find(choices, value) - choices.begin());
+        };
+        const auto lod = Section::Lod, quality = Section::Display;
+        choice(lod, "preset", {"画面预设", "Preset"},
+            std::array{Choice{"低配","Low"}, Choice{"均衡","Balanced"}, Choice{"高画质","High"}, Choice{"自定义","Custom"}},
+            [](auto& f) { return unsigned(f.preset); },
+            [](auto& f, auto i) {
+                f.preset = QualityPreset(i);
+                if (f.preset == QualityPreset::Custom) return;
+                applyPreset(f.draft, f.preset);
+                f.radiusText = std::to_string(f.draft.radius);
+                f.radiusValid = true;
+            });
+        choice(lod, "detail", {"远景细节", "Terrain detail"},
+            std::array{Choice{"低","Low"}, Choice{"中","Medium"}, Choice{"高","High"}, Choice{"极高","Ultra"}},
+            [indexOf](auto& f) { return indexOf(detailLevels, ThresholdPair{f.draft.subdividePxSq, f.draft.coarsenPxSq}); },
+            [](auto& f, auto i) {
+                f.draft.subdividePxSq = detailLevels[i].first;
+                f.draft.coarsenPxSq = detailLevels[i].second;
+            }, true);
+        choice(lod, "vram", {"显存策略", "VRAM budget"},
+            std::array{Choice{"省显存","Low"}, Choice{"自动","Auto"}, Choice{"宽裕","High"}},
+            [](auto& f) { return unsigned(f.draft.quality.vramBudgetMode); },
+            [](auto& f, auto i) { f.draft.quality.vramBudgetMode = render::v2::VramBudgetMode(i); }, true);
+        choice(lod, "upload", {"加载流畅度", "Upload budget"},
+            std::array{Choice{"防掉帧","Smooth"}, Choice{"均衡","Balanced"}, Choice{"加载优先","Fast"}},
+            [](auto& f) { return unsigned(f.draft.quality.uploadBudgetMode); },
+            [](auto& f, auto i) { f.draft.quality.uploadBudgetMode = render::v2::UploadBudgetMode(i); }, true);
+        choice(lod, "workers", {"建网格线程（重进世界生效）", "Mesh workers (re-enter world)"},
+            std::array{Choice{"1","1"}, Choice{"2","2"}, Choice{"3","3"}, Choice{"4","4"}},
+            [](auto& f) { return f.draft.meshWorkers - 1; },
+            [](auto& f, auto i) { f.draft.meshWorkers = unsigned(i + 1); });
+        choice(quality, "fog", {"雾气范围", "Fog range"},
+            std::array{Choice{"近","Near"}, Choice{"标准","Standard"}, Choice{"远","Far"}, Choice{"极远","Very far"}},
+            [indexOf](auto& f) { return indexOf(fogLevels, ThresholdPair{f.draft.fogStart, f.draft.fogEnd}); },
+            [](auto& f, auto i) { f.draft.fogStart = fogLevels[i].first; f.draft.fogEnd = fogLevels[i].second; });
+        choice(quality, "ao", {"接触阴影", "Contact shadows (AO)"},
+            std::array{Choice{"关闭","Off"}, Choice{"柔和","Soft"}, Choice{"标准","Standard"}, Choice{"浓郁","Strong"}},
+            [indexOf](auto& f) { return indexOf(aoLevels, f.draft.quality.aoStrength); },
+            [](auto& f, auto i) { f.draft.quality.aoStrength = aoLevels[i]; }, true);
+        choice(quality, "leaves", {"远景树叶", "Leaves"},
+            std::array{Choice{"跟随游戏","Follow game"}, Choice{"透明镂空","Cutout"}, Choice{"不透明","Opaque"}},
+            [](auto& f) { return unsigned(f.draft.leavesMode); },
+            [](auto& f, auto i) { f.draft.leavesMode = LeavesMode(i); }, true);
+        const auto qualityToggle = [&](const char* id, Choice title, Choice off, Choice on, bool render::v2::QualityOptions::*field) {
+            choice(quality, id, title, std::array{off, on},
+                [field](auto& f) { return unsigned(f.draft.quality.*field); },
+                [field](auto& f, auto i) { f.draft.quality.*field = i != 0; }, true);
+        };
+        qualityToggle("filter", {"纹理过滤","Terrain filter"}, {"性能","Single tap"}, {"标准","Two taps"}, &render::v2::QualityOptions::twoTapTerrainFilter);
+        qualityToggle("sharpen", {"细节锐化","Detail sharpen"}, {"关","Off"}, {"开","On"}, &render::v2::QualityOptions::detailSharpen);
+        qualityToggle("water", {"水面品质","Water"}, {"简约","Simple"}, {"标准","Standard"}, &render::v2::QualityOptions::fancyWater);
+        constexpr std::array brightness{0.10F, 0.15F, 0.20F, 0.24F, 0.30F, 0.40F, 0.50F, 0.60F, 0.70F, 0.80F, 0.90F, 1.00F};
+        choice(quality, "radiance", {"灵动视效亮度","Vibrant Visuals brightness"},
+            std::array{Choice{"0.10","0.10"}, Choice{"0.15","0.15"}, Choice{"0.20","0.20"}, Choice{"0.24","0.24"},
+                       Choice{"0.30","0.30"}, Choice{"0.40","0.40"}, Choice{"0.50","0.50"}, Choice{"0.60","0.60"},
+                       Choice{"0.70","0.70"}, Choice{"0.80","0.80"}, Choice{"0.90","0.90"}, Choice{"1.00","1.00"}},
+            [indexOf, brightness](auto& f) { return indexOf(brightness, f.draft.hdrRadianceScale); },
+            [brightness](auto& f, auto i) { f.draft.hdrRadianceScale = brightness[i]; });
+        choice(quality, "language", {"面板语言","Language"},
+            std::array{Choice{"简体中文","简体中文"}, Choice{"English","English"}},
+            [](auto& f) { return unsigned(f.draft.english); },
+            [](auto& f, auto i) { f.draft.english = i != 0; });
         const auto hudStep = [state](std::size_t step) {
             if (state->active(Section::Display) && callbacks.submit) {
-                state->draft.hud = hudPositions[(state->hudIndex() + step) % hudPositions.size()].position;
+                state->draft.loadingHudPosition = hudPositions[(state->hudIndex() + step) % hudPositions.size()].position;
                 state->notice = ControlForm::Notice::Draft;
             }
             return refresh();

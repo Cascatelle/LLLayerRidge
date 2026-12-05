@@ -35,6 +35,17 @@ public:
     static constexpr std::uint64_t kDefaultUploadBytesPerFrame = 2ULL * 1024ULL * 1024ULL;
     static constexpr std::size_t kMaxFeedbackRequests = 512;
 
+    struct UploadLimits { std::size_t meshes; std::uint64_t bytes; };
+
+    static constexpr UploadLimits uploadLimits(render::v2::UploadBudgetMode mode) {
+        using enum render::v2::UploadBudgetMode;
+        switch (mode) {
+        case Smooth: return {12, 768ULL * 1024};
+        case Fast: return {64, 4ULL * 1024 * 1024};
+        default: return {kDefaultUploadsPerFrame, kDefaultUploadBytesPerFrame};
+        }
+    }
+
     struct UploadFrameStats {
         std::uint64_t submissionFence{}, recordedBytes{}, cpuMicros{};
         std::size_t acceptedNodes{}, retriedNodes{};
@@ -170,15 +181,16 @@ public:
     [[nodiscard]] DrainBatch drainForFrame(std::int64_t expectedEpoch,
                                            std::uint64_t appliedStyleRevision,
                                            std::uint64_t appliedAtlasRevision,
-                                           std::size_t maxUploads = kDefaultUploadsPerFrame,
+                                           std::optional<std::size_t> maxUploads = std::nullopt,
                                            std::size_t maxChanges = kDefaultChangesPerFrame,
-                                           std::uint64_t maxBytes = kDefaultUploadBytesPerFrame,
+                                           std::optional<std::uint64_t> maxBytes = std::nullopt,
                                            std::optional<std::uint64_t> present = std::nullopt) {
         DrainBatch out{};
         std::lock_guard lock(mutex_);
         out.epoch = epoch_;
         out.generation = generation_;
         out.passOptions = passOptions_;
+        const auto limits = uploadLimits(passOptions_.quality.uploadBudgetMode);
         out.styleRevision = styleRevision_;
         out.atlasRevision = atlasRevision_;
         if (styleTable_ && styleRevision_ != appliedStyleRevision) {
@@ -210,9 +222,9 @@ public:
             }
             // An indivisible oversized first batch gets one frame to itself.
             if (frameChanges_ > 0 &&
-                (frameUploads_ + batchUploads > maxUploads ||
+                (frameUploads_ + batchUploads > maxUploads.value_or(limits.meshes) ||
                  frameChanges_ + batch.size() > maxChanges ||
-                 frameBytes_ + batchBytes > maxBytes)) {
+                 frameBytes_ + batchBytes > maxBytes.value_or(limits.bytes))) {
                 break;
             }
             frameUploads_ += batchUploads;
@@ -280,14 +292,15 @@ public:
         std::uint64_t& appliedAtlasRevision,
         ID3D12CommandQueue* budgetQueue = nullptr, std::optional<std::uint64_t> present = std::nullopt) {
         renderer.collectCompleted(completedFence);
+        auto drained = drainForFrame(expectedEpoch, appliedStyleRevision, appliedAtlasRevision,
+            std::nullopt, kDefaultChangesPerFrame, std::nullopt, present);
         const auto completedEpoch = renderer.worldEpoch();
         publishFeedback(completedEpoch, renderer.takePageRequests(),
                         renderer.lastFrameStats(), renderer.megaBufferStats(),
-                        renderer.refreshBudget(budgetQueue));
+                        renderer.refreshBudget(budgetQueue, drained.passOptions.quality.vramBudgetMode));
 
         const auto start = std::chrono::steady_clock::now();
-        auto drained = drainForFrame(expectedEpoch, appliedStyleRevision, appliedAtlasRevision,
-            kDefaultUploadsPerFrame, kDefaultChangesPerFrame, kDefaultUploadBytesPerFrame, present);
+
         if (drained.epoch == expectedEpoch) {
             const auto uploadedBefore = renderer.megaBufferStats().uploadedBytesTotal;
             if (appliedGeneration != drained.generation || renderer.worldEpoch() != expectedEpoch) {

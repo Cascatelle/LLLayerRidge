@@ -362,20 +362,8 @@ private:
     }
     void applyLiveConfig(const Config& config) {
         if (renderBridge_) {
-            renderBridge_->updateSettings({config.lodNear, config.lodFar,
-                config.lodFogStart, config.lodFogEnd, config.hdrRadianceScale, config.allowLegacyComposite,
-                config.allowArkeComposite});
-            auto pass = renderBridge_->v2PassOptions();
-            pass.enableHiZ = config.lodHiZ;
-            pass.blockDetailDistance = 128.0F * 16.0F;
-            // 缺页仍优先加载；移动触发细化时不能在细页到齐前撤掉已有地表。
-            pass.waitForFineCoverage = false;
-            pass.debugLegacyProjectedError = config.debugLegacyProjectedError;
-            pass.traceSelectedKeys = config.traceLodStreaming;
-            pass.watchedNode = config.debugWatchedLodNode;
-            pass.subdividePxSq = config.lodSubdividePxSq;
-            pass.coarsenPxSq = config.lodCoarsenPxSq;
-            renderBridge_->setV2PassOptions(pass);
+            renderBridge_->updateSettings(bridgeSettings(config));
+            renderBridge_->setV2PassOptions(passSettings(config, renderBridge_->v2PassOptions()));
         }
         debugStreamMask_.store((config.debugDisableCachedPrefetch ? 1u : 0u) |
                                (config.debugDisableDemandImport ? 2u : 0u));
@@ -383,6 +371,12 @@ private:
         liveEnabled_ = config.enableLiveLod;
         sampleAvailable_ = config.enableSingleplayerPreImport && !config.debugDisableDemandImport;
         autoRepairEnabled_ = config.experimentalAutoRepairColumns && config.enableSingleplayerPreImport && !config.debugDisableDemandImport;
+        leavesMode_ = config.leavesMode;
+        meshWorkers_ = config.meshWorkers;
+        {
+            std::lock_guard requests(pauseMutex_);
+            appliedPanel_ = panelSettings(config);
+        }
         panelEnglish_ = config.panelEnglish;
         loadingHudPosition_ = config.loadingHudPosition;
     }
@@ -422,8 +416,11 @@ private:
     std::mutex retryMutex_;
     std::deque<DeferredSection> retrySections_;
     std::jthread statusThread_;
-    struct PauseRequest { ui::PauseMenuAction action; ui::PanelSettings settings; std::int64_t epoch; };
+    struct PauseRequest { ui::PauseMenuAction action; nlohmann::json changes; std::int64_t epoch; };
     std::mutex pauseMutex_;
+    ui::PanelSettings appliedPanel_;
+    std::atomic<ui::LeavesMode> leavesMode_{ui::LeavesMode::Follow};
+    std::atomic_uint meshWorkers_{2};
     std::optional<PauseRequest> pauseRequest_;
     std::optional<ui::PauseMenuDebugOptions> pauseDebugRequest_;
     bool pauseMenuInstalled_{}, loadingHudInstalled_{};
@@ -649,12 +646,7 @@ bool HorizonMod::load() noexcept {
         }
         if (config_.enableLodBridge) {
             renderBridge_ = new rd::live::D3d12RenderBridge;
-            rd::live::BridgeSettings settings{};
-            settings.lodNear = config_.lodNear;
-            settings.lodFar = config_.lodFar;
-            settings.lodFogStart = config_.lodFogStart;
-            settings.lodFogEnd = config_.lodFogEnd;
-            settings.hdrRadianceScale = config_.hdrRadianceScale;
+            const auto settings = bridgeSettings(config_);
             renderBridge_->start({
                 .hook = [](void* target, void* detour, void** origin, bool suspendThreads) {
                     return ll::memory::hook(target, detour, origin, ll::memory::HookPriority::Low, suspendThreads);
@@ -741,19 +733,22 @@ bool HorizonMod::enable() noexcept {
                     if (!lock || !self.enabled_ || !self.renderBridge_) return std::nullopt;
                     // 全局设置不依赖远景会话；关闭远景后仍可从暂停页重新启用。
                     const auto pass = self.renderBridge_->v2PassOptions();
-                    return ui::PauseMenuSnapshot{{self.liveEnabled_.load(), self.radiusChunks_.load(), pass.enableHiZ,
-                        pass.subdividePxSq, pass.coarsenPxSq, self.panelEnglish_.load(), self.loadingHudPosition_.load()}, self.generation_.progress(), self.liveEpoch_.load(),
+                    std::lock_guard requests(self.pauseMutex_);
+                    auto panel = self.appliedPanel_;
+                    panel.enabled = self.liveEnabled_.load();
+                    panel.radius = self.radiusChunks_.load();
+                    return ui::PauseMenuSnapshot{panel, self.generation_.progress(), self.liveEpoch_.load(),
                         {pass.debugLegacyProjectedError,
                          (self.debugStreamMask_.load() & 1u) != 0, (self.debugStreamMask_.load() & 2u) != 0}};
                 },
-                [](ui::PauseMenuAction action, const ui::PanelSettings& settings, std::int64_t epoch) {
+                [](ui::PauseMenuAction action, const ui::PanelSettings& initial, const ui::PanelSettings& draft, std::int64_t epoch) {
                     auto& self = HorizonMod::instance();
                     std::shared_lock lock(self.callbackMutex_, std::try_to_lock);
                     if (!lock || !self.enabled_) return false;
                     if (action != ui::PauseMenuAction::Apply && (!epoch || epoch != self.liveEpoch_.load())) return false;
                     std::lock_guard requests(self.pauseMutex_);
                     if (self.pauseRequest_) return false;
-                    self.pauseRequest_ = PauseRequest{action, settings, epoch};
+                    self.pauseRequest_ = PauseRequest{action, action == ui::PauseMenuAction::Apply ? panelChanges(initial, draft) : nlohmann::json{}, epoch};
                     return true;
                 },
                 [](const ui::PauseMenuDebugOptions& options) {
@@ -840,16 +835,12 @@ bool HorizonMod::enable() noexcept {
                             continue;
                         }
                         const bool generate = action->action == ui::PauseMenuAction::Generate;
-                        const auto& settings = action->settings;
                         try {
                             if (!generate) {
-                                saveLodSettings(configPath_, {
-                                    {"enableLiveLod", settings.enabled}, {"lodRadiusChunks", settings.radius},
-                                    {"lodHiZ", settings.hiZ}, {"lodSubdividePxSq", settings.subdividePxSq},
-                                    {"lodCoarsenPxSq", settings.coarsenPxSq},
-                                    {"panelLanguage", settings.english ? "en-US" : "zh-CN"},
-                                    {"loadingHudPosition", static_cast<unsigned>(settings.loadingHudPosition)}});
-                                applyLiveConfig(loadConfig(configPath_, true));
+                                saveLodSettings(configPath_, action->changes);
+                                const auto next = loadConfig(configPath_, true);
+                                applyLiveConfig(next);
+                                logger.info("LLLayerRidge applied panel settings: {}", panelValues(panelSettings(next)).dump());
                             } else {
                                 std::lock_guard target(targetMutex_);
                                 const auto epoch = liveEpoch_.load();
@@ -869,9 +860,7 @@ bool HorizonMod::enable() noexcept {
                             const auto next = loadConfig(configPath_, true);
                             applyLiveConfig(next);
 
-                            logger.info("LLLayerRidge reloaded config: live={} radius={} fog={}/{} hdr={}",
-                                next.enableLiveLod, next.lodRadiusChunks,
-                                next.lodFogStart, next.lodFogEnd, next.hdrRadianceScale);
+                            logger.info("LLLayerRidge reloaded config: {}", panelValues(panelSettings(next)).dump());
                         } catch (const std::exception& e) {
                             logger.error("LLLayerRidge config reload failed: {}", e.what());
                         }
@@ -1278,7 +1267,8 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         nextEngineRetry_ = now + std::chrono::seconds(5);
     }
     const bool reusedCache = liveEpoch_ && engine_->cacheReopenEpoch() == liveEpoch_.load();
-    const bool transparentLeaves = renderer.mClientInstance.getOptions().getTransparentLeaves();
+    const bool transparentLeaves = ui::transparentLeaves(leavesMode_.load(),
+        renderer.mClientInstance.getOptions().getTransparentLeaves());
     if (reusedCache || failedSession || liveLevel_ != &level || liveDimension_ != dim || liveEpoch_ != epoch || liveTransparentLeaves_ != transparentLeaves) {
         if (deferredOpenEpoch_ == epoch && deferredOpenDimension_ == dim &&
             std::chrono::steady_clock::now() < retryOpenAt_) { camera.inLevel = false; return; }
@@ -1379,7 +1369,7 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         session.cacheCoarseMeshes = config_.cacheCoarseMeshes;
         session.traceLodStreaming = config_.traceLodStreaming;
         session.watchedLodNode = config_.debugWatchedLodNode;
-        session.meshWorkers = config_.meshWorkers;
+        session.meshWorkers = meshWorkers_.load();
         const auto debugStream = debugStreamMask_.load();
         session.prefetchCachedChildren = !(debugStream & 1u);
         session.enableSavedDemandImport = !(debugStream & 2u);

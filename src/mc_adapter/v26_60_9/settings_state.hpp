@@ -1,5 +1,9 @@
 #pragma once
 
+#include "horizon/lod_render_d3d12/quality_options.hpp"
+
+#include <array>
+
 namespace horizon::ui {
 
 inline constexpr unsigned kMinRadiusChunks = 16;
@@ -12,6 +16,21 @@ inline constexpr float kCoarsenRatio = 0.95F;
 
 enum class LoadingHudPosition { Off, UpperLeft, UpperCenter, UpperRight };
 
+enum class LeavesMode { Follow, Transparent, Opaque };
+enum class QualityPreset { Low, Balanced, High, Custom };
+
+inline bool transparentLeaves(LeavesMode mode, bool gameSetting) {
+    return mode == LeavesMode::Follow ? gameSetting : mode == LeavesMode::Transparent;
+}
+
+struct ThresholdPair {
+    float first, second;
+    bool operator==(const ThresholdPair&) const = default;
+};
+inline constexpr std::array<ThresholdPair, 4> detailLevels{{{16, 9}, {4, 2.25F}, {2, 1.25F}, {1, 0.65F}}};
+inline constexpr std::array<ThresholdPair, 4> fogLevels{{{180, 1200}, {280, 2400}, {420, 3800}, {640, 6000}}};
+inline constexpr std::array<float, 4> aoLevels{0, 0.25F, 0.45F, 0.65F};
+
 struct PanelSettings {
     bool enabled{true};
     unsigned radius{128};
@@ -20,8 +39,42 @@ struct PanelSettings {
     float coarsenPxSq{2.25F};
     bool english{};
     LoadingHudPosition loadingHudPosition{LoadingHudPosition::UpperLeft};
+    render::v2::QualityOptions quality{};
+    LeavesMode leavesMode{LeavesMode::Follow};
+    float fogStart{280}, fogEnd{2400};
+    float hdrRadianceScale{0.24F};
+    unsigned meshWorkers{2};
     bool operator==(const PanelSettings&) const = default;
 };
+
+inline void applyPreset(PanelSettings& s, QualityPreset preset) {
+    using namespace render::v2;
+    if (preset == QualityPreset::Custom) return;
+    const auto index = static_cast<unsigned>(preset);
+    constexpr std::array<unsigned, 3> radii{64, 128, 256};
+    constexpr std::array leaves{LeavesMode::Opaque, LeavesMode::Follow, LeavesMode::Transparent};
+    s.radius = radii[index];
+    s.subdividePxSq = detailLevels[index].first;
+    s.coarsenPxSq = detailLevels[index].second;
+    s.leavesMode = leaves[index];
+    s.quality = {};
+    if (preset == QualityPreset::Low) {
+        s.quality = {0.0F, false, false, false, VramBudgetMode::Low, UploadBudgetMode::Smooth};
+    } else if (preset == QualityPreset::High) {
+        s.quality.aoStrength = 0.65F;
+        s.quality.vramBudgetMode = VramBudgetMode::High;
+        s.quality.uploadBudgetMode = UploadBudgetMode::Fast;
+    }
+}
+
+inline QualityPreset qualityPreset(const PanelSettings& s) {
+    for (auto preset : {QualityPreset::Low, QualityPreset::Balanced, QualityPreset::High}) {
+        auto candidate = s;
+        applyPreset(candidate, preset);
+        if (candidate == s) return preset;
+    }
+    return QualityPreset::Custom;
+}
 
 enum class GenerationState { Idle, Running, Complete, Cancelled, NoWorld, Unavailable, Failed };
 

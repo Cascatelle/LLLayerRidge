@@ -33,7 +33,6 @@ using Microsoft::WRL::ComPtr;
 using render::RenderMode;
 constexpr std::size_t kFrameSlots = 4;
 constexpr std::size_t kPendingTiles = 1024;
-constexpr std::size_t kUploadsPerFrame = 32;
 constexpr DWORD kWaitMs = 2000;
 constexpr std::size_t kHookImplementations = 4;
 constexpr std::size_t kMaxPasses = 512;
@@ -1346,7 +1345,7 @@ struct D3d12RenderBridge::Impl {
                         auto& batch = state->pending.front();
                         const auto batchUploads = static_cast<std::size_t>(std::ranges::count_if(batch,
                             [](const auto& item) { return item.mesh.has_value(); }));
-                        if (changes && (uploads + batchUploads > kUploadsPerFrame || changes + batch.size() > 256)) break;
+                        if (changes && (uploads + batchUploads > V2TransferQueue::uploadLimits(cfg.uploadBudgetMode).meshes || changes + batch.size() > 256)) break;
                         uploads += batchUploads;
                         changes += batch.size();
                         state->pendingCount -= batch.size();

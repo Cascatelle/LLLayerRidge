@@ -10,6 +10,9 @@
 #include <filesystem>
 #include <string>
 
+namespace horizon::rd::live { struct BridgeSettings; }
+namespace horizon::render::v2 { struct V2PassOptions; }
+
 namespace horizon::mc::v26_60_9 {
 
 struct Config {
@@ -29,6 +32,8 @@ struct Config {
     bool traceLodStreaming = false;
     std::optional<std::array<std::int32_t, 5>> debugWatchedLodNode;
     unsigned meshWorkers = 2;
+    render::v2::QualityOptions quality{};
+    ui::LeavesMode leavesMode{ui::LeavesMode::Follow};
     bool allowLegacyComposite = true;
     bool allowArkeComposite = true;
     bool lodHiZ = true;
@@ -53,6 +58,11 @@ struct Config {
     std::uint64_t autoCaptureOnceAfterFrames = 0;
 };
 
+rd::live::BridgeSettings bridgeSettings(const Config& config);
+render::v2::V2PassOptions passSettings(const Config& config, render::v2::V2PassOptions pass);
+ui::PanelSettings panelSettings(const Config& config);
+nlohmann::json panelValues(const ui::PanelSettings& settings);
+nlohmann::json panelChanges(const ui::PanelSettings& before, const ui::PanelSettings& after);
 Config loadConfig(const std::filesystem::path& path, bool reload = false);
 void saveLodSettings(const std::filesystem::path& path, const nlohmann::json& changes);
 

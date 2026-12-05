@@ -1,6 +1,7 @@
 #pragma once
 
 #include "horizon/lod_core/v2_quad_mesher.hpp"
+#include "quality_options.hpp"
 
 #include <array>
 #include <cstdint>
@@ -78,6 +79,7 @@ struct V2PassOptions {
     bool traceSelectedKeys{};
     bool retainCaptureStats{};
     std::optional<std::array<std::int32_t, 5>> watchedNode;
+    QualityOptions quality{};
 };
 
 } // namespace horizon::render::v2

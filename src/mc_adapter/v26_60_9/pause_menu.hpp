@@ -28,7 +28,7 @@ struct PauseMenuCallbacks {
     // 游戏 UI 线程调用；提交只入队，不能阻塞等工作线程。
     std::optional<PauseMenuSnapshot> (*read)(){};
     // Apply 不依赖远景会话，表单传 0；只有预生成操作验证会话。
-    bool (*submit)(PauseMenuAction, const PanelSettings&, std::int64_t generationEpoch){};
+    bool (*submit)(PauseMenuAction, const PanelSettings& initial, const PanelSettings& draft, std::int64_t generationEpoch){};
     bool (*submitDebug)(const PauseMenuDebugOptions&){};
 };
 

@@ -13,6 +13,9 @@
 #include "rd_bridge/live/d3d12_render_bridge.hpp"
 #include "rd_bridge/live/v2_transfer_queue.hpp"
 
+#include "mc_adapter/v26_60_9/client_config.hpp"
+#include <nlohmann/json.hpp>
+#include <fstream>
 #include <DirectXMath.h>
 #include <d3d12sdklayers.h>
 #include <d3dcompiler.h>
@@ -1513,6 +1516,14 @@ void testV2B1B2B3() {
         const auto shrunk = renderer.budget();
         require(shrunk.simulated && shrunk.underPressure && shrunk.errorScale > 1.0F,
                 "Simulated VRAM shrink must trigger pressure and relax distant errorScale");
+        renderer.setSimulatedBudgetBytes(256ULL * 1024 * 1024);
+        const auto autoBudget = renderer.budget();
+        const auto lowBudget = renderer.refreshBudget(nullptr, VramBudgetMode::Low);
+        const auto highBudget = renderer.refreshBudget(nullptr, VramBudgetMode::High);
+        require(lowBudget.poolTargetBytes < autoBudget.poolTargetBytes && autoBudget.poolTargetBytes < highBudget.poolTargetBytes &&
+                autoBudget.poolTargetBytes == (autoBudget.localBudgetBytes - autoBudget.localBudgetBytes / 3) / 2,
+                "VRAM strategies must bracket the original auto pool target");
+        renderer.refreshBudget();
         renderer.setSimulatedBudgetBytes(12ULL * 1024ULL * 1024ULL * 1024ULL);
         const auto recovered = renderer.budget();
         require(!recovered.underPressure && recovered.errorScale == 1.0F,
@@ -2750,6 +2761,20 @@ void testV2B1B2B3() {
             std::vector<std::array<float, 4>> px(W * H);
             std::memcpy(px.data(), raw.data(), px.size() * sizeof(std::array<float, 4>));
 
+            // AO scales native shading. The external pack still receives unmodified raw occlusion and water.
+            check(gpu.alloc->Reset(), "Reset Arke quality allocator");
+            check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset Arke quality list");
+            attSp.submissionFence = gpu.nextFence + 1;
+            oSp.quality.aoStrength = 0;
+            oSp.quality.fancyWater = false;
+            oSp.quality.detailSharpen = false;
+            spRenderer.recordPass(gpu.list.Get(), vSp, attSp, oSp, gpu.queue.Get());
+            gpu.runAndWait();
+            spRenderer.collectCompleted(attSp.submissionFence);
+            require(raw == readbackRgba(gpu, spTarget.Get(), W, H, D3D12_RESOURCE_STATE_RENDER_TARGET, 16),
+                    "Native AO, water and composite quality must leave the Arke export byte-identical");
+            oSp.quality = {};
+
             // 1) Header texel (0, 0) = (terrainRadius, 0, 0, 0)
             require(std::abs(px[0][0] - 2048.0F) < 1e-3F && px[0][1] == 0.0F && px[0][2] == 0.0F && px[0][3] == 0.0F,
                     "ArkeShaderpack header texel (0,0) must encode (terrainRadius, 0, 0, 0)");
@@ -2870,12 +2895,106 @@ void testV2B1B2B3() {
     }
 }
 
+void testPanelQualitySettings() {
+    using namespace horizon::mc::v26_60_9;
+    using namespace horizon::ui;
+    using namespace horizon::render::v2;
+    const auto path = std::filesystem::temp_directory_path() /
+        std::format("3lr-panel-test-{}-{}.json", GetCurrentProcessId(), GetTickCount64());
+    std::ofstream(path) << R"({"privateOption":73,"lodSubdividePxSq":7.25,"lodCoarsenPxSq":3.5,"lodFogStart":321,"lodFogEnd":4321})";
+    const auto old = loadConfig(path);
+    const auto initial = panelSettings(old);
+    const PanelSettings defaults{};
+    require(panelSettings(Config{}) == defaults && qualityPreset(defaults) == QualityPreset::Balanced,
+            "Missing fields must preserve the balanced configuration");
+    require(initial.quality == defaults.quality && initial.leavesMode == LeavesMode::Follow &&
+            qualityPreset(initial) == QualityPreset::Custom, "Legacy custom thresholds must survive migration");
+    auto draft = initial;
+    draft.english = true;
+    // An external edit between opening the panel and applying a language-only draft must survive.
+    saveLodSettings(path, {{"lodFogStart", 345}});
+    auto delta = panelChanges(initial, draft);
+    require(delta == nlohmann::json{{"panelLanguage","en-US"}}, "Only the edited language belongs in the patch");
+    saveLodSettings(path, delta);
+    const auto reopened = loadConfig(path, true);
+    require(reopened.panelEnglish && reopened.lodFogStart == 345 && reopened.lodSubdividePxSq == 7.25F &&
+            reopened.lodCoarsenPxSq == 3.5F && reopened.lodFogEnd == 4321, "Apply must preserve custom values");
+    for (auto preset : {QualityPreset::Low, QualityPreset::Balanced, QualityPreset::High}) {
+        draft = panelSettings(reopened);
+        applyPreset(draft, preset);
+        require(qualityPreset(draft) == preset && draft.fogStart == 345 && draft.english,
+                "Presets must preserve unrelated settings");
+        // Use the current file as baseline on each independent edit.
+        saveLodSettings(path, panelChanges(panelSettings(loadConfig(path, true)), draft));
+        const auto parsed = loadConfig(path, true);
+        require(panelSettings(parsed) == draft, "Preset fields must round-trip through config.json");
+        V2PassOptions route{};
+        route.maxRadiusBlocks = 876;
+        route = passSettings(parsed, route);
+        require(route.quality == draft.quality && route.subdividePxSq == draft.subdividePxSq &&
+                route.coarsenPxSq == draft.coarsenPxSq && route.maxRadiusBlocks == 876 &&
+                bridgeSettings(parsed).uploadBudgetMode == draft.quality.uploadBudgetMode, "Render option propagation");
+        if (preset == QualityPreset::Low)
+            require(draft.radius == 64 && draft.subdividePxSq == 16 && draft.coarsenPxSq == 9 &&
+                    draft.leavesMode == LeavesMode::Opaque && draft.quality == QualityOptions{0,false,false,false,VramBudgetMode::Low,UploadBudgetMode::Smooth}, "Low preset");
+        if (preset == QualityPreset::High)
+            require(draft.radius == 256 && draft.subdividePxSq == 2 && draft.coarsenPxSq == 1.25F &&
+                    draft.leavesMode == LeavesMode::Transparent && draft.quality == QualityOptions{0.65F,true,true,true,VramBudgetMode::High,UploadBudgetMode::Fast}, "High preset");
+        draft.quality.fancyWater = !draft.quality.fancyWater;
+        require(qualityPreset(draft) == QualityPreset::Custom, "Manual changes must detach the preset");
+    }
+    require(transparentLeaves(LeavesMode::Follow, true) && !transparentLeaves(LeavesMode::Follow, false) &&
+            transparentLeaves(LeavesMode::Transparent, false) && !transparentLeaves(LeavesMode::Opaque, true),
+            "Explicit foliage modes override game settings");
+    std::ifstream input(path);
+    const auto saved = nlohmann::json::parse(input);
+    require(saved.at("privateOption") == 73, "Preserve unknown config keys");
+    input.close();
+    saveLodSettings(path, {{"uploadBudgetMode","invalid"}});
+    bool rejected{};
+    try { (void)loadConfig(path, true); } catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected, "An invalid mode must fail reload before changing live state");
+    std::filesystem::remove(path);
+    std::cout << "PASS pause presets, incremental config and render options\n";
+}
+
 void testV2BridgeQueueAndFeedback() {
     using namespace horizon::lod::v2;
     using namespace horizon::render::v2;
 
     const ColorLut colors;
     const auto fixture = makeJointV2FixtureScene(colors, 0x7777ULL);
+    for (auto mode : {UploadBudgetMode::Smooth, UploadBudgetMode::Balanced, UploadBudgetMode::Fast}) {
+        const auto limits = V2TransferQueue::uploadLimits(mode);
+        const unsigned count = mode == UploadBudgetMode::Smooth ? 12 : mode == UploadBudgetMode::Fast ? 64 : 32;
+        const unsigned kib = mode == UploadBudgetMode::Smooth ? 768 : mode == UploadBudgetMode::Fast ? 4096 : 2048;
+        require(limits.meshes == count && limits.bytes == kib * 1024, "Upload mode limits");
+        V2TransferQueue queue;
+        queue.setActive(true);
+        queue.setEpoch(1);
+        V2PassOptions options{};
+        options.quality.uploadBudgetMode = mode;
+        queue.setPassOptions(options);
+        auto mesh = fixture.meshes.front();
+        for (unsigned i = 0; i <= count; ++i) {
+            ++mesh.key.x;
+            require(queue.tryEnqueueNode(1, mesh), "Enqueue distinct meshes");
+        }
+        const auto batch = queue.drainForFrame(1, 0, 0);
+        require(batch.updates.size() == count && batch.passOptions.quality == options.quality,
+                "Frame drain must use the requested budget");
+        (void)queue.drainForFrame(1, 0, 0); // Drain the final small mesh before testing the byte cap.
+        mesh.channels[0].resize(limits.bytes / (2 * sizeof(CompactQuad)) + 1);
+        for (int i = 0; i < 2; ++i) {
+            ++mesh.key.x;
+            require(queue.tryEnqueueNode(1, mesh), "Queue meshes larger than half the byte budget");
+        }
+        const auto drain = [&](unsigned frame) {
+            return queue.drainForFrame(1, 0, 0, std::nullopt, 128, std::nullopt, frame).updates.size();
+        };
+        require(drain(11) == 1 && drain(11) == 0 && drain(12) == 1,
+                "Multiple submissions in one present must share the mode-specific byte limit");
+    }
 
     {
         V2TransferQueue transfers;
@@ -3286,6 +3405,7 @@ void testV2BridgeQueueAndFeedback() {
 
 int main() {
     try {
+        testPanelQualitySettings();
         testTrackerLifetime();
         testSplicePlannerAllModes();
         {

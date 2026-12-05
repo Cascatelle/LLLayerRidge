@@ -226,7 +226,7 @@ target("rd_bridge_live_tests")
     set_kind("binary")
     add_deps("rd_bridge_live", "lod_render_d3d12", "lod_core")
     add_syslinks("d3d12", "dxgi", "d3dcompiler")
-    add_files("tests/rd_bridge_live/main.cpp")
+    add_files("tests/rd_bridge_live/main.cpp", "src/mc_adapter/v26_60_9/client_config.cpp")
 target_end()
 
 target("lllayerridge")

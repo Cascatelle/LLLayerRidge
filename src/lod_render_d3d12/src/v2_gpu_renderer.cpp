@@ -279,8 +279,12 @@ struct alignas(256) DrawFrameConstants {
     std::uint32_t animationTick{};
     float displayBrightness{0.5F};
     float shaderpackRadius{};
-    std::array<float, 2> padFrame{};
+    float aoStrength{0.45F};
+    std::uint32_t renderFlags{};
 };
+static_assert(sizeof(DrawFrameConstants) == 256);
+static_assert(offsetof(DrawFrameConstants, aoStrength) == 136);
+static_assert(offsetof(DrawFrameConstants, renderFlags) == 140);
 
 constexpr std::size_t kPackHeaderOffset =
     (sizeof(CullConstants) + sizeof(DrawFrameConstants) + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) &
@@ -317,6 +321,10 @@ constexpr std::uint32_t kCompOutputHdr10 = 256;
 constexpr std::uint32_t kCompHostSkySrgb = 512;
 constexpr std::uint32_t kCompScaledSceneDepth = 1024;
 constexpr std::uint32_t kCompShadedFogBand = 2048;
+constexpr std::uint32_t kCompDisableDetailSharpen = 4096;
+constexpr std::uint32_t kCompDisableWaterReflection = 8192;
+constexpr std::uint32_t kDisableTwoTap = 1;
+constexpr std::uint32_t kSimpleWater = 2;
 
 struct FreeSpan {
     std::uint32_t offsetQuads{};
@@ -1046,12 +1054,21 @@ struct V2GpuRenderer::Impl {
                 info.localBudgetBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
             }
         }
-        // Leave host headroom: target up to 35% of DXGI budget (8-16GB+ cards -> 1GiB pool; small cards scale down).
+        // Reserve host headroom first, then apply the selected share of the remaining budget.
         const std::uint64_t hostHeadroom = std::min<std::uint64_t>(info.localBudgetBytes / 3ULL,
                                                                    512ULL * 1024ULL * 1024ULL);
         const std::uint64_t usable = info.localBudgetBytes > hostHeadroom
             ? info.localBudgetBytes - hostHeadroom : info.localBudgetBytes / 2ULL;
-        info.poolTargetBytes = std::clamp<std::uint64_t>(usable / 2ULL, kPageBytes, kMaxMegaBufferBytes);
+        std::uint64_t target = usable / 2;
+        double pressureStart = 0.75;
+        if (budgetMode == VramBudgetMode::Low) {
+            target = usable / 3;
+            pressureStart = 0.60;
+        } else if (budgetMode == VramBudgetMode::High) {
+            target = usable - usable / 3;
+            pressureStart = 0.85;
+        }
+        info.poolTargetBytes = std::clamp(target, kPageBytes, kMaxMegaBufferBytes);
 
         const double usageRatio = info.poolTargetBytes > 0
             ? static_cast<double>(megaStats.liveUsedBytes) / static_cast<double>(info.poolTargetBytes)
@@ -1060,10 +1077,10 @@ struct V2GpuRenderer::Impl {
             ? static_cast<double>(info.localUsageBytes) / static_cast<double>(info.localBudgetBytes)
             : 0.0;
         const double pressure = std::max(usageRatio, globalPressure);
-        if (pressure > 0.75) {
+        if (pressure > pressureStart) {
             info.underPressure = true;
             // Smoothly relax distant subdivision error threshold up to 4x while keeping coarse coverage intact.
-            info.errorScale = static_cast<float>(1.0 + std::clamp((pressure - 0.75) / 0.25, 0.0, 1.0) * 3.0);
+            info.errorScale = static_cast<float>(1.0 + std::clamp((pressure - pressureStart) / (1.0 - pressureStart), 0.0, 1.0) * 3.0);
         } else {
             info.underPressure = false;
             info.errorScale = 1.0F;
@@ -1525,6 +1542,10 @@ struct V2GpuRenderer::Impl {
                     const HostFrameAttachments& attachments, const V2PassOptions& options,
                     ID3D12CommandQueue* timestampQueue) {
         if (!list) throw std::invalid_argument("recordPass requires a valid command list");
+        if (budgetMode != options.quality.vramBudgetMode) {
+            budgetMode = options.quality.vramBudgetMode;
+            refreshBudget(nullptr);
+        }
         const UINT width = std::max(1U, static_cast<UINT>(std::lround(view.viewport.Width)));
         const UINT height = std::max(1U, static_cast<UINT>(std::lround(view.viewport.Height)));
         const auto fence = attachments.submissionFence;
@@ -1788,6 +1809,9 @@ struct V2GpuRenderer::Impl {
         std::memcpy(frameSlot.cbMapped, &cullCb, sizeof(cullCb));
 
         DrawFrameConstants drawCb{};
+        drawCb.aoStrength = options.quality.aoStrength;
+        drawCb.renderFlags = (options.quality.twoTapTerrainFilter ? 0u : kDisableTwoTap) |
+                             (options.quality.fancyWater ? 0u : kSimpleWater);
         drawCb.viewProjection = lodViewProj;
         drawCb.fogColorStart = {view.fogColor[0], view.fogColor[1], view.fogColor[2], view.fogStart};
         drawCb.fogEndPadding = {view.fogEnd, view.ambientLight,
@@ -2110,6 +2134,8 @@ struct V2GpuRenderer::Impl {
             comp.classicFogDistance = std::max(view.classicFogDistance, view.shadedFogDistance);
             comp.skyLightScale = view.skyLightScale;
             comp.terrainRadius = view.terrainRadius;
+            if (!options.quality.detailSharpen) comp.depthFlags |= kCompDisableDetailSharpen;
+            if (!options.quality.fancyWater) comp.depthFlags |= kCompDisableWaterReflection;
             if (hasSrvDepth) comp.depthFlags |= kCompHasSceneDepth;
             if (view.sceneDepthIsReverseZ) comp.depthFlags |= kCompSceneReverseZ;
             if (view.clearDepthOnly) comp.depthFlags |= kCompClearDepthOnly;
@@ -2386,6 +2412,7 @@ struct V2GpuRenderer::Impl {
 
     std::optional<std::uint64_t> simulatedBudgetBytes;
     BudgetFeedback budgetInfo{};
+    VramBudgetMode budgetMode{VramBudgetMode::Auto};
 
     bool hasPrevFrameDepth{};
     std::array<double, 3> prevCameraPos{};
@@ -2425,6 +2452,11 @@ void V2GpuRenderer::setSimulatedBudgetBytes(std::optional<std::uint64_t> bytes) 
 }
 
 BudgetFeedback V2GpuRenderer::refreshBudget(ID3D12CommandQueue* queue) {
+    return refreshBudget(queue, VramBudgetMode::Auto);
+}
+
+BudgetFeedback V2GpuRenderer::refreshBudget(ID3D12CommandQueue* queue, VramBudgetMode mode) {
+    impl_->budgetMode = mode;
     return impl_->refreshBudget(queue);
 }
 
