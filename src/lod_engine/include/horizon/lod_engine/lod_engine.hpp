@@ -61,6 +61,8 @@ struct WorldSessionConfig {
     std::function<void(std::int64_t, std::int32_t, std::span<const std::pair<std::int32_t, std::int32_t>>)>
         savedColumnsWithoutRecords;
 
+    // Restart live capture of already loaded sections after a committed dimension clear.
+    std::function<void(std::int64_t)> dimensionCleared;
     bool prefetchCachedChildren{}; ///< Allows preparing fine pages before GPU feedback.
     /// Returns the children the renderer wants next; called on the engine thread.
     std::function<std::vector<lod::v2::NodeKey>(std::int64_t)> nodeRequests;
@@ -73,6 +75,15 @@ struct EngineStats {
     std::uint64_t storedTiles{}, importedTiles{}, droppedSnapshots{};
     std::size_t queuedSnapshots{}, activeTiles{}, loadedChunks{}, scannedSectors{};
     std::int64_t failedWorldEpoch{};
+};
+
+enum class CacheAction { RebuildCoarse, ClearDimension };
+enum class CacheState { NoSession, Idle, Rebuilding, Clearing, Rebuilt, Cleared, Failed };
+struct CacheStatus {
+    CacheState state{CacheState::NoSession};
+    std::uint64_t fileBytes{}, leaves{}, nodes{};
+    bool busy() const noexcept { return state == CacheState::Rebuilding || state == CacheState::Clearing; }
+    bool operator==(const CacheStatus&) const = default;
 };
 
 /// Owns one background session thread. All public members are thread-safe and never block on the worker.
@@ -99,6 +110,8 @@ public:
                                       lod::SubChunkSnapshot&& snapshot);
     /// @}
 
+    [[nodiscard]] bool requestCacheMaintenance(std::int64_t epoch, CacheAction action);
+    [[nodiscard]] CacheStatus cacheStatus(std::int64_t epoch) const;
     void closeWorld() noexcept;
     std::filesystem::path currentCache() const;
     [[nodiscard]] std::int64_t cacheReopenEpoch() const noexcept;

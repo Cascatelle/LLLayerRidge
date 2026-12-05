@@ -2904,6 +2904,22 @@ void testV2B1B2B3() {
     }
 }
 
+void testMaintenancePanel() {
+    using namespace horizon::ui;
+    using namespace std::chrono_literals;
+    ClearConfirmation confirmation;
+    const auto now = ClearConfirmation::Clock::now();
+    require(!confirmation.click(1, now) && confirmation.armed(1, now + 4s), "First click must only arm");
+    require(!confirmation.click(1, now + 5s) && !confirmation.click(2, now + 6s), "Expired or stale confirmation");
+    require(confirmation.click(2, now + 7s) && !confirmation.armed(2, now + 7s), "Second click must consume confirmation");
+    GenerationProgress p{GenerationState::Running, 2, 29};
+    require(!p.etaSeconds(), "ETA without a timing sample");
+    p.activeMilliseconds = 10000;
+    require(p.etaSeconds() == 135, "ETA must use committed columns");
+    p.waitingForSimulation = true;
+    require(!p.etaSeconds(), "Paused ETA must be unknown");
+}
+
 void testPanelQualitySettings() {
     using namespace horizon::mc::v26_60_9;
     using namespace horizon::ui;
@@ -3435,6 +3451,7 @@ void testV2BridgeQueueAndFeedback() {
 
 int main() {
     try {
+        testMaintenancePanel();
         testPanelQualitySettings();
         testTrackerLifetime();
         testSplicePlannerAllModes();

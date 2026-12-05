@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <format>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -82,7 +83,7 @@ std::optional<unsigned> parseRadius(std::string_view input) noexcept {
 
 struct ControlForm {
     enum class Notice { Draft, Queued, Partial, Busy, Unchanged };
-    enum class GenerationNotice { None, GenerateQueued, StopQueued, Busy, NoWorld, AlreadyRunning, NotRunning };
+    enum class GenerationNotice { None, GenerateQueued, StopQueued, MaintenanceQueued, Busy, NoWorld, AlreadyRunning, NotRunning };
     enum class Section { Lod, Display, Generation, Diagnostics };
     struct Draft : PanelSettings {
         PauseMenuDebugOptions debug{};
@@ -91,6 +92,7 @@ struct ControlForm {
     Notice notice{};
     GenerationNotice generationNotice{};
     std::chrono::steady_clock::time_point generationNoticeUntil{};
+    ClearConfirmation clearConfirmation;
     Section section{};
     std::string radiusText;
     bool registered{}, open{}, queuedAny{}, radiusValid{true};
@@ -110,6 +112,7 @@ struct ControlForm {
             section = callbacks.submit ? Section::Lod : Section::Diagnostics;
             notice = Notice::Draft;
             generationNotice = GenerationNotice::None;
+            clearConfirmation = {};
             queuedAny = false;
             open = true;
         }
@@ -195,16 +198,29 @@ struct ControlForm {
         const auto snapshot = read();
         if (!snapshot) return reportGeneration(GenerationNotice::Busy);
         if (!snapshot->generationEpoch) return reportGeneration(GenerationNotice::NoWorld);
+        const bool maintenance = action == PauseMenuAction::RebuildCoarse || action == PauseMenuAction::ClearDimension;
+        if (action != PauseMenuAction::ClearDimension) clearConfirmation = {};
+        if (maintenance && snapshot->cache.state == lod_engine::CacheState::NoSession)
+            return reportGeneration(GenerationNotice::NoWorld);
+        if (snapshot->cache.busy()) {
+            clearConfirmation = {};
+            return reportGeneration(GenerationNotice::Busy);
+        }
         const bool running = snapshot->progress.state == GenerationState::Running;
         const bool stop = action == PauseMenuAction::Stop;
         if (stop && !running) return reportGeneration(GenerationNotice::NotRunning);
-        if (!stop && running) return reportGeneration(GenerationNotice::AlreadyRunning);
+        if (!stop && running) {
+            clearConfirmation = {};
+            return reportGeneration(GenerationNotice::AlreadyRunning);
+        }
+        if (action == PauseMenuAction::ClearDimension &&
+            !clearConfirmation.click(snapshot->generationEpoch, ClearConfirmation::Clock::now())) return;
         // Generate 使用已应用的设置，不提交草稿。
         bool accepted = false;
         try { accepted = callbacks.submit(action, snapshot->settings, snapshot->settings, snapshot->generationEpoch); }
         catch (...) {}
         reportGeneration(!accepted ? GenerationNotice::Busy :
-            stop ? GenerationNotice::StopQueued : GenerationNotice::GenerateQueued);
+            maintenance ? GenerationNotice::MaintenanceQueued : stop ? GenerationNotice::StopQueued : GenerationNotice::GenerateQueued);
     }
 
     std::string generationRadius() const {
@@ -242,10 +258,73 @@ struct ControlForm {
         return text;
     }
 
+    std::string pipelineLabel() const {
+        if (!active(Section::Display)) return {};
+        const auto snapshot = read();
+        const char* name = tr("未激活", "Inactive");
+        if (snapshot && snapshot->pipeline) {
+            using enum render::RenderMode;
+            switch (*snapshot->pipeline) {
+            case VanillaClassicDx12: name = "Classic DX12"; break;
+            case VanillaDeferredHdr: name = tr("灵动视效", "Vibrant Visuals"); break;
+            case VanillaRayTracedComposite: name = tr("原版光追", "Vanilla ray tracing"); break;
+            case ArkeShaderpack: name = tr("Arke 适配包", "Arke shaderpack"); break;
+            case ArkeL1Composite: name = tr("Arke 末端合成", "Arke late composite"); break;
+            default: break;
+            }
+        }
+        return std::string(tr("当前渲染路径：", "Render path: ")) + name;
+    }
+
+    std::string etaLabel() const {
+        if (!active(Section::Generation)) return {};
+        const auto snapshot = read();
+        if (!snapshot || !snapshot->generationEpoch || snapshot->progress.state != GenerationState::Running) return {};
+        const auto secs = snapshot->progress.etaSeconds();
+        if (!secs) return tr("预计剩余：估算中", "ETA: estimating");
+        return draft.english ? std::format("ETA: ~{}m {}s", *secs / 60, *secs % 60) :
+                               std::format("预计剩余：约 {} 分 {} 秒", *secs / 60, *secs % 60);
+    }
+
+    std::string cacheSummary(bool counts) const {
+        if (!active(Section::Generation)) return {};
+        const auto snapshot = read();
+        if (!snapshot || snapshot->cache.state == lod_engine::CacheState::NoSession) return {};
+        const auto& c = snapshot->cache;
+        if (counts) return draft.english ? std::format("Dimension: {} leaves / {} nodes", c.leaves, c.nodes) :
+                                          std::format("当前维度：{} 个叶节点 / 共 {} 个节点", c.leaves, c.nodes);
+        return std::string(tr("世界节点库：", "World node file: ")) + std::format("{:.1f} MiB", c.fileBytes / 1048576.0);
+    }
+
+    const char* clearLabel() const {
+        const auto snapshot = active(Section::Generation) ? read() : std::nullopt;
+        if (snapshot && clearConfirmation.armed(snapshot->generationEpoch, ClearConfirmation::Clock::now()))
+            return tr("再次点击确认清空", "Click again to confirm clear");
+        return tr("清空当前维度缓存", "Clear dimension cache");
+    }
+
+    const char* cacheFeedback() const {
+        if (!active(Section::Generation)) return "";
+        const auto snapshot = read();
+        if (!snapshot) return tr("缓存状态暂不可读", "Cache status unavailable");
+        if (snapshot->maintenanceRejected) return tr("维护未开始，请稍后重试", "Cache request declined; try again");
+        using enum lod_engine::CacheState;
+        switch (snapshot->cache.state) {
+        case NoSession: return tr("没有活动缓存会话", "No active cache session");
+        case Rebuilding: return tr("正在重建粗层级", "Rebuilding coarse levels");
+        case Clearing: return tr("正在清空维度缓存", "Clearing dimension cache");
+        case Rebuilt: return tr("粗层级已重建", "Coarse levels rebuilt");
+        case Cleared: return tr("缓存已清空，已恢复采集", "Cache cleared; capture resumed");
+        case Failed: return tr("缓存维护失败，详情见日志", "Cache maintenance failed; see log");
+        default: return tr("缓存维护：空闲", "Cache maintenance: idle");
+        }
+    }
+
     const char* generationFeedback() const {
         if (std::chrono::steady_clock::now() < generationNoticeUntil) {
             switch (generationNotice) {
             case GenerationNotice::GenerateQueued: return tr("生成请求已排队", "Generate request queued");
+            case GenerationNotice::MaintenanceQueued: return tr("缓存维护请求已排队", "Cache request queued");
             case GenerationNotice::StopQueued: return tr("停止请求已排队", "Stop request queued");
             case GenerationNotice::Busy: return tr("请求未排队，请重试", "Request not queued; try again");
             case GenerationNotice::NoWorld: return tr("没有活动远景会话", "No active LOD session");
@@ -312,8 +391,10 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
                 return state->active(target) && (diagnostics ? callbacks.submitDebug != nullptr : callbacks.submit != nullptr);
             }, always);
             button(action, [state, target, diagnostics] {
-                if (state->available() && state->open && (diagnostics ? callbacks.submitDebug != nullptr : callbacks.submit != nullptr))
+                if (state->available() && state->open && (diagnostics ? callbacks.submitDebug != nullptr : callbacks.submit != nullptr)) {
+                    if (state->section != target) state->clearConfirmation = {};
                     state->section = target;
+                }
                 return refresh();
             });
         };
@@ -359,6 +440,15 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
         label("#3lr_generation_radius", [state] { return state->generationRadius(); });
         label("#3lr_generation_status", [state] { return state->generationStatus(); });
         label("#3lr_generation_feedback", [state] { return state->generationFeedback(); });
+        label("#3lr_render_path", [state] { return state->pipelineLabel(); });
+        label("#3lr_generation_eta", [state] { return state->etaLabel(); });
+        label("#3lr_cache_size", [state] { return state->cacheSummary(false); });
+        label("#3lr_cache_nodes", [state] { return state->cacheSummary(true); });
+        label("#3lr_cache_status", [state] { return state->cacheFeedback(); });
+        label("#3lr_cache_rebuild", [state] { return state->tr("重建当前维度粗层级", "Rebuild dimension coarse levels"); });
+        label("#3lr_cache_clear", [state] { return state->clearLabel(); });
+        button("button.3lr_cache_rebuild", [state] { state->submitGeneration(PauseMenuAction::RebuildCoarse); return refresh(); });
+        button("button.3lr_cache_clear", [state] { state->submitGeneration(PauseMenuAction::ClearDimension); return refresh(); });
         label("#3lr_generation_start", [state] { return state->tr("生成", "Generate"); });
         label("#3lr_generation_stop", [state] { return state->tr("停止", "Stop"); });
         button("button.3lr_generation_start", [state] { state->submitGeneration(PauseMenuAction::Generate); return refresh(); });
@@ -504,7 +594,7 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
         }
         button("button.3lr_debug_open", [state] { state->show(); return refresh(); });
         button("button.3lr_debug_apply", [state] { state->apply(); return refresh(); });
-        button("button.3lr_debug_close", [state] { state->open = false; return refresh(); });
+        button("button.3lr_debug_close", [state] { state->clearConfirmation = {}; state->open = false; return refresh(); });
         button("button.3lr_debug_blocked", [] { return ::ui::ViewRequest::ConsumeEvent; });
         state->registered = true;
     } catch (...) {

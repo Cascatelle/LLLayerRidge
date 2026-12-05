@@ -80,6 +80,25 @@ inline void testMeshPageCache(const std::filesystem::path& root) {
         check(emptyHit && emptyHit->mesh.knownEmpty && !emptyHit->mesh.hasGeometry() &&
               emptyHit->mesh.revision == 18, "Known-empty mesh pages should be cached");
     }
+    {
+        MeshPageCache cache(dir);
+        const auto makePage = [&](MeshPageKey k) {
+            NodeQuadMesh page;
+            page.key = k.node;
+            page.knownEmpty = true;
+            check(cache.put(k, page, {}), "Could not seed dimension mesh");
+            return k;
+        };
+        auto leaf = key;
+        leaf.node.lod = 0;
+        auto other = key;
+        ++other.node.dimension;
+        makePage(key); makePage(leaf); makePage(other);
+        cache.invalidateDimension(key.node.worldHash, key.node.dimension, true);
+        check(!cache.get(key) && cache.get(leaf) && cache.get(other), "Coarse invalidation scope");
+        cache.invalidateDimension(key.node.worldHash, key.node.dimension, false);
+        check(!cache.get(leaf) && cache.get(other), "Dimension invalidation scope");
+    }
     const auto corrupt = root / "corrupt-mesh-pages";
     fs::create_directories(corrupt);
     std::ofstream(corrupt / "data.mdb", std::ios::binary) << "not an LMDB file";

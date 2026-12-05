@@ -44,6 +44,13 @@ class NodeStore {
     [[nodiscard]] std::optional<NodeKey> firstLeaf(int dimension, std::optional<std::uint64_t> world = {}) const;
     [[nodiscard]] bool contains(NodeKey key) const;
     [[nodiscard]] std::uint64_t count() const;
+    struct DimensionSummary {
+        std::uint64_t fileBytes{}, leaves{}, nodes{};
+    };
+    // Counts are scoped to the dimension; fileBytes is the shared world node database.
+    [[nodiscard]] DimensionSummary summary(std::uint64_t world, int dimension) const;
+    void rebuildCoarseLevels(std::uint64_t world, int dimension);
+    void clearDimension(std::uint64_t world, int dimension);
     struct ReadStats {
         std::uint64_t pointReads{}, compressedBytes{};
         std::uint64_t batchReads{}, batchLookups{}, batchDecodes{};

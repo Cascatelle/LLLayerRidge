@@ -29,6 +29,7 @@ class MeshPageCache {
     explicit MeshPageCache(std::filesystem::path directory);
 
     [[nodiscard]] std::optional<MeshPage> get(const MeshPageKey& key) const noexcept;
+    void invalidateDimension(std::uint64_t world, int dimension, bool coarseOnly);
     bool put(const MeshPageKey& key, const lod::v2::NodeQuadMesh& mesh,
              std::span<const lod::v2::GpuQuadStyle> styles, std::span<const MeshSource> sources = {}) const noexcept;
 

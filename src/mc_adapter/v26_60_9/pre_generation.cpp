@@ -57,31 +57,35 @@ struct PreGeneration::Job {
     std::atomic<State> state{State::Running};
     unsigned loggedPercent{};
     std::atomic_uint submitted{}, serverTicks{};
+    std::atomic_uint64_t activeMilliseconds{};
     std::atomic<Clock::duration::rep> lastServerTick{Clock::now().time_since_epoch().count()};
 };
 
 void PreGeneration::request(Level* server, std::int64_t epoch, int dimension, ChunkPos center, unsigned radius, unsigned firstSide) {
     std::lock_guard lock(mutex_);
+    auto job = job_.load();
     radius = std::clamp(radius,ui::kMinRadiusChunks, ui::kMaxRadiusChunks);
-    if (job_ && job_->epoch == epoch && job_->radius == radius && job_->state == State::Running) return;
-    if (job_) {
+    if (job && job->epoch == epoch && job->radius == radius && job->state == State::Running) return;
+    if (job) {
         auto running = State::Running;
-        job_->state.compare_exchange_strong(running, State::Cancelled);
+        job->state.compare_exchange_strong(running, State::Cancelled);
     }
     const unsigned width = radius * 2 + 1;
-    job_.reset(new Job{server, epoch, dimension, center, radius, width * width, firstSide});
-    if (!epoch) job_->state = State::NoWorld;
-    else if (!server) job_->state = State::Unavailable;
+    job.reset(new Job{server, epoch, dimension, center, radius, width * width, firstSide});
+    if (!epoch) job->state = State::NoWorld;
+    else if (!server) job->state = State::Unavailable;
     else if (auto mod = ll::mod::NativeMod::current())
         mod->getLogger().info("LLLayerRidge Terrain generation started center=({}, {}) radius={} total={} epoch={}",
-            center.x, center.z, radius, job_->total, epoch);
+            center.x, center.z, radius, job->total, epoch);
+    job_.store(std::move(job));
 }
 
 bool PreGeneration::requestColumn(Level* server, std::int64_t epoch, int dimension, ChunkPos target) {
     if (!server || epoch <= 0) return false;
     std::lock_guard lock(mutex_);
-    if (job_ && job_->state == State::Running && !job_->existingOnly) return false;
-    job_.reset(new Job{server, epoch, dimension, target, 0, 1, 0, true});
+    auto job = job_.load();
+    if (job && job->state == State::Running && !job->existingOnly) return false;
+    job_.store(std::shared_ptr<Job>(new Job{server, epoch, dimension, target, 0, 1, 0, true}));
     return true;
 }
 
@@ -90,7 +94,8 @@ void PreGeneration::sampleAvailable(Level& server, std::int64_t epoch, int dim, 
                                     lod_engine::LodEngine& engine) {
     if (nativeRadius >= detailRadius) return;
     std::lock_guard lock(mutex_);
-    if (job_ && (!job_->background || job_->state == State::Running)) return;
+    auto job = job_.load();
+    if (job && (!job->background || job->state == State::Running)) return;
     // A completed manual batch retains its progress display. Native chunks inside the
     // fully visible inner ring already arrive through the client capture path.
     const unsigned inner = nativeRadius > 2 ? nativeRadius - 2 : 0;
@@ -117,37 +122,41 @@ void PreGeneration::sampleAvailable(Level& server, std::int64_t epoch, int dim, 
         const auto state = chunk->mLoadState->load();
         if (state != ChunkState::Loaded && state != ChunkState::LightingFinished && state != ChunkState::NeedsLighting) continue;
         if (engine.wasGenerated(epoch, dim, {pos.x, pos.z})) continue;
-        job_.reset(new Job{&server, epoch, dim, pos, 0, 1, 0, true, true});
+        job_.store(std::shared_ptr<Job>(new Job{&server, epoch, dim, pos, 0, 1, 0, true, true}));
         break;
     }
 }
 
 void PreGeneration::cancel() {
     std::lock_guard lock(mutex_);
+    auto job = job_.load();
     auto running = State::Running;
-    if (job_) job_->state.compare_exchange_strong(running,State::Cancelled);
+    if (job) job->state.compare_exchange_strong(running,State::Cancelled);
 }
 void PreGeneration::clear() {
     std::lock_guard lock(mutex_);
-    if (job_) job_->state = State::Cancelled;
-    job_.reset();
+    auto job = job_.load();
+    if (job) job->state = State::Cancelled;
+    job_.store(nullptr);
+    scanEpoch_ = 0;
 }
 ui::GenerationProgress PreGeneration::progress() {
-    std::lock_guard lock(mutex_);
-    if (!job_) return {};
+    const auto job = job_.load();
+    if (!job) return {};
     // 单列补洞只写日志；面板和 HUD 继续显示用户自己的批量任务状态。
-    if (job_->background) return {};
-    const auto state = job_->state.load();
-    const auto lastTick = Clock::time_point{Clock::duration{job_->lastServerTick.load()}};
-    return {state, job_->committed->load(), job_->total, job_->radius,
-            state == State::Running && Clock::now() - lastTick >= std::chrono::seconds(2)};
+    if (job->background) return {};
+    const auto state = job->state.load();
+    const auto lastTick = Clock::time_point{Clock::duration{job->lastServerTick.load()}};
+    return {state, job->committed->load(), job->total, job->radius,
+            state == State::Running && Clock::now() - lastTick >= std::chrono::seconds(2), false,
+            job->activeMilliseconds.load()};
 }
 
 std::optional<PreGeneration::PipelineProgress> PreGeneration::pipelineProgress() {
-    std::lock_guard lock(mutex_);
-    if (!job_ || job_->state != State::Running) return std::nullopt;
-    return PipelineProgress{job_->epoch, job_->submitted.load(), job_->committed->load(),
-        job_->serverTicks.load(), Clock::time_point{Clock::duration{job_->lastServerTick.load()}}};
+    const auto job = job_.load();
+    if (!job || job->state != State::Running) return std::nullopt;
+    return PipelineProgress{job->epoch, job->submitted.load(), job->committed->load(),
+        job->serverTicks.load(), Clock::time_point{Clock::duration{job->lastServerTick.load()}}};
 }
 
 void PreGeneration::release(Level* level) {
@@ -195,13 +204,15 @@ void PreGeneration::ensureArea(Level& level, ChunkPos pos) {
 
 void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine& engine, std::atomic_uint64_t& revision,
                          Clock::duration hostWork) {
-    std::shared_ptr<Job> job;
-    { std::lock_guard lock(mutex_); job = job_; }
+    const auto job = job_.load();
     if (active_ && (owner_ != &level || job != active_ || !job || job->state != State::Running || job->epoch != epoch))
         release(&level);
     if (!job || job->server != &level || job->epoch != epoch || job->state != State::Running) return;
-    job->lastServerTick.store(Clock::now().time_since_epoch().count());
-    ++job->serverTicks;
+    const auto now = Clock::now();
+    const auto previous = job->lastServerTick.exchange(now.time_since_epoch().count());
+    const auto gap = now - Clock::time_point{Clock::duration{previous}};
+    if (job->serverTicks++ && gap < std::chrono::seconds(2))
+        job->activeMilliseconds += std::chrono::duration_cast<std::chrono::milliseconds>(gap).count();
     if (engine.stats().failedWorldEpoch == epoch) {
         auto running = State::Running;
         job->state.compare_exchange_strong(running,State::Failed);

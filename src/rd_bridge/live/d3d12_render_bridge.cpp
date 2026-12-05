@@ -402,6 +402,8 @@ struct D3d12RenderBridge::Impl {
     enum class TerrainWork { None, Draw, Clear };
     TerrainWork lastTerrainWork{TerrainWork::None};
     std::optional<RenderMode> lastMode;
+    struct MatchedPath { std::int64_t epoch{}; RenderMode mode{}; };
+    std::atomic<MatchedPath> matchedPath{};
     std::atomic_bool vanillaMode{}, continuousSurface{};
     std::atomic<std::int64_t> lastSplice{};
     std::int64_t lastEmptyModeCheck{};
@@ -458,6 +460,7 @@ struct D3d12RenderBridge::Impl {
     void fail(std::string_view message) noexcept {
         ++errors;
         if (std::exchange(failed, true)) return;
+        matchedPath.store({});
         tracking.store(false, std::memory_order_relaxed);
         pending.clear();
         pendingCount = 0;
@@ -1243,6 +1246,7 @@ struct D3d12RenderBridge::Impl {
                 // Classic needs an overlapping terrain surface. Tell the scheduler even when its first cut is empty.
                 state->continuousSurface = packInput || plan->mode == RenderMode::VanillaClassicDx12;
                 state->lastEmptyModeCheck = qpcNow;
+                state->matchedPath.store({cam.worldEpoch, plan->mode});
             }
             if (!plan || (!hasGeometry && !packInput)) {
                 lock.unlock();
@@ -1579,6 +1583,7 @@ struct D3d12RenderBridge::Impl {
             state->lastTargets = {plan->colorTarget.identity, plan->depthTarget.identity,
                                   plan->hostSkyColor ? plan->hostSkyColor->identity : 0};
             state->lastMode = plan->mode;
+            state->matchedPath.store({cam.worldEpoch, plan->mode});
             state->lastSplice = now();
             state->continuousSurface = packInput || plan->mode == RenderMode::VanillaClassicDx12;
             state->vanillaMode = plan->mode == RenderMode::VanillaClassicDx12 || plan->mode == RenderMode::VanillaDeferredHdr;
@@ -1593,6 +1598,7 @@ struct D3d12RenderBridge::Impl {
                 state->uploaded = 0;
                 state->v2Queue.resetUploadedCounter();
                 state->vanillaMode = false;
+                state->matchedPath.store({});
                 state->lastSplice = 0;
                 state->reuploadEpoch.store(cam.worldEpoch);
                 ++state->errors;
@@ -1914,6 +1920,12 @@ void D3d12RenderBridge::setV2StyleTable(lod::v2::QuadStyleTable table) {
     impl_->v2StyleTable = std::move(table);
     impl_->v2Queue.setStyleTable(impl_->v2StyleTable);
     impl_->v2StyleSynced = true;
+}
+
+std::optional<RenderMode> D3d12RenderBridge::matchedRenderMode(std::int64_t epoch) const noexcept {
+    const auto path = impl_->matchedPath.load();
+    if (epoch && epoch == path.epoch && epoch == impl_->requestedEpoch) return path.mode;
+    return {};
 }
 
 void D3d12RenderBridge::resetV2StyleTable() {

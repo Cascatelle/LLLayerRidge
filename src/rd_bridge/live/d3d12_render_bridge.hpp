@@ -1,6 +1,7 @@
 #pragma once
 
 #include "horizon/lod_core/mesher.hpp"
+#include "horizon/lod_render_d3d12/render_mode.hpp"
 #include "horizon/lod_render_d3d12/v2_render_types.hpp"
 #include "rd_bridge/probe/d3d12_topology_probe.hpp"
 
@@ -93,6 +94,7 @@ public:
     void setV2Enabled(bool enabled) noexcept;
     [[nodiscard]] bool v2Enabled() const noexcept;
     void setV2StyleTable(lod::v2::QuadStyleTable table);
+    [[nodiscard]] std::optional<render::RenderMode> matchedRenderMode(std::int64_t epoch) const noexcept;
     void resetV2StyleTable();
     void setV2TextureAtlas(std::shared_ptr<const lod::FaceTextureAtlas> atlas);
     void setV2PassOptions(render::v2::V2PassOptions options);

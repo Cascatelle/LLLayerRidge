@@ -1,13 +1,15 @@
 #pragma once
 
 #include "settings_state.hpp"
+#include "horizon/lod_engine/lod_engine.hpp"
+#include "horizon/lod_render_d3d12/render_mode.hpp"
 
 #include <cstdint>
 #include <optional>
 
 namespace horizon::ui {
 
-enum class PauseMenuAction { Apply, Generate, Stop };
+enum class PauseMenuAction { Apply, Generate, Stop, RebuildCoarse, ClearDimension };
 
 struct PauseMenuDebugOptions {
     bool debugLegacyProjectedError{};
@@ -21,6 +23,9 @@ struct PauseMenuSnapshot {
     GenerationProgress progress;
     std::int64_t generationEpoch; // 0 表示没有可用于预生成的远景会话。
     PauseMenuDebugOptions debug{};
+    lod_engine::CacheStatus cache{};
+    std::optional<render::RenderMode> pipeline;
+    bool maintenanceRejected{};
     bool operator==(const PauseMenuSnapshot&) const = default;
 };
 

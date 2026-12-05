@@ -274,6 +274,7 @@ public:
                 if (epoch && generationEpoch_ == epoch && !generationServer_ && !generationSavePath_.empty() &&
                     level.hasLevelStorage() && level.getLevelStorage().getFullPath().value == generationSavePath_)
                     generationServer_ = &level;
+                if (engine_->cacheStatus(epoch).busy()) return;
                 const auto now = std::chrono::steady_clock::now();
                 if (const auto column = autoRepair_.ready(now,
                         autoRepairEnabled_ && liveEnabled_ && showLive_ && epoch && generationEpoch_ == epoch,
@@ -366,7 +367,8 @@ private:
             renderBridge_->setV2PassOptions(passSettings(config, renderBridge_->v2PassOptions()));
         }
         debugStreamMask_.store((config.debugDisableCachedPrefetch ? 1u : 0u) |
-                               (config.debugDisableDemandImport ? 2u : 0u));
+                               (config.debugDisableDemandImport ? 2u : 0u) |
+                               (config.debugLegacyProjectedError ? 4u : 0u));
         applyRadius(config.lodRadiusChunks);
         liveEnabled_ = config.enableLiveLod;
         sampleAvailable_ = config.enableSingleplayerPreImport && !config.debugDisableDemandImport;
@@ -419,6 +421,8 @@ private:
     struct PauseRequest { ui::PauseMenuAction action; nlohmann::json changes; std::int64_t epoch; };
     std::mutex pauseMutex_;
     ui::PanelSettings appliedPanel_;
+    std::int64_t queuedMaintenanceEpoch_{}, rejectedMaintenanceEpoch_{}; // guarded by pauseMutex_
+    lod_engine::CacheState queuedMaintenanceState_{}; // guarded by pauseMutex_
     std::atomic<ui::LeavesMode> leavesMode_{ui::LeavesMode::Follow};
     std::atomic_uint meshWorkers_{2};
     std::optional<PauseRequest> pauseRequest_;
@@ -732,14 +736,18 @@ bool HorizonMod::enable() noexcept {
                     std::shared_lock lock(self.callbackMutex_, std::try_to_lock);
                     if (!lock || !self.enabled_ || !self.renderBridge_) return std::nullopt;
                     // 全局设置不依赖远景会话；关闭远景后仍可从暂停页重新启用。
-                    const auto pass = self.renderBridge_->v2PassOptions();
+                    const auto debug = self.debugStreamMask_.load();
                     std::lock_guard requests(self.pauseMutex_);
                     auto panel = self.appliedPanel_;
                     panel.enabled = self.liveEnabled_.load();
                     panel.radius = self.radiusChunks_.load();
-                    return ui::PauseMenuSnapshot{panel, self.generation_.progress(), self.liveEpoch_.load(),
-                        {pass.debugLegacyProjectedError,
-                         (self.debugStreamMask_.load() & 1u) != 0, (self.debugStreamMask_.load() & 2u) != 0}};
+                    const auto epoch = self.liveEpoch_.load();
+                    auto cache = self.engine_->cacheStatus(epoch);
+                    if (epoch && self.queuedMaintenanceEpoch_ == epoch) cache.state = self.queuedMaintenanceState_;
+                    return ui::PauseMenuSnapshot{panel, self.generation_.progress(), epoch,
+                        {(debug & 4u) != 0, (debug & 1u) != 0, (debug & 2u) != 0},
+                        cache, panel.enabled && self.showLive_ ? self.renderBridge_->matchedRenderMode(epoch) : std::nullopt,
+                        epoch != 0 && self.rejectedMaintenanceEpoch_ == epoch};
                 },
                 [](ui::PauseMenuAction action, const ui::PanelSettings& initial, const ui::PanelSettings& draft, std::int64_t epoch) {
                     auto& self = HorizonMod::instance();
@@ -747,7 +755,14 @@ bool HorizonMod::enable() noexcept {
                     if (!lock || !self.enabled_) return false;
                     if (action != ui::PauseMenuAction::Apply && (!epoch || epoch != self.liveEpoch_.load())) return false;
                     std::lock_guard requests(self.pauseMutex_);
-                    if (self.pauseRequest_) return false;
+                    if (self.pauseRequest_ || (epoch && self.queuedMaintenanceEpoch_ == epoch)) return false;
+                    if (action == ui::PauseMenuAction::RebuildCoarse || action == ui::PauseMenuAction::ClearDimension) {
+                        if (self.engine_->cacheStatus(epoch).busy() || self.generation_.pipelineProgress()) return false;
+                        self.queuedMaintenanceEpoch_ = epoch;
+                        self.queuedMaintenanceState_ = action == ui::PauseMenuAction::ClearDimension ?
+                            lod_engine::CacheState::Clearing : lod_engine::CacheState::Rebuilding;
+                        self.rejectedMaintenanceEpoch_ = 0;
+                    }
                     self.pauseRequest_ = PauseRequest{action, action == ui::PauseMenuAction::Apply ? panelChanges(initial, draft) : nlohmann::json{}, epoch};
                     return true;
                 },
@@ -817,7 +832,7 @@ bool HorizonMod::enable() noexcept {
                                 const auto dx = std::abs(static_cast<std::int64_t>(x) - generationCenter_.x);
                                 const auto dz = std::abs(static_cast<std::int64_t>(z) - generationCenter_.z);
                                 const bool accepted = valid && acceptingGeneration_ && epoch && generationEpoch_ == epoch &&
-                                    std::max(dx, dz) <= radiusChunks_.load() && generation_.requestColumn(
+                                    std::max(dx, dz) <= radiusChunks_.load() && !engine_->cacheStatus(epoch).busy() && generation_.requestColumn(
                                         generationServer_, epoch, generationDimension_, ChunkPos{x,z});
                                 logger.info("LLLayerRidge diagnostic column request ({},{}) epoch={} accepted={}", x,z,epoch,accepted);
                             }
@@ -825,6 +840,18 @@ bool HorizonMod::enable() noexcept {
                     }
                     if (action && (action->action == ui::PauseMenuAction::Apply ||
                                    (action->epoch && action->epoch == liveEpoch_.load()))) {
+                        if (action->action == ui::PauseMenuAction::RebuildCoarse || action->action == ui::PauseMenuAction::ClearDimension) {
+                            std::lock_guard target(targetMutex_);
+                            const auto epoch = action->epoch;
+                            const auto op = action->action == ui::PauseMenuAction::RebuildCoarse ?
+                                lod_engine::CacheAction::RebuildCoarse : lod_engine::CacheAction::ClearDimension;
+                            const bool accepted = acceptingGeneration_ && generationEpoch_ == epoch &&
+                                liveEpoch_ == epoch && !generation_.pipelineProgress() && engine_->requestCacheMaintenance(epoch, op);
+                            std::lock_guard requests(pauseMutex_);
+                            queuedMaintenanceEpoch_ = 0;
+                            rejectedMaintenanceEpoch_ = accepted ? 0 : epoch;
+                            continue;
+                        }
                         if (action->action == ui::PauseMenuAction::Stop) {
                             std::lock_guard target(targetMutex_);
                             if (acceptingGeneration_ && generationEpoch_ == action->epoch &&
@@ -844,7 +871,7 @@ bool HorizonMod::enable() noexcept {
                             } else {
                                 std::lock_guard target(targetMutex_);
                                 const auto epoch = liveEpoch_.load();
-                                if (acceptingGeneration_ && generationEpoch_ == epoch && epoch == action->epoch) {
+                                if (acceptingGeneration_ && generationEpoch_ == epoch && epoch == action->epoch && !engine_->cacheStatus(epoch).busy()) {
                                     engine_->refreshNearby(epoch, radiusChunks_.load());
                                     refreshScanEpoch_.store(epoch);
                                     generation_.request(generationServer_, epoch, generationDimension_,
@@ -1379,6 +1406,14 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         session.traceLodStreaming = config_.traceLodStreaming;
         session.watchedLodNode = config_.debugWatchedLodNode;
         session.meshWorkers = meshWorkers_.load();
+        session.dimensionCleared = [this](std::int64_t epoch) {
+            std::lock_guard target(targetMutex_);
+            if (epoch == generationEpoch_ && epoch == liveEpoch_) {
+                generation_.clear();
+                autoRepair_.reset();
+                refreshScanEpoch_.store(epoch);
+            }
+        };
         const auto debugStream = debugStreamMask_.load();
         session.prefetchCachedChildren = !(debugStream & 1u);
         session.enableSavedDemandImport = !(debugStream & 2u);

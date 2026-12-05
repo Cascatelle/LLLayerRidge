@@ -379,12 +379,14 @@ struct Session {
 
     }
 
-    void sampleNodeCount() {
+    bool sampleNodeCount() {
         const auto now = Clock::now();
-        if (now < nextNodeCount) return;
+        if (now < nextNodeCount) return false;
         // 诊断数值不参与流送；低频采样，避免每批开启 LMDB 读事务。
         nodeCount = nodes->count();
+        dimensionSummary = nodes->summary(config.worldHash, config.dimension);
         nextNodeCount = now + 1s;
+        return true;
     }
 
     void remember(Sample sample) {
@@ -1336,6 +1338,8 @@ struct Session {
     bool importSuccess{};
     std::jthread importThread;
     bool importEligible{}, scheduleDirty{true}, recompute{true};
+    bool finishingClear{};
+    lod_storage::NodeStore::DimensionSummary dimensionSummary;
     std::uint64_t imported{}, nodeCount{};
     Clock::time_point nextNodeCount = Clock::time_point::min();
 };
@@ -1364,11 +1368,26 @@ struct LodEngine::Impl {
         }
     }
 
+    void startWorkers(Session& session) {
+        session.stream->startMeshWorkers(session.colors, [this] {
+            std::lock_guard lock{mutex};
+            wake.notify_one();
+        });
+    }
+
+    void publishSummary(const Session& session, std::optional<CacheState> state = {}) {
+        std::lock_guard lock(cacheStatusMutex);
+        const auto& summary = session.dimensionSummary;
+        cacheEpoch = session.config.worldEpoch;
+        cache = {state.value_or(cache.state), summary.fileBytes, summary.leaves, summary.nodes};
+    }
+
     void run(std::stop_token stop) {
         std::unique_ptr<Session> session;
         bool streamReady = false;
         do {
             std::optional<WorldSessionConfig> config;
+            std::optional<std::pair<std::int64_t, CacheAction>> dimensionWork;
             std::optional<Camera> camera;
             std::optional<std::pair<std::int64_t, LoadedChunks>> loaded;
             Queue work;
@@ -1382,11 +1401,12 @@ struct LodEngine::Impl {
                 std::unique_lock lock(mutex);
                 wake.wait_until(lock, deadline, [&] {
                     return stop.stop_requested() || queued.load() || !generated.empty() || open || nextCamera || nextLoaded || nextRadius || nextRefresh || nextUpload ||
-                           maintenance || (session && (session->config.worldEpoch != desiredEpoch ||
+                           maintenance || nextDimensionWork || (session && (session->config.worldEpoch != desiredEpoch ||
                                (session->stream && session->stream->meshResultsReady())));
                 });
                 config.swap(open);
                 cacheWork.swap(maintenance);
+                dimensionWork.swap(nextDimensionWork);
                 camera.swap(nextCamera);
                 loaded.swap(nextLoaded);
                 radius.swap(nextRadius);
@@ -1446,10 +1466,10 @@ struct LodEngine::Impl {
                         session->colors = resourceColors;
                     }
                     session->colors.nativeModels = session->config.nativeModels;
-                    if (session->stream) session->stream->startMeshWorkers(session->colors, [this] {
-                        std::lock_guard lock{mutex};
-                        wake.notify_one();
-                    });
+                    if (session->stream) {
+                        startWorkers(*session);
+                        publishSummary(*session, CacheState::Idle);
+                    }
                     epoch = session->config.worldEpoch;
                 }
                 if (!session) continue;
@@ -1483,6 +1503,35 @@ struct LodEngine::Impl {
                     }
                 }
                 if (stop.stop_requested() || cfg.worldEpoch != desiredEpoch) continue;
+                if (dimensionWork && dimensionWork->first == cfg.worldEpoch && session->nodes) {
+                    const bool clear = dimensionWork->second == CacheAction::ClearDimension;
+                    auto result = CacheState::Failed;
+                    try {
+                        // Settle accepted column receipts before the transaction. No old import batch may
+                        // recreate a cleared marker or override a newer live sample afterwards.
+                        while (!session->dirty.empty()) session->generate(true);
+                        if (clear) {
+                            session->resetSurvey();
+                            session->incomingSections.clear(); // producer joined by resetSurvey
+                            session->demandRetryAfterFailure.clear();
+                        }
+                        session->stream->invalidateDimension(clear);
+                        if (clear) {
+                            session->nodes->clearDimension(cfg.worldHash, cfg.dimension);
+                            if (cfg.dimensionCleared) cfg.dimensionCleared(cfg.worldEpoch);
+                        } else {
+                            session->nodes->rebuildCoarseLevels(cfg.worldHash, cfg.dimension);
+                        }
+                        result = clear ? CacheState::Cleared : CacheState::Rebuilt;
+                    } catch (const std::exception& e) {
+                        if (error) error(e.what());
+                    }
+                    startWorkers(*session);
+                    session->nextNodeCount = {};
+                    session->sampleNodeCount();
+                    session->finishingClear = result == CacheState::Cleared && session->stream->awaitingClearRemovals();
+                    publishSummary(*session, session->finishingClear ? CacheState::Clearing : result);
+                }
                 if (radius && radius->first == cfg.worldEpoch && radius->second != cfg.lodRadiusChunks) {
                     session->config.lodRadiusChunks = radius->second;
                     if (refreshEpoch != cfg.worldEpoch) {
@@ -1510,7 +1559,11 @@ struct LodEngine::Impl {
                         streamReady |= session->stream->publish(*session->camera, session->colors);
                         if (!session->startDemandImport(importSetup)) session->startImport(error, importSetup);
                     }
-                    session->sampleNodeCount();
+                    const bool sampled = session->sampleNodeCount();
+                    if (session->finishingClear && !session->stream->awaitingClearRemovals()) {
+                        session->finishingClear = false;
+                        publishSummary(*session, CacheState::Cleared);
+                    } else if (sampled) publishSummary(*session);
                     stored=session->nodeCount;
                     imported=session->imported;
                     active=session->stream->active();
@@ -1596,6 +1649,10 @@ struct LodEngine::Impl {
     std::deque<GeneratedColumn> generated;
     std::optional<WorldSessionConfig> open;
     std::optional<std::packaged_task<void()>> maintenance;
+    std::optional<std::pair<std::int64_t, CacheAction>> nextDimensionWork;
+    std::mutex cacheStatusMutex; // only protects this small published snapshot
+    CacheStatus cache;
+    std::int64_t cacheEpoch{};
     fs::path desiredPath;
     std::atomic<std::int64_t> reopenEpoch{};
     std::optional<Camera> nextCamera;
@@ -1654,6 +1711,22 @@ std::future<void> LodEngine::manageCache(fs::path target, bool reuse, std::funct
     return result;
 }
 
+CacheStatus LodEngine::cacheStatus(std::int64_t epoch) const {
+    std::lock_guard lock(impl_->cacheStatusMutex);
+    return epoch && impl_->desiredEpoch == epoch && impl_->cacheEpoch == epoch ? impl_->cache : CacheStatus{};
+}
+
+bool LodEngine::requestCacheMaintenance(std::int64_t epoch, CacheAction action) {
+    std::unique_lock queue(impl_->mutex, std::try_to_lock);
+    if (!queue || !epoch || impl_->desiredEpoch != epoch || impl_->nextDimensionWork || impl_->maintenance) return false;
+    std::lock_guard status(impl_->cacheStatusMutex);
+    if (impl_->cacheEpoch != epoch || impl_->cache.busy() || !impl_->generated.empty()) return false;
+    impl_->cache.state = action == CacheAction::ClearDimension ? CacheState::Clearing : CacheState::Rebuilding;
+    impl_->nextDimensionWork.emplace(epoch, action);
+    impl_->wake.notify_one();
+    return true;
+}
+
 void LodEngine::closeWorld() noexcept {
     impl_->desiredEpoch = 0;
     // A producer rechecks desiredEpoch while holding its shard. Once witnessed
@@ -1700,7 +1773,7 @@ bool LodEngine::submitGeneratedColumn(std::int64_t epoch, int dim, std::uint64_t
         bool prepareRequestedColumn) {
     if (epoch <= 0 || sections.empty() || !committed) return false;
     std::unique_lock lock(impl_->mutex, std::try_to_lock);
-    if (!lock || epoch != impl_->desiredEpoch || impl_->generated.size() >= 32) return false;
+    if (!lock || epoch != impl_->desiredEpoch || impl_->generated.size() >= 32 || cacheStatus(epoch).busy()) return false;
     impl_->generated.push_back({epoch, dim, revision, std::move(sections), std::move(committed), estimateSky, prepareRequestedColumn});
     impl_->wake.notify_one();
     return true;

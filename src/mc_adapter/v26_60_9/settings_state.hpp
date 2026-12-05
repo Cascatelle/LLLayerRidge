@@ -3,6 +3,9 @@
 #include "horizon/lod_render_d3d12/quality_options.hpp"
 
 #include <array>
+#include <optional>
+#include <cstdint>
+#include <chrono>
 
 namespace horizon::ui {
 
@@ -76,6 +79,21 @@ inline QualityPreset qualityPreset(const PanelSettings& s) {
     return QualityPreset::Custom;
 }
 
+struct ClearConfirmation {
+    using Clock = std::chrono::steady_clock;
+    std::int64_t epoch{};
+    Clock::time_point until{};
+    bool armed(std::int64_t current, Clock::time_point now) const {
+        return current && current == epoch && now < until;
+    }
+    bool click(std::int64_t current, Clock::time_point now) {
+        if (armed(current, now)) { *this = {}; return true; }
+        epoch = current;
+        until = now + std::chrono::seconds(5);
+        return false;
+    }
+};
+
 enum class GenerationState { Idle, Running, Complete, Cancelled, NoWorld, Unavailable, Failed };
 
 struct GenerationProgress {
@@ -84,6 +102,12 @@ struct GenerationProgress {
     bool waitingForSimulation{};
     // 诊断补列或自动补列的单元任务：进度只写日志，不占用用户的预生成面板和 HUD。
     bool background{};
+    std::uint64_t activeMilliseconds{};
+    std::optional<std::uint64_t> etaSeconds() const {
+        if (state != GenerationState::Running || waitingForSimulation || completed < 2 ||
+            completed >= total || activeMilliseconds < 2000) return {};
+        return static_cast<std::uint64_t>((activeMilliseconds / 1000.0) * (total - completed) / completed + 0.5);
+    }
     bool operator==(const GenerationProgress&) const = default;
 };
 

@@ -2,6 +2,7 @@
 
 #include "offline_io/binary.hpp"
 
+#include "dimension_cursor.hpp"
 #include <lmdb.h>
 #include <zstd.h>
 
@@ -320,6 +321,15 @@ std::optional<MeshPage> MeshPageCache::get(const MeshPageKey& key) const noexcep
     } catch (...) {
         return {};
     }
+}
+
+void MeshPageCache::invalidateDimension(std::uint64_t world, int dim, bool coarseOnly) {
+    const auto impl = open(false);
+    if (!impl) return;
+    auto txn = begin(impl->env.get(), 0);
+    detail::visitDimension(txn.get(), impl->pages, world, dim, coarseOnly ? 1 : 0,
+                           [](NodeKey) { return true; }, check);
+    check(mdb_txn_commit(txn.release()));
 }
 
 bool MeshPageCache::put(const MeshPageKey& key, const NodeQuadMesh& mesh,

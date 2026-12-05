@@ -213,6 +213,32 @@ void VoxelStream::restoreSavedSourceMisses(const Camera& camera, std::span<const
     for (const auto key : keys) offerSavedMiss(view, key);
 }
 
+void VoxelStream::invalidateDimension(bool clear) {
+    // Join builders and the sidecar writer before invalidating their output.
+    meshWorkers_.reset();
+    invalidatedMeshes_.clear();
+    pending_.clear();
+    requested_.clear();
+    committedDemand_.clear();
+    unranked_.clear();
+    waitingMissing_.clear();
+    waitingRefresh_.clear();
+    rankingView_.reset();
+    roots_.clear();
+    rootBounds_.reset();
+    clearingResidents_ |= clear && !resident_.empty();
+    if (clear) {
+        absent_.clear();
+        retiring_.clear();
+    }
+    reset();
+    if (config_.dbPath != ":memory:") {
+        auto path = config_.dbPath;
+        path += ".meshes";
+        lod_storage::MeshPageCache(path).invalidateDimension(config_.worldHash, config_.dimension, !clear);
+    }
+}
+
 void VoxelStream::reset() {
     deferred_.clear();
     savedSourceMisses_.clear();
@@ -220,7 +246,7 @@ void VoxelStream::reset() {
     for (const auto key : absent_) queue(key);
     absent_.clear();
     for (const auto& [key, _] : resident_)
-        if (!retiring_.contains(key)) queue(key);
+        if (!clearingResidents_ && !retiring_.contains(key)) queue(key);
 }
 
 void VoxelStream::prepareSavedLights(std::span<const lod::SubChunkSnapshot* const> sections,
@@ -301,6 +327,20 @@ void VoxelStream::changed(std::span<const Key> keys, const Camera* generatedNear
 }
 
 bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
+    // Drain removals through the normal backpressure-aware GPU queue before admitting fresh pages.
+    if (clearingResidents_) {
+        for (unsigned i = 0; i < 24 && !resident_.empty(); ++i) {
+            const auto key = resident_.begin()->first;
+            const bool accepted = config_.meshOutput ? config_.meshOutput(config_.worldEpoch, key, nullptr, {}, colors)
+                                                     : config_.nodeOutput(config_.worldEpoch, key, nullptr, {}, colors);
+            if (!accepted) return false;
+            resident_.erase(resident_.begin());
+        }
+        if (!resident_.empty()) return true;
+        residentWater_.clear();
+        bytes_ = 0;
+        clearingResidents_ = false;
+    }
     constexpr double side = 32u << kMaxNodeLod;
     const double radius = config_.lodRadiusChunks * 16.0;
     const auto grid = [](double block) { return static_cast<int>(std::floor(block / side)); };
@@ -439,6 +479,7 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         const auto node = built ? std::optional<VoxelNode>{} : store_->get(key);
         const bool present = built ? bool(built->page) : bool(node);
         if (!present) {
+            if (resident_.contains(key) && !retire(key)) return false;
             traceWatched(key, "missing");
             // 唯一能写入负缓存的是已确认的缺键，不包括空节点、错误和上传回压。
             if (absent_.size() < maxAbsent) absent_.insert(key);

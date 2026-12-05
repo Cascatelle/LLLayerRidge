@@ -1000,7 +1000,69 @@ void testV2NearbyImport(const fs::path& path) {
     check(!invalidMissing, "Saved miss evidence included a present column or wrong session");
     check(!engine.wasGenerated(5, 0, {1,1}) && !engine.wasGenerated(5, 0, {0,1}),
           "Saved or absent columns changed generation provenance");
+    const auto oldLeafRevision = store->get(near)->revision;
+    until([&]{ return engine.requestCacheMaintenance(5, CacheAction::ClearDimension); }, "Queue saved-world clear");
+    until([&]{
+        const auto node = store->get(near);
+        return engine.cacheStatus(5).state == CacheState::Cleared && node && node->revision > oldLeafRevision &&
+               store->contains(far);
+    }, "Saved-data survey did not restart after clearing the dimension");
     std::cout << "PASS v2 demand-first LevelDB import and wider survey boundary\n";
+}
+
+void testDimensionMaintenance(const fs::path& path) {
+    using namespace horizon::lod::v2;
+    const auto store = NodeStore::openShared(path);
+    auto sample = section(0, 0, 0, "minecraft:stone");
+    const std::array<const SubChunkSnapshot*, 1> sections{&sample};
+    const std::array<std::array<int, 2>, 1> columns{{{0, 0}}};
+    for (int dim : {0, 1}) store->ingest(kWorld, dim, sections, columns);
+    std::atomic_uint deliveries{}, retired{}, recaptures{};
+    std::atomic_bool allowRetirement{};
+    WorldSessionConfig cfg;
+    cfg.dbPath = path;
+    cfg.worldEpoch = 42;
+    cfg.worldHash = kWorld;
+    cfg.sectionRange = SectionRange{0, 0};
+    cfg.meshOutput = [&](auto, NodeKey key, const NodeQuadMesh* mesh, auto, const auto&) {
+        if (key.lod == kMaxNodeLod) {
+            if (mesh) ++deliveries;
+            else if (!allowRetirement) return false;
+            else ++retired;
+        }
+        return true;
+    };
+    cfg.dimensionCleared = [&](auto) { ++recaptures; };
+    LodEngine engine([](auto, auto) { return false; });
+    check(!engine.requestCacheMaintenance(42, CacheAction::ClearDimension), "Accepted clear without session");
+    until([&] { return engine.openWorld(cfg); }, "Open maintenance test");
+    until([&] { return engine.cacheStatus(42).state == CacheState::Idle; }, "World summary unavailable");
+    until([&] { return engine.updateCamera({.epoch=42}); }, "Maintenance camera");
+    until([&] { return deliveries.load() > 0; }, "Initial root missing");
+    check(!engine.requestCacheMaintenance(41, CacheAction::ClearDimension), "Accepted stale epoch");
+    const auto before = deliveries.load();
+    until([&] { return engine.requestCacheMaintenance(42, CacheAction::RebuildCoarse); }, "Queue rebuild");
+    until([&] { return engine.cacheStatus(42).state == CacheState::Rebuilt && deliveries > before; },
+          "Rebuilt root not delivered");
+    check(engine.cacheStatus(42).leaves == 1 && engine.wasGenerated(42, 0, {0, 0}), "Rebuild lost leaf or receipt");
+    until([&] { return engine.requestCacheMaintenance(42, CacheAction::ClearDimension); }, "Queue clear");
+    until([&] { return recaptures.load() && engine.cacheStatus(42).nodes == 0; }, "Clear did not commit");
+    check(engine.cacheStatus(42).busy() && !engine.requestCacheMaintenance(42, CacheAction::RebuildCoarse),
+          "Clear must stay busy while GPU removals are backpressured");
+    std::vector pendingColumn{sample};
+    check(!engine.submitGeneratedColumn(42, 0, 10, pendingColumn, std::make_shared<std::atomic_uint>()),
+          "Generation overlapped dimension maintenance");
+    check(engine.cacheStatus(42).nodes == 0 && !engine.wasGenerated(42, 0, {0, 0}) &&
+          recaptures == 1 && store->generated(kWorld, 1, 0, 0), "Clear scope, callback or snapshot is wrong");
+    allowRetirement = true;
+    until([&] { return retired.load() && !engine.stats().activeTiles && engine.cacheStatus(42).state == CacheState::Cleared; },
+          "GPU removal was lost under backpressure");
+    const auto cleared = deliveries.load();
+    submit(engine, 42, 1, section(0, 0, 0, "minecraft:sand"));
+    until([&] { return deliveries > cleared && engine.cacheStatus(42).leaves == 1; }, "Live recapture after clear");
+    engine.closeWorld();
+    check(engine.cacheStatus(42).state == CacheState::NoSession, "Leaked closed session into the menu");
+    std::cout << "PASS background cache rebuild, reupload, clear, GPU retirement and live recapture\n";
 }
 
 void testBoundedV2Open(const fs::path& path) {
@@ -2072,6 +2134,7 @@ int main(int argc, char** argv) {
         testAutoColumnRepairPolicy();
         testExactSavedColumns(scratch.path/"exact-saved-columns");
         testV2NearbyImport(scratch.path/"v2-nearby");
+        testDimensionMaintenance(scratch.path / "v2" / "maintenance.mdb");
         testBoundedV2Open(scratch.path/"v2"/"cold.mdb");
         testGeneratedColumn(scratch.path / "generation.sqlite");
         testReuseOpenWorld(scratch.path / "library");

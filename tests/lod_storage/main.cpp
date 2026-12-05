@@ -10,6 +10,7 @@
 #include "../fixtures/bedrock_world.hpp"
 #include "mesh_page_cache_test.hpp"
 #include <sqlite3.h>
+#include <lmdb.h>
 
 #include <algorithm>
 #include <chrono>
@@ -617,6 +618,98 @@ void testJointGeometry(const fs::path& path) {
     std::cout<<'\n';
 }
 
+void testDimensionMaintenance(const fs::path& path) {
+    using namespace horizon::lod::v2;
+    SubChunkSnapshot a;
+    a.materialPalette.push_back("minecraft:stone");
+    a.mainLayer.fill(1);
+    auto b = a;
+    b.chunkX = 2;
+    const std::array<const SubChunkSnapshot*, 2> leaves{&a, &b};
+    const std::array<std::array<int, 2>, 1> columns{{{2, 0}}};
+    const auto leaf = leafKey(17, -1, a);
+    const auto other = leafKey(17, 0, a);
+    const auto otherWorld = leafKey(18, -1, b);
+    {
+        NodeStore db(path);
+        db.identify({"Test", "world", 17, 1}, 17);
+        check(db.summary(17, -1).nodes == 0, "New dimension summary not empty");
+        for (auto key : {leaf, other, otherWorld})
+            db.ingest(key.worldHash, key.dimension, leaves, columns);
+        const auto before = db.summary(17, -1);
+        check(before.leaves == 2 && before.nodes == 11 && before.fileBytes == fs::file_size(path),
+              "Wrong dimension counts or shared file size");
+        const auto old = db.readBatch(std::array{leaf, parentKey(other), parentKey(otherWorld)});
+        const auto revision = db.get(parentKey(leaf))->revision;
+        db.rebuildCoarseLevels(17, -1);
+        check(db.generated(17, -1, 2, 0), "Rebuild dropped a generation receipt");
+        auto fresh = db.readBatch(std::array{leaf, parentKey(other), parentKey(otherWorld)});
+        for (auto key : {leaf, parentKey(other), parentKey(otherWorld)})
+            check(old.stamp(key) == fresh.stamp(key), "Rebuild touched a leaf or another namespace");
+        for (auto key = leaf; key.lod < kMaxNodeLod;) {
+            key = parentKey(key);
+            const auto node = db.get(key);
+            check(node && node->revision > revision && node->childMask != 0, "Coarse level not rebuilt");
+        }
+        check(db.get(parentKey(leaf))->childMask == 3, "Lost a sibling during coarse rebuild");
+        db.clearDimension(17, -1);
+        const auto cleared = db.summary(17, -1);
+        check(!cleared.nodes && !cleared.leaves && !db.generated(17, -1, 2, 0), "Dimension not cleared");
+        for (auto key : {other, otherWorld})
+            check(db.summary(key.worldHash, key.dimension).nodes == 11 && db.generated(key.worldHash, key.dimension, 2, 0),
+                  "Clear affected a different namespace");
+        std::uint64_t world{};
+        check(db.identity(world) && world == 17, "Dimension clear removed world identity");
+        db.rebuildCoarseLevels(17, -1);
+        check(!db.firstLeaf(-1, 17) && db.count() == 22, "Empty rebuild created orphan parents");
+    }
+    NodeStore reopened(path);
+    check(reopened.summary(17, -1).nodes == 0 && reopened.summary(17, 0).leaves == 2,
+          "Cold summary disagrees with committed dimension");
+    std::cout << "PASS atomic dimension rebuild, clear, scoped summaries and generation receipts\n";
+}
+
+void testRebuildRollback(const fs::path& path) {
+    using namespace horizon::lod::v2;
+    SubChunkSnapshot section;
+    section.materialPalette.push_back("minecraft:stone");
+    section.mainLayer.fill(1);
+    const auto leaf = leafKey(0, 0, section);
+    std::uint64_t originalRevision{};
+    {
+        NodeStore store(path);
+        const std::array<std::array<int, 2>, 1> generated{{{0, 0}}};
+        store.ingest(0, 0, std::array<const SubChunkSnapshot*, 1>{&section}, generated);
+        originalRevision = store.get(parentKey(leaf))->revision;
+    }
+
+    // Damage the origin leaf in a closed test fixture. Rebuilding discovers this only
+    // after the old coarse keys have been removed inside the uncommitted transaction.
+    MDB_env* raw{};
+    const auto ok = [](int rc) { check(rc == MDB_SUCCESS, mdb_strerror(rc)); };
+    ok(mdb_env_create(&raw));
+    {
+        std::unique_ptr<MDB_env, decltype(&mdb_env_close)> env(raw, mdb_env_close);
+        ok(mdb_env_set_maxdbs(raw, 2));
+        const auto name = path.u8string();
+        ok(mdb_env_open(raw, reinterpret_cast<const char*>(name.c_str()), MDB_NOSUBDIR, 0664));
+        MDB_txn* txn{};
+        ok(mdb_txn_begin(raw, nullptr, 0, &txn));
+        MDB_dbi nodes{};
+        ok(mdb_dbi_open(txn, "nodes", 0, &nodes));
+        std::array<std::uint8_t, 25> origin{};
+        MDB_val key{origin.size(), origin.data()}, corrupt{1, origin.data()};
+        ok(mdb_put(txn, nodes, &key, &corrupt, 0));
+        ok(mdb_txn_commit(txn));
+    }
+    NodeStore store(path);
+    rejected([&] { store.rebuildCoarseLevels(0, 0); }, "Rebuild accepted a corrupt leaf");
+    check(store.summary(0, 0).nodes == 10 && store.generated(0, 0, 0, 0) &&
+          store.get(parentKey(leaf))->revision == originalRevision, "Failed rebuild exposed partial changes");
+    store.clearDimension(0, 0);
+    check(store.summary(0, 0).nodes == 0, "Could not clear corrupt dimension");
+}
+
 void testVoxelLibrary(const fs::path& root) {
     const std::string src="0000000000000013-0000000000000001.mdb", dst="0000000000000014-0000000000000002.mdb";
     const CacheIdentity origin{"Origin","save/a",777,1},target{"Copy","save/b",777,1};
@@ -669,6 +762,8 @@ int main(int argc,char** argv) {
         testMeshPageCache(scratch.path);
         testOctants();
         testJointGeometry(scratch.path/"v2"/"joint.mdb");
+        testRebuildRollback(scratch.path / "v2" / "rollback.mdb");
+        testDimensionMaintenance(scratch.path / "v2" / "maintenance.mdb");
         testVoxelLibrary(scratch.path/"v2-library");
         if (argc==5) {
             ImportOptions opts;

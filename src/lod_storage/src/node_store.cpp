@@ -1,5 +1,6 @@
 #include "horizon/lod_storage/node_store.hpp"
 #include "offline_io/binary.hpp"
+#include "dimension_cursor.hpp"
 #include <lmdb.h>
 #include <zstd.h>
 #include <bit>
@@ -190,6 +191,36 @@ struct NodeStore::Impl {
     std::shared_ptr<std::atomic_uint64_t> batchDecodes = std::make_shared<std::atomic_uint64_t>(0);
     mutable std::shared_mutex mapping;
     std::mutex writer;
+    std::filesystem::path dataFile;
+    std::uint64_t summaryTxn{};
+    std::map<std::pair<std::uint64_t, int>, DimensionSummary> summaries; // guarded by writer
+    void observeTransaction(std::uint64_t revision) {
+        // An external importer may have committed since our last local transaction.
+        if (revision != summaryTxn) summaries.clear();
+        summaryTxn = revision;
+    }
+    template<class Operation>
+    auto write(Operation operation) {
+        for (;;) {
+            try {
+                std::shared_lock lock(mapping);
+                auto t = begin(env.get(), 0);
+                const auto revision = mdb_txn_id(t.get());
+                observeTransaction(revision - 1);
+                auto result = operation(t.get());
+                check(mdb_txn_commit(t.release()));
+                summaryTxn = revision;
+                return result;
+            } catch (const DbError& e) {
+                if (e.code != MDB_MAP_FULL) throw;
+                std::unique_lock lock(mapping);
+                MDB_envinfo info{};
+                check(mdb_env_info(env.get(), &info));
+                check(mdb_env_set_mapsize(env.get(),
+                    info.me_mapsize + std::min<std::size_t>(info.me_mapsize, 512u << 20)));
+            }
+        }
+    }
     explicit Impl(std::filesystem::path file) {
         if (file == ":memory:") {
             std::random_device random;
@@ -211,6 +242,7 @@ struct NodeStore::Impl {
         check(mdb_env_set_maxdbs(handle, 2));
         const auto used = std::filesystem::exists(file) ? std::filesystem::file_size(file) : 0;
         check(mdb_env_set_mapsize(handle, std::max<std::size_t>(8u << 20, used)));
+        dataFile = file;
         const auto path = file.u8string();
         check(mdb_env_open(handle, reinterpret_cast<const char*>(path.c_str()), MDB_NOSUBDIR | MDB_NOTLS, 0664));
         auto t = begin(handle, 0);
@@ -393,6 +425,68 @@ std::uint64_t NodeStore::count() const {
     check(mdb_stat(t.get(), impl_->nodes, &stat));
     return stat.ms_entries;
 }
+NodeStore::DimensionSummary NodeStore::summary(std::uint64_t world, int dim) const {
+    std::lock_guard writer(impl_->writer);
+    std::shared_lock lock(impl_->mapping);
+    auto txn = begin(impl_->env.get(), MDB_RDONLY);
+    impl_->observeTransaction(mdb_txn_id(txn.get()));
+    auto it = impl_->summaries.find({world, dim});
+    if (it == impl_->summaries.end()) {
+        DimensionSummary counts;
+        detail::visitDimension(txn.get(), impl_->nodes, world, dim, 0, [&](NodeKey key) {
+            ++counts.nodes;
+            if (!key.lod) ++counts.leaves;
+            return false;
+        }, check);
+        it = impl_->summaries.emplace(std::pair{world, dim}, counts).first;
+    }
+    auto result = it->second;
+    result.fileBytes = std::filesystem::file_size(impl_->dataFile);
+    return result;
+}
+
+void NodeStore::rebuildCoarseLevels(std::uint64_t world, int dim) {
+    std::lock_guard writer(impl_->writer);
+    auto counts = impl_->write([&](MDB_txn* txn) {
+        DimensionSummary result;
+        std::set<NodeKey> parents;
+        detail::visitDimension(txn, impl_->nodes, world, dim, 0, [&](NodeKey key) {
+            if (key.lod) return true; // remove orphaned coarse branches too
+            ++result.leaves;
+            parents.insert(parentKey(key));
+            return false;
+        }, check);
+        result.nodes = result.leaves;
+        while (!parents.empty()) {
+            std::set<NodeKey> next;
+            for (const auto key : parents) {
+                std::array<std::optional<VoxelNode>, 8> owned;
+                std::array<const VoxelNode*, 8> children{};
+                for (int i = 0; i < 8; ++i) {
+                    owned[i] = read(txn, impl_->nodes, {world, dim, static_cast<std::uint8_t>(key.lod - 1),
+                        key.x * 2 + (i & 1), key.y * 2 + ((i >> 1) & 1), key.z * 2 + (i >> 2)});
+                    if (owned[i]) children[i] = &*owned[i];
+                }
+                put(txn, impl_->nodes, key, encode(downsample(key, children, mdb_txn_id(txn))));
+                ++result.nodes;
+                if (key.lod < kMaxNodeLod) next.insert(parentKey(key));
+            }
+            parents.swap(next);
+        }
+        return result;
+    });
+    impl_->summaries[{world, dim}] = counts;
+}
+
+void NodeStore::clearDimension(std::uint64_t world, int dim) {
+    std::lock_guard writer(impl_->writer);
+    impl_->write([&](MDB_txn* txn) {
+        for (auto db : {impl_->nodes, impl_->columns})
+            detail::visitDimension(txn, db, world, dim, 0, [](NodeKey) { return true; }, check);
+        return 0;
+    });
+    impl_->summaries[{world, dim}] = {};
+}
 std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
                                        std::span<const lod::SubChunkSnapshot* const> sections,
                                        std::span<const std::array<int, 2>> generatedColumns,
@@ -402,109 +496,105 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
     if (sections.empty() && generatedColumns.empty())
         return {};
     std::lock_guard writer(impl_->writer);
-    for (;;) {
-        try {
-            std::shared_lock lock(impl_->mapping);
-            auto t = begin(impl_->env.get(), 0);
-            const auto revision = mdb_txn_id(t.get());
-            struct LeafInput {
-                std::vector<const lod::SubChunkSnapshot*> updates, fill;
-            };
-            std::map<NodeKey, LeafInput> leaves;
-            for (std::size_t i = 0; i < sections.size(); ++i) {
-                const auto* s = sections[i];
-                if (!s || s->isPlaceholder)
+    DimensionSummary added;
+    auto result = impl_->write([&](MDB_txn* txn) {
+        const auto revision = mdb_txn_id(txn);
+        struct LeafInput {
+            std::vector<const lod::SubChunkSnapshot*> updates, fill;
+        };
+        std::map<NodeKey, LeafInput> leaves;
+        for (std::size_t i = 0; i < sections.size(); ++i) {
+            const auto* s = sections[i];
+            if (!s || s->isPlaceholder)
+                continue;
+            const NodeKey stamp{world, dim, 1, s->chunkX, s->sectionY, s->chunkZ};
+            const auto bytes = keyBytes(stamp);
+            auto k = val(bytes);
+            MDB_val stampValue{};
+            const int rc = mdb_get(txn, impl_->columns, &k, &stampValue);
+            const auto seq = sourceRevisions.empty() ? revision : sourceRevisions[i];
+            if (rc == MDB_SUCCESS) {
+                Cursor prior({static_cast<const std::uint8_t*>(stampValue.mv_data), stampValue.mv_size});
+                if (prior.le<std::uint64_t>() > impl_->sessionStart &&
+                    (fromDisk || prior.le<std::uint64_t>() > seq)) {
+                    if (fromDisk)
+                        leaves[leafKey(world, dim, *s)].fill.push_back(s);
                     continue;
-                const NodeKey stamp{world, dim, 1, s->chunkX, s->sectionY, s->chunkZ};
-                const auto bytes = keyBytes(stamp);
-                auto k = val(bytes);
-                MDB_val stampValue{};
-                const int rc = mdb_get(t.get(), impl_->columns, &k, &stampValue);
-                const auto seq = sourceRevisions.empty() ? revision : sourceRevisions[i];
-                if (rc == MDB_SUCCESS) {
-                    Cursor prior({static_cast<const std::uint8_t*>(stampValue.mv_data), stampValue.mv_size});
-                    if (prior.le<std::uint64_t>() > impl_->sessionStart &&
-                        (fromDisk || prior.le<std::uint64_t>() > seq)) {
-                        if (fromDisk)
-                            leaves[leafKey(world, dim, *s)].fill.push_back(s);
-                        continue;
-                    }
-                } else if (rc != MDB_NOTFOUND)
-                    check(rc);
-                if (!fromDisk) {
-                    Buffer mark;
-                    appendLe(mark, static_cast<std::uint64_t>(revision));
-                    appendLe(mark, seq);
-                    put(t.get(), impl_->columns, stamp, mark);
                 }
-                leaves[leafKey(world, dim, *s)].updates.push_back(s);
+            } else if (rc != MDB_NOTFOUND)
+                check(rc);
+            if (!fromDisk) {
+                Buffer mark;
+                appendLe(mark, static_cast<std::uint64_t>(revision));
+                appendLe(mark, seq);
+                put(txn, impl_->columns, stamp, mark);
             }
-            std::map<NodeKey, unsigned> parents;
-            std::set<NodeKey> checkedAncestors;
-            std::vector<NodeKey> changed;
-            for (const auto& [key, batch] : leaves) {
-                auto old = read(t.get(), impl_->nodes, key);
-                auto node = batch.updates.empty() && old
-                                ? *old
-                                : ingestSections(key, batch.updates, revision, old ? &*old : nullptr);
-                if (!batch.fill.empty())
-                    node = ingestSections(key, batch.fill, revision, &node, true);
-                // 存档内容没变化也可能缺中间页；沿本批涉及的分支补建缺键，不重写健康页。
-                if (fromDisk) {
-                    for (auto child = key; child.lod < kMaxNodeLod;) {
-                        const auto parent = parentKey(child);
-                        if (!checkedAncestors.insert(parent).second) break;
-                        if (!exists(t.get(), impl_->nodes, parent))
-                            parents[parent] |= 1u << octant(child.x, child.y, child.z);
-                        child = parent;
-                    }
-                }
-                if (old && sameContent(*old, node))
-                    continue;
-                put(t.get(), impl_->nodes, key, encode(node));
-                changed.push_back(key);
-                parents[parentKey(key)] |= 1u << octant(key.x, key.y, key.z);
-            }
-            while (!parents.empty()) {
-                std::map<NodeKey, unsigned> next;
-                for (const auto& [key, dirty] : parents) {
-                    auto prior = read(t.get(), impl_->nodes, key);
-                    std::array<std::optional<VoxelNode>, 8> owned;
-                    std::array<const VoxelNode*, 8> children{};
-                    for (int i = 0; i < 8; ++i) {
-                        if (prior && !(dirty & (1u << i))) continue;
-                        const NodeKey child{world,
-                                            dim,
-                                            static_cast<std::uint8_t>(key.lod - 1),
-                                            key.x * 2 + (i & 1),
-                                            key.y * 2 + ((i >> 1) & 1),
-                                            key.z * 2 + (i >> 2)};
-                        owned[i] = read(t.get(), impl_->nodes, child);
-                        if (owned[i])
-                            children[i] = &*owned[i];
-                    }
-                    auto parent = downsample(key, children, revision, prior ? &*prior : nullptr);
-                    if (prior && sameContent(*prior, parent)) continue;
-                    put(t.get(), impl_->nodes, key, encode(parent));
-                    changed.push_back(key);
-                    if (key.lod < kMaxNodeLod)
-                        next[parentKey(key)] |= 1u << octant(key.x, key.y, key.z);
-                }
-                parents = std::move(next);
-            }
-            for (auto column : generatedColumns)
-                put(t.get(), impl_->columns, {world, dim, 0, column[0], 0, column[1]}, {1});
-            check(mdb_txn_commit(t.release()));
-            return changed;
-        } catch (const DbError& e) {
-            if (e.code != MDB_MAP_FULL)
-                throw;
-            std::unique_lock lock(impl_->mapping);
-            MDB_envinfo info{};
-            check(mdb_env_info(impl_->env.get(), &info));
-            check(mdb_env_set_mapsize(impl_->env.get(),
-                                      info.me_mapsize + std::min<std::size_t>(info.me_mapsize, 512u << 20)));
+            leaves[leafKey(world, dim, *s)].updates.push_back(s);
         }
+        added = {};
+        std::map<NodeKey, unsigned> parents;
+        std::set<NodeKey> checkedAncestors;
+        std::vector<NodeKey> changed;
+        for (const auto& [key, batch] : leaves) {
+            auto old = read(txn, impl_->nodes, key);
+            auto node = batch.updates.empty() && old
+                            ? *old
+                            : ingestSections(key, batch.updates, revision, old ? &*old : nullptr);
+            if (!batch.fill.empty())
+                node = ingestSections(key, batch.fill, revision, &node, true);
+            // 存档内容没变化也可能缺中间页；沿本批涉及的分支补建缺键，不重写健康页。
+            if (fromDisk) {
+                for (auto child = key; child.lod < kMaxNodeLod;) {
+                    const auto parent = parentKey(child);
+                    if (!checkedAncestors.insert(parent).second) break;
+                    if (!exists(txn, impl_->nodes, parent))
+                        parents[parent] |= 1u << octant(child.x, child.y, child.z);
+                    child = parent;
+                }
+            }
+            if (old && sameContent(*old, node))
+                continue;
+            if (!old) { ++added.nodes; ++added.leaves; }
+            put(txn, impl_->nodes, key, encode(node));
+            changed.push_back(key);
+            parents[parentKey(key)] |= 1u << octant(key.x, key.y, key.z);
+        }
+        while (!parents.empty()) {
+            std::map<NodeKey, unsigned> next;
+            for (const auto& [key, dirty] : parents) {
+                auto prior = read(txn, impl_->nodes, key);
+                std::array<std::optional<VoxelNode>, 8> owned;
+                std::array<const VoxelNode*, 8> children{};
+                for (int i = 0; i < 8; ++i) {
+                    if (prior && !(dirty & (1u << i))) continue;
+                    const NodeKey child{world,
+                                        dim,
+                                        static_cast<std::uint8_t>(key.lod - 1),
+                                        key.x * 2 + (i & 1),
+                                        key.y * 2 + ((i >> 1) & 1),
+                                        key.z * 2 + (i >> 2)};
+                    owned[i] = read(txn, impl_->nodes, child);
+                    if (owned[i])
+                        children[i] = &*owned[i];
+                }
+                auto parent = downsample(key, children, revision, prior ? &*prior : nullptr);
+                if (prior && sameContent(*prior, parent)) continue;
+                if (!prior) ++added.nodes;
+                put(txn, impl_->nodes, key, encode(parent));
+                changed.push_back(key);
+                if (key.lod < kMaxNodeLod)
+                    next[parentKey(key)] |= 1u << octant(key.x, key.y, key.z);
+            }
+            parents = std::move(next);
+        }
+        for (auto column : generatedColumns)
+            put(txn, impl_->columns, {world, dim, 0, column[0], 0, column[1]}, {1});
+        return changed;
+    });
+    if (auto it = impl_->summaries.find({world, dim}); it != impl_->summaries.end()) {
+        it->second.nodes += added.nodes;
+        it->second.leaves += added.leaves;
     }
+    return result;
 }
 } // namespace horizon::lod_storage

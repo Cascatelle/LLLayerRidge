@@ -40,7 +40,7 @@ private:
     void release(Level* currentServer);
     void ensureArea(Level& level, ChunkPos pos);
     std::mutex mutex_;
-    std::shared_ptr<Job> job_;
+    std::atomic<std::shared_ptr<Job>> job_;
     std::int64_t scanEpoch_{};
     ChunkPos scanCenter_{};
     unsigned scanSide_{}, scanInner_{}, scanCursor_{};

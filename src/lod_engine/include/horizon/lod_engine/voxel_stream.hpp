@@ -32,6 +32,8 @@ class VoxelStream {
                             const Camera& camera, const lod::ColorLut& colors);
 
     void reset();
+    void invalidateDimension(bool clear);
+    bool awaitingClearRemovals() const noexcept { return clearingResidents_; }
     /// @brief Allows reporting pages that the saved data cannot supply. Only valid for readable saves.
     void enableSavedSourceDemand() noexcept { savedSourceDemand_ = true; }
     [[nodiscard]] bool hasSavedSourceDetailMiss() const;
@@ -99,6 +101,7 @@ class VoxelStream {
     Camera admissionView_{};
     std::chrono::steady_clock::time_point nextAdmission_{};
     std::optional<std::array<int, 6>> rootBounds_; ///< x0, x1, y0, y1, z0, z1 in LOD9 cells.
+    bool clearingResidents_{};
     std::size_t bytes_{};
 };
 

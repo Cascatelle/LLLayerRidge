@@ -1,5 +1,6 @@
 #pragma once
 
+#include "horizon/lod_render_d3d12/render_mode.hpp"
 #include <d3d12.h>
 
 #include <array>
@@ -7,8 +8,6 @@
 #include <optional>
 
 namespace horizon::render {
-
-enum class RenderMode { VanillaClassicDx12, VanillaDeferredHdr, ArkeL1Composite, ArkeShaderpack, StandaloneViewer, VanillaRayTracedComposite };
 
 // Row-major storage, row vectors, D3D clip-space Z in [0, 1].
 using Matrix4 = std::array<float, 16>;
