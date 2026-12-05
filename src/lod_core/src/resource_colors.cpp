@@ -345,6 +345,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
     for (const auto& [_, path] : versions) layers.push_back(path);
     layers.insert(layers.end(), overlays.begin(), overlays.end());
     models_.clear();
+    emissions_.clear();
     overrides_.clear();
     atlas_.reset();
     std::map<std::string, std::array<std::string, 6>> faces;
@@ -672,7 +673,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
             }
         }
     }
-    for (auto& [id,block] : detail::bakePackBlocks(layers,behaviors,resolve)) {
+    for (auto& [id,block] : detail::bakePackBlocks(layers,behaviors,resolve,emissions_)) {
         table[id]=block.style;
         if (block.geometry) models_.emplace(id,std::move(block.geometry));
     }

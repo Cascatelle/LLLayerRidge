@@ -123,13 +123,17 @@ struct CompiledModel {
     std::array<int,3> minCell{}, maxCell{1,1,1};
 };
 
-CompiledModel compileModel(const BlockModel& model, QuadStyleTable& styles) {
+unsigned emissionFlags(std::uint8_t level) {
+    return level ? kStyleFlagEmissive | (unsigned(level) << 12) : 0u;
+}
+
+CompiledModel compileModel(const BlockModel& model, QuadStyleTable& styles, std::uint8_t emission) {
     CompiledModel compiled;
     for (const auto& face : model) {
         const bool blend = (face.texture & kFaceGlass) != 0;
         const bool cutout = (face.texture & kFaceCutout) != 0 && !blend;
         const auto channel = blend ? MaterialChannel::Translucent : cutout ? MaterialChannel::Cutout : MaterialChannel::Opaque;
-        const unsigned flags = kStyleFlagModelFace | (blend ? kStyleFlagTranslucent : 0u) |
+        const unsigned flags = kStyleFlagModelFace | emissionFlags(emission) | (blend ? kStyleFlagTranslucent : 0u) |
             (cutout ? kStyleFlagCutout : 0u) | (cutout && !face.doubleSided ? kStyleFlagSingleSidedCutout : 0u);
         GpuQuadStyle style{};
         style.channelAndFlags = static_cast<unsigned>(channel) | (flags << 8);
@@ -575,7 +579,7 @@ std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view
     bool nonFull = false;
     const auto box = boxForShape(material, shape, nonFull);
 
-    std::uint32_t flags = 0;
+    std::uint32_t flags = channel == MaterialChannel::Water ? 0u : emissionFlags(colors.emission(material));
     if (channel == MaterialChannel::Water) flags |= kStyleFlagWater;
     if (channel == MaterialChannel::Cutout) flags |= kStyleFlagCutout;
     if (channel == MaterialChannel::Translucent) flags |= kStyleFlagTranslucent;
@@ -977,7 +981,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                     const bool plant = cur.mainPlant && !cur.model;
                     if (cur.model && f == 0) {
                         auto [it, inserted] = modelDraws.try_emplace(cur.model);
-                        if (inserted) it->second = compileModel(*cur.model,styles);
+                        if (inserted) it->second = compileModel(*cur.model,styles,colors.emission(node.materialPalette[cur.mainMaterialId]));
                         UnpackedQuad q{};
                         q.x=x; q.y=y; q.z=z; q.skyLight=cur.skyLight; q.blockLight=cur.blockLight;
                         const auto& compiled = it->second;

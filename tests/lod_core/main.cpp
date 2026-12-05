@@ -217,7 +217,7 @@ void testPackBlockModels() {
                      "east":{"uv":[8,0],"uv_size":[8,16],"material_instance":"glass"}}}]},
                    {"name":"hidden","cubes":[{"origin":[0,0,0],"size":[16,16,16],"uv":[0,0]}]}]}]})";
     std::ofstream(bp/"blocks"/"signal.json") << R"({"minecraft:block":{"description":{"identifier":"qa:signal"},
-        "components":{"minecraft:geometry":{"identifier":"geometry.signal","bone_visibility":{"hidden":false}},
+        "components":{"minecraft:light_emission":13,"minecraft:geometry":{"identifier":"geometry.signal","bone_visibility":{"hidden":false}},
           "minecraft:transformation":{"translation":[0.25,0,0],"scale":[2,1,1]},
           "minecraft:material_instances":{"*":{"texture":"test","render_method":"alpha_test"},
            "alias":"*","glass":{"texture":"test","render_method":"blend"}}}}})";
@@ -235,6 +235,9 @@ void testPackBlockModels() {
         return std::ranges::all_of(face.corners,[](auto corner){return corner[1]==4 || corner[1]==12;});
     }),"The built-in full block must respect the behavior pack's scale pivot and translation");
     const auto* model=colors.model("qa:signal");
+    check(colors.emission("qa:signal")==13 && colors.emission("minecraft:sea_lantern")==15 &&
+          colors.emission("minecraft:redstone_lamp")==0 && colors.emission("minecraft:stone")==0,
+          "Only emitting vanilla and pack blocks should light up at night");
     check(model && model->size()==2 && colors.atlas(),"Visible bones and explicitly assigned model faces");
     const auto& side=model->front();
     const auto& top=model->back();
@@ -271,6 +274,8 @@ void testPackBlockModels() {
         const auto& quads = pageMesh.channels[unsigned(blend ? MaterialChannel::Translucent : MaterialChannel::Cutout)];
         check(quads.size() == (blend ? 2u : 1u), "Authored geometry must keep each face's own render pass and sidedness");
         const auto& style = styles.entries()[unpackQuad(quads.front()).styleId];
+        check(((style.channelAndFlags >> 8) & kStyleFlagEmissive) && ((style.channelAndFlags >> 20) & 15u)==13,
+              "Each material pass must carry the model's declared emission level");
         check(style.faceTextures[5] == face.texture, "Each face must sample its own cropped texture");
         const auto vertices = expandQuadVerticesCpu(quads.front(),style,1);
         for (const auto& corner : face.corners) {

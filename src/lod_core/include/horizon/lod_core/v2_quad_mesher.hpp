@@ -201,6 +201,7 @@ inline constexpr std::uint32_t kStyleFlagStair = 1U << 7U; // aux identifies the
 inline constexpr std::uint32_t kStyleFlagWater = 1U << 0U;
 inline constexpr std::uint32_t kStyleFlagCutout = 1U << 1U;
 inline constexpr std::uint32_t kStyleFlagTranslucent = 1U << 2U;
+inline constexpr std::uint32_t kStyleFlagEmissive = 1U << 4U; // Bits 20..23 in channelAndFlags hold the level.
 inline constexpr std::uint32_t kStyleFlagWaterCorners = 1U << 6U;
 inline constexpr std::uint32_t kStyleFlagGrass = 1U << 8U;
 // Authored face: slots 0..3 store XYZ in signed-offset ten-bit sixteenths,

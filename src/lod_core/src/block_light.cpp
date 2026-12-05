@@ -6,11 +6,8 @@
 #include <memory>
 
 namespace horizon::lod::detail {
-namespace {
-constexpr int halo = 15, width = kTileCols + 2*halo, plane = width*width;
-constexpr std::uint8_t blocked = 0x80;
 
-int emission(std::string_view n) {
+std::uint8_t vanillaEmission(std::string_view n) noexcept {
     if (n == "minecraft:lava" || n == "minecraft:flowing_lava" || n == "minecraft:fire") return 15;
     if (n == "minecraft:crying_obsidian" || n == "minecraft:soul_fire") return 10;
     if (n == "minecraft:redstone_torch") return 7;
@@ -24,6 +21,9 @@ int emission(std::string_view n) {
     return 0;
 }
 
+namespace {
+constexpr int halo = 15, width = kTileCols + 2*halo, plane = width*width;
+constexpr std::uint8_t blocked = 0x80;
 struct Position { int x,y,z; };
 struct Source { Position p; int level; };
 struct Region { const LodTile* tile; int x,z; };
@@ -43,7 +43,7 @@ LodTile withBlockLight(const LodTile& tile, const TileNeighbors& neighbors) {
     for (const auto& region : regions) {
         if (!region.tile) continue;
         std::vector<int> levels;
-        for (const auto& name : region.tile->materialPalette) levels.push_back(emission(name));
+        for (const auto& name : region.tile->materialPalette) levels.push_back(vanillaEmission(name));
         if (std::ranges::none_of(levels, [](int v){return v>0;})) continue;
         visit(region,[&](int x,int z,auto spans) {
             for (const auto& s : spans) if (const int level = levels[s.materialId])

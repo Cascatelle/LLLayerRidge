@@ -64,9 +64,11 @@ std::vector<std::filesystem::path> activeWorldBehaviorPacks(const std::filesyste
 class ColorLut {
 public:
     using Table = std::map<std::string, MaterialStyle, std::less<>>;
+    using Emissions = std::map<std::string, std::uint8_t, std::less<>>;
 
     ColorLut();
     [[nodiscard]] MaterialStyle lookup(std::string_view material) const;
+    [[nodiscard]] std::uint8_t emission(std::string_view material) const noexcept;
     [[nodiscard]] MaterialStyle tinted(std::string_view material, std::string_view biome) const;
     [[nodiscard]] std::uint64_t meshFingerprint() const;
     // Returns the number of block definitions with usable texture samples.
@@ -93,6 +95,7 @@ private:
     std::array<std::uint32_t,8> wheatFaces_{};
     Table defaults_;
     Table overrides_;
+    Emissions emissions_;
     std::map<std::string, std::shared_ptr<const BlockModel>, std::less<>> models_;
     MaterialStyle fallback_;
 };

@@ -10,5 +10,5 @@ struct PackBlock {
 };
 std::map<std::string, PackBlock> bakePackBlocks(std::span<const std::filesystem::path> resources,
                                                 std::span<const std::filesystem::path> behaviors,
-                                                const ModelTexture& resolve);
+                                                const ModelTexture& resolve, ColorLut::Emissions& emissions);
 } // namespace horizon::lod::detail

@@ -242,7 +242,8 @@ bool changesVisual(const Json& components) {
 } // namespace
 
 std::map<std::string, PackBlock> bakePackBlocks(std::span<const fs::path> resources,
-                                                std::span<const fs::path> behaviors, const ModelTexture& resolve) {
+                                                std::span<const fs::path> behaviors, const ModelTexture& resolve,
+                                                ColorLut::Emissions& emissions) {
     std::map<std::string, Json> blocks, geometry;
     for (const auto& bp : behaviors)
         jsonFiles(bp / "blocks", [&](const Json& j) {
@@ -260,6 +261,16 @@ std::map<std::string, PackBlock> bakePackBlocks(std::span<const fs::path> resour
         const auto components = block.find("components");
         if (components == block.end() || !components->is_object())
             continue;
+        // A rotated display still emits even when its geometry permutations cannot be baked.
+        // A state-dependent lamp needs its actual state before it can be marked emissive.
+        const auto emitted = components->find("minecraft:light_emission");
+        if (emitted != components->end() && emitted->is_number_integer() &&
+            (!block.contains("permutations") || std::ranges::none_of(block["permutations"], [](const auto& p) {
+                return p.contains("components") && p["components"].contains("minecraft:light_emission");
+            }))) {
+            const auto level = emitted->get<std::int64_t>();
+            if (level >= 0 && level <= 15) emissions.emplace(id, static_cast<std::uint8_t>(level));
+        }
         if (!components->contains("minecraft:geometry"))
             continue;
         const auto& geometryRef = components->at("minecraft:geometry");

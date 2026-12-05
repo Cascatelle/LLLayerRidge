@@ -150,6 +150,30 @@ Matrix4 storeMatrix(const XMMATRIX& src) {
     return dst;
 }
 
+// Cover the incoming screen edges even when the shaderpack sample and the
+// recorded pass are separated by a frame of camera rotation. Both projections
+// are camera-relative; translating the eye must not change the angular margin.
+std::array<float,2> shaderpackGuard(const FrameViewContext& view, const Matrix4* previousView) {
+    std::array<float,2> extent{1.06F,1.06F};
+    if (previousView) {
+        auto previousRotation = loadMatrix(*previousView);
+        previousRotation.r[3] = XMVectorSet(0,0,0,1);
+        const auto fromPrevious = XMMatrixTranspose(previousRotation) * loadMatrix(view.view);
+        const auto proj = loadMatrix(view.lodProjReverseZ);
+        const auto invProj = XMMatrixInverse(nullptr,proj);
+        for (float x : {-1.0F,1.0F}) for (float y : {-1.0F,1.0F}) {
+            const auto ray = XMVector3TransformCoord(XMVectorSet(x,y,0.5F,1.0F),invProj);
+            const auto rotated = XMVector3TransformNormal(ray,fromPrevious);
+            XMFLOAT4 clip;
+            XMStoreFloat4(&clip,XMVector4Transform(XMVectorSetW(rotated,0.0F),proj));
+            const auto w = std::max(0.0001F,clip.w);
+            extent[0] = std::max(extent[0],0.04F + std::abs(clip.x)/w);
+            extent[1] = std::max(extent[1],0.04F + std::abs(clip.y)/w);
+        }
+    }
+    return {1.0F/std::min(extent[0],1.6F),1.0F/std::min(extent[1],1.6F)};
+}
+
 // Extract 6 inward-pointing normalized frustum planes for row-vector mul(v, viewProj) with D3D Z in [0, 1].
 // Reverse-Z only swaps what 0 and w mean, so the six clip inequalities are identical; no mode flag is needed.
 std::array<std::array<float, 4>, 6> extractFrustumPlanes(const Matrix4& vp) {
@@ -688,8 +712,9 @@ struct V2GpuRenderer::Impl {
 
     void writeShaderpackHeader(ID3D12GraphicsCommandList* list, ID3D12Resource* target,
                                float radius, const Matrix4& projection, FrameReadbackSlot& slot) {
-        std::array<std::array<float,4>,4> header{};
+        std::array<std::array<float,4>,5> header{};
         header[0][0] = radius;
+        header[4][3] = -2048.0F; // Long-range water carries three bits of surface skylight.
         // The reader transforms its current world ray into this recorded pass's clip X/Y/W.
         // Nonnegative RGB and negative A keep metadata invisible to older surface/water readers.
         for (unsigned row = 1; row <= 3; ++row) {
@@ -707,7 +732,7 @@ struct V2GpuRenderer::Impl {
         from.pResource = slot.cbUpload.Get();
         from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         from.PlacedFootprint.Offset = kPackHeaderOffset;
-        const UINT width = target->GetDesc().Width >= 4 ? 4u : 1u;
+        const UINT width = static_cast<UINT>(std::min<UINT64>(target->GetDesc().Width, header.size()));
         from.PlacedFootprint.Footprint = {
             DXGI_FORMAT_R32G32B32A32_FLOAT, width, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
         to.pResource = target;
@@ -1549,10 +1574,10 @@ struct V2GpuRenderer::Impl {
         auto lodProjection = view.lodProjReverseZ;
         if (attachments.shaderpackTarget) {
             // 给光影重投影留出边缘余量；裁剪、绘制和投影帧头使用同一个矩阵。
-            constexpr float guardScale = 0.98F;
+            const auto guardScale = shaderpackGuard(view, hasPrevFrameDepth ? &prevView : nullptr);
             for (std::size_t row = 0; row < 4; ++row) {
-                lodProjection[4 * row] *= guardScale;
-                lodProjection[4 * row + 1] *= guardScale;
+                lodProjection[4 * row] *= guardScale[0];
+                lodProjection[4 * row + 1] *= guardScale[1];
             }
         }
         const auto lodProj = loadMatrix(lodProjection);

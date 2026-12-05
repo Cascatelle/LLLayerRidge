@@ -185,6 +185,7 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
     output.normal = model ? modelNormal : !plant ? kFaceNormal[face] : head ? float3(-1, 0, 0) :
         float3(face == 5u ? -0.70710678 : 0.70710678, 0, 0.70710678);
     output.light = float2(float(skyLight), float(blockLight)) / 15.0;
+    if ((styleFlags & 16u) != 0u) output.light.y = max(output.light.y, float((styleFlags >> 12u) & 15u) / 15.0);
     output.voxelPosition = model ? float3(modelUv,0) : plant ? float3(cu, 1.0 - cv, 0) : local;
     output.faceTexture = style.faceTextures[model ? 5u : face];
     output.styleFlags = styleFlags;
@@ -337,6 +338,8 @@ float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent
     }
 
     float3 surface = albedo.rgb * lighting;
+    if ((input.styleFlags & 16u) != 0u)
+        surface = max(surface, albedo.rgb * (float((input.styleFlags >> 12u) & 15u) / 15.0));
     if (isWater) {
         float dist = max(length(input.relativePosition), 0.001);
         float cosine = saturate(dot(n, -input.relativePosition / dist));
@@ -438,8 +441,15 @@ float4 PSShaderpackWater(VSOutput input) : SV_Target0 {
     uint tint10 = rgb.x | (rgb.y << 3u) | (rgb.z << 7u);
     uint distance = uint(clamp(round(2.0 * input.viewDepth), 1.0, 16383.0));
     uint word = (distance << 10u) | tint10;
-    // Keep the integer part of the original ABI exact. A nonzero fraction carries surface skylight.
+    // Nearby samples have enough fractional precision to carry skylight alongside full tint.
     uint bins = 1u << min(5u, 23u - uint(firstbithigh(word)));
+    if (bins < 8u) {
+        // Far depths leave too few fractional bits. Use one low tint bit per channel for surface sky.
+        uint3 coarse = uint3(round(tint * float3(3.0, 7.0, 3.0)));
+        uint sky = uint(round(saturate(input.light.x) * 7.0));
+        word = (distance << 10u) | (coarse.x << 1u) | (coarse.y << 4u) | (coarse.z << 8u)
+            | (sky & 1u) | ((sky & 2u) << 2u) | ((sky & 4u) << 5u);
+    }
     // Limit fractions to [0, 0.5) so older readers may round or truncate the packed word.
     float fraction = bins >= 8u ? (1.0 + round(saturate(input.light.x) * float(bins / 2u - 2u))) / float(bins) : 0.0;
     return float4(0.0, 0.0, -(float(word) + fraction), 0.0);

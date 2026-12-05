@@ -2716,10 +2716,11 @@ void testV2B1B2B3() {
                 require(px[i][3] <= -1024.0F && px[i][3] >= -1031.0F && px[i][2] >= 0,
                         "Arke direction rows must carry a signed projection marker and cannot be water");
             const auto unguarded = XMMatrixMultiply(viewM, revProj);
+            require(px[4][2] == 0.0F && px[4][3] == -2048.0F, "Long-range water encoding must be advertised");
             XMStoreFloat4x4(&tmp, unguarded);
             for (unsigned row = 1; row <= 3; ++row) {
                 const unsigned column = row == 3 ? 3 : row - 1;
-                const float scale = row == 3 ? 1.0F : 0.98F;
+                const float scale = row == 3 ? 1.0F : 1.0F/1.06F;
                 const auto signs = static_cast<unsigned>(-1024.0F - px[row][3]);
                 for (unsigned axis = 0; axis < 3; ++axis) {
                     const float value = (signs & (1u << axis)) ? -px[row][axis] : px[row][axis];
@@ -2803,6 +2804,20 @@ void testV2B1B2B3() {
                 if (px[i][2] < 0.0F && rim[i][2] >= 0.0F) ++removedWater;
             }
             require(removed && retained && removedWater, "A straddling page must export only in-range land and water");
+            const auto turned = viewM * XMMatrixRotationY(XMConvertToRadians(10.0F));
+            XMStoreFloat4x4(&tmp, turned);
+            std::memcpy(vSp.view.data(), tmp.m, sizeof(tmp));
+            check(gpu.alloc->Reset(), "Reset turn allocator");
+            check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset turn list");
+            attSp.submissionFence = gpu.nextFence + 1;
+            spRenderer.recordPass(gpu.list.Get(), vSp, attSp, oSp, gpu.queue.Get());
+            gpu.runAndWait();
+            spRenderer.collectCompleted(attSp.submissionFence);
+            const auto turnPixels = readbackRgba(gpu, spTarget.Get(), W, H, D3D12_RESOURCE_STATE_RENDER_TARGET, 16);
+            std::array<float,4> turnX;
+            std::memcpy(turnX.data(), turnPixels.data() + sizeof(turnX), sizeof(turnX));
+            auto axisLength = [](const auto& row) { return std::hypot(row[0], row[1], row[2]); };
+            require(axisLength(turnX) < 0.94F * axisLength(px[1]), "Turning must expand horizontal export coverage");
             std::cout << "PASS B3 ArkeShaderpack RGBA32F Export (header=" << px[0][0]
                       << ", opaquePx=" << opaquePx << ", cutoutPx=" << cutoutPx
                       << ", waterOverBedPx=" << waterOverBedPx << ", restore=ok)\n";

@@ -1,4 +1,5 @@
 #include "horizon/lod_core/color_lut.hpp"
+#include "block_light.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -242,6 +243,11 @@ ColorLut::ColorLut()
         "scaffolding","sea_pickle","torchflower","trip_wire","tripwire_hook","turtle_egg","wall_sign"}) add(name,0,0,SpanFlags::None,0.0F);
 }
 
+std::uint8_t ColorLut::emission(std::string_view material) const noexcept {
+    if (const auto it = emissions_.find(material); it != emissions_.end()) return it->second;
+    return detail::vanillaEmission(material);
+}
+
 MaterialStyle ColorLut::lookup(std::string_view material) const {
     if (const auto it = overrides_.find(material); it != overrides_.end()) {
         return it->second;
@@ -377,7 +383,9 @@ std::uint64_t ColorLut::meshFingerprint() const {
     };
 
     // Mesh generation revision. Rebuild derived pages while retaining recorded voxels.
-    add(std::uint32_t{7});
+    add(std::uint32_t{8});
+    size(emissions_);
+    for (const auto& [id, level] : emissions_) { text(id); add(level); }
     table(defaults_);
     table(overrides_);
     material(fallback_);
