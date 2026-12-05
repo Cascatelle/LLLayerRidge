@@ -1150,6 +1150,24 @@ void testPartialWallCoverage(GpuHarness& gpu, const FrameViewContext& view,
         ++clustered.revision;
         const auto empty = render(nullptr);
         const auto reference = render(&whole);
+        if (continuous) {
+            // Force the next real material beyond the 16-bit page index; the same wall must
+            // survive both remapping and GPU upload without changing a single rendered pixel.
+            QuadStyleTable residentStyles = styles;
+            GpuQuadStyle filler{};
+            for (unsigned i = 0; i < 65536; ++i) {
+                filler.faceTextures[0] = 0x80000000u + i;
+                residentStyles.internResident(filler);
+            }
+            std::vector<GpuQuadStyle> local(styles.entries().begin(), styles.entries().end());
+            for (auto& entry : local) entry.textureTintRgb ^= 0x80000000u; // Unused high byte.
+            auto extended = whole;
+            remapQuadStyles(extended, local, residentStyles);
+            require(!extended.residentStyleIds.empty() && extended.residentStyleIds.front() > 65535,
+                    "A page with high material IDs must carry its 32-bit palette");
+            renderer.setStyleTable(residentStyles);
+            require(render(&extended) == reference, "Wide style IDs changed wall colors or geometry");
+        }
         const auto before = render(&clustered);
         const auto after = render(&leftChild);
         const auto stats = renderer.lastFrameStats();

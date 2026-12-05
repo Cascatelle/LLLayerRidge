@@ -223,6 +223,30 @@ void VoxelStream::reset() {
         if (!retiring_.contains(key)) queue(key);
 }
 
+void VoxelStream::prepareSavedLights(std::span<const lod::SubChunkSnapshot* const> sections,
+                                    const Camera& camera, const lod::ColorLut& colors) {
+    const RankingView view(camera);
+    // Preserve single-block lights in the same 64-chunk detail region as the live source.
+    const double reach = 16.0 * std::min(64u, config_.lodRadiusChunks);
+    std::set<Key> inspected;
+    for (const auto* section : sections) {
+        const auto leaf = leafKey(config_.worldHash, config_.dimension, *section);
+        if (inspected.contains(leaf) || resident_.contains(leaf) || !roots_.contains(rootOf(leaf))) continue;
+        const auto candidate = view.rank(leaf);
+        if (candidate.outsideView || candidate.distanceInCellsSq > reach * reach) continue;
+        if (std::ranges::none_of(section->materialPalette, [&](const auto& name) { return colors.emission(name) != 0; }))
+            continue;
+        inspected.insert(leaf);
+        // A distant lamp can disappear in a coarse cell. Prepare its branch from the
+        // committed save, even when the current coarse mesh yields no GPU demand for it.
+        for (auto key = leaf; !resident_.contains(key); key = parentKey(key)) {
+            if (pending_.size() >= 1024 && !pending_.contains(key)) break;
+            prioritize(key);
+            if (key.lod == kMaxNodeLod) break;
+        }
+    }
+}
+
 void VoxelStream::changed(std::span<const Key> keys, const Camera* generatedNear,
                           std::span<const std::array<int, 2>> requestedColumns) {
     const auto refresh = [&](Key key) {

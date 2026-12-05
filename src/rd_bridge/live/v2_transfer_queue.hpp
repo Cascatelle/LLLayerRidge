@@ -43,7 +43,7 @@ public:
     struct DrainBatch {
         std::int64_t epoch{};
         std::uint64_t generation{};
-        std::optional<lod::v2::QuadStyleTable> updatedStyles;
+        std::optional<std::vector<lod::v2::GpuQuadStyle>> updatedStyles;
         std::uint64_t styleRevision{};
         bool hasUpdatedAtlas{};
         std::shared_ptr<const lod::FaceTextureAtlas> updatedAtlas;
@@ -93,9 +93,15 @@ public:
         spaceCv_.notify_all();
     }
 
-    void setStyleTable(lod::v2::QuadStyleTable table) {
+    void setStyleTable(const lod::v2::QuadStyleTable& table, std::size_t unchangedPrefix = 0) {
         std::lock_guard lock(mutex_);
-        styleTable_ = std::move(table);
+        const auto entries = table.entries();
+        if (styleTable_ && unchangedPrefix == styleTable_->size() && unchangedPrefix <= entries.size()) {
+            const auto added = entries.subspan(unchangedPrefix);
+            styleTable_->insert(styleTable_->end(), added.begin(), added.end());
+        } else {
+            styleTable_.emplace(entries.begin(), entries.end());
+        }
         ++styleRevision_;
     }
 
@@ -199,7 +205,7 @@ public:
             for (const auto& item : batch) {
                 if (item.mesh) {
                     ++batchUploads;
-                    batchBytes += static_cast<std::uint64_t>(item.mesh->totalQuads()) * sizeof(lod::v2::CompactQuad);
+                    batchBytes += static_cast<std::uint64_t>(item.mesh->uploadSlots()) * sizeof(lod::v2::CompactQuad);
                 }
             }
             // An indivisible oversized first batch gets one frame to itself.
@@ -506,7 +512,7 @@ private:
     std::uint64_t generation_{1};
     std::uint64_t styleRevision_{};
     std::uint64_t atlasRevision_{};
-    std::optional<lod::v2::QuadStyleTable> styleTable_;
+    std::optional<std::vector<lod::v2::GpuQuadStyle>> styleTable_;
     std::shared_ptr<const lod::FaceTextureAtlas> atlas_;
     render::v2::V2PassOptions passOptions_{};
     std::deque<std::vector<V2NodeUpdate>> pending_;

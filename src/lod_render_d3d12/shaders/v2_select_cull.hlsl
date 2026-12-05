@@ -10,6 +10,7 @@ struct GpuNodeRecord {
                               // z = parentSlot (0xFFFFFFFF if root),
                               // w = diagnostic node key hash
     uint clusterIndex;
+    uint stylePaletteBytes;
 };
 
 struct IndirectDrawArgs {

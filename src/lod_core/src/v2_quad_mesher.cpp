@@ -626,8 +626,27 @@ std::uint16_t QuadStyleTable::append(const GpuQuadStyle& style) {
 }
 
 std::uint16_t QuadStyleTable::internRaw(const GpuQuadStyle& style) {
-    if (const auto it = rawIndex_.find(style); it != rawIndex_.end()) return it->second;
+    if (const auto it = rawIndex_.find(style); it != rawIndex_.end()) {
+        if (it->second > UINT16_MAX) throw std::overflow_error("Local quad style out of range");
+        return static_cast<std::uint16_t>(it->second);
+    }
     return append(style);
+}
+
+std::uint32_t QuadStyleTable::internResident(const GpuQuadStyle& style) {
+    if (entries_.size() >= UINT32_MAX) throw std::overflow_error("Resident quad style limit");
+    const auto id = static_cast<std::uint32_t>(entries_.size());
+    const auto [it, inserted] = rawIndex_.try_emplace(style, id);
+    if (inserted) {
+        try {
+            entries_.push_back(style);
+        } catch (...) {
+            rawIndex_.erase(it);
+            throw;
+        }
+        ++version_;
+    }
+    return it->second;
 }
 
 std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view biome,
@@ -729,10 +748,10 @@ bool rebuildOctantClusters(NodeQuadMesh& mesh) {
 
 void remapQuadStyles(NodeQuadMesh& mesh, std::span<const GpuQuadStyle> localStyles, QuadStyleTable& styles) {
     constexpr auto maxId = std::numeric_limits<std::uint16_t>::max();
-    constexpr std::uint32_t unused = maxId + 1U;
+    constexpr std::uint32_t unused = UINT32_MAX;
     constexpr std::uint32_t styleMask = static_cast<std::uint32_t>(maxId) << 4U;
     const auto localId = [](CompactQuad quad) { return (quad.hi & styleMask) >> 4U; };
-    if (localStyles.size() > unused) throw std::overflow_error("Local quad style table exhausted");
+    if (localStyles.size() > maxId + 1U) throw std::overflow_error("Local quad style table exhausted");
     std::vector<std::uint32_t> remap(localStyles.size(), unused);
     for (const auto& channel : mesh.channels) {
         for (const auto quad : channel) {
@@ -741,9 +760,21 @@ void remapQuadStyles(NodeQuadMesh& mesh, std::span<const GpuQuadStyle> localStyl
             remap[id] = 0;
         }
     }
+    bool needsPalette = false;
     for (std::size_t id = 0; id < remap.size(); ++id) {
-        if (remap[id] != unused) remap[id] = styles.internRaw(localStyles[id]);
+        if (remap[id] == unused) continue;
+        remap[id] = styles.internResident(localStyles[id]);
+        needsPalette |= remap[id] > maxId;
     }
+    std::vector<std::uint32_t> palette;
+    if (needsPalette) {
+        for (auto& id : remap) {
+            if (id == unused) continue;
+            palette.push_back(id);
+            id = static_cast<std::uint32_t>(palette.size() - 1);
+        }
+    }
+    mesh.residentStyleIds = std::move(palette);
     // 解析全部样式后才改写网格，失败时保留原始 ID。
     for (auto& channel : mesh.channels) {
         for (auto& quad : channel) quad.hi = (quad.hi & ~styleMask) | (remap[localId(quad)] << 4U);

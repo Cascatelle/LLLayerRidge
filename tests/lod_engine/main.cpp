@@ -165,6 +165,14 @@ void testGeneratedCommitPreparesNearbyPages(const fs::path& path) {
           "Explicit and ordinary demand must both reach the consumer");
     check(std::ranges::find(order, farKey) < std::ranges::find(order, competingKey),
           "Committed explicit demand must be dispatched ahead of closer ordinary demand");
+    auto lamp = section(24, 0, 0, "minecraft:lantern");
+    auto plain = section(28, 0, 0, "minecraft:stone");
+    const std::array<const SubChunkSnapshot*, 2> saved{&lamp, &plain};
+    stream.changed(store->ingest(kWorld, 0, saved, {}, {}, true));
+    stream.prepareSavedLights(saved, camera, colors);
+    drain();
+    check(delivered.contains(leafKey(kWorld, 0, lamp)) && !delivered.contains(leafKey(kWorld, 0, plain)),
+          "A distant saved lantern must request its fine page without a camera move or GPU feedback");
     std::cout << "PASS generated commits prepare nearby detail and explicitly requested distant detail\n";
 }
 

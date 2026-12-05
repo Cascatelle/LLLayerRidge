@@ -1903,22 +1903,15 @@ bool D3d12RenderBridge::v2Enabled() const noexcept {
 }
 
 void D3d12RenderBridge::setV2StyleTable(lod::v2::QuadStyleTable table) {
-    {
-        std::lock_guard lock(impl_->v2StyleMutex);
-        impl_->v2StyleTable = table;
-        impl_->v2StyleSynced = true;
-    }
-    impl_->v2Queue.setStyleTable(std::move(table));
+    std::lock_guard lock(impl_->v2StyleMutex);
+    impl_->v2StyleSynced = false;
+    impl_->v2StyleTable = std::move(table);
+    impl_->v2Queue.setStyleTable(impl_->v2StyleTable);
+    impl_->v2StyleSynced = true;
 }
 
 void D3d12RenderBridge::resetV2StyleTable() {
-    lod::v2::QuadStyleTable empty;
-    {
-        std::lock_guard lock(impl_->v2StyleMutex);
-        impl_->v2StyleTable = empty;
-        impl_->v2StyleSynced = true;
-    }
-    impl_->v2Queue.setStyleTable(std::move(empty));
+    setV2StyleTable({});
 }
 
 void D3d12RenderBridge::setV2TextureAtlas(std::shared_ptr<const lod::FaceTextureAtlas> atlas) {
@@ -1944,9 +1937,11 @@ bool D3d12RenderBridge::deliverV2Mesh(std::int64_t epoch, lod::v2::NodeKey key,
     auto output = *mesh;
     std::lock_guard lock{impl_->v2StyleMutex};
     const auto version = impl_->v2StyleTable.version();
+    const auto unchanged = impl_->v2StyleSynced ? impl_->v2StyleTable.entries().size() : 0;
     lod::v2::remapQuadStyles(output, styles, impl_->v2StyleTable);
     if (!impl_->v2StyleSynced || impl_->v2StyleTable.version() != version) {
-        impl_->v2Queue.setStyleTable(impl_->v2StyleTable);
+        impl_->v2StyleSynced = false;
+        impl_->v2Queue.setStyleTable(impl_->v2StyleTable, unchanged);
         impl_->v2StyleSynced = true;
     }
     return impl_->v2Queue.tryEnqueueNode(epoch, std::move(output));

@@ -1108,7 +1108,8 @@ void renderVoxelCache(const OfflineOptions& opts, const fs::path& dbPath,
         if (mesh.key.lod < 3) return result;
         // 调用方已将样式号映射到共享表。按实际顶点包围盒保守记录交叠，分割面两侧都计入。
         for (const auto& channel : mesh.channels) for (const auto quad : channel) {
-            const auto style = voxel::unpackQuad(quad).styleId;
+            const auto id = voxel::unpackQuad(quad).styleId;
+            const auto style = mesh.residentStyleIds.empty() ? id : mesh.residentStyleIds[id];
             const auto vertices = voxel::expandQuadVerticesCpu(quad, styles.entries()[style], 1.0F);
             auto lo = vertices.front().localPos, hi = lo;
             for (const auto& v : vertices) for (unsigned axis = 0; axis < 3; ++axis) {
@@ -1151,8 +1152,9 @@ void renderVoxelCache(const OfflineOptions& opts, const fs::path& dbPath,
                 residencyChanged = true;
                 return true;
             }
-            // 对照旧版：同线程建网格，直接使用全局样式表，不经过局部编号重映射。
-            const auto mesh = voxel::buildNodeQuadMesh(*node, halo, colors, styles);
+            voxel::QuadStyleTable localStyles;
+            auto mesh = voxel::buildNodeQuadMesh(*node, halo, colors, localStyles);
+            voxel::remapQuadStyles(mesh, localStyles.entries(), styles);
             recordedUpload = true;
             if (!renderer.upsertNode(list, epoch, mesh, commands.nextFence())) return false;
             uploadedPages.insert_or_assign(key, pageState(mesh));

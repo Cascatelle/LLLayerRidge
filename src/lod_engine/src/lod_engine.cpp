@@ -988,6 +988,7 @@ struct Session {
             auto changed=nodes->ingest(config.worldHash,config.dimension,refs,{},{},true);
             imported+=std::ranges::count_if(changed,[](const auto& k){ return k.lod==0; });
             stream->changed(changed);
+            if (camera) stream->prepareSavedLights(refs, *camera, colors);
             return;
         }
         std::vector<lod::LodTile> staged, batch;

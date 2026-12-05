@@ -31,7 +31,8 @@ public:
     void setWorldEpoch(std::int64_t epoch);
     [[nodiscard]] std::int64_t worldEpoch() const noexcept;
 
-    void setStyleTable(const lod::v2::QuadStyleTable& styles);
+    void setStyleTable(std::span<const lod::v2::GpuQuadStyle> styles);
+    void setStyleTable(const lod::v2::QuadStyleTable& styles) { setStyleTable(styles.entries()); }
     void setTextureAtlas(std::shared_ptr<const lod::FaceTextureAtlas> atlas);
 
     // Optional DXGI budget override (in bytes) for simulating low/high VRAM pressure.

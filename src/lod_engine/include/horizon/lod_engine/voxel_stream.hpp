@@ -28,6 +28,8 @@ class VoxelStream {
      */
     void changed(std::span<const lod::v2::NodeKey> keys, const Camera* generatedNear = nullptr,
                  std::span<const std::array<int, 2>> requestedColumns = {});
+    void prepareSavedLights(std::span<const lod::SubChunkSnapshot* const> sections,
+                            const Camera& camera, const lod::ColorLut& colors);
 
     void reset();
     /// @brief Allows reporting pages that the saved data cannot supply. Only valid for readable saves.

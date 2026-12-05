@@ -6,6 +6,7 @@ struct GpuNodeRecord {
     uint4 channelCounts;
     uint4 hierarchy;
     uint clusterIndex;
+    uint stylePaletteBytes;
 };
 
 struct GpuQuadStyle {
@@ -108,6 +109,7 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
 
     uint blockLight = hi & 15u;
     uint styleId = (hi >> 4u) & 65535u;
+    if (node.stylePaletteBytes != 0u) styleId = megaBuffer.Load(node.stylePaletteBytes + 4u * styleId);
     uint ao0 = (hi >> 20u) & 3u;
     uint ao1 = (hi >> 22u) & 3u;
     uint ao2 = (hi >> 24u) & 3u;

@@ -258,6 +258,8 @@ public:
     std::uint16_t intern(std::string_view material, std::string_view biome, std::uint8_t shape,
                          const ColorLut& colors);
     std::uint16_t internRaw(const GpuQuadStyle& style);
+    // Resident styles span the world. Only the on-disk mesh's local indices are 16 bit.
+    std::uint32_t internResident(const GpuQuadStyle& style);
 
     std::uint16_t boxStyle(std::uint16_t base, std::uint32_t box);
     std::uint16_t waterTopStyle(std::uint16_t base, const std::array<std::uint32_t,4>& cornerTints);
@@ -288,7 +290,7 @@ private:
     std::map<std::array<std::uint32_t,5>,std::uint16_t> waterStyles_;
     std::vector<GpuQuadStyle> entries_;
     std::unordered_map<StyleKey, std::uint16_t, StyleKeyHash> lookup_;
-    std::unordered_map<GpuQuadStyle, std::uint16_t, RawStyleHash, RawStyleEqual> rawIndex_;
+    std::unordered_map<GpuQuadStyle, std::uint32_t, RawStyleHash, RawStyleEqual> rawIndex_;
     std::uint64_t version_{1};
 };
 
@@ -309,6 +311,8 @@ struct NodeQuadMesh {
         return octantQuadStarts[channel][octant + 1] - octantQuadStarts[channel][octant];
     }
     std::array<std::vector<CompactQuad>, kChannelCount> channels;
+    // Runtime only. Pages that reference a high global ID carry a compact lookup after their quads.
+    std::vector<std::uint32_t> residentStyleIds;
     std::array<std::int8_t, 3> minCell{32, 32, 32};
     std::array<std::int8_t, 3> maxCell{0, 0, 0};
 
@@ -316,6 +320,9 @@ struct NodeQuadMesh {
         return channels[0].size() + channels[1].size() + channels[2].size() + channels[3].size();
     }
     [[nodiscard]] bool hasGeometry() const noexcept { return totalQuads() > 0; }
+    [[nodiscard]] std::size_t uploadSlots() const noexcept {
+        return totalQuads() + (residentStyleIds.size() + 1) / 2;
+    }
 };
 
 void remapQuadStyles(NodeQuadMesh& mesh, std::span<const GpuQuadStyle> localStyles, QuadStyleTable& styles);

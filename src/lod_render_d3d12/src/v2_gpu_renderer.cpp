@@ -216,8 +216,9 @@ struct GpuNodeRecord {
     std::array<std::uint32_t, 4> channelCounts{};
     std::array<std::uint32_t, 4> hierarchy{};
     std::uint32_t clusterIndex{UINT_MAX};
+    std::uint32_t stylePaletteBytes{};
 };
-static_assert(sizeof(GpuNodeRecord) == 100);
+static_assert(sizeof(GpuNodeRecord) == 104);
 using ClusterRanges = std::array<std::array<std::uint32_t, kChannelCount>, 9>;
 static_assert(sizeof(ClusterRanges) == 144);
 
@@ -349,6 +350,7 @@ struct ResidentNode {
     std::array<std::int8_t, 3> maxCell{32, 32, 32};
     std::uint32_t quadOffset{};
     std::uint32_t quadCapacity{};
+    std::uint32_t allocationSlots{};
     std::array<std::uint32_t, kChannelCount> channelOffsets{};
     std::array<std::uint32_t, kChannelCount> channelCounts{};
     std::array<std::array<std::uint32_t, 9>, kChannelCount> octantStarts{};
@@ -846,12 +848,13 @@ struct V2GpuRenderer::Impl {
         return true;
     }
 
-    void retireQuads(std::uint32_t offset, std::uint32_t count, std::uint64_t fence) {
+    void retireQuads(const ResidentNode& node, std::uint64_t fence) {
+        const auto count = node.allocationSlots;
         if (count == 0) return;
         const auto bytes = static_cast<std::uint64_t>(count) * kQuadBytes;
-        retiredSpans.push_back({offset, count, fence});
+        retiredSpans.push_back({node.quadOffset, count, fence});
         megaStats.liveUsedBytes -= bytes;
-        megaStats.residentQuads -= count;
+        megaStats.residentQuads -= node.quadCapacity;
         megaStats.pendingRecycleBytes += bytes;
     }
 
@@ -880,12 +883,13 @@ struct V2GpuRenderer::Impl {
         }
 
         const auto totalQuads = static_cast<std::uint32_t>(mesh.totalQuads());
+        const auto slots = static_cast<std::uint32_t>(mesh.uploadSlots());
         std::uint32_t offset = 0;
         if (totalQuads > 0) {
-            auto alloc = tryAllocQuads(totalQuads);
+            auto alloc = tryAllocQuads(slots);
             if (!alloc) {
-                if (growMegaBuffer(list, static_cast<std::uint64_t>(totalQuads) * kQuadBytes, submissionFence)) {
-                    alloc = tryAllocQuads(totalQuads);
+                if (growMegaBuffer(list, static_cast<std::uint64_t>(slots) * kQuadBytes, submissionFence)) {
+                    alloc = tryAllocQuads(slots);
                 }
             }
             if (!alloc) {
@@ -900,7 +904,7 @@ struct V2GpuRenderer::Impl {
 
             // Upload packed quads via staging buffer; rollback the fresh span if staging fails
             // so an existing active node remains completely untouched.
-            const std::uint64_t uploadBytes = static_cast<std::uint64_t>(totalQuads) * kQuadBytes;
+            const std::uint64_t uploadBytes = static_cast<std::uint64_t>(slots) * kQuadBytes;
             ComPtr<ID3D12Resource> staging;
             try {
                 staging = makeBuffer(device, D3D12_HEAP_TYPE_UPLOAD, uploadBytes, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -915,9 +919,14 @@ struct V2GpuRenderer::Impl {
                         cursor += static_cast<std::uint32_t>(quads.size());
                     }
                 }
+                if (!mesh.residentStyleIds.empty()) {
+                    dst[slots - 1] = {};
+                    std::memcpy(dst + totalQuads, mesh.residentStyleIds.data(),
+                                mesh.residentStyleIds.size() * sizeof(std::uint32_t));
+                }
                 staging->Unmap(0, nullptr);
             } catch (...) {
-                freeList.push_back({offset, totalQuads});
+                freeList.push_back({offset, slots});
                 coalesceFreeList();
                 if (isNew) {
                     keyToSlot.erase(mesh.key);
@@ -943,7 +952,7 @@ struct V2GpuRenderer::Impl {
         auto& node = resident[slotIdx];
         // A failed replacement must leave the old draw ranges live. Retire them only
         // after recording the replacement upload successfully.
-        if (node.active) retireQuads(node.quadOffset, node.quadCapacity, submissionFence);
+        if (node.active) retireQuads(node, submissionFence);
         if (!node.active) ++megaStats.residentNodes;
         cachedHierarchyOptions.reset();
         node.key = mesh.key;
@@ -968,6 +977,7 @@ struct V2GpuRenderer::Impl {
         node.maxCell = mesh.hasGeometry() ? mesh.maxCell : std::array<std::int8_t, 3>{32, 32, 32};
         node.quadOffset = offset;
         node.quadCapacity = totalQuads;
+        node.allocationSlots = slots;
         std::uint32_t chCursor = offset;
         for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
             node.channelOffsets[ch] = chCursor;
@@ -985,7 +995,7 @@ struct V2GpuRenderer::Impl {
         const auto slotIdx = it->second;
         auto& node = resident[slotIdx];
         if (node.active) {
-            retireQuads(node.quadOffset, node.quadCapacity, submissionFence);
+            retireQuads(node, submissionFence);
             --megaStats.residentNodes;
         }
         cachedHierarchyOptions.reset();
@@ -997,7 +1007,7 @@ struct V2GpuRenderer::Impl {
     void clearNodes(std::uint64_t submissionFence) {
         for (auto& node : resident) {
             if (node.active) {
-                retireQuads(node.quadOffset, node.quadCapacity, submissionFence);
+                retireQuads(node, submissionFence);
             }
             node = {};
         }
@@ -1269,6 +1279,8 @@ struct V2GpuRenderer::Impl {
             auto& r = records[i];
             r.channelOffsets = node.channelOffsets;
             r.channelCounts = node.channelCounts;
+            if (node.allocationSlots > node.quadCapacity)
+                r.stylePaletteBytes = static_cast<std::uint32_t>((node.quadOffset + node.quadCapacity) * kQuadBytes);
             if (node.key.lod && node.quadCapacity && std::ranges::all_of(
                     std::array<std::size_t, 4>{0, 1, 2, 3},
                     [&](auto ch) { return node.octantStarts[ch][8] == node.channelCounts[ch]; })) {
@@ -2396,8 +2408,7 @@ void V2GpuRenderer::setWorldEpoch(std::int64_t epoch) {
 
 std::int64_t V2GpuRenderer::worldEpoch() const noexcept { return impl_->worldEpoch; }
 
-void V2GpuRenderer::setStyleTable(const QuadStyleTable& styles) {
-    const auto span = styles.entries();
+void V2GpuRenderer::setStyleTable(std::span<const GpuQuadStyle> span) {
     impl_->styleCpu.assign(span.begin(), span.end());
     if (impl_->styleCpu.empty()) impl_->styleCpu.push_back(GpuQuadStyle{});
     impl_->styleDirty = true;
