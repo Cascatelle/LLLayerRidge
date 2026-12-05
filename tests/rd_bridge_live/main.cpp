@@ -2641,7 +2641,15 @@ void testV2B1B2B3() {
         {
             V2GpuRenderer spRenderer(gpu.device.Get(), RenderMode::ArkeShaderpack, 4ULL * 1024ULL * 1024ULL);
             spRenderer.setWorldEpoch(1);
-            spRenderer.setStyleTable(fixture.styles);
+            auto glassColors = colors;
+            auto glassMaterial = glassColors.lookup("minecraft:blue_stained_glass");
+            glassMaterial.faces.fill(1u | kFaceGlass);
+            glassColors.replaceOverrides({{"minecraft:blue_stained_glass",glassMaterial}});
+            const auto glassFixture = makeJointV2FixtureScene(glassColors,0x1234ULL);
+            auto atlas = std::make_shared<FaceTextureAtlas>();
+            atlas->faces.emplace_back().fill(0x66ff0000u); // Blue with the stock texture's 102/255 interior alpha.
+            spRenderer.setTextureAtlas(atlas);
+            spRenderer.setStyleTable(glassFixture.styles);
 
             D3D12_CLEAR_VALUE spClr{};
             spClr.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
@@ -2655,7 +2663,7 @@ void testV2B1B2B3() {
             check(gpu.alloc->Reset(), "Reset sp alloc");
             check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset sp list");
             const auto fSp = gpu.nextFence + 1;
-            for (const auto& m : fixture.meshes) {
+            for (const auto& m : glassFixture.meshes) {
                 require(spRenderer.upsertNode(gpu.list.Get(), 1, m, fSp), "ArkeShaderpack node upload failed");
             }
 
@@ -2751,6 +2759,30 @@ void testV2B1B2B3() {
                     "ArkeShaderpack counts low: opaquePx={} cutoutPx={} waterOverBedPx={} header=({},{},{},{})",
                     opaquePx, cutoutPx, waterOverBedPx, px[0][0], px[0][1], px[0][2], px[0][3]));
             }
+            // At 40% alpha, six samples per 4x4 tile can carry the glass surface.
+            // Remaining samples must keep the previous surface (or sky) and its depth.
+            unsigned interiorGlassTiles{}, glassOverTerrain{};
+            for (unsigned y=0; y+3<H; y+=4) for (unsigned x=0; x+3<W; x+=4) {
+                unsigned glass{};
+                float glassDepth{}, farthestBackground{};
+                for (unsigned dy=0; dy<4; ++dy) for (unsigned dx=0; dx<4; ++dx) {
+                    const auto& sample = px[(y+dy)*W+x+dx];
+                    if (sample[2]>=0 && sample[3]>0 && ((unsigned(sample[2]) >> 8) & 255u)==102u) {
+                        ++glass;
+                        glassDepth=std::max(glassDepth,sample[3]);
+                    } else {
+                        farthestBackground=std::max(farthestBackground,sample[3]);
+                    }
+                }
+                require(glass<=6,"Glass must not overwrite the background across a whole export tile");
+                if (glass==6) {
+                    ++interiorGlassTiles;
+                    if (farthestBackground>glassDepth+1) ++glassOverTerrain;
+                }
+            }
+            require(interiorGlassTiles && glassOverTerrain,"Export must preserve terrain behind translucent glass");
+            std::cout << "PASS B3 Arke glass coverage: " << interiorGlassTiles << " full tiles, "
+                      << glassOverTerrain << " with farther terrain\n";
             // Leave node culling wide open so this also checks pages that straddle the stream edge.
             vSp.terrainRadius = 40.0F;
             check(gpu.alloc->Reset(), "Reset radius allocator");

@@ -61,7 +61,7 @@ bool validBounds(const NodeQuadMesh& mesh, std::size_t quads) {
     if (((mesh.knownEmpty || mesh.airWithUnknown) && quads) || (mesh.knownEmpty && mesh.airWithUnknown))
         return false;
     for (std::size_t i = 0; i < mesh.minCell.size(); ++i) {
-        if (mesh.minCell[i] > kNodeSize || mesh.maxCell[i] > kNodeSize ||
+        if (mesh.minCell[i] < -16 || mesh.minCell[i] > int(kNodeSize) || mesh.maxCell[i] < 0 || mesh.maxCell[i] > int(kNodeSize)+16 ||
             (quads && mesh.minCell[i] >= mesh.maxCell[i]))
             return false;
     }
@@ -218,9 +218,9 @@ std::optional<MeshPage> decode(const MeshPageKey& key, Bytes bytes) {
         page.waterSources.push_back({source, c.le<std::uint64_t>()});
     }
     for (auto& cell : mesh.minCell)
-        cell = c.le<std::uint8_t>();
+        cell = c.le<std::int8_t>();
     for (auto& cell : mesh.maxCell)
-        cell = c.le<std::uint8_t>();
+        cell = c.le<std::int8_t>();
     const auto styleCount = c.le<std::uint32_t>();
     if (styleCount > kMaxStyles)
         return {};

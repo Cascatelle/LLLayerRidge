@@ -203,6 +203,10 @@ inline constexpr std::uint32_t kStyleFlagCutout = 1U << 1U;
 inline constexpr std::uint32_t kStyleFlagTranslucent = 1U << 2U;
 inline constexpr std::uint32_t kStyleFlagWaterCorners = 1U << 6U;
 inline constexpr std::uint32_t kStyleFlagGrass = 1U << 8U;
+// Authored face: slots 0..3 store XYZ in signed-offset ten-bit sixteenths,
+// slot 4 the normal, slot 5 the texture. boxMinMax / textureTintRgb store four UV pairs.
+inline constexpr std::uint32_t kStyleFlagModelFace = 1U << 9U;
+inline constexpr std::uint32_t kStyleFlagSingleSidedCutout = 1U << 10U;
 inline constexpr std::uint32_t kStyleFlagCrossedPlant = 1U << 5U;
 inline constexpr std::uint32_t kStyleFlagNonFullBox = 1U << 3U;
 
@@ -304,8 +308,8 @@ struct NodeQuadMesh {
         return octantQuadStarts[channel][octant + 1] - octantQuadStarts[channel][octant];
     }
     std::array<std::vector<CompactQuad>, kChannelCount> channels;
-    std::array<std::uint8_t, 3> minCell{32, 32, 32};
-    std::array<std::uint8_t, 3> maxCell{0, 0, 0};
+    std::array<std::int8_t, 3> minCell{32, 32, 32};
+    std::array<std::int8_t, 3> maxCell{0, 0, 0};
 
     [[nodiscard]] std::size_t totalQuads() const noexcept {
         return channels[0].size() + channels[1].size() + channels[2].size() + channels[3].size();

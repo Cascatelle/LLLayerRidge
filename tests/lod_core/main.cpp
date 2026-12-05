@@ -259,6 +259,28 @@ void testPackBlockModels() {
     check(std::ranges::all_of(mesh.opaqueVertices,[](auto v){return v.y==-1 && (v.faceTexture&kFaceModelUv);}),
           "Model vertices keep negative section coordinates and local UVs");
 
+    using namespace horizon::lod::v2;
+    OwnedVoxelNode page;
+    page.materialPalette.push_back("qa:signal");
+    page.voxels.resize(kNodeVoxelCount);
+    page.voxels[voxelIndex(2,4,3)].materialId = 1; // Existing cache, no shape byte.
+    QuadStyleTable styles;
+    const auto pageMesh = buildNodeQuadMesh(page.view(),colors,styles);
+    for (const auto& face : *model) {
+        const bool blend = (face.texture & kFaceGlass) != 0;
+        const auto& quads = pageMesh.channels[unsigned(blend ? MaterialChannel::Translucent : MaterialChannel::Cutout)];
+        check(quads.size() == (blend ? 2u : 1u), "Authored geometry must keep each face's own render pass and sidedness");
+        const auto& style = styles.entries()[unpackQuad(quads.front()).styleId];
+        check(style.faceTextures[5] == face.texture, "Each face must sample its own cropped texture");
+        const auto vertices = expandQuadVerticesCpu(quads.front(),style,1);
+        for (const auto& corner : face.corners) {
+            const std::array<float,3> expected{2+corner[0]/16.f,4+corner[1]/16.f,3+corner[2]/16.f};
+            check(std::ranges::any_of(vertices,[&](const auto& v){ return v.localPos == expected; }),
+                  "Streamed geometry must retain the transformed model corners");
+        }
+    }
+    check(pageMesh.channels[unsigned(MaterialChannel::Opaque)].empty(),"No solid proxy may cover a mixed-material model");
+
     // A plant can reuse the same cutout pixels as a leaf without changing at distance.
     std::ofstream(rp/"blocks.json") << R"({"oak_leaves":{"textures":"leaf"},"fern":{"textures":"plain"}})";
     std::ofstream(rp/"textures"/"terrain_texture.json") << R"({"texture_data":{
@@ -971,6 +993,50 @@ void testWaterHeightAcrossLods() {
     }
 }
 
+void testStreamedPartialShapes() {
+    using namespace horizon::lod::v2;
+    OwnedVoxelNode page;
+    page.voxels.resize(kNodeVoxelCount);
+    struct Sample {
+        std::string name;
+        std::uint8_t shape;
+        std::array<int,3> lo, hi;
+    };
+    const std::array<Sample,7> samples{{
+        {"minecraft:oak_slab",0,{0,0,0},{16,8,16}}, {"minecraft:oak_slab",0x48,{0,8,0},{16,16,16}},
+        {"minecraft:torch",0,{7,0,7},{9,10,9}}, {"minecraft:iron_chain",kChainShape+1,{0,7,7},{16,9,9}},
+        {"minecraft:lantern",kHangingLanternShape,{5,1,5},{11,16,11}}, {"minecraft:anvil",kAnvilShape,{2,0,0},{14,16,16}},
+        {"minecraft:ender_chest",0,{1,0,1},{15,14,15}}
+    }};
+    for (unsigned i=0; i<samples.size(); ++i) {
+        page.materialPalette.push_back(samples[i].name);
+        auto& cell=page.voxels[voxelIndex(2+2*i,2,2)];
+        cell.materialId=i+1; cell.shape=samples[i].shape;
+    }
+    page.materialPalette.push_back("minecraft:stone");
+    page.voxels[voxelIndex(2,3,2)].materialId=page.materialPalette.size()-1;
+    const ColorLut colors;
+    QuadStyleTable styles;
+    const auto mesh=buildNodeQuadMesh(page.view(),colors,styles);
+    for (unsigned i=0; i<samples.size(); ++i) {
+        const std::array<int,3> origin{int(2+2*i),2,2};
+        std::array<int,3> lo{16,16,16}, hi{};
+        bool top=false;
+        for (const auto& channel : mesh.channels) for (auto quad : channel) {
+            const auto q=unpackQuad(quad);
+            if (q.x!=origin[0] || q.y!=2 || q.z!=2) continue;
+            top |= q.face==FaceDir::PosY;
+            for (auto v : expandQuadVerticesCpu(quad,styles.entries()[q.styleId],1)) {
+                for (unsigned a=0; a<3; ++a) {
+                    const auto n=int(16*(v.localPos[a]-origin[a]));
+                    lo[a]=std::min(lo[a],n); hi[a]=std::max(hi[a],n);
+                }
+            }
+        }
+        check(top && lo==samples[i].lo && hi==samples[i].hi,"Partial block bounds and exposed inset top must survive meshing");
+    }
+}
+
 void testEnclosedSolidCoverage() {
     using namespace horizon::lod::v2;
     VoxelNode stone;
@@ -1148,6 +1214,7 @@ int main() {
         testFrameProbe();
         horizon::tests::testVoxelRay();
         testWaterHeightAcrossLods();
+        testStreamedPartialShapes();
         testEnclosedSolidCoverage();
         testCoarseContactFacesRestored();
         std::cout << "lod_core_tests: 11 suites passed\n";

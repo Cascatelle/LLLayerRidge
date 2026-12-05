@@ -50,6 +50,9 @@ ColorLut::ColorLut()
         {"minecraft:water", style(0x4380cf, 0x366bb6, SpanFlags::Water, 0.65F)},
         {"minecraft:flowing_water", style(0x4380cf, 0x366bb6, SpanFlags::Water, 0.65F)},
         {"minecraft:glass", style(0xb4dae5, 0x98c1c9, SpanFlags::Translucent, 0.32F)},
+        {"minecraft:tinted_glass", style(0x302c31, 0x29252b, SpanFlags::Translucent, 0.65F)},
+        {"minecraft:stained_glass", style(0xdadada, 0xc4c4c4, SpanFlags::Translucent, 0.42F)},
+        {"minecraft:stained_glass_pane", style(0xdadada, 0xc4c4c4, SpanFlags::Translucent, 0.42F)},
         {"minecraft:ice", style(0x9cc8fa, 0x82b0e9, SpanFlags::Translucent, 0.72F)},
         {"minecraft:lava", style(0xff8b22, 0xe95115)}
     },
@@ -373,8 +376,8 @@ std::uint64_t ColorLut::meshFingerprint() const {
         }
     };
 
-    // 派生网格布局版本：四边形按八分区簇排序后升版，旧缓存必须重建。
-    add(std::uint32_t{6});
+    // Mesh generation revision. Rebuild derived pages while retaining recorded voxels.
+    add(std::uint32_t{7});
     table(defaults_);
     table(overrides_);
     material(fallback_);

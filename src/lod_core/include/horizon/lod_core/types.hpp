@@ -185,7 +185,7 @@ inline std::uint8_t staticModelShape(std::string_view name) noexcept {
     if (name == "minecraft:chorus_flower") return kChorusFlower;
     if (name == "minecraft:kelp" || name == "minecraft:kelp_plant") return kKelpShape;
     if (name == "minecraft:seagrass" || name == "minecraft:tall_seagrass") return kSeagrassShape;
-    if (name == "minecraft:glass_pane" || name.ends_with("_stained_glass_pane")) return 0xd0;
+    if (name == "minecraft:glass_pane" || name == "minecraft:stained_glass_pane" || name.ends_with("_stained_glass_pane")) return 0xd0;
     if (name == "minecraft:iron_bars") return 0xd1;
     if (name == "minecraft:carpet" || name.ends_with("_carpet")) return 0xd2;
     if (isSingleFlower(name)) return 0xc0;

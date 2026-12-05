@@ -156,6 +156,7 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
         }
     }
     bool plant = (styleFlags & 32u) != 0u;
+    bool model = (styleFlags & 512u) != 0u;
     bool head = plant && face == 1u;
     float scale = node.originRelAndScale.w;
     local *= scale;
@@ -164,15 +165,28 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
         local = cell * scale + float3(inset, 0, inset)
               + float3(head ? 0.55 : cu, cv, head ? cu : face == 5u ? cu : 1.0 - cu);
     }
+    uint modelCorner = cornerIdx ^ (aux & 1u);
+    float2 modelUv = 0;
+    float3 modelNormal = 0;
+    if (model) {
+        uint packedPosition = style.faceTextures[modelCorner];
+        float3 offset = float3(packedPosition & 1023u, (packedPosition >> 10u) & 1023u, (packedPosition >> 20u) & 1023u) - 256.0;
+        local = (cell + offset / 16.0) * scale;
+        uint uv = (modelCorner < 2u ? style.boxMinMax : style.textureTintRgb) >> (16u*(modelCorner & 1u));
+        modelUv = float2(uv & 255u, (uv >> 8u) & 255u) / 255.0;
+        uint normal = style.faceTextures[4];
+        modelNormal = (float3(normal & 255u, (normal >> 8u) & 255u, (normal >> 16u) & 255u) - 127.0)
+                    * (aux != 0u ? -1.0 / 127.0 : 1.0 / 127.0);
+    }
 
     VSOutput output;
     output.relativePosition = local + node.originRelAndScale.xyz;
     output.position = mul(float4(output.relativePosition, 1.0), viewProjection);
-    output.normal = !plant ? kFaceNormal[face] : head ? float3(-1, 0, 0) :
+    output.normal = model ? modelNormal : !plant ? kFaceNormal[face] : head ? float3(-1, 0, 0) :
         float3(face == 5u ? -0.70710678 : 0.70710678, 0, 0.70710678);
     output.light = float2(float(skyLight), float(blockLight)) / 15.0;
-    output.voxelPosition = plant ? float3(cu, 1.0 - cv, 0) : local;
-    output.faceTexture = style.faceTextures[face];
+    output.voxelPosition = model ? float3(modelUv,0) : plant ? float3(cu, 1.0 - cv, 0) : local;
+    output.faceTexture = style.faceTextures[model ? 5u : face];
     output.styleFlags = styleFlags;
     output.ao = (styleFlags & 1u) != 0u ? float((hi >> 20u) & 255u) : float(cornerAo) / 3.0;
     output.viewDepth = abs(output.position.w);
@@ -234,6 +248,14 @@ float4 sampleAtlasTrilinear(uint face, float2 uv, float mip) {
     return base;
 }
 
+// A packed Arke pixel holds one surface and one depth. Ordered coverage keeps
+// the background color and depth in uncovered pixels, including the native sky.
+float coverageThreshold(float2 position) {
+    static const uint bayer[16] = {0,8,2,10, 12,4,14,6, 3,11,1,9, 15,7,13,5};
+    uint2 xy = uint2(position) & 3u;
+    return (float(bayer[4u*xy.y + xy.x]) + 0.5) / 16.0;
+}
+
 float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent) {
     float4 albedo = input.color;
     float3 n = input.normal;
@@ -241,7 +263,7 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent) {
     float2 uv = abs(n.y) > 0.5 ? float2(p.x, n.y > 0.0 ? p.z : -p.z) :
                 abs(n.x) > 0.5 ? float2(n.x > 0.0 ? -p.z : p.z, -p.y) :
                                   float2(n.z > 0.0 ? p.x : -p.x, -p.y);
-    if ((input.styleFlags & 32u) != 0u) uv = p.xy;
+    if ((input.styleFlags & (32u | 512u)) != 0u) uv = p.xy;
     uint face = input.faceTexture & 65535u;
     if (face != 0u) {
         float2 dx = ddx(uv) * 16.0;
@@ -255,7 +277,6 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent) {
         if (terrain) mip -= 0.72 * smoothstep(1.3, 3.5, footprint);
         mip = clamp(mip, 0.0, 4.0);
         uint dense = isCutout ? faceAtlas.Load(((face - 1u) * kFaceStride + 1u) * 4u) : 0u;
-        float denseWeight = dense != 0u ? smoothstep(144.0, 160.0, length(input.relativePosition)) : 0.0;
         float blend = 0.0;
         uint next = face;
         if ((input.faceTexture & (1u << 28u)) != 0u) {
@@ -267,25 +288,29 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent) {
             face += frame;
             if ((anim >> 31u) != 0u) blend = float(animationTick % duration) / float(duration);
         }
-        float4 tex;
-        if (denseWeight >= 1.0) {
-            tex = sampleAtlasTrilinear(dense, uv, mip);
-        } else {
-            float2 offset = twoTaps ? major / 64.0 : 0.0;
-            tex = sampleAtlasTrilinear(face, uv - offset, mip);
-            if (twoTaps) tex = 0.5 * (tex + sampleAtlasTrilinear(face, uv + offset, mip));
-            if (blend > 0.0) tex = lerp(tex, sampleAtlasTrilinear(next, uv, mip), blend);
-            if (denseWeight > 0.0) tex = lerp(tex, sampleAtlasTrilinear(dense, uv, mip), denseWeight);
-        }
+        float2 offset = twoTaps ? major / 64.0 : 0.0;
+        float4 tex = sampleAtlasTrilinear(face, uv - offset, mip);
+        if (twoTaps) tex = 0.5 * (tex + sampleAtlasTrilinear(face, uv + offset, mip));
+        if (blend > 0.0) tex = lerp(tex, sampleAtlasTrilinear(next, uv, mip), blend);
         bool maskedTint = (input.faceTexture & (1u << 17u)) != 0u;
         albedo.rgb = tex.rgb * lerp(1.0, input.color.rgb, maskedTint ? tex.a : 1.0);
         if (isCutout) {
             // 草叶缩成少量像素时，mip 平均透明度会吞掉整株；近处保持原阈值。
             const bool grass = (input.styleFlags & 256u) != 0u;
             const float alphaRef = grass ? lerp(0.35, 0.10, saturate((mip - 1.0) / 3.0)) : 0.35;
-            clip(tex.a - alphaRef);
+            // The paired leaf atlas marks transparent foliage. Preserve its filtered
+            // coverage at a distance even when a whole sprite occupies one pixel.
+            // Offset consecutive leaf planes so gaps don't line up through the whole canopy.
+            uint plane = uint(max(0.0, floor(dot(abs(n), p) + 0.01)));
+            float2 phase = float2(plane & 3u, (plane >> 2u) & 3u);
+            float ref = dense != 0u ? lerp(alphaRef, coverageThreshold(input.position.xy + phase), smoothstep(1.0, 3.0, mip)) : alphaRef;
+            clip(tex.a - ref);
         }
-        if (isTranslucent || ((input.faceTexture & (1u << 19u)) != 0u)) {
+        // Textured glass has authored opacity (including opaque borders). The
+        // material's flat-color alpha is only the fallback for a missing atlas face.
+        if (isTranslucent && ((input.faceTexture & (1u << 19u)) != 0u)) {
+            albedo.a = tex.a;
+        } else if (isTranslucent || ((input.faceTexture & (1u << 19u)) != 0u)) {
             albedo.a *= tex.a;
         }
     }
@@ -345,7 +370,8 @@ float4 PSOpaque(VSOutput input) : SV_Target0 {
     return shadeQuad(input, false, false, false);
 }
 
-float4 PSCutout(VSOutput input) : SV_Target0 {
+float4 PSCutout(VSOutput input, bool front : SV_IsFrontFace) : SV_Target0 {
+    if (!front && (input.styleFlags & 1024u) != 0u) discard;
     return shadeQuad(input, true, false, false);
 }
 
@@ -375,6 +401,7 @@ float4 packShaderpackSurface(VSOutput input, bool isCutout) {
     clipShaderpackRadius(input.relativePosition.xz);
     bool isTranslucent = (input.styleFlags & 4u) != 0u;
     float4 albedo = sampleQuadAlbedo(input, isCutout, isTranslucent);
+    if (isTranslucent) clip(albedo.a - coverageThreshold(input.position.xy));
     uint3 rgb = uint3(round(saturate(toSrgb(albedo.rgb)) * 255.0));
     float3 n = normalize(input.normal);
     float2 oct = n.xy / max(dot(abs(n), 1.0.xxx), 1e-6);
@@ -398,7 +425,8 @@ float4 PSShaderpackOpaque(VSOutput input) : SV_Target0 {
     return packShaderpackSurface(input, false);
 }
 
-float4 PSShaderpackCutout(VSOutput input) : SV_Target0 {
+float4 PSShaderpackCutout(VSOutput input, bool front : SV_IsFrontFace) : SV_Target0 {
+    if (!front && (input.styleFlags & 1024u) != 0u) discard;
     return packShaderpackSurface(input, true);
 }
 

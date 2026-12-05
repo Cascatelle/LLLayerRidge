@@ -20,8 +20,9 @@ inline void testMeshPageCache(const std::filesystem::path& root) {
     mesh.childMask = 0xa1;
     mesh.hasUnobservedBoundary = true;
     mesh.uncertainOctants = 0x21;
-    mesh.minCell = {1, 2, 3};
-    mesh.maxCell = {8, 10, 12};
+    // A resource-pack model can overhang both edges of the owning page.
+    mesh.minCell = {-1, 2, 3};
+    mesh.maxCell = {34, 10, 12};
     std::array<GpuQuadStyle, 2> styles{};
     styles[1].faceTextures = {3, 19, 2, 79, 43, 11};
     styles[1].channelAndFlags = 1U | (kStyleFlagCutout << 8U);

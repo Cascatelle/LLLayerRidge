@@ -42,7 +42,7 @@ constexpr std::array<int, 6> kFaceAxis{0, 0, 1, 1, 2, 2};
 constexpr std::array<bool, 6> kFacePositive{false, true, false, true, false, true};
 
 bool crossedPlant(std::string_view name) noexcept {
-    return isGrassPlant(name) || isTallFlower(name) || isSingleFlower(name) || isReeds(name) ||
+    return name == "minecraft:wheat" || isGrassPlant(name) || isTallFlower(name) || isSingleFlower(name) || isReeds(name) ||
            name == "minecraft:seagrass" || name == "minecraft:tall_seagrass" ||
            name == "minecraft:kelp" || name == "minecraft:kelp_plant";
 }
@@ -71,6 +71,96 @@ bool stairModel(std::string_view name, unsigned shape) noexcept {
     return name.ends_with("_stairs") && (isStairShape(shape) || hasStairCorner(shape));
 }
 
+// Snapshots predating block states still carry the material name.
+std::uint8_t defaultShape(std::string_view name) noexcept {
+    if (const auto shape = staticModelShape(name)) return shape;
+    if (const auto shape = fenceShape(name)) return shape;
+    if (isSingleSlab(name)) return 0x04;
+    if (name.ends_with("_stairs")) return 0x80;
+    if (name == "minecraft:snow_layer") return 1;
+    if (isTrapdoor(name)) return 0xa0;
+    if (name == "minecraft:end_rod") return 0xb1;
+    if (name == "minecraft:portal") return 0x92;
+    return 0;
+}
+
+bool compoundBoxShape(std::uint8_t shape) noexcept {
+    return shape == kLanternShape || shape == kHangingLanternShape || (shape & 0xfe) == kAnvilShape;
+}
+
+template<class Emit>
+void forEachCompoundBox(std::uint8_t shape, Emit emit) {
+    if ((shape & 0xfe) == kAnvilShape) {
+        const auto box = [&](int x0,int y0,int z0,int x1,int y1,int z1) {
+            if (!(shape & 1)) { std::swap(x0,z0); std::swap(x1,z1); }
+            emit(packBoxSixteenths(x0,y0,z0,x1,y1,z1));
+        };
+        box(2,0,2,14,4,14);
+        box(3,4,4,13,5,12);
+        box(4,5,6,12,10,10);
+        box(0,10,3,16,16,13);
+    } else {
+        const int offset = shape == kHangingLanternShape;
+        emit(packBoxSixteenths(5,offset,5,11,7+offset,11));
+        emit(packBoxSixteenths(6,7+offset,6,10,9+offset,10));
+        if (offset) emit(packBoxSixteenths(7,10,7,9,16,9));
+    }
+}
+
+bool touchesBoundary(std::uint32_t box, unsigned face) noexcept {
+    const unsigned shift = 4 * kFaceAxis[face] + (kFacePositive[face] ? 12 : 0);
+    return ((box >> shift) & 15u) == (kFacePositive[face] ? 15u : 0u);
+}
+
+struct ModelDraw {
+    MaterialChannel channel;
+    std::uint16_t style;
+    bool reverseSide;
+};
+
+struct CompiledModel {
+    std::vector<ModelDraw> draws;
+    std::array<int,3> minCell{}, maxCell{1,1,1};
+};
+
+CompiledModel compileModel(const BlockModel& model, QuadStyleTable& styles) {
+    CompiledModel compiled;
+    for (const auto& face : model) {
+        const bool blend = (face.texture & kFaceGlass) != 0;
+        const bool cutout = (face.texture & kFaceCutout) != 0 && !blend;
+        const auto channel = blend ? MaterialChannel::Translucent : cutout ? MaterialChannel::Cutout : MaterialChannel::Opaque;
+        const unsigned flags = kStyleFlagModelFace | (blend ? kStyleFlagTranslucent : 0u) |
+            (cutout ? kStyleFlagCutout : 0u) | (cutout && !face.doubleSided ? kStyleFlagSingleSidedCutout : 0u);
+        GpuQuadStyle style{};
+        style.channelAndFlags = static_cast<unsigned>(channel) | (flags << 8);
+        style.boxMinMax = style.textureTintRgb = 0;
+        // Rectangular grid order for the vertex shader. A mirrored bone reverses winding.
+        std::array<unsigned,4> order{0,3,1,2};
+        const auto& p = face.corners;
+        int orientation{};
+        for (unsigned axis=0; axis<3; ++axis) {
+            const auto a=(axis+1)%3, b=(axis+2)%3;
+            orientation += face.normal[axis] * ((p[3][a]-p[0][a])*(p[1][b]-p[0][b]) -
+                                                (p[3][b]-p[0][b])*(p[1][a]-p[0][a]));
+            style.faceTextures[4] |= unsigned(face.normal[axis]+127) << (8*axis);
+        }
+        if (orientation < 0) std::swap(order[1],order[2]);
+        for (unsigned i=0; i<4; ++i) {
+            const auto j=order[i];
+            for (unsigned axis=0; axis<3; ++axis) {
+                style.faceTextures[i] |= unsigned(p[j][axis]+256) << (10*axis);
+                compiled.minCell[axis] = std::min(compiled.minCell[axis],int(std::floor(p[j][axis]/16.f)));
+                compiled.maxCell[axis] = std::max(compiled.maxCell[axis],int(std::ceil(p[j][axis]/16.f)));
+            }
+            auto& uvs = i<2 ? style.boxMinMax : style.textureTintRgb;
+            uvs |= (unsigned(face.uv[j][0]) | (unsigned(face.uv[j][1]) << 8)) << (16*(i%2));
+        }
+        style.faceTextures[5] = face.texture;
+        compiled.draws.push_back({channel,styles.internRaw(style),face.doubleSided && !cutout});
+    }
+    return compiled;
+}
+
 std::uint32_t boxForShape(std::string_view name, std::uint8_t shape, bool& nonFull) noexcept {
     nonFull = false;
     if (stairModel(name, shape)) {
@@ -78,6 +168,14 @@ std::uint32_t boxForShape(std::string_view name, std::uint8_t shape, bool& nonFu
         return packBoxSixteenths(0, 0, 0, 8, 8, 8);
     }
     if (shape == 0 || isFullBlockShape(shape)) {
+        if (name == "minecraft:ender_chest") {
+            nonFull = true;
+            return packBoxSixteenths(1,0,1,15,14,15);
+        }
+        if (name == "minecraft:farmland" || name == "minecraft:grass_path" || name == "minecraft:dirt_path") {
+            nonFull = true;
+            return packBoxSixteenths(0,0,0,16,15,16);
+        }
         return packBoxSixteenths(0, 0, 0, 16, 16, 16);
     }
     // Lower/upper slabs or snow layers (encoded in eighths: low 4 bits = top, high 4 bits = bottom).
@@ -125,6 +223,24 @@ std::uint32_t boxForShape(std::string_view name, std::uint8_t shape, bool& nonFu
         }
         return packBoxSixteenths(lo[0],lo[1],lo[2],hi[0],hi[1],hi[2]);
     }
+    if (shape >= kTorchShape && shape <= kTorchShape + 4) {
+        nonFull = true;
+        constexpr int x[]{0,-5,5,0,0}, z[]{0,0,0,-5,5};
+        const auto dir = shape - kTorchShape;
+        const int y = dir ? 3 : 0;
+        return packBoxSixteenths(7+x[dir], y, 7+z[dir], 9+x[dir], y+10, 9+z[dir]);
+    }
+    if (shape >= kChainShape && shape < kChainShape + 3) {
+        nonFull = true;
+        const auto axis = std::array{1,0,2}[shape-kChainShape];
+        std::array<int,3> lo{7,7,7}, hi{9,9,9};
+        lo[axis]=0; hi[axis]=16;
+        return packBoxSixteenths(lo[0],lo[1],lo[2],hi[0],hi[1],hi[2]);
+    }
+    if (isPortalShape(shape)) {
+        nonFull = true;
+        return (shape & 1) ? packBoxSixteenths(7,0,0,9,16,16) : packBoxSixteenths(0,0,7,16,16,9);
+    }
     if (isWaterBlock(name) && (shape & 0xF0U) == 0xF0U) {
         const auto level = static_cast<std::uint8_t>(shape & 7U);
         const auto maxY = static_cast<std::uint8_t>(std::clamp(14 - static_cast<int>(level) * 2, 2, 14));
@@ -145,6 +261,8 @@ struct SampledVoxel {
     bool mainCutout{};
     bool mainPlant{};
     bool mainStair{};
+    const BlockModel* model{};
+    std::uint32_t mainBox{};
     std::uint16_t mainMaterialId{};
     std::uint16_t mainBiomeId{};
     std::uint8_t mainShape{};
@@ -175,7 +293,8 @@ SampledVoxel classifyVoxel(const VoxelNodeView& node, const Cell& cell, const Co
             out.boundary = BoundaryState::Occupied;
             out.hasMain = true;
             out.mainMaterialId = cell.materialId;
-            out.mainShape = cell.shape ? cell.shape : staticModelShape(name);
+            out.mainShape = cell.shape ? cell.shape : defaultShape(name);
+            out.model = colors.model(name);
             const auto ch = classifyChannel(name, style);
             out.mainWater = (ch == MaterialChannel::Water);
             out.mainTranslucent = (ch == MaterialChannel::Translucent);
@@ -183,11 +302,11 @@ SampledVoxel classifyVoxel(const VoxelNodeView& node, const Cell& cell, const Co
             out.mainStair = stairModel(name, out.mainShape);
             out.mainPlant = out.mainCutout && crossedPlant(name);
             bool nonFull = false;
-            (void)boxForShape(name, out.mainShape, nonFull);
-            out.mainOpaqueFull = (ch == MaterialChannel::Opaque && !nonFull);
+            out.mainBox = boxForShape(name, out.mainShape, nonFull);
+            out.mainOpaqueFull = ch == MaterialChannel::Opaque && !nonFull && !out.model && !compoundBoxShape(out.mainShape);
             out.provenFullSolid = node.key.lod == 0 && !out.partial && out.mainOpaqueFull && !out.mainStair &&
                 isFullBlockShape(out.mainShape) && cell.extraMaterialId == kAirMaterialId &&
-                style.alpha == 1.0F && !colors.model(name) &&
+                style.alpha == 1.0F &&
                 std::ranges::none_of(style.faces, [](auto tex) { return (tex & (kFaceCutout | kFaceGlass)) != 0; });
         }
     }
@@ -461,7 +580,7 @@ std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view
     if (channel == MaterialChannel::Cutout) flags |= kStyleFlagCutout;
     if (channel == MaterialChannel::Translucent) flags |= kStyleFlagTranslucent;
     if (stairModel(material, shape)) flags |= kStyleFlagStair;
-    if (nonFull) flags |= kStyleFlagNonFullBox;
+    if (nonFull || compoundBoxShape(shape)) flags |= kStyleFlagNonFullBox;
 
     GpuQuadStyle gpu{};
     gpu.faceTextures = tinted.faces;
@@ -476,6 +595,8 @@ std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view
         unsigned half = (shape == 0xc1 || shape == kSeagrassShape) ? 3u : 2u;
         if (shape == kUpperSeagrassShape) half = 4u;
         gpu.faceTextures[4] = gpu.faceTextures[5] = tinted.faces[half];
+        if (isWheatShape(shape))
+            gpu.faceTextures[4] = gpu.faceTextures[5] = colors.wheatFace(shape-kWheatShape);
     }
     gpu.channelAndFlags = static_cast<std::uint32_t>(channel) | (flags << 8U);
     gpu.boxMinMax = box;
@@ -619,6 +740,16 @@ std::array<ExpandedQuadVertex, 6> expandQuadVerticesCpu(
         }
         corners[ci].localPos = cell;
         corners[ci].normal = {static_cast<float>(n[0]), static_cast<float>(n[1]), static_cast<float>(n[2])};
+        if ((style.channelAndFlags >> 8U) & kStyleFlagModelFace) {
+            const auto point = style.faceTextures[ci ^ (uq.aux & 1u)];
+            const std::array<int,3> origin{uq.x,uq.y,uq.z};
+            for (unsigned axis=0; axis<3; ++axis) {
+                const int offset = int((point >> (10*axis)) & 1023u)-256;
+                corners[ci].localPos[axis] = (origin[axis]+offset/16.0F)*nodeScale;
+                const int normal = int((style.faceTextures[4] >> (8*axis)) & 255u)-127;
+                corners[ci].normal[axis] = normal*(uq.aux ? -1.0F : 1.0F)/127.0F;
+            }
+        }
         if ((style.channelAndFlags >> 8U) & kStyleFlagCrossedPlant) {
             const bool head = uq.face == FaceDir::PosX;
             const bool rising = uq.face == FaceDir::PosZ;
@@ -691,15 +822,16 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
     }
 
     const auto updateBounds = [&](int x, int y, int z) {
-        mesh.minCell[0] = std::min(mesh.minCell[0], static_cast<std::uint8_t>(x));
-        mesh.minCell[1] = std::min(mesh.minCell[1], static_cast<std::uint8_t>(y));
-        mesh.minCell[2] = std::min(mesh.minCell[2], static_cast<std::uint8_t>(z));
-        mesh.maxCell[0] = std::max(mesh.maxCell[0], static_cast<std::uint8_t>(x + 1));
-        mesh.maxCell[1] = std::max(mesh.maxCell[1], static_cast<std::uint8_t>(y + 1));
-        mesh.maxCell[2] = std::max(mesh.maxCell[2], static_cast<std::uint8_t>(z + 1));
+        mesh.minCell[0] = std::min(mesh.minCell[0], static_cast<std::int8_t>(x));
+        mesh.minCell[1] = std::min(mesh.minCell[1], static_cast<std::int8_t>(y));
+        mesh.minCell[2] = std::min(mesh.minCell[2], static_cast<std::int8_t>(z));
+        mesh.maxCell[0] = std::max(mesh.maxCell[0], static_cast<std::int8_t>(x + 1));
+        mesh.maxCell[1] = std::max(mesh.maxCell[1], static_cast<std::int8_t>(y + 1));
+        mesh.maxCell[2] = std::max(mesh.maxCell[2], static_cast<std::int8_t>(z + 1));
     };
 
     MeshSamples center(node, colors);
+    std::unordered_map<const BlockModel*,CompiledModel> modelDraws;
     std::unordered_map<unsigned,unsigned> stairMasks;
     auto stairMask = [&](int x, int y, int z, unsigned shape) {
         if (hasStairCorner(shape) && colors.nativeModels) {
@@ -842,7 +974,24 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                     const auto& cur = center[voxelIndex(x,y,z)];
                     if (cur.boundary != BoundaryState::Occupied) continue;
 
-                    const bool plant = cur.mainPlant;
+                    const bool plant = cur.mainPlant && !cur.model;
+                    if (cur.model && f == 0) {
+                        auto [it, inserted] = modelDraws.try_emplace(cur.model);
+                        if (inserted) it->second = compileModel(*cur.model,styles);
+                        UnpackedQuad q{};
+                        q.x=x; q.y=y; q.z=z; q.skyLight=cur.skyLight; q.blockLight=cur.blockLight;
+                        const auto& compiled = it->second;
+                        for (const auto& draw : compiled.draws) {
+                            auto& channel = mesh.channels[static_cast<unsigned>(draw.channel)];
+                            q.styleId=draw.style; q.aux=0;
+                            channel.push_back(packQuad(q));
+                            if (draw.reverseSide) { q.aux=1; channel.push_back(packQuad(q)); }
+                        }
+                        for (unsigned axis=0; axis<3; ++axis) {
+                            mesh.minCell[axis] = std::min(mesh.minCell[axis], std::int8_t(pos[axis]+compiled.minCell[axis]));
+                            mesh.maxCell[axis] = std::max(mesh.maxCell[axis], std::int8_t(pos[axis]+compiled.maxCell[axis]));
+                        }
+                    }
                     if (plant && f == 0 && node.key.lod <= 1) {
                         const auto& material = node.materialPalette[cur.mainMaterialId];
                         const auto biome = cur.mainBiomeId < node.biomePalette.size()
@@ -883,7 +1032,8 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                     if (adjUnobserved) {
                         // 未采到的邻区不能证明这个网格能完整接住父页。
                         mesh.hasUnobservedBoundary = true;
-                        if (!cur.mainStair && !connected && !options.emitUnobservedBoundaries) continue;
+                        if (!cur.mainStair && !connected && !compoundBoxShape(cur.mainShape) &&
+                            touchesBoundary(cur.mainBox,f) && !options.emitUnobservedBoundaries) continue;
                     }
 
                     const auto biomeName = cur.mainBiomeId < node.biomePalette.size()
@@ -896,7 +1046,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                         ? std::max(cur.blockLight, adj.blockLight) : cur.blockLight;
 
                     // 1) Main layer face emission.
-                    if (cur.hasMain && !plant) {
+                    if (cur.hasMain && !plant && !cur.model) {
                         const auto& matName = node.materialPalette[cur.mainMaterialId];
                         const auto ch = cur.mainWater ? MaterialChannel::Water : cur.mainCutout ? MaterialChannel::Cutout :
                                         cur.mainTranslucent ? MaterialChannel::Translucent : MaterialChannel::Opaque;
@@ -916,7 +1066,20 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                             emit = !adj.mainOpaqueFull && !sameAdj;
                         }
 
-                        if (connected) {
+                        // A neighboring block only hides faces that actually reach its cell.
+                        if (!touchesBoundary(cur.mainBox,f) && ch != MaterialChannel::Water) emit = true;
+                        if (compoundBoxShape(cur.mainShape)) {
+                            const auto base = styles.intern(matName,biomeName,cur.mainShape,colors);
+                            forEachCompoundBox(cur.mainShape,[&](std::uint32_t box) {
+                                if (touchesBoundary(box,f) && (adj.mainOpaqueFull ||
+                                    (adjUnobserved && !options.emitUnobservedBoundaries))) return;
+                                UnpackedQuad q{};
+                                q.x=x; q.y=y; q.z=z; q.face=static_cast<FaceDir>(f);
+                                q.styleId=styles.boxStyle(base,box); q.skyLight=faceSky; q.blockLight=faceBlock;
+                                mesh.channels[static_cast<unsigned>(ch)].push_back(packQuad(q));
+                                updateBounds(x,y,z);
+                            });
+                        } else if (connected) {
                             if (f == 0) {
                                 const auto base = styles.intern(matName, biomeName, cur.mainShape, colors);
                                 emitConnections(node, center, cur, x, y, z, base, styles,
@@ -958,12 +1121,10 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                                 updateBounds(x, y, z);
                             }
                         } else if (emit) {
-                            bool nonFull = false;
-                            (void)boxForShape(matName, cur.mainShape, nonFull);
                             const auto styleId = styles.intern(matName, biomeName, cur.mainShape, colors);
                             MaskEntry entry{};
                             entry.valid = true;
-                            entry.mergeable = !nonFull;
+                            entry.mergeable = cur.mainBox == packBoxSixteenths(0,0,0,16,16,16);
                             entry.styleId = styleId;
                             entry.skyLight = faceSky;
                             entry.blockLight = faceBlock;

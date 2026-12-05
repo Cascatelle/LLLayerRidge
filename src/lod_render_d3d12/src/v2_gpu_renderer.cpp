@@ -321,8 +321,8 @@ struct ResidentNode {
     std::uint8_t uncertainOctants{};
     bool active{};
     std::uint32_t gpuSlot{};
-    std::array<std::uint8_t, 3> minCell{0, 0, 0};
-    std::array<std::uint8_t, 3> maxCell{32, 32, 32};
+    std::array<std::int8_t, 3> minCell{0, 0, 0};
+    std::array<std::int8_t, 3> maxCell{32, 32, 32};
     std::uint32_t quadOffset{};
     std::uint32_t quadCapacity{};
     std::array<std::uint32_t, kChannelCount> channelOffsets{};
@@ -939,8 +939,8 @@ struct V2GpuRenderer::Impl {
         node.uncertainOctants = mesh.uncertainOctants;
         node.active = true;
         node.gpuSlot = slotIdx;
-        node.minCell = mesh.hasGeometry() ? mesh.minCell : std::array<std::uint8_t, 3>{0, 0, 0};
-        node.maxCell = mesh.hasGeometry() ? mesh.maxCell : std::array<std::uint8_t, 3>{32, 32, 32};
+        node.minCell = mesh.hasGeometry() ? mesh.minCell : std::array<std::int8_t, 3>{0, 0, 0};
+        node.maxCell = mesh.hasGeometry() ? mesh.maxCell : std::array<std::int8_t, 3>{32, 32, 32};
         node.quadOffset = offset;
         node.quadCapacity = totalQuads;
         std::uint32_t chCursor = offset;
