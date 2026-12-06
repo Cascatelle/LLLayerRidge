@@ -21,5 +21,5 @@ void main() {
     WsunVec2=lightCol.a*normalize(sunPosition);
     hbShadeWater();
     vec4 shaded=gl_FragData[0];
-    gl_FragData[0]=vec4(mix(base.rgb,shaded.rgb,shaded.a),base.a+(1.0-base.a)*shaded.a);
+    gl_FragData[0]=vec4(base.rgb+(1.0-base.a)*shaded.a*shaded.rgb,base.a+(1.0-base.a)*shaded.a);
 }

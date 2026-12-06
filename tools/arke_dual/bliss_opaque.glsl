@@ -19,7 +19,7 @@ void main() {
         backDepth=frontDepth=hbDepth(bed.w,hbRadius());
         vec3 n=mat3(gbufferModelView)*hbWorldNormal(bed.y);
         n/=dot(abs(n),vec3(1));
-        vec2 enc=(n.z<=0.0 ? (1.0-abs(n.yx))*sign(n.xy) : n.xy)*0.5+0.5;
+        vec2 enc=(n.z<=0.0 ? (1.0-abs(n.yx))*mix(vec2(-1.0),vec2(1.0),greaterThanEqual(n.xy,vec2(0.0))) : n.xy)*0.5+0.5;
         uint word=uint(bed.z), id=word&255u;
         vec3 color=hbRgb(bed.x)*pow(1.0-0.58*float((word>>8)&255u)/255.0,1.0/2.2);
         vec2 light=min(hbLight(bed.y)*1.05,vec2(1));

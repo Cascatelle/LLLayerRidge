@@ -75,9 +75,13 @@ LLLayerRidge（3LR）在 Minecraft 基岩版的原版视距之外绘制地形和
 py -3 tools/prepare_arke_shader.py photon_v1.4.zip Photon-v1.4-LLLayerRidge-Voxy.zip
 py -3 tools/prepare_arke_shader.py "Bliss_v2.1.2_(Chocapic13_Shaders_edit).zip" Bliss-v2.1.2-3LR.zip
 py -3 tools/prepare_arke_shader.py "iterationRP Alpha 0.8.31.zip" iterationRP-0.8.31-3LR.zip
+py -3 tools/prepare_arke_shader.py ComplementaryReimagined_r5.9.3.zip ComplementaryReimagined-r5.9.3-3LR.zip
+py -3 tools/prepare_arke_shader.py BSL_v10.1.1.zip BSL-v10.1.1-3LR.zip
 ```
 
-Bliss 2.1.2（Chocapic13 edit）读取虚拟 Distant Horizons 深度。iterationRP Alpha 0.8.31 读取虚拟 Voxy 地形与水体，原包的超分辨率、曝光缓冲随适配包迁至 24–29。两者的 1×1 反馈模式为 0。可用 `--pack photon|bliss|iterationrp` 核对包系列。Photon 支持 `--mode legacy`，旧版 Bliss + Clrwl 1.0.5 和 iterationRP Alpha 0.8.15 保留各自原有的单纹理适配。三个专用制包脚本仍可使用。
+Bliss 2.1.2（Chocapic13 edit）读取虚拟 Distant Horizons 深度。iterationRP Alpha 0.8.31 读取虚拟 Voxy 地形与水体，原包的超分辨率、曝光缓冲随适配包迁至 24–29。两者的 1×1 反馈模式为 0。可用 `--pack photon|bliss|iterationrp|complementary|bsl` 核对包系列。Photon 支持 `--mode legacy`，旧版 Bliss + Clrwl 1.0.5 和 iterationRP Alpha 0.8.15 保留各自原有的单纹理适配。三个专用制包脚本仍可使用。
+
+ComplementaryReimagined r5.9.3 和 BSL v10.1.1 使用各自原生的 Voxy 材质与水面着色，读取 3LR 导出的线性水深。Complementary 将原有的远景阴影和反射缓冲迁至 24、25。BSL 保留 16 号缓冲中的预乘水面颜色。两者先合成远景，再由游戏绘制前方的玻璃、雨滴和粒子。
 
 默认生成适用于 Arke 0.1.9 的双纹理 Voxy 包。Photon 保留 `colortex15` 合并深度和 `colortex16` 水体材质。3LR 分别向 `colortex17`、`18` 导出不透明地形和透明表面，保留水底、水面各自的线性深度。Photon 使用原生 Voxy 材质、云、AO、水反射和 TAA。`colortex19`、`20` 分别保存重投影后的不透明深度与最前表面深度。按 F9 关闭时，解包阶段逐通道复制原版 G-Buffer，并将这两张深度图置为 1。
 

@@ -7,11 +7,14 @@ from pathlib import Path
 
 from arke_dual_common import archive_digest
 import arke_latest
+import arke_native_voxy
 import prepare_bliss_arke as bliss
 import prepare_iterationrp_arke as iteration
 import prepare_photon_arke as photon
 
 PACKS = {
+    "complementary": ("ComplementaryReimagined r5.9.3", arke_native_voxy.COMPLEMENTARY, ("voxy",), "complementary"),
+    "bsl": ("BSL v10.1.1", arke_native_voxy.BSL, ("voxy",), "bsl"),
     "photon": ("Photon 1.4", "da0929b38f5fd99befaaa8cd141cbf60e1fad05b92d916d0eeeee7c79f86c0fd", ("voxy", "legacy"), "photon"),
     "bliss": ("Bliss v2.1.2 (Chocapic13 edit)", arke_latest.BLISS, ("voxy",), "bliss"),
     "iterationrp": ("iterationRP Alpha 0.8.31", arke_latest.ITERATION, ("voxy",), "iterationrp"),
@@ -47,6 +50,8 @@ def build(source, output, pack=None, mode=None):
         temp = Path(work) / "shader.zip"
         if name == "photon":
             photon.build_variant(source, temp, mode=mode)
+        elif name in ("complementary", "bsl"):
+            arke_native_voxy.build(source, temp, digest)
         elif name in ("iterationrp", "bliss"):
             arke_latest.build(source, temp, digest)
         elif name == "iterationrp-legacy":
@@ -64,7 +69,7 @@ def main(default_pack=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--pack", default=default_pack, choices=("photon", "bliss", "iterationrp"))
+    parser.add_argument("--pack", default=default_pack, choices=sorted({spec[3] for spec in PACKS.values()}))
     parser.add_argument("--mode", choices=("voxy", "legacy"))
     args = parser.parse_args()
     try:

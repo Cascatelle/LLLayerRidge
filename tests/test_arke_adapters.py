@@ -1,4 +1,4 @@
-"""Optional original ZIPs: PHOTON_14_ZIP, BLISS_212_ZIP and ITERATIONRP_0831_ZIP."""
+"""Set the versioned *_ZIP variables in ArchiveTests to run integration tests on local originals."""
 import os
 import re
 import shutil
@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import arke_dual_common as common
 import arke_dual_variants as variants
 import arke_latest
+import arke_native_voxy as native_voxy
 import prepare_arke_shader as adapter
 import prepare_iterationrp_arke as iteration
 
@@ -85,6 +86,25 @@ float light(float a){
         self.assertIn("return a;", s.split("} else {")[1])
 
 
+    def test_bliss_normal_and_foreground(self):
+        opaque = common.asset("bliss_opaque.glsl")
+        self.assertIn("greaterThanEqual(n.xy,vec2(0.0))", opaque)
+        self.assertNotIn("sign(n.xy)", opaque)
+        water = common.asset("bliss_water_main.glsl")
+        self.assertIn("base.rgb+(1.0-base.a)*shaded.a*shaded.rgb", water)
+        self.assertNotIn("mix(base.rgb,shaded.rgb", water)
+
+    def test_native_slot_move_and_runtime_branch(self):
+        src = "colortex18Format colorimg19 colortex180 /* RENDERTARGETS: 0,19,18 */"
+        self.assertEqual(native_voxy.move_resources(src),
+                         "colortex24Format colorimg25 colortex180 /* RENDERTARGETS: 0,25,24 */")
+        src = "float fog() {\n#ifdef DH\nreturn d;\n#elif defined VOXY\nreturn v;\n#else\nreturn n;\n#endif\n}\n"
+        result = native_voxy.post_program(src)
+        self.assertIn("if (hbActive())", result)
+        self.assertIn("return n;", result)
+        self.assertIn("return v;", result)
+
+
 def shader(z, name):
     return z.read("shaders/" + name).decode("utf-8-sig").replace("\r\n","\n")
 
@@ -132,6 +152,52 @@ class ArchiveTests(unittest.TestCase):
             self.assertIn("hbDepth(bed.w",shader(z,"include/horizon/bliss_opaque.glsl"))
             compile_if_available(z,["world0/deferred.fsh","world0/composite.fsh","world0/composite15.fsh"])
         self.audit("BLISS_212_ZIP","bliss",inspect)
+
+    def check_native_voxy(self, env, pack, material_ids):
+        def inspect(z):
+            mask = shader(z,"include/horizon/custom_id.glsl")
+            for semantic, value in material_ids.items():
+                self.assertIn(f"case {semantic}: return {value}u;",mask)
+            solid = shader(z,"include/horizon/opaque.glsl")
+            water = shader(z,"include/horizon/translucent.glsl")
+            self.assertIn("pow(1.0 - 0.58*coverage,1.0/2.2)",solid)
+            self.assertIn("voxy_emitFragment(sampleData);",solid)
+            self.assertLess(solid.index("gbufferData0 = texelFetch("),solid.index("if (layer.w <= 0.0) return;"))
+            self.assertIn("sampleData.thickness",water)
+            self.assertIn("-layer.w)",water)
+            self.assertIn("if (hbActive())",shader(z,"include/horizon/deferred1.glsl"))
+            if pack == "bsl":
+                self.assertIn("gbufferData0.rgb *= gbufferData0.a",water)
+                self.assertIn("GetWaterFog(vec3(0,0,parameters.thickness)",water)
+            else:
+                deferred = shader(z,"include/horizon/deferred1.glsl")
+                self.assertNotIn("DRAWBUFFERS:",deferred)
+                self.assertEqual(deferred.count("RENDERTARGETS:"),4)
+                self.assertIn("RENDERTARGETS: 0,5,25,24",deferred)
+                self.assertIn("hbActive() ? max(far,hbRadius()) : far",shader(z,"lib/common.glsl"))
+                self.assertIn("-parameters.thickness",shader(z,"lib/materials/specificMaterials/translucents/water.glsl"))
+            for world in ("world0/","world-1/","world1/"):
+                for slot, include in (("deferred","unpack"),("deferred1","opaque"),("deferred2","translucent"),
+                                      ("deferred4","deferred1"),("composite91","timing")):
+                    self.assertIn(f'"/include/horizon/{include}.glsl"',shader(z,world+slot+".fsh"))
+                self.assertIn("shaders/"+world+"shadowcomp.csh", z.namelist())
+                compile_if_available(z, [world+"deferred.fsh",world+"composite91.fsh"])
+            with ZipFile(os.environ[env]) as original:
+                expected = common.shift_properties(shader(original,"shaders.properties"), {"deferred":3})
+                self.assertEqual(shader(z,"shaders.properties"), expected + common.FEEDBACK_SIZE)
+        self.audit(env,pack,inspect)
+
+    def test_complementary_original(self):
+        self.check_native_voxy("COMPLEMENTARY_593_ZIP","complementary",
+            {"HB_WATER":32000,"HB_PLANT":10005,"HB_LEAF":10009,"HB_SAND":10232,"HB_ICE":32004,
+             "HB_METAL":10264,"HB_WOOD":10160,"HB_LAVA":10068,"HB_EMISSIVE":10412,"HB_SNOW":10380,
+             "27u":10292,"32u":10448,"81u":31028})
+
+    def test_bsl_original(self):
+        self.check_native_voxy("BSL_1011_ZIP","bsl",
+            {"HB_WATER":20000,"HB_PLANT":10000,"HB_LEAF":10500,"HB_SAND":25099,"HB_ICE":20270,
+             "HB_METAL":25099,"HB_WOOD":25099,"HB_LAVA":15302,"HB_EMISSIVE":15114,"HB_SNOW":25099,
+             "32u":15119,"81u":20151})
 
     def test_iteration_original(self):
         def inspect(z):
