@@ -199,6 +199,7 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
     output.light = float2(float(skyLight), float(blockLight)) / 15.0;
     if ((styleFlags & 16u) != 0u) output.light.y = max(output.light.y, float((styleFlags >> 12u) & 15u) / 15.0);
     output.voxelPosition = model ? float3(modelUv,0) : plant ? float3(cu, 1.0 - cv, 0) : local;
+    if ((styleFlags & 262144u) != 0u) output.voxelPosition = local / scale; // Baked silhouette tiles per voxel.
     if ((styleFlags & 131072u) != 0u) {
         // The wall offset moves the torch within its voxel, but not within the authored sprite.
         float3 torchUv = local / scale - cell - bMin;

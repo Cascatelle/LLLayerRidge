@@ -5,6 +5,7 @@
 #include "horizon/lod_core/v2_quad_mesher.hpp"
 #include "rd_bridge/probe/frame_probe.hpp"
 #include "voxel_ray_test.hpp"
+#include "../../src/lod_core/src/block_models.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -239,6 +240,288 @@ void testCameraRelative() {
             check(std::abs(far[axis] - center[axis]) < 1.0e-4F, "camera-relative offset is translation invariant");
         }
     }
+}
+
+void testSoftwareBakery() {
+    using namespace horizon::lod::detail;
+    // Each row is a top-left, top-right, bottom-right, bottom-left face in the
+    // renderer's texture space. Corner bits encode positive X, Y, Z.
+    constexpr unsigned corners[6][4] = {{2, 6, 4, 0}, {7, 3, 1, 5}, {4, 5, 1, 0},
+                                        {2, 3, 7, 6}, {3, 2, 0, 1}, {6, 7, 5, 4}};
+    constexpr std::array<std::uint8_t, 16> markers{17, 33,  79,  255, 251, 53, 109, 255,
+                                                   37, 163, 193, 255, 61,  97, 229, 255};
+    std::array<BakePolygon, 6> cube;
+    for (unsigned d = 0; d < 6; ++d) {
+        auto& face = cube[d];
+        face.image = {markers, 2, 2};
+        face.normal[d / 2] = (d % 2) ? 1.f : -1.f;
+        for (unsigned i = 0; i < 4; ++i) {
+            unsigned bits = corners[d][i];
+            face.vertices[i] = {{bits & 1 ? 16.f : 0.f, bits & 2 ? 16.f : 0.f, bits & 4 ? 16.f : 0.f},
+                                {i == 1 || i == 2 ? 1.f : 0.f, i >= 2 ? 1.f : 0.f}};
+        }
+    }
+    const auto baked = bakeSixFaces(cube);
+    for (const auto& f : baked.faces) {
+        check(!f.empty && !f.hasHoles && !f.translucent && f.sealsBoundary, "Opaque cube seals all six faces");
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto p = 4 * ((i & 1 ? 15 : 0) + (i & 2 ? 15 * 16 : 0));
+            check(std::equal(markers.begin() + 4 * i, markers.begin() + 4 * i + 4, f.rgba.begin() + p),
+                  "Orthographic UVs and unlit corner markers must match all six shader orientations");
+        }
+    }
+    // From +Z: opaque blue core, two half-transparent layers, then an occluded layer.
+    std::array<std::uint8_t, 4> red{255, 0, 0, 128}, green{0, 255, 0, 128}, blue{0, 0, 255, 255};
+    auto plane = [&](float z, const auto& pixel, BakeMode mode) {
+        auto p = cube[5];
+        p.mode = mode;
+        p.image = {pixel, 1, 1};
+        for (auto& v : p.vertices)
+            v.position[2] = z;
+        return p;
+    };
+    std::array layers{plane(11, red, BakeMode::Blend), plane(3, red, BakeMode::Blend),
+                      plane(5, blue, BakeMode::Opaque), plane(8, green, BakeMode::Blend),
+                      plane(17, green, BakeMode::Opaque)};
+    auto layered = bakeSixFaces(layers);
+    const std::array<std::uint8_t, 4> expected{188, 137, 136, 255};
+    const auto& front = layered.faces[5];
+    for (int i = 0; i < 256; ++i)
+        for (int k = 0; k < 4; ++k)
+            check(std::abs(int(front.rgba[i * 4 + k]) - expected[k]) <= 1,
+                  "Linear light over, depth clipping and quad diagonal ownership");
+    check(layered.faces[4].empty && !front.translucent && !front.sealsBoundary &&
+              std::abs(layered.topLinear[0] - 128.f / 255) < 0.0001f && layered.sideLinear == layered.topLinear,
+          "Single-sided backface culling and coverage-weighted mean fallback");
+    auto below = green;
+    below[3] = 127;
+    layers[0] = plane(12, below, BakeMode::Cutout);
+    layers[1] = plane(11, red, BakeMode::Cutout);
+    auto clipped = bakeSixFaces(layers);
+    check(clipped.faces[5].cutout && clipped.faces[5].rgba[0] == 255 && clipped.faces[5].rgba[1] == 0,
+          "Cutout accepts alpha 128 and rejects 127 before writing depth");
+    auto sliver = plane(7, blue, BakeMode::Opaque);
+    for (auto& v : sliver.vertices)
+        v.position[0] = v.position[0] ? .5f : -1.f;
+    sliver.doubleSided = true;
+    auto edge = bakeSixFaces(std::span{&sliver, 1});
+    check(edge.faces[5].rgba[3] == 128 && edge.faces[5].rgba[7] == 0 && edge.faces[5].rgba[2] == 255 &&
+              edge.faces[5].hasHoles && !edge.faces[4].empty,
+          "Clip subpixel geometry without rounding; supersample coverage without dark borders");
+    for (auto& v : sliver.vertices)
+        v.position[0] = 0;
+    check(bakeSixFaces(std::span{&sliver, 1}).faces[5].empty, "Zero-area primitives are skipped");
+}
+
+void testPackBakeryLods() {
+    namespace fs = std::filesystem;
+    using Json = nlohmann::json;
+    using namespace horizon::lod::v2;
+    const auto root =
+        fs::temp_directory_path() /
+        ("horizon-bakery-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() {
+            std::error_code ec;
+            fs::remove_all(p, ec);
+        }
+    } cleanup{root};
+    const auto rp = root / "resources", bp = root / "behavior";
+    fs::create_directories(rp / "textures" / "blocks");
+    fs::create_directories(rp / "models");
+    fs::create_directories(bp / "blocks");
+    auto jsonFile = [](const fs::path& path, const Json& object) { std::ofstream(path) << object; };
+    std::ofstream(rp / "textures" / "terrain_texture.json")
+        << R"({"texture_data":{"solid":{"textures":"textures/blocks/solid"},"marks":{"textures":"textures/blocks/marks"},"glass":{"textures":"textures/blocks/glass"}}})";
+    auto tga = [&](const char* name, std::array<unsigned char, 16> rgba) {
+        const std::array<unsigned char, 18> header{0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 32, 40};
+        std::ofstream out(rp / "textures" / "blocks" / (std::string(name) + ".tga"), std::ios::binary);
+        out.write(reinterpret_cast<const char*>(header.data()), header.size());
+        for (int i = 0; i < 4; ++i)
+            std::swap(rgba[4 * i], rgba[4 * i + 2]);
+        out.write(reinterpret_cast<const char*>(rgba.data()), rgba.size());
+    };
+    tga("solid", {180, 40, 10, 255, 180, 40, 10, 255, 180, 40, 10, 255, 180, 40, 10, 255});
+    tga("marks", {255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255});
+    tga("glass", {20, 180, 200, 96, 20, 180, 200, 96, 20, 180, 200, 96, 20, 180, 200, 96});
+    const auto directions = std::array{"west", "east", "down", "up", "north", "south"};
+    Json faces = Json::object();
+    for (const auto d : directions)
+        faces[d] = {{"uv", {0, 0}}, {"uv_size", {16, 16}}};
+    const Json cube = {{"origin", {-8, 0, -8}}, {"size", {16, 16, 16}}, {"uv", faces}};
+    auto geometry = [](const char* name, Json bones) {
+        return Json{{"description", {{"identifier", name}, {"texture_width", 16}, {"texture_height", 16}}},
+                    {"bones", bones}};
+    };
+    auto cubes = Json::array({cube});
+    for (unsigned i = 1; i < 20; ++i) {
+        auto inner = cube;
+        inner["origin"] = {-4, 5, -4};
+        inner["size"] = {8, 4, 8};
+        for (const auto d : directions)
+            inner["uv"][d]["uv"] = {i, 2 * i};
+        cubes.push_back(inner);
+    }
+    auto high = geometry("geo.high", Json::array({{{"name", "root"}, {"cubes", cubes}}}));
+    auto simple = geometry("geo.simple", Json::array({{{"name", "root"}, {"cubes", Json::array({cube})}}}));
+    Json mat = {{"*", {{"texture", "solid"}}}};
+    auto block = [&](const std::string& id, Json components, Json permutations = Json::array()) {
+        jsonFile(bp / "blocks" / (id + ".json"), {{"minecraft:block",
+                                                   {{"description", {{"identifier", "qa:" + id}}},
+                                                    {"components", components},
+                                                    {"permutations", permutations}}}});
+    };
+    auto component = [&](const char* name) {
+        return Json{{"minecraft:material_instances", mat}, {"minecraft:geometry", name}};
+    };
+    block("high", component("geo.high"));
+    // A real pack can also have an RP blocks.json declaration for the same BP block.
+    jsonFile(rp / "blocks.json", {{"qa:high", {{"textures", "marks"}}}});
+    jsonFile(rp / "models" / "pack.json", {{"minecraft:geometry", Json::array({high})}});
+    const std::array behaviors{bp};
+    ColorLut colors;
+    check(colors.loadResourcePack(rp, {}, behaviors) == 1 && colors.atlas() && colors.atlas()->faces.size() == 1 &&
+              !colors.model("qa:high"),
+          "120-face model bakes to one symmetric slice without allocating source rectangles");
+    const auto highStyle = colors.lookup("qa:high");
+    check(highStyle.bakedFaces == 63 && highStyle.sealsCell() && highStyle.sideLinear == highStyle.topLinear &&
+              highStyle.sideLinear[0] > .44f && highStyle.sideLinear[0] < .47f,
+          "Mean albedo and coverage survive high-poly collapse");
+    // Force atlas exhaustion through the same allocator contract.
+    unsigned directCalls{};
+    std::array<std::uint8_t, 4> rgb{180, 40, 10, 255};
+    ColorLut::Emissions emissions;
+    const auto capped = detail::bakePackBlocks(
+                            std::array{rp}, behaviors, [&](const auto&) { return detail::ImageView{rgb, 1, 1}; },
+                            [](const auto&) { return 0u; },
+                            [&](const auto&) {
+                                ++directCalls;
+                                return std::vector<std::uint32_t>{};
+                            },
+                            emissions)
+                            .at("qa:high")
+                            .style;
+    check(!directCalls && capped.faces[0] == 0 && capped.bakedFaces == 63 &&
+              capped.topLinear == highStyle.topLinear,
+          "Capacity fallback keeps true coverage and linear albedo without requesting direct textures");
+
+    block("implicit", {{"minecraft:material_instances", mat}});
+    block("unit", {{"minecraft:unit_cube", Json::object()}, {"minecraft:material_instances", mat}});
+    block("cross", component("minecraft:geometry.cross"));
+    block("simple", component("geo.simple"));
+    auto emit = component("geo.simple");
+    emit["minecraft:light_emission"] = 14;
+    auto rotation = Json{{"condition", "q.block_state('qa:dir') == 1"},
+                         {"components", {{"minecraft:transformation", {{"rotation", {0, 90, 0}}}}}}};
+    block("permuted", emit, Json::array({rotation}));
+    rotation["components"]["minecraft:light_emission"] = 0;
+    block("dynamic", emit, Json::array({rotation}));
+    jsonFile(bp/"blocks"/"dynamic_vanilla.json", {{"minecraft:block", {
+        {"description", {{"identifier","minecraft:sea_lantern"}}}, {"components",emit},
+        {"permutations",Json::array({rotation})}}}});
+    auto glass = component("minecraft:unit_cube");
+    glass["minecraft:material_instances"]["*"] = {{"texture", "glass"}, {"render_method", "blend"}};
+    block("glass", glass);
+
+    // Four vertices facing +Z; an additional triangle on +Y. V starts at the bottom in poly_mesh.
+    const Json indices = Json::parse("[[[0,0,0],[1,0,1],[2,0,2],[3,0,3]],[[4,1,0],[5,1,1],[6,1,2]]]");
+    Json poly = {
+        {"positions", {{-8, 16, 0}, {8, 16, 0}, {8, 0, 0}, {-8, 0, 0}, {-8, 8, -8}, {8, 8, -8}, {8, 8, 8}}},
+        {"normals", {{0, 0, 1}, {0, 1, 0}}},
+        {"uvs", {{0, 1}, {1, 1}, {1, 0}, {0, 0}}},
+        {"normalized_uvs", true},
+        {"polys", indices}};
+    auto polyGeometry = [&](const char* id, const Json& mesh) {
+        return geometry(id, Json::array({{{"name", "root"}, {"poly_mesh", mesh}}}));
+    };
+    auto geos = Json::array({high, simple, polyGeometry("geo.poly", poly)});
+    poly["normalized_uvs"] = false;
+    poly["uvs"] = {{0, 16}, {16, 16}, {16, 0}, {0, 0}};
+    geos.push_back(polyGeometry("geo.pixels", poly));
+    // The compact list form shares position, normal and UV indices.
+    poly["positions"].erase(poly["positions"].begin() + 4, poly["positions"].end());
+    poly["normals"] = Json::array({{0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1}});
+    poly["polys"] = "quad_list";
+    geos.push_back(polyGeometry("geo.quads", poly));
+    for (auto field : {"positions", "normals", "uvs"})
+        poly[field].erase(3);
+    poly["polys"] = "tri_list";
+    geos.push_back(polyGeometry("geo.tris", poly));
+    for (auto name : {"poly", "pixels", "quads", "tris"}) {
+        auto c = component(("geo." + std::string(name)).c_str());
+        c["minecraft:material_instances"]["*"]["texture"] = "marks";
+        block(name, c);
+    }
+    const auto panel = [](float width, float z, const char* direction, const char* slot) {
+        Json face = {{"uv", {0, 0}}, {"uv_size", {16, 16}}, {"material_instance", slot}};
+        return Json{{"origin", {-width / 2, 0, z}}, {"size", {width, 16, 0}}, {"uv", {{direction, face}}}};
+    };
+    geos.push_back(geometry(
+        "geo.display",
+        Json::array({{{"name", "mount"}, {"rotation", {0, 30, 0}}},
+                     {{"name", "display"},
+                      {"parent", "mount"},
+                      {"rotation", {0, 60, 0}},
+                      {"cubes", Json::array({panel(8, -2, "south", "*"), panel(16, 2, "south", "window")})}}})));
+    auto display = component("geo.display");
+    display["minecraft:material_instances"]["window"] = {{"texture", "glass"}, {"render_method", "blend"}};
+    block("display", display);
+    jsonFile(rp / "models" / "pack.json", {{"minecraft:geometry", geos}});
+    colors.loadResourcePack(rp, {}, behaviors);
+    for (auto id : {"qa:implicit", "qa:unit", "qa:permuted", "qa:dynamic"})
+        check(colors.lookup(id).faces == colors.lookup("qa:high").faces && !colors.model(id),
+              "Default-state cube must bake");
+    check(colors.emission("qa:permuted") == 14 && colors.emission("qa:dynamic") == 0 && colors.emission("minecraft:sea_lantern")==0,
+          "Only state-independent emission is static");
+    const auto cross = colors.lookup("qa:cross"), translucent = colors.lookup("qa:glass");
+    check(cross.bakedFaces == 51 && (cross.faces[0] & kFaceCutout) && !cross.sealsCell() &&
+              !colors.blocksLight("qa:cross"),
+          "Cross has exactly four cutout projections and cannot occlude neighbors");
+    check(translucent.surface == SpanFlags::Translucent && (translucent.faces[0] & kFaceGlass) && !(translucent.faces[0] & kFaceCutout) &&
+              !translucent.sealsCell(),
+          "Blend-only models keep the glass pass");
+    const auto meshStyle = colors.lookup("qa:poly");
+    check(!colors.model("qa:poly") && meshStyle.bakedFaces == 40 &&
+              meshStyle.faces == colors.lookup("qa:pixels").faces && meshStyle.faces[3] & kFaceCutout,
+          "Indexed triangles and quads, pixel and normalized UVs");
+    const auto& slice = colors.atlas()->faces.at((meshStyle.faces[5] & 65535u) - 1);
+    check(slice[0] == 0xff0000ff && slice[15] == 0xff00ff00 && slice[240] == 0xffff0000 && slice[255] == 0xff00ffff,
+          "poly_mesh source V points up and baked +Z V points down");
+
+    check(colors.lookup("qa:quads").faces[5] == meshStyle.faces[5] && colors.lookup("qa:tris").bakedFaces == 32 &&
+              (colors.lookup("qa:tris").faces[5] & kFaceCutout),
+          "Unindexed triangle and quad lists retain coverage and source UVs");
+    const auto displayStyle = colors.lookup("qa:display");
+    check(colors.model("qa:display") && displayStyle.bakedFaces == 3 && !colors.blocksLight("qa:display"),
+          "Parent and child rotations transform the window and core to the X faces");
+    const auto& displayFace = colors.atlas()->faces.at((displayStyle.faces[1] & 65535u) - 1);
+    const auto edgePixel = displayFace[0], corePixel = displayFace[8 * 16 + 8];
+    check((corePixel >> 24) == 255 && (edgePixel >> 24) == 96 && (corePixel & 255u) > 140 &&
+              (corePixel & 255u) < 149 && ((corePixel >> 8) & 255u) > 110,
+          "Two rotated bones preserve source glass over an opaque core in linear light");
+
+    OwnedVoxelNode node;
+    node.voxels.resize(kNodeVoxelCount);
+    node.materialPalette = {"minecraft:air", "qa:simple", "qa:cross", "minecraft:stone"};
+    node.voxels[voxelIndex(4, 4, 4)].materialId = node.voxels[voxelIndex(5, 4, 4)].materialId = 1;
+    QuadStyleTable styles;
+    const auto near = buildNodeQuadMesh(node.view(), colors, styles);
+    node.key.lod = 1;
+    const auto far = buildNodeQuadMesh(node.view(), colors, styles);
+    check(colors.model("qa:simple") && near.channels[unsigned(MaterialChannel::Opaque)].size() == 12 &&
+              far.channels[unsigned(MaterialChannel::Opaque)].size() == 6,
+          "Direct LOD 0; greedy exterior for two touching LOD 1 proxies");
+    const auto coarseStyle =
+        styles.entries()[unpackQuad(far.channels[unsigned(MaterialChannel::Opaque)].front()).styleId];
+    check((coarseStyle.channelAndFlags >> 8) & kStyleFlagBakedModel, "Baked UVs tile once per coarse cell");
+    node.voxels[voxelIndex(4, 4, 4)].materialId = 2;
+    node.voxels[voxelIndex(5, 4, 4)].materialId = 0;
+    node.voxels[voxelIndex(4, 3, 4)].materialId = 3;
+    const auto touching = buildNodeQuadMesh(node.view(), colors, styles);
+    check(touching.channels[unsigned(MaterialChannel::Opaque)].size() == 6 &&
+              touching.channels[unsigned(MaterialChannel::Cutout)].size() == 4,
+          "Opaque neighbor retains its contact face; empty top and bottom never emit fallback quads");
 }
 
 void testPackBlockModels() {
@@ -1676,6 +1959,9 @@ int main() {
         testGreedyMeshing();
         testPartialBlocks();
         testPackBlockModels();
+        testSoftwareBakery();
+        testPackBakeryLods();
+        std::cout << "PASS software model bakery, pack loading, atlas budget and greedy LOD transition\n";
         testStairsAndFences();
         testCameraRelative();
         testScheduler();

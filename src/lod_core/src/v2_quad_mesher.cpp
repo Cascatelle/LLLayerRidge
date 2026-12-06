@@ -58,6 +58,11 @@ bool isCutoutMaterial(std::string_view name, const MaterialStyle& style) noexcep
 }
 
 MaterialChannel classifyChannel(std::string_view name, const MaterialStyle& style) noexcept {
+    if (style.bakedFaces >= 0) {
+        if (style.surface == SpanFlags::Translucent) return MaterialChannel::Translucent;
+        for (auto face : style.faces) if (face & kFaceCutout) return MaterialChannel::Cutout;
+        return MaterialChannel::Opaque;
+    }
     if (style.surface == SpanFlags::Water || isWaterBlock(name)) return MaterialChannel::Water;
     if (crossedPlant(name)) return MaterialChannel::Cutout;
     if (style.surface == SpanFlags::Translucent) return MaterialChannel::Translucent;
@@ -186,6 +191,7 @@ std::uint32_t boxForShape(std::string_view name, std::uint8_t shape, bool& nonFu
         nonFull = true;
         return packBoxSixteenths(0, 0, 0, 8, 8, 8);
     }
+    if (shape == kAddonModelShape) return packBoxSixteenths(0,0,0,16,16,16);
     if (isGroundCover(name)) {
         nonFull = true;
         return packBoxSixteenths(0,0,0,16,1,16);
@@ -277,6 +283,7 @@ std::uint32_t boxForShape(std::string_view name, std::uint8_t shape, bool& nonFu
 struct SampledVoxel {
     BoundaryState boundary{BoundaryState::KnownAir};
     bool hasMain{};
+    std::uint8_t visibleFaces{63}, glassFaces{}, cutoutFaces{};
     bool mainOpaqueFull{};
     bool provenFullSolid{};
     bool partial{};
@@ -322,19 +329,26 @@ SampledVoxel classifyVoxel(const VoxelNodeView& node, const Cell& cell, const Co
             out.boundary = BoundaryState::Occupied;
             out.hasMain = true;
             out.mainMaterialId = cell.materialId;
-            out.mainShape = cell.shape ? cell.shape : defaultShape(name);
-            out.model = colors.model(name);
+            out.mainShape = style.bakedFaces >= 0 ? kAddonModelShape : cell.shape ? cell.shape : defaultShape(name);
+            if (style.bakedFaces >= 0) {
+                out.visibleFaces=static_cast<std::uint8_t>(style.bakedFaces);
+                for (unsigned d=0;d<6;++d) {
+                    if (style.faces[d]&kFaceGlass) out.glassFaces |= 1u<<d;
+                    if (style.faces[d]&kFaceCutout) out.cutoutFaces |= 1u<<d;
+                }
+            }
+            if (node.key.lod == 0 || style.bakedFaces < 0) out.model = colors.model(name);
             if (out.model) out.modelMaterial = photonMaterial(name,out.mainShape,out.emission);
             const auto ch = classifyChannel(name, style);
             out.mainWater = (ch == MaterialChannel::Water);
             out.mainTranslucent = (ch == MaterialChannel::Translucent);
             out.mainCutout = (ch == MaterialChannel::Cutout);
-            out.foliage = out.mainCutout && isLeafBlock(name);
+            out.foliage = style.bakedFaces < 0 && out.mainCutout && isLeafBlock(name);
             out.mainStair = stairModel(name, out.mainShape);
-            out.mainPlant = out.mainCutout && crossedPlant(name);
+            out.mainPlant = style.bakedFaces < 0 && out.mainCutout && crossedPlant(name);
             bool nonFull = false;
             out.mainBox = boxForShape(name, out.mainShape, nonFull);
-            out.mainOpaqueFull = ch == MaterialChannel::Opaque && !nonFull && !out.model && !compoundBoxShape(out.mainShape);
+            out.mainOpaqueFull = ch == MaterialChannel::Opaque && style.sealsCell() && !nonFull && !out.model && !compoundBoxShape(out.mainShape);
             out.provenFullSolid = node.key.lod == 0 && !out.partial && out.mainOpaqueFull && !out.mainStair &&
                 isFullBlockShape(out.mainShape) && cell.extraMaterialId == kAirMaterialId &&
                 style.alpha == 1.0F &&
@@ -709,6 +723,7 @@ std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view
         return it->second;
     }
     auto tinted = colors.tinted(material, biome);
+    if (tinted.bakedFaces >= 0) shape = kAddonModelShape;
     if (shape == kExtinguishedCampfireShape) detail::useUnlitLogs(tinted);
     const auto channel = classifyChannel(material, tinted);
     bool nonFull = false;
@@ -716,11 +731,12 @@ std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view
 
     const auto emission = channel == MaterialChannel::Water ? std::uint8_t{} : colors.emission(material,shape);
     std::uint32_t flags = emissionFlags(emission);
+    if (tinted.bakedFaces >= 0) flags |= kStyleFlagBakedModel;
     if (channel == MaterialChannel::Opaque && !nonFull && !(flags & kStyleFlagEmissive) && naturalTerrain(material))
         flags |= kStyleFlagNaturalTerrain;
     if (channel == MaterialChannel::Water) flags |= kStyleFlagWater;
     if (channel == MaterialChannel::Cutout) flags |= kStyleFlagCutout;
-    if (channel == MaterialChannel::Cutout && isLeafBlock(material))
+    if (channel == MaterialChannel::Cutout && tinted.bakedFaces < 0 && isLeafBlock(material))
         flags |= kStyleFlagFoliage | kStyleFlagSingleSidedCutout;
     if (channel == MaterialChannel::Translucent) flags |= kStyleFlagTranslucent;
     if (stairModel(material, shape)) flags |= kStyleFlagStair;
@@ -733,7 +749,7 @@ std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view
         gpu.faceTextures.fill(tinted.faces[4]);
         gpu.faceTextures[2] = gpu.faceTextures[3] = tinted.faces[1];
     }
-    if (crossedPlant(material)) {
+    if (tinted.bakedFaces < 0 && crossedPlant(material)) {
         flags |= kStyleFlagCrossedPlant;
         if (isGrassPlant(material)) flags |= kStyleFlagGrass;
         // Bedrock stores plant halves in down/up. The side slot can hold a sunflower head.
@@ -1265,10 +1281,14 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                         ? std::max(cur.blockLight, adj.blockLight) : cur.blockLight;
 
                     // 1) Main layer face emission.
-                    if (cur.hasMain && !plant && !cur.model) {
+                    if (cur.hasMain && !plant && !cur.model && (cur.visibleFaces & (1u << f))) {
                         const auto& matName = node.materialPalette[cur.mainMaterialId];
-                        const auto ch = cur.mainWater ? MaterialChannel::Water : cur.mainCutout ? MaterialChannel::Cutout :
+                        auto ch = cur.mainWater ? MaterialChannel::Water : cur.mainCutout ? MaterialChannel::Cutout :
                                         cur.mainTranslucent ? MaterialChannel::Translucent : MaterialChannel::Opaque;
+                        if (cur.glassFaces || cur.cutoutFaces) {
+                            ch = cur.glassFaces & (1u<<f) ? MaterialChannel::Translucent :
+                                 cur.cutoutFaces & (1u<<f) ? MaterialChannel::Cutout : MaterialChannel::Opaque;
+                        }
                         bool emit = false;
                         if (ch == MaterialChannel::Opaque) {
                             emit = !adj.mainOpaqueFull;
@@ -1345,6 +1365,15 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                             entry.valid = true;
                             entry.mergeable = cur.mainBox == packBoxSixteenths(0,0,0,16,16,16);
                             entry.styleId = styleId;
+                            if ((cur.glassFaces || cur.cutoutFaces) &&
+                                (styles.entries()[styleId].channelAndFlags & 3u) != static_cast<unsigned>(ch)) {
+                                auto style=styles.entries()[styleId];
+                                style.channelAndFlags &= ~(3u | ((kStyleFlagCutout|kStyleFlagTranslucent)<<8));
+                                style.channelAndFlags |= static_cast<unsigned>(ch);
+                                if (ch==MaterialChannel::Cutout) style.channelAndFlags |= kStyleFlagCutout<<8;
+                                if (ch==MaterialChannel::Translucent) style.channelAndFlags |= kStyleFlagTranslucent<<8;
+                                entry.styleId=styles.internRaw(style);
+                            }
                             entry.skyLight = faceSky;
                             entry.blockLight = faceBlock;
                             entry.cornerAo = (ch == MaterialChannel::Water)

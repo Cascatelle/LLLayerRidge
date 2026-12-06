@@ -143,11 +143,170 @@ std::array<float, 4> boxUv(unsigned side, float u, float v, Vec size) {
 
 struct GeometryBaker {
     const Json& instances;
-    const ModelTexture& resolve;
+    const ModelSource& source;
     float width, height;
     BlockTransform block;
-    BlockModel faces;
+    std::vector<BakePolygon> polygons;
+    std::vector<ModelRegion> regions;
+    bool direct;
 
+    void add(BakePolygon polygon, const FaceMaterial& material, std::array<float, 4> rect = {}) {
+        polygon.image = source(material.texture);
+        if (!polygon.image)
+            throw std::invalid_argument("unresolved model texture");
+        polygon.mode = material.flags & kFaceGlass    ? BakeMode::Blend
+                       : material.flags & kFaceCutout ? BakeMode::Cutout
+                                                      : BakeMode::Opaque;
+        polygon.doubleSided = material.doubleSided;
+        for (unsigned i = 0; i < polygon.count; ++i) {
+            for (auto uv : polygon.vertices[i].uv)
+                if (!std::isfinite(uv))
+                    throw std::invalid_argument("non-finite model UV");
+            for (auto v : polygon.vertices[i].position) {
+                if (!std::isfinite(v))
+                    throw std::invalid_argument("non-finite vertex");
+                if (std::abs(v) > 256)
+                    direct = false;
+            }
+        }
+        polygons.push_back(polygon);
+        direct &= polygons.size() <= 48;
+        if (direct)
+            regions.push_back({material.texture, rect, material.flags});
+    }
+    Vec point(Vec p, std::span<const Transform> parents) const {
+        for (const auto& t : parents)
+            p = t.apply(p);
+        p = block.point(p);
+        p[0] += 8;
+        p[2] += 8;
+        return p;
+    }
+    void cross() {
+        auto mat = materialFor(instances, "*");
+        mat.flags = kFaceCutout;
+        mat.doubleSided = true;
+        for (int sign : {-1, 1}) {
+            BakePolygon p{};
+            for (unsigned i = 0; i < 4; ++i) {
+                const float x = (i == 1 || i == 2) ? 8.f : -8.f;
+                p.vertices[i] = {point({x, i < 2 ? 16.f : 0.f, x * sign}, {}),
+                                 {x > 0 ? 1.f : 0.f, i < 2 ? 0.f : 1.f}};
+            }
+            p.normal = block.normal({1, 0, -float(sign)});
+            add(p, mat);
+        }
+    }
+    void polyMesh(const Json& mesh, std::span<const Transform> parents) {
+        direct = false;
+        const auto material = materialFor(instances, "*");
+        const auto& positions = mesh.at("positions");
+        const auto& texcoords = mesh.at("uvs");
+        const auto& indices = mesh.at("polys");
+        const bool normalized = mesh.value("normalized_uvs", false);
+        const auto emit = [&](unsigned count, const auto& index) {
+            if (count != 3 && count != 4)
+                throw std::invalid_argument("polygon size");
+            BakePolygon p{};
+            p.count = count;
+            Vec authored{};
+            for (unsigned i = 0; i < count; ++i) {
+                const auto [pos, nrm, tex] = index(i);
+                auto uv = tuple<2>(texcoords.at(tex));
+                if (!normalized) {
+                    uv[0] /= width;
+                    uv[1] /= height;
+                }
+                p.vertices[i] = {point(tuple<3>(positions.at(pos)), parents), {uv[0], 1.f - uv[1]}};
+                if (mesh.contains("normals") && !mesh.at("normals").empty()) {
+                    auto n = tuple<3>(mesh.at("normals").at(nrm));
+                    for (const auto& t : parents)
+                        n = Transform{{}, t.angles}.apply(n);
+                    if (std::hypot(n[0], n[1], n[2]) > 0) {
+                        n = block.normal(n);
+                        for (unsigned k = 0; k < 3; ++k)
+                            authored[k] += n[k];
+                    }
+                }
+            }
+            // Use geometric normals for culling. Authored normals disambiguate winding.
+            // Triangulate separately so a folded quad has two accurate facing tests.
+            for (unsigned i = 1; i + 1 < count; ++i) {
+                auto tri = p;
+                tri.count = 3;
+                tri.vertices[1] = p.vertices[i];
+                tri.vertices[2] = p.vertices[i + 1];
+                Vec a{}, b{};
+                for (unsigned k = 0; k < 3; ++k) {
+                    a[k] = tri.vertices[1].position[k] - tri.vertices[0].position[k];
+                    b[k] = tri.vertices[2].position[k] - tri.vertices[0].position[k];
+                }
+                tri.normal = {a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]};
+                if (tri.normal[0] * authored[0] + tri.normal[1] * authored[1] + tri.normal[2] * authored[2] < 0)
+                    for (auto& n : tri.normal)
+                        n = -n;
+                add(tri, material);
+            }
+        };
+        if (indices.is_array()) {
+            for (const auto& poly : indices)
+                emit(static_cast<unsigned>(poly.size()),
+                     [&](unsigned i) { return poly.at(i).get<std::array<unsigned, 3>>(); });
+        } else {
+            const unsigned stride = indices == "tri_list" ? 3 : indices == "quad_list" ? 4 : 0;
+            if (!stride || positions.size() % stride)
+                throw std::invalid_argument("polygon list");
+            for (unsigned base = 0; base < positions.size(); base += stride)
+                emit(stride, [base](unsigned i) { return std::array{base + i, base + i, base + i}; });
+        }
+    }
+    PackBlock finish(const StoreBaked& store, const ResolveModel& resolve) const {
+        PackBlock entry{};
+        auto baked = bakeSixFaces(polygons);
+        auto& style = entry.style;
+        style.bakedFaces = 0;
+        style.bakedOpaqueBoundary = true;
+        style.topLinear = baked.topLinear;
+        style.sideLinear = baked.sideLinear;
+        const bool glass = std::ranges::all_of(polygons, [](const auto& p) { return p.mode == BakeMode::Blend; });
+        for (unsigned d = 0; d < 6; ++d) {
+            const auto& f = baked.faces[d];
+            style.bakedOpaqueBoundary &= f.sealsBoundary && !f.cutout && !f.hasHoles && !glass;
+            if (f.empty)
+                continue;
+            style.bakedFaces |= static_cast<std::int8_t>(1u << d);
+            auto tex = store(f);
+            if (glass || f.translucent) {
+                style.surface = SpanFlags::Translucent;
+                tex |= kFaceGlass;
+            }
+            if (f.cutout || f.hasHoles)
+                tex |= kFaceCutout;
+            style.faces[d] = tex;
+        }
+        if (direct) {
+            const auto textures = resolve(regions);
+            if (textures.size() != regions.size())
+                return entry;
+            auto faces = std::make_shared<BlockModel>();
+            for (std::size_t i = 0; i < polygons.size(); ++i) {
+                const auto& p = polygons[i];
+                const auto& r = regions[i];
+                BlockModelFace face{};
+                face.texture = textures[i] | r.flags | kFaceModelUv;
+                face.doubleSided = p.doubleSided;
+                for (unsigned k = 0; k < 3; ++k) {
+                    face.normal[k] =
+                        static_cast<std::int8_t>(std::lround(std::clamp(p.normal[k], -1.f, 1.f) * 127));
+                    for (unsigned j = 0; j < 4; ++j)
+                        face.corners[j][k] = static_cast<std::int16_t>(std::lround(p.vertices[j].position[k]));
+                }
+                faces->push_back(face);
+            }
+            entry.geometry = std::move(faces);
+        }
+        return entry;
+    }
     void cube(const Json& cube, const Json& bone, std::span<const Transform> parents) {
         auto origin = vec(cube, "origin"), size = tuple<3>(cube.at("size"));
         for (float length : size)
@@ -158,25 +317,12 @@ struct GeometryBaker {
         for (unsigned i = 0; i < 3; ++i)
             center[i] = origin[i] + 0.5f * size[i];
         const Transform local{vec(cube, "pivot", center), vec(cube, "rotation")};
-        const auto transform = [&](Vec p) {
-            p = local.apply(p);
-            for (const auto& parent : parents)
-                p = parent.apply(p);
-            return p;
-        };
-        std::array<std::array<std::int16_t, 3>, 8> points{};
+        std::array<Vec, 8> points{};
         for (unsigned n = 0; n < 8; ++n) {
             Vec v{};
             for (unsigned i = 0; i < 3; ++i)
                 v[i] = origin[i] + ((n & (1u << i)) ? size[i] + inflate : -inflate);
-            v = block.point(transform(v));
-            v[0] += 8;
-            v[2] += 8;
-            for (unsigned i = 0; i < 3; ++i) {
-                if (!std::isfinite(v[i]) || std::abs(v[i]) > 256)
-                    throw std::invalid_argument("cube outside supported volume");
-                points[n][i] = static_cast<std::int16_t>(std::lround(v[i]));
-            }
+            points[n] = point(local.apply(v), parents);
         }
         const auto& uv = cube.at("uv");
         const bool mirror = cube.value("mirror", bone.value("mirror", false));
@@ -214,27 +360,23 @@ struct GeometryBaker {
             rect[1] /= height;
             rect[3] /= height;
             const auto material = materialFor(instances, slot);
-            const auto texture = resolve(material.texture, rect);
-            if (!texture)
-                throw std::invalid_argument("unresolved model texture");
-            BlockModelFace face{};
-            face.texture = texture | material.flags | kFaceModelUv;
-            face.doubleSided = material.doubleSided;
-            const auto base = transform({}), tip = transform(normals[d]);
-            auto normal = block.normal({tip[0] - base[0], tip[1] - base[1], tip[2] - base[2]});
-            for (unsigned i = 0; i < 3; ++i)
-                face.normal[i] = static_cast<std::int8_t>(std::lround(std::clamp(normal[i], -1.f, 1.f) * 127));
-            for (unsigned i = 0; i < 4; ++i)
-                face.corners[i] = points[faceCorners[d][(i + turns) % 4]];
-            if (faces.size() >= 4096)
-                throw std::invalid_argument("block model too large");
-            faces.push_back(face);
+            BakePolygon polygon{};
+            auto normal = Transform{{}, local.angles}.apply(normals[d]);
+            for (const auto& parent : parents)
+                normal = Transform{{}, parent.angles}.apply(normal);
+            polygon.normal = block.normal(normal);
+            for (unsigned i = 0; i < 4; ++i) {
+                polygon.vertices[i] = {
+                    points[faceCorners[d][(i + turns) % 4]],
+                    {rect[0] + ((i == 1 || i == 2) ? rect[2] : 0), rect[1] + (i >= 2 ? rect[3] : 0)}};
+            }
+            add(polygon, material, rect);
         }
     }
 };
 
 bool changesVisual(const Json& components) {
-    for (auto key : {"minecraft:geometry", "minecraft:material_instances", "minecraft:transformation"})
+    for (auto key : {"minecraft:unit_cube", "minecraft:geometry", "minecraft:material_instances", "minecraft:transformation"})
         if (components.contains(key))
             return true;
     return false;
@@ -242,7 +384,8 @@ bool changesVisual(const Json& components) {
 } // namespace
 
 std::map<std::string, PackBlock> bakePackBlocks(std::span<const fs::path> resources,
-                                                std::span<const fs::path> behaviors, const ModelTexture& resolve,
+                                                std::span<const fs::path> behaviors, const ModelSource& source,
+                                                const StoreBaked& store, const ResolveModel& resolve,
                                                 ColorLut::Emissions& emissions) {
     std::map<std::string, Json> blocks, geometry;
     for (const auto& bp : behaviors)
@@ -261,13 +404,15 @@ std::map<std::string, PackBlock> bakePackBlocks(std::span<const fs::path> resour
         const auto components = block.find("components");
         if (components == block.end() || !components->is_object())
             continue;
-        // A rotated display still emits even when its geometry permutations cannot be baked.
+        // The default shape can be baked even when its rotations vary.
         // A state-dependent lamp needs its actual state before it can be marked emissive.
         const auto emitted = components->find("minecraft:light_emission");
-        if (emitted != components->end() && emitted->is_number_integer() &&
-            (!block.contains("permutations") || std::ranges::none_of(block["permutations"], [](const auto& p) {
+        const bool dynamicLight = block.contains("permutations") &&
+            std::ranges::any_of(block["permutations"], [](const auto& p) {
                 return p.contains("components") && p["components"].contains("minecraft:light_emission");
-            }))) {
+            });
+        if (dynamicLight) emissions.emplace(id, 0);
+        else if (emitted != components->end() && emitted->is_number_integer()) {
             const auto level = emitted->get<std::int64_t>();
             if (level >= 0 && level <= 15) emissions.emplace(id, static_cast<std::uint8_t>(level));
         }
@@ -300,41 +445,31 @@ std::map<std::string, PackBlock> bakePackBlocks(std::span<const fs::path> resour
             const auto& c = block.at("components");
             const auto& instances = c.at("minecraft:material_instances");
             const auto transform = BlockTransform(c.value("minecraft:transformation", Json::object()));
-            if (block.contains("permutations") && std::ranges::any_of(block.at("permutations"), [](const auto& p) {
+            const bool permuted =
+                block.contains("permutations") && std::ranges::any_of(block.at("permutations"), [](const auto& p) {
                     return p.contains("components") && changesVisual(p.at("components"));
-                }))
-                continue;
-            const auto& ref = c.at("minecraft:geometry");
-            auto name = ref.is_string() ? ref.get<std::string>() : ref.at("identifier").get<std::string>();
-            PackBlock entry{};
-            entry.style.topLinear = entry.style.sideLinear = {0.5f, 0.5f, 0.5f};
-            if (name == "minecraft:geometry.full_block" && c.contains("minecraft:transformation")) {
-                GeometryBaker baker{instances, resolve, 16.f, 16.f, transform, {}};
+                });
+            const auto ref = c.value("minecraft:geometry", Json("minecraft:geometry.full_block"));
+            const auto name = ref.is_string() ? ref.get<std::string>() : ref.at("identifier").get<std::string>();
+            GeometryBaker baker{instances, source, 16.f, 16.f, transform, {}, {}, !permuted};
+            if (name == "minecraft:geometry.cross") {
+                baker.direct = false;
+                baker.cross();
+            } else if (name == "minecraft:geometry.full_block" || name == "minecraft:unit_cube") {
+                baker.direct &= c.contains("minecraft:transformation");
                 Json faceUvs = Json::object();
                 for (const auto* dir : directions)
                     faceUvs[dir] = {{"uv", {0, 0}}, {"uv_size", {16, 16}}};
                 const Json cube = {{"origin", {-8, 0, -8}}, {"size", {16, 16, 16}}, {"uv", faceUvs}};
                 baker.cube(cube, Json::object(), {});
-                entry.geometry = std::make_shared<BlockModel>(std::move(baker.faces));
-            } else if (name == "minecraft:geometry.full_block") {
-                for (unsigned d = 0; d < 6; ++d) {
-                    auto material = materialFor(instances, directions[d]);
-                    const auto tex = resolve(material.texture, {0, 0, 1, 1});
-                    if (!tex)
-                        throw std::invalid_argument("missing full block texture");
-                    entry.style.faces[d] = tex | material.flags;
-                    if (material.flags & kFaceGlass)
-                        entry.style.surface = SpanFlags::Translucent;
-                }
             } else {
                 const auto it = geometry.find(name);
                 if (it == geometry.end())
                     continue;
                 const auto& g = it->second;
                 const auto& desc = g.at("description");
-                GeometryBaker baker{
-                    instances, resolve, desc.value("texture_width", 16.f), desc.value("texture_height", 16.f),
-                    transform, {}};
+                baker.width = desc.value("texture_width", 16.f);
+                baker.height = desc.value("texture_height", 16.f);
                 if (!(baker.width > 0 && baker.height > 0))
                     continue;
                 std::map<std::string, const Json*> bones;
@@ -343,9 +478,9 @@ std::map<std::string, PackBlock> bakePackBlocks(std::span<const fs::path> resour
                 const auto visibility =
                     ref.is_object() ? ref.value("bone_visibility", Json::object()) : Json::object();
                 for (const auto& [boneName, bone] : bones) {
-                    if (bone->contains("poly_mesh") || bone->contains("texture_meshes"))
+                    if (bone->contains("texture_meshes"))
                         throw std::invalid_argument("mesh type");
-                    if (!bone->contains("cubes"))
+                    if (!bone->contains("cubes") && !bone->contains("poly_mesh"))
                         continue;
                     std::vector<Transform> parents;
                     std::set<std::string> visited;
@@ -369,18 +504,13 @@ std::map<std::string, PackBlock> bakePackBlocks(std::span<const fs::path> resour
                             break;
                         current = ancestor.at("parent").get<std::string>();
                     }
-                    if (visible)
+                    if (visible && bone->contains("poly_mesh")) baker.polyMesh(bone->at("poly_mesh"),parents);
+                    if (visible && bone->contains("cubes"))
                         for (const auto& cube : bone->at("cubes"))
                             baker.cube(cube, *bone, parents);
                 }
-                if (baker.faces.empty())
-                    continue;
-                entry.geometry = std::make_shared<BlockModel>(std::move(baker.faces));
             }
-            if (entry.geometry && !entry.geometry->empty() &&
-                std::ranges::all_of(*entry.geometry,[](const auto& face){return (face.texture & kFaceGlass) != 0;}))
-                entry.style.surface = SpanFlags::Translucent;
-            result.emplace(id, std::move(entry));
+            if (!baker.polygons.empty()) result.emplace(id,baker.finish(store,resolve));
         } catch (const Json::exception&) {
         } catch (const std::logic_error&) {
         }

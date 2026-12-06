@@ -124,7 +124,7 @@ void applyOfflineSky(std::span<SubChunkSnapshot> snapshots, std::int32_t dimensi
         opaque.reserve(snapshot.materialPalette.size());
         for (const auto& material : snapshot.materialPalette) {
             opaque.push_back(!decorBoxShape(material) && !isTorch(material) && !isFenceGate(material) &&
-                !material.ends_with("_wall") && material != "minecraft:wheat" && colors.lookup(material).surface == SpanFlags::Opaque && !colors.model(material));
+                !material.ends_with("_wall") && material != "minecraft:wheat" && colors.blocksLight(material));
         }
         for (std::size_t x = 0; x < kSectionSize; ++x) {
             for (std::size_t z = 0; z < kSectionSize; ++z) {

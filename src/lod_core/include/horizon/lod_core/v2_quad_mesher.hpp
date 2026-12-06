@@ -211,6 +211,7 @@ inline constexpr std::uint32_t kStyleFlagGrass = 1U << 8U;
 inline constexpr std::uint32_t kStyleFlagModelFace = 1U << 9U;
 inline constexpr std::uint32_t kStyleFlagSingleSidedCutout = 1U << 10U;
 inline constexpr std::uint32_t kStyleFlagTorchUv = 1U << 17U; // Keep the shaft on the center of its cutout sprite.
+inline constexpr std::uint32_t kStyleFlagBakedModel = 1U << 18U; // One projection per LOD cell.
 inline constexpr std::uint32_t kStyleFlagNaturalTerrain = 1U << 16U;
 inline constexpr std::uint32_t kStyleFlagFoliage = 1U << 11U;
 inline constexpr std::uint32_t kStyleFlagCrossedPlant = 1U << 5U;

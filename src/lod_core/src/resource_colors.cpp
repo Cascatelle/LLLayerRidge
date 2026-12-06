@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <optional>
 #include <span>
@@ -556,10 +557,10 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
     if (auto flower=faces.find("minecraft:chorus_flower"); flower!=faces.end() && paths.contains("horizon:dead_chorus"))
         flower->second[1]="horizon:dead_chorus"; // Runtime flower meshing selects a single sprite for all six faces.
     if (faces.contains("minecraft:reeds")) faces.try_emplace("minecraft:sugar_cane",faces.at("minecraft:reeds"));
-    for (const auto& [id, keys] : faces) {
+    const auto loadCubeFaces = [&](const std::string& id, const auto& keys) {
         auto result = lookup(id);
         result.faces = {};
-        if (result.surface == SpanFlags::None) continue;
+        if (result.surface == SpanFlags::None) return;
         const bool grass = id == "minecraft:grass" || id == "minecraft:grass_block";
         const bool leaves = isLeafBlock(id);
         for (unsigned face = 0; face < keys.size(); ++face) {
@@ -653,7 +654,9 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
             if (face == 0 && !leaves) result.sideLinear = sample.average;
         }
         if (std::ranges::any_of(result.faces, [](auto face) { return face != 0; })) table.emplace(id, result);
-    }
+    };
+    for (const auto& [id, keys] : faces)
+        if (id.starts_with("minecraft:")) loadCubeFaces(id,keys);
     // Bedrock model UVs can refer to a small rectangle in a large sheet. Crop
     // from the source image before building each 16x16 face and its mip chain.
     using Pixels = std::unique_ptr<stbi_uc, decltype(&stbi_image_free)>;
@@ -661,14 +664,12 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
     std::map<std::string,ModelImage> originals;
     std::map<fs::path,Archive> modelArchives;
     std::map<std::pair<std::string,std::array<float,4>>,std::uint32_t> regions;
-    const auto resolve = [&](const std::string& texture,const std::array<float,4>& rect) -> std::uint32_t {
+    const auto imageFor = [&](const std::string& texture) -> detail::ImageView {
         const auto entry=paths.find(texture);
-        if (entry==paths.end()) return 0;
+        if (entry==paths.end()) return {};
         const auto& name=entry->second;
-        const auto key=std::pair{name,rect};
-        if (const auto it=regions.find(key); it!=regions.end()) return it->second;
         const auto relative=fs::u8path(name);
-        if (relative.has_root_path() || std::ranges::find(relative,fs::path(".."))!=relative.end()) return 0;
+        if (relative.has_root_path() || std::ranges::find(relative,fs::path(".."))!=relative.end()) return {};
         auto [src,inserted]=originals.try_emplace(name);
         auto& original=src->second;
         if (auto source = sources.find(name); inserted && source != sources.end()) {
@@ -702,10 +703,23 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
                 }
             }
         }
+        if (original.pixels) return {{original.pixels.get(),std::size_t(original.width)*original.height*4},
+                                     original.width,original.height};
         const auto fallback=samples.find(name);
-        if (!original.pixels && fallback==samples.end()) return 0;
+        if (fallback==samples.end() || fallback->second.empty()) return {};
+        // Sample mip words are RGBA in increasing byte order on supported Windows targets.
+        const auto* bytes=reinterpret_cast<const std::uint8_t*>(fallback->second.front().mips.data());
+        return {{bytes,16*16*4},16,16};
+    };
+    const auto resolve = [&](const std::string& texture,const std::array<float,4>& rect) -> std::uint32_t {
+        const auto entry=paths.find(texture);
+        if (entry==paths.end()) return 0;
+        const auto key=std::pair{entry->second,rect};
+        if (auto it=regions.find(key); it!=regions.end()) return it->second;
         if (atlas->faces.size()>=65535) return 0;
-        const int w=original.pixels?original.width:16,h=original.pixels?original.height:16;
+        const auto image=imageFor(texture);
+        if (!image) return 0;
+        const int w=image.width,h=image.height;
         if (std::ranges::any_of(rect,[](float n){return !std::isfinite(n) || std::abs(n)>65536;})) return 0;
         const int cw=int(std::clamp(std::ceil(std::abs(rect[2])*w),16.f,256.f));
         const int ch=int(std::clamp(std::ceil(std::abs(rect[3])*h),16.f,256.f));
@@ -717,11 +731,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
             const int sx=coord(rect[0]+(x+.5f)/cw*rect[2],w);
             const int sy=coord(rect[1]+(y+.5f)/ch*rect[3],h);
             auto* dest=rgba.data()+4*(y*cw+x);
-            if (original.pixels) std::copy_n(original.pixels.get()+4*(sy*w+sx),4,dest);
-            else {
-                const auto pixel=fallback->second.front().mips[sy*16+sx];
-                for (unsigned c=0;c<4;++c) dest[c]=static_cast<unsigned char>(pixel>>(8*c));
-            }
+            std::copy_n(image.rgba.data()+4*(sy*w+sx),4,dest);
         }
         atlas->faces.push_back(bakeFrame(rgba.data(),cw,ch,false).mips);
         const auto index=static_cast<std::uint32_t>(atlas->faces.size());
@@ -755,10 +765,43 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
             }
         }
     }
-    for (auto& [id,block] : detail::bakePackBlocks(layers,behaviors,resolve,emissions_)) {
+    const auto resolveModel = [&](std::span<const detail::ModelRegion> faces) {
+        const auto checkpoint=atlas->faces.size();
+        std::vector<std::uint32_t> textures;
+        for (const auto& face : faces) {
+            if (auto slice=resolve(face.texture,face.rect)) textures.push_back(slice);
+            else {
+                // No direct geometry will reference this model's provisional rectangles.
+                atlas->faces.resize(checkpoint);
+                std::erase_if(regions,[&](const auto& pair){return pair.second>checkpoint;});
+                textures.clear();
+                break;
+            }
+        }
+        return textures;
+    };
+    // Compare the actual texels after hashing, including alpha and transparent borders.
+    std::map<std::uint64_t,std::vector<std::uint32_t>> bakedSlices;
+    const auto storeBaked = [&](const detail::BakedFace& face) -> std::uint32_t {
+        std::uint64_t hash=14695981039346656037ULL;
+        for (const auto byte : face.rgba) hash=(hash^byte)*1099511628211ULL;
+        auto& candidates=bakedSlices[hash];
+        for (auto index : candidates) {
+            if (!std::memcmp(atlas->faces[index-1].data(),face.rgba.data(),face.rgba.size())) return index;
+        }
+        if (atlas->faces.size()>=65535) return 0;
+        atlas->faces.push_back(bakeFrame(face.rgba.data(),16,16,false).mips);
+        const auto index=static_cast<std::uint32_t>(atlas->faces.size());
+        candidates.push_back(index);
+        return index;
+    };
+    for (auto& [id,block] : detail::bakePackBlocks(layers,behaviors,imageFor,storeBaked,resolveModel,emissions_)) {
         table[id]=block.style;
         if (block.geometry) models_.emplace(id,std::move(block.geometry));
     }
+    // RP-only blocks still use their block textures if no usable behavior geometry was supplied.
+    for (const auto& [id, keys] : faces)
+        if (!id.starts_with("minecraft:") && !table.contains(id)) loadCubeFaces(id,keys);
     const auto count = table.size();
     replaceOverrides(std::move(table));
     if (!atlas->faces.empty()) atlas_ = std::move(atlas);

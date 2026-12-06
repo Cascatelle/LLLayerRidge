@@ -312,6 +312,7 @@ MaterialStyle ColorLut::lookup(std::string_view material) const {
 
 MaterialStyle ColorLut::tinted(std::string_view material, std::string_view biome) const {
     auto result = lookup(material);
+    if (result.bakedFaces >= 0) return result;
     if (material == "minecraft:waterlily") {
         result.textureTint = linearRgb(lilyPadTint_);
         return result;
@@ -370,6 +371,8 @@ std::uint64_t ColorLut::meshFingerprint() const {
         for (const auto c : value.topLinear) real(c);
         for (const auto c : value.sideLinear) real(c);
         add(static_cast<std::uint8_t>(value.surface));
+        add(static_cast<std::uint8_t>(value.bakedFaces));
+        add(static_cast<std::uint8_t>(value.bakedOpaqueBoundary));
         real(value.alpha);
         for (const auto face : value.faces) add(face);
         for (const auto c : value.textureTint) real(c);
@@ -395,7 +398,7 @@ std::uint64_t ColorLut::meshFingerprint() const {
     };
 
     // Mesh generation revision. Rebuild derived pages while retaining recorded voxels.
-    add(std::uint32_t{17});
+    add(std::uint32_t{18});
     add(v2::photonMaterialFingerprint());
     add(lilyPadTint_);
     size(emissions_);

@@ -99,7 +99,7 @@ void lightGeneratedColumn(std::vector<lod::SubChunkSnapshot>& sections, const lo
         const auto& section = sections[i];
         auto& blocked = solid.emplace_back();
         for (const auto& name : section.materialPalette)
-            blocked.push_back(name != "minecraft:wheat" && name != "minecraft:air" && colors.lookup(name).surface == lod::SpanFlags::Opaque && !colors.model(name));
+            blocked.push_back(name != "minecraft:wheat" && name != "minecraft:air" && colors.blocksLight(name));
         for (int j = 0; j < sectionSize; ++j) {
             const unsigned value = std::min<unsigned>(section.blockLight[j],15);
             if (value > 1) levels[value].push_back(i*sectionSize+j);

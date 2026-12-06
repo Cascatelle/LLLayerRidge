@@ -54,6 +54,10 @@ struct MaterialStyle {
     float alpha{1.0F};
     std::array<std::uint32_t, 6> faces{}; // -X, +X, -Y, +Y, -Z, +Z.
     std::array<float, 3> textureTint{1, 1, 1};
+    // Negative for ordinary materials. Coverage is independent of atlas capacity.
+    std::int8_t bakedFaces{-1};
+    bool bakedOpaqueBoundary{};
+    [[nodiscard]] bool sealsCell() const noexcept { return bakedFaces < 0 || bakedOpaqueBoundary; }
 };
 
 // Return selected, locally installed world/global resource-pack folders in overlay order.
@@ -68,6 +72,10 @@ public:
 
     ColorLut();
     [[nodiscard]] MaterialStyle lookup(std::string_view material) const;
+    [[nodiscard]] bool blocksLight(std::string_view name) const {
+        const auto style = lookup(name);
+        return style.surface == SpanFlags::Opaque && style.sealsCell() && !model(name);
+    }
     [[nodiscard]] std::uint8_t emission(std::string_view material, std::uint8_t shape = 0) const noexcept;
     [[nodiscard]] MaterialStyle tinted(std::string_view material, std::string_view biome) const;
     [[nodiscard]] std::uint64_t meshFingerprint() const;
