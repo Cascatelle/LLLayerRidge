@@ -216,12 +216,12 @@ vec3 horizonZoomEdge(ivec2 pixel, vec3 center) {
 
 BORDER_FOG_GLSL = """
 #ifdef BORDER_FOG
-float horizonBorderFog(vec3 scenePos, vec3 worldDir, bool exportedFront) {
-    if (!exportedFront) return border_fog(scenePos, worldDir);
+float horizonBorderFog(vec3 scenePos, vec3 worldDir) {
     vec4 header = texelFetch(colortex15, ivec2(0), 0);
     if (header.r <= 1.0 || any(notEqual(header.gba, vec3(0.0))))
         return border_fog(scenePos, worldDir);
 
+    // 近景和远景共用帧头半径，不能按像素归属切换雾曲线。
     float distanceXZ = length((scenePos - gbufferModelViewInverse[3].xyz).xz);
     float fog = exp2(-2.4 * distanceXZ * distanceXZ / (header.r * header.r));
 #if defined WORLD_OVERWORLD || defined WORLD_END
@@ -511,7 +511,7 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
 
         // Rain puddles""")
         source = replace_one(source, "= border_fog(position_scene, direction_world);",
-                             "= horizonBorderFog(position_scene, direction_world, hbVisible);")
+                             "= horizonBorderFog(position_scene, direction_world);")
         source = replace_one(source, "        if (is_hand) {\n            ao = 1.0;", """        if (is_hand || hbVisible) {
             ao = hbVisible ? 1.0 - 0.58 * float(uint(max(hb.z, 0.0)) >> 16) / 255.0 : 1.0;""")
         return source
@@ -561,7 +561,7 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
         = view_to_scene_space(back_position_view)""")
         # c0 已使用远景深度，保留 c1 原版大气／体积光混合，不按像素归属跳过。
         return replace_one(source, "        border_fog(front_position_scene, direction_world)",
-                           "        horizonBorderFog(front_position_scene, direction_world, hb.frontZ > 0.0)")
+                           "        horizonBorderFog(front_position_scene, direction_world)")
     raise ValueError("Unsupported shader " + name)
 
 
