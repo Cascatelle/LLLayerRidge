@@ -8,6 +8,7 @@
 #include "rd_bridge/live/clear_depth_probe.hpp"
 #include "rd_bridge/live/metadata_budget.hpp"
 #include "rd_bridge/live/lod_projection.hpp"
+#include "rd_bridge/live/voxy_camera_history.hpp"
 #include "rd_bridge/probe/hook_activity.hpp"
 #include <thread>
 #include "rd_bridge/live/d3d12_render_bridge.hpp"
@@ -56,6 +57,33 @@ Matrix4 storeMatrix(const XMMATRIX& m) {
     Matrix4 out{};
     std::memcpy(out.data(), f.m, sizeof(out));
     return out;
+}
+
+void testVoxyCameraHistory() {
+    VoxyCameraHistory history;
+    for (unsigned p=8; p<=12; ++p) {
+        auto c = std::make_shared<CameraState>();
+        c->view = storeMatrix(XMMatrixRotationY(0.15F*float(p-8)));
+        c->proj[0] = c->proj[5] = 1;
+        history.record(p,c);
+        history.samples[p % history.samples.size()].serial = 300+p;
+    }
+    const auto feedback = [&](unsigned serial, unsigned matched) {
+        const auto& m = history.at(matched,0)->clear->view;
+        return horizon::render::v2::VoxyCameraFeedback{serial,{-m[2],-m[6],-m[10]},{1.001F,1}};
+    };
+    require(history.select(12,history.lag)->present == 11, "Legacy timing starts with the measured Arke lag");
+    history.observe(13,feedback(312,10));
+    require(history.lag == 2 && history.focalScale[0] == 1.001F, "Delayed GPU feedback selects the matching present");
+    history.observe(14,feedback(311,11));
+    require(history.lag == 0, "A genuine same-present camera can be selected");
+    auto intermediate = feedback(310,9);
+    intermediate.forward = {0,1,0};
+    history.observe(15,intermediate);
+    require(history.lag == 0 && history.uncertainUntil == 17, "An unobserved intermediate pose requires guard, not a phase change");
+    require(history.select(15,1)->present == 12 && !history.select(18,1), "A skipped present falls back only to fresh history");
+    history = {};
+    require(!history.select(12,1), "Pack, world and F9 resets discard all pose candidates");
 }
 
 Matrix4 makeRhReverseZ(const Matrix4& sceneProj, float n, float f) {
@@ -2979,9 +3007,9 @@ void testV2B1B2B3() {
                 spRenderer.recordPass(gpu.list.Get(), frame, attSp, oSp, gpu.queue.Get());
                 gpu.runAndWait();
                 spRenderer.collectCompleted(attSp.submissionFence);
-                return layer(spTarget.Get())[1];
+                return layer(spTarget.Get());
             };
-            const auto still = projectionHeader(vSp.view);
+            const auto still = projectionHeader(vSp.view)[1];
             unsigned largest = unsigned(std::max_element(still.begin(),still.begin()+3)-still.begin());
             require(std::abs(still[largest]/bed[1][largest]-1.06F) < 1e-5F,
                     "Same-frame Voxy must use every pixel of the native field of view");
@@ -2989,25 +3017,67 @@ void testV2B1B2B3() {
             XMStoreFloat4x4(&rotated, viewM * XMMatrixRotationY(0.2F));
             auto otherView = vSp.view;
             std::memcpy(otherView.data(), &rotated, sizeof(rotated));
-            const auto moving = projectionHeader(otherView);
-            require(moving[largest] < still[largest] && moving[largest] >= still[largest]/1.601F,
-                    "Different capture orientations require a bounded angular guard");
+            const auto moving = projectionHeader(otherView)[1];
+            require(moving[largest] < still[largest], "Mouse motion widens the export");
+            // Test the actual GPU header against four corners on both sides of a 30-degree reversal.
+            const auto savedView = vSp;
+            vSp.view = storeMatrix(XMMatrixIdentity());
+            const auto wide = XMMatrixPerspectiveFovRH(XMConvertToRadians(70.0F),16.0F/9.0F,1,8192);
+            vSp.proj = storeMatrix(wide);
+            vSp.lodProjReverseZ = makeRhReverseZ(vSp.proj,1,8192);
+            for (const float turn : {15.0F,30.0F,-30.0F}) {
+                const auto header = projectionHeader(storeMatrix(XMMatrixRotationY(XMConvertToRadians(turn))));
+                const auto axis = [&](unsigned index) {
+                    const auto& h = header[index];
+                    const unsigned s = static_cast<unsigned>(-1024-h[3]);
+                    return XMVectorSet(s&1 ? -h[0]:h[0],s&2 ? -h[1]:h[1],s&4 ? -h[2]:h[2],0);
+                };
+                for (float delta : {turn,-turn}) for (float x : {-1.f,1.f}) for (float y : {-1.f,1.f}) {
+                    const auto ray = XMVector3TransformNormal(XMVectorSet(x/vSp.proj[0],y/vSp.proj[5],-1,0),
+                                                              XMMatrixRotationY(XMConvertToRadians(delta)));
+                    const float w = XMVectorGetX(XMVector3Dot(ray,axis(3)));
+                    require(w>0 && std::abs(XMVectorGetX(XMVector3Dot(ray,axis(1))))<w &&
+                            std::abs(XMVectorGetX(XMVector3Dot(ray,axis(2))))<w,
+                            "Guard must contain all four corners during a fast reversal");
+                }
+            }
+            for (int i=0; i<2; ++i) projectionHeader(vSp.view);
+            require(projectionHeader(vSp.view)[1][0] == vSp.proj[0], "Stationary guard returns to exactly 1:1 in three frames");
+            vSp = savedView;
             // Feed a completed Photon frame through a genuine 1x1 RT -> readback copy.
             ComPtr<ID3D12DescriptorHeap> timingHeap;
             check(gpu.device->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&timingHeap)), "Timing RTV heap");
             const auto timingRtv = timingHeap->GetCPUDescriptorHandleForHeapStart();
             attSp.shaderpackTimingState = D3D12_RESOURCE_STATE_RENDER_TARGET;
             attSp.shaderpackIdentity = 17;
-            auto sampleTiming = [&](const std::array<float,4>& packet) {
+            auto sampleTiming = [&](const std::array<float,4>& packet, bool withCamera = false) {
                 auto clear = spClr;
                 std::copy(packet.begin(),packet.end(),clear.Color);
-                auto timingTexture = makeTex(gpu.device.Get(), 1, 1, clear.Format, 1,
-                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, &clear);
+                auto timingTexture = makeTex(gpu.device.Get(), withCamera ? 2 : 1, 1, clear.Format, 1,
+                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST, &clear);
                 gpu.device->CreateRenderTargetView(timingTexture.Get(), nullptr, timingRtv);
                 attSp.shaderpackTiming = timingTexture.Get();
                 check(gpu.alloc->Reset(), "Reset timing allocator");
                 check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset timing list");
-                gpu.list->ClearRenderTargetView(timingRtv,packet.data(),0,nullptr);
+                // Supply real texels: a two-pixel camera packet has two distinct values.
+                D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_UPLOAD};
+                D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER,0,256,1,1,1,DXGI_FORMAT_UNKNOWN,
+                                         {1,0},D3D12_TEXTURE_LAYOUT_ROW_MAJOR,D3D12_RESOURCE_FLAG_NONE};
+                ComPtr<ID3D12Resource> upload;
+                check(gpu.device->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_GENERIC_READ,
+                    nullptr,IID_PPV_ARGS(&upload)), "Create camera packet upload");
+                const std::array<std::array<float,4>,2> texels{packet,{1,1,0.81F,1.54F}};
+                void* mapped{};
+                check(upload->Map(0,nullptr,&mapped), "Map camera packet");
+                std::memcpy(mapped,texels.data(),sizeof(texels));
+                upload->Unmap(0,nullptr);
+                D3D12_TEXTURE_COPY_LOCATION src{upload.Get(),D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT};
+                src.PlacedFootprint.Footprint = {clear.Format,withCamera ? 2u : 1u,1,1,256};
+                D3D12_TEXTURE_COPY_LOCATION dst{timingTexture.Get(),D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+                gpu.list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+                D3D12_RESOURCE_BARRIER ready{};
+                ready.Transition = {timingTexture.Get(),0,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_RENDER_TARGET};
+                gpu.list->ResourceBarrier(1,&ready);
                 attSp.submissionFence = gpu.nextFence + 1;
                 spRenderer.recordPass(gpu.list.Get(), vSp, attSp, oSp, gpu.queue.Get());
                 gpu.runAndWait();
@@ -3017,6 +3087,7 @@ void testV2B1B2B3() {
             const float serial = layer(spTarget.Get())[4][2];
             sampleTiming({serial, 100, -0.75F, -8192});
             const auto timed = sampleTiming({serial + 1, 101, -0.75F, -8192});
+            require(!spRenderer.shaderpackCameraFeedback(17).serial, "Old 1x1 packet cannot advertise a camera");
             const auto expectedPhase = [](float step) {
                 const float v = 102.0F*step + 0.5F;
                 return (2.0F*(v-std::floor(v))-1.0F)/float(W)/0.75F;
@@ -3024,6 +3095,10 @@ void testV2B1B2B3() {
             require(timed[5][0] == 0.75F && std::abs(timed[5][1]-expectedPhase(1.3247179572F)) < 1e-7F &&
                     std::abs(timed[5][2]-expectedPhase(1.7548776662F)) < 1e-7F,
                     "TAAU must rasterize the actual Photon frame in its scaled viewport");
+            sampleTiming({serial + 2,102,0,-8192},true);
+            const auto measured = spRenderer.shaderpackCameraFeedback(17);
+            require(measured.serial == static_cast<unsigned>(serial+2) && measured.forward[2] == -1 &&
+                    measured.focal == std::array<float,2>{0.81F,1.54F}, "New second texel carries exact focal lengths and facing");
             ++attSp.shaderpackIdentity;
             const auto cold = sampleTiming({0,0,0,0});
             require(cold[5] == std::array<float,4>{1,0,0,-4097}, "A different pack cannot inherit the previous clock");
@@ -3773,6 +3848,7 @@ void testV2BridgeQueueAndFeedback() {
 
 int main() {
     try {
+        testVoxyCameraHistory();
         testMaintenancePanel();
         testPanelQualitySettings();
         testTrackerLifetime();

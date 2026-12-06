@@ -136,7 +136,11 @@ class ArchiveTests(unittest.TestCase):
             with ZipFile(out) as z:
                 self.assertIsNone(z.testzip())
                 self.assertEqual(len(z.namelist()),len(set(z.namelist())))
-                self.assertIn("size.buffer.colortex21 = 1 1",shader(z,"shaders.properties"))
+                self.assertIn("size.buffer.colortex21 = 2 1",shader(z,"shaders.properties"))
+                timing = shader(z,"include/horizon/timing.glsl")
+                self.assertIn("int(gl_FragCoord.x) == 1",timing)
+                self.assertIn("gbufferProjection[0][0],gbufferProjection[1][1]",timing)
+                self.assertIn("float(frameCounter), mode, -8192.0",timing)
                 inspect(z)
             with self.assertRaisesRegex(ValueError,"unused output"):
                 adapter.build(Path(raw),out)

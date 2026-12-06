@@ -12,6 +12,12 @@
 
 namespace horizon::render::v2 {
 
+struct VoxyCameraFeedback {
+    std::uint32_t serial{};
+    std::array<float,3> forward{};
+    std::array<float,2> focal{};
+};
+
 // LLLayerRidge 2.0 GPU-driven voxel renderer:
 // - Compact 8-byte quads in a paged Mega-Buffer with fence-gated recycling
 // - Zero-input-layout vertex pulling (SV_VertexID)
@@ -60,6 +66,8 @@ public:
 
     [[nodiscard]] MegaBufferStats megaBufferStats() const noexcept;
     [[nodiscard]] GpuFrameStats lastFrameStats() const noexcept;
+    [[nodiscard]] std::uint32_t shaderpackExportSerial() const noexcept;
+    [[nodiscard]] VoxyCameraFeedback shaderpackCameraFeedback(std::uint64_t identity) const noexcept;
     [[nodiscard]] std::optional<GpuFrameStats> takeCaptureStats() noexcept;
     [[nodiscard]] std::vector<PageMissRequest> takePageRequests();
     [[nodiscard]] std::size_t residentNodeCount() const noexcept;

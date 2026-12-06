@@ -52,7 +52,8 @@ struct FrameViewContext {
     bool deferredLighting{};
     // The live bridge can switch pipelines while retaining the same GPU renderer.
     std::optional<RenderMode> activeRenderMode;
-    std::optional<Matrix4> shaderpackReferenceView; // Independently paired depthtex0 draw.
+    std::optional<Matrix4> shaderpackReferenceView; // Newest host view, potentially ahead of the export.
+    bool shaderpackUncertainView{};
 };
 
 struct HostFrameAttachments {
@@ -82,7 +83,7 @@ struct HostFrameAttachments {
     bool shaderpackMaterialIds{}; // Single-texture opt-in. Legacy packs receive v1 kinds.
     ID3D12Resource* shaderpackTranslucentTarget{};
     D3D12_CPU_DESCRIPTOR_HANDLE shaderpackTranslucentRtv{};
-    ID3D12Resource* shaderpackTiming{}; // Optional 1x1 Photon phase feedback at splice entry.
+    ID3D12Resource* shaderpackTiming{}; // 1x1 phase or 2x1 phase and camera, sampled at splice entry.
     D3D12_RESOURCE_STATES shaderpackTimingState{};
     std::uint64_t shaderpackIdentity{};
 };

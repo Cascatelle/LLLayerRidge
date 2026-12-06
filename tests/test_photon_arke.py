@@ -104,7 +104,7 @@ class PhotonPackTests(unittest.TestCase):
 
     def test_same_frame_raster_contract(self):
         properties = self.shader(self.dual, "shaders.properties")
-        self.assertIn("size.buffer.colortex21 = 1 1", properties)
+        self.assertIn("size.buffer.colortex21 = 2 1", properties)
         self.assertIn("vec2(jitter_x / viewWidth, jitter_y / viewWidth)", properties)
         timing = self.shader(self.dual, "include/horizon/timing.glsl")
         self.assertIn("mode = -taau_render_scale", timing)

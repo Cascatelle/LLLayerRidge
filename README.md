@@ -79,13 +79,13 @@ py -3 tools/prepare_arke_shader.py ComplementaryReimagined_r5.9.3.zip Complement
 py -3 tools/prepare_arke_shader.py BSL_v10.1.1.zip BSL-v10.1.1-3LR.zip
 ```
 
-Bliss 2.1.2（Chocapic13 edit）读取虚拟 Distant Horizons 深度。iterationRP Alpha 0.8.31 读取虚拟 Voxy 地形与水体，原包的超分辨率、曝光缓冲随适配包迁至 24–29。两者的 1×1 反馈模式为 0。可用 `--pack photon|bliss|iterationrp|complementary|bsl` 核对包系列。Photon 支持 `--mode legacy`，旧版 Bliss + Clrwl 1.0.5 和 iterationRP Alpha 0.8.15 保留各自原有的单纹理适配。三个专用制包脚本仍可使用。
+Bliss 2.1.2（Chocapic13 edit）读取虚拟 Distant Horizons 深度。iterationRP Alpha 0.8.31 读取虚拟 Voxy 地形与水体，原包的超分辨率、曝光缓冲随适配包迁至 24–29。两者的反馈时钟模式为 0。可用 `--pack photon|bliss|iterationrp|complementary|bsl` 核对包系列。Photon 支持 `--mode legacy`，旧版 Bliss + Clrwl 1.0.5 和 iterationRP Alpha 0.8.15 保留各自原有的单纹理适配。三个专用制包脚本仍可使用。
 
 ComplementaryReimagined r5.9.3 和 BSL v10.1.1 使用各自原生的 Voxy 材质与水面着色，读取 3LR 导出的线性水深。Complementary 将原有的远景阴影和反射缓冲迁至 24、25。BSL 保留 16 号缓冲中的预乘水面颜色。两者先合成远景，再由游戏绘制前方的玻璃、雨滴和粒子。
 
 默认生成适用于 Arke 0.1.9 的双纹理 Voxy 包。Photon 保留 `colortex15` 合并深度和 `colortex16` 水体材质。3LR 分别向 `colortex17`、`18` 导出不透明地形和透明表面，保留水底、水面各自的线性深度。Photon 使用原生 Voxy 材质、云、AO、水反射和 TAA。`colortex19`、`20` 分别保存重投影后的不透明深度与最前表面深度。按 F9 关闭时，解包阶段逐通道复制原版 G-Buffer，并将这两张深度图置为 1。
 
-双纹理包用一张 1×1 的 `colortex21` 回传导出序号、Photon 帧号和 TAA/TAAU 模式。两张原始纹理第 0 行的第 5 个索引存放视口比例、实际 NDC 抖动及标记 `-4097`，第 6 个索引存放导出眼位及标记 `-4098`。相机、视口和抖动对齐时直接读取对应像素。进入世界或切换光影包后先等待连续的有效相机样本；已导出的帧若与 Photon 的视口或矩阵有偏差，则按帧头重投影。
+双纹理包使用 2×1 RGBA32F 的 `colortex21`。首像素沿用 1×1 旧包的导出序号、帧号、TAA/TAAU 模式和标记；第二个像素回传八面体编码的相机朝向与水平、垂直投影系数。3LR 按导出序号匹配相机，旧包仍可使用原有时钟。两张原始纹理第 0 行的第 5 个索引存放视口比例、实际 NDC 抖动及标记 `-4097`，第 6 个索引存放导出眼位及标记 `-4098`。相机、视口和抖动对齐时直接读取对应像素。转头时 3LR 按最近几帧的旋转为两侧留出余量，并使用同一个偏移视锥裁剪和绘制。停下后最多三帧收回余量，视口或抖动有差异时由光影包按帧头重投影。
 
 双纹理协议只在 `colortex17 main` 和 `colortex18 main` 分别以 `(0.125, 0.25, 0.5, 0)`、`(0.125, 0.25, 0.75, 0)` 清屏时启用。两张 RGBA32F 的 R 通道保存 RGB24，G 通道从低到高保存八面体法线的两个字节、4 位天光和 4 位方块光。B 通道从低到高保存材质 ID、AO（透明层为 alpha）和标志字节。A 通道保存以格为单位的线性轴向深度。第 0 行前五个像素是两张图共用的帧头，依次保存半径、裁剪空间 X/Y/W 三个轴以及 `(2, 上一帧半径, 帧序号, -4096)`。解包使用 Arke 默认的附件翻页。
 

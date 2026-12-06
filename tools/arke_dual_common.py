@@ -19,7 +19,7 @@ def archive_digest(path):
 
 
 FORMATS = asset("buffers.glsl")
-FEEDBACK_SIZE = "\nsize.buffer.colortex21 = 1 1\n"
+FEEDBACK_SIZE = "\nsize.buffer.colortex21 = 2 1\n"
 VERTEX = """#version 400 compatibility
 void main() { gl_Position = vec4(gl_Vertex.xy * 2.0 - 1.0, 0.0, 1.0); }
 """

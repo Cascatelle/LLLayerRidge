@@ -7,6 +7,7 @@
 #include "rd_bridge/live/clear_depth_probe.hpp"
 #include "rd_bridge/live/metadata_budget.hpp"
 #include "rd_bridge/live/lod_projection.hpp"
+#include "rd_bridge/live/voxy_camera_history.hpp"
 #include <unordered_set>
 
 #include <Windows.h>
@@ -387,11 +388,7 @@ struct D3d12RenderBridge::Impl {
     std::unordered_map<const void*, IDXGISwapChain*> swapAliases;
     IDXGISwapChain* mainSwap{};
     std::uint64_t mainPresentCount{};
-    struct VoxyCameraSample {
-        std::uint64_t present{}, input{}, generation{};
-        std::shared_ptr<const CameraState> clear, depth;
-    };
-    std::array<VoxyCameraSample,2> voxyCameras{};
+    VoxyCameraHistory voxyCameras;
     std::condition_variable_any queueSpace;
     std::deque<std::vector<lod::TileUpdate>> pending;
     std::size_t pendingCount{};
@@ -431,6 +428,7 @@ struct D3d12RenderBridge::Impl {
         const auto epoch = requestedEpoch.load();
         if (worldEpoch == epoch) return;
         worldEpoch = epoch;
+        voxyCameras = {};
         ++tileGeneration;
         lastEmptyModeCheck = 0;
         lastTerrainWork = TerrainWork::None;
@@ -908,7 +906,7 @@ struct D3d12RenderBridge::Impl {
             if (found == resources.end()) continue;
             if (found->second.name == AttachmentName::VoxyTiming) {
                 const auto& desc = found->second.desc;
-                if (desc.Width == 1 && desc.Height == 1 && desc.MipLevels == 1 && desc.SampleDesc.Count == 1 &&
+                if ((desc.Width == 1 || desc.Width == 2) && desc.Height == 1 && desc.MipLevels == 1 && desc.SampleDesc.Count == 1 &&
                     desc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT) {
                     for (auto& slot : recording(list).timing) {
                         if (slot.resource.Get() == transition.pResource) break;
@@ -1173,6 +1171,8 @@ struct D3d12RenderBridge::Impl {
         ComPtr<ID3D12Resource> packTiming;
         D3D12_RESOURCE_STATES timingState{};
         std::optional<render::Matrix4> packReferenceView;
+        bool uncertainPackView{};
+        std::array<float,2> packFocalScale{1,1};
         bool consumePackInput{};
         CameraState cam{};
         std::int64_t depthCameraQpc{};
@@ -1290,19 +1290,28 @@ struct D3d12RenderBridge::Impl {
                     return sample && sample->inLevel && sample->worldEpoch == cam.worldEpoch &&
                            sample->qpc <= cam.qpc && cam.qpc - sample->qpc < state->frequency / 2;
                 };
-                if (packTiming && packTranslucent) {
-                    // Arke 0.1.9 supplies the preceding present's Bedrock view, FOV and
-                    // eye to Photon. The clear and depth snapshots in this list are newer.
-                    auto& current = state->voxyCameras[present % 2];
-                    const auto& prior = state->voxyCameras[(present + 1) % 2];
+                if (packTranslucent) {
+                    auto& history = state->voxyCameras;
                     const bool currentValid = paired(recordedCamera) && recordedCamera->drawLod &&
                                               cam.drawLod && state->drawPermitted;
-                    current = currentValid ? VoxyCameraSample{present, packInput->identity, state->resourceGeneration,
-                                                              recordedCamera, plan->depthCamera} : VoxyCameraSample{};
-                    const bool consecutive = currentValid && prior.present + 1 == present &&
-                        prior.input == current.input && prior.generation == current.generation && paired(prior.clear);
-                    recordedCamera = consecutive ? prior.clear : nullptr;
-                    if (consecutive && paired(prior.depth)) packReferenceView = prior.depth->view;
+                    if (!currentValid || history.identity != packInput->identity || history.generation != state->resourceGeneration)
+                        history = {};
+                    if (currentValid) {
+                        history.identity = packInput->identity;
+                        history.generation = state->resourceGeneration;
+                        packReferenceView = recordedCamera->view;
+                        history.record(present,recordedCamera);
+                        if (state->gpu && state->gpu->v2Renderer && packTiming)
+                            history.observe(present,state->gpu->v2Renderer->shaderpackCameraFeedback(history.identity));
+                        const auto* match = history.select(present,history.lag);
+                        const bool validMatch = match && paired(match->clear);
+                        if (validMatch) recordedCamera = match->clear;
+                        uncertainPackView = !packTiming || !validMatch || match->present+history.lag != present ||
+                                            !history.at(present,1) || present <= history.uncertainUntil;
+                        packFocalScale = history.focalScale;
+                    } else {
+                        recordedCamera.reset();
+                    }
                 }
                 const bool pairedCamera = paired(recordedCamera);
                 if (plan->mode == RenderMode::ArkeShaderpack && !pairedCamera) {
@@ -1356,6 +1365,7 @@ struct D3d12RenderBridge::Impl {
         ID3D12GraphicsCommandList* injectedList{};
         std::uint64_t nextFenceValue{};
         bool recordedOk = false;
+        std::uint32_t packExportSerial{};
         TerrainWork terrainWork = TerrainWork::None;
 
         try {
@@ -1553,6 +1563,7 @@ struct D3d12RenderBridge::Impl {
                     att.shaderpackTarget = packInput->texture.Get();
                     if (packTranslucent) {
                         view.shaderpackReferenceView = packReferenceView;
+                        view.shaderpackUncertainView = uncertainPackView;
                         att.shaderpackIdentity = packInput->identity;
                         att.shaderpackTiming = packTiming.Get();
                         att.shaderpackTimingState = timingState;
@@ -1565,6 +1576,10 @@ struct D3d12RenderBridge::Impl {
                 view.proj = cam.proj;
                 view.invProj = cam.invProj;
                 view.lodProjReverseZ = makeLodProjReverseZ(cam.proj, cfg.lodNear, effectiveLodFar);
+                if (packTranslucent) {
+                    view.lodProjReverseZ[0] *= packFocalScale[0];
+                    view.lodProjReverseZ[5] *= packFocalScale[1];
+                }
                 view.cameraPosDouble = cam.cameraPosDouble;
                 view.depthCameraQpc = depthCameraQpc;
                 view.latestCameraQpc = cam.qpc;
@@ -1650,7 +1665,10 @@ struct D3d12RenderBridge::Impl {
                         }
                     }
                     v2Opts.retainCaptureStats = att.inspectLodDepthContext != nullptr;
+                    const auto priorSerial = ctx.v2Renderer->shaderpackExportSerial();
                     ctx.v2Renderer->recordPass(cmd, view, att, v2Opts, queue);
+                    if (packTranslucent && ctx.v2Renderer->shaderpackExportSerial() != priorSerial)
+                        packExportSerial = ctx.v2Renderer->shaderpackExportSerial();
                     if (att.inspectLodDepthContext)
                         ctx.clearDepthSample->recordColor(cmd);
                 } else {
@@ -1672,6 +1690,11 @@ struct D3d12RenderBridge::Impl {
             recordedOk = true;
 
             std::lock_guard lock(gate);
+            if (packExportSerial &&
+                state->voxyCameras.identity == packInput->identity && state->worldEpoch == cam.worldEpoch) {
+                auto& samples = state->voxyCameras.samples;
+                samples[present % samples.size()].serial = packExportSerial;
+            }
             state->uploaded = tileCountNow;
             state->uploadedEpoch = cam.worldEpoch;
             state->lastSamples = plan->depthTarget.samples;

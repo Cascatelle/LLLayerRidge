@@ -160,10 +160,8 @@ Matrix4 storeMatrix(const XMMATRIX& src) {
 // Cover the incoming screen edges even when the shaderpack sample and the
 // recorded pass are separated by a frame of camera rotation. Both projections
 // are camera-relative; translating the eye must not change the angular margin.
-std::array<float,2> shaderpackGuard(const FrameViewContext& view, const Matrix4* previousView, bool virtualVoxy) {
-    if (virtualVoxy && (!previousView || *previousView == view.view)) return {1.0F,1.0F};
-    const float minimum = virtualVoxy ? 1.0F : 1.06F;
-    std::array<float,2> extent{minimum, minimum};
+std::array<float,2> legacyShaderpackGuard(const FrameViewContext& view, const Matrix4* previousView) {
+    std::array<float,2> extent{1.06F, 1.06F};
     if (previousView) {
         auto previousRotation = loadMatrix(*previousView);
         previousRotation.r[3] = XMVectorSet(0,0,0,1);
@@ -176,15 +174,71 @@ std::array<float,2> shaderpackGuard(const FrameViewContext& view, const Matrix4*
             XMFLOAT4 clip;
             XMStoreFloat4(&clip,XMVector4Transform(XMVectorSetW(rotated,0.0F),proj));
             const auto w = std::max(0.0001F,clip.w);
-            const auto margin = [virtualVoxy](float ratio) {
-                return virtualVoxy ? 1.0F + 1.1F * std::max(0.0F, ratio - 1.0F) : 0.04F + ratio;
-            };
-            extent[0] = std::max(extent[0],margin(std::abs(clip.x)/w));
-            extent[1] = std::max(extent[1],margin(std::abs(clip.y)/w));
+            extent[0] = std::max(extent[0],0.04F+std::abs(clip.x)/w);
+            extent[1] = std::max(extent[1],0.04F+std::abs(clip.y)/w);
         }
     }
     return {1.0F/std::min(extent[0],1.6F),1.0F/std::min(extent[1],1.6F)};
 }
+
+struct VoxyGuard {
+    // Extra NDC beyond left, right, bottom and top. Retain two intervals to cover
+    // a duplicate host pose, a missed sample or a mouse direction reversal.
+    using Margins = std::array<float,4>;
+    std::array<Margins,2> recent{};
+    std::uint64_t identity{};
+
+    void apply(Matrix4& projection, const FrameViewContext& view, const Matrix4* previous) {
+        const auto proj = loadMatrix(projection);
+        const auto rotation = [](const Matrix4& m) {
+            auto r = loadMatrix(m);
+            r.r[3] = XMVectorSet(0,0,0,1);
+            return r;
+        };
+        Margins current{};
+        const auto include = [&](const Matrix4* pose, bool incoming) {
+            if (!pose) return;
+            const auto from = rotation(*pose), to = rotation(view.view);
+            // Ignore translation and roundoff on a still camera.
+            bool moved{};
+            for (unsigned c=0; c<3; ++c) for (unsigned r=0; r<3; ++r)
+                moved |= std::abs((*pose)[4*r+c]-view.view[4*r+c]) > 1e-5F;
+            if (!moved) return;
+            const auto relative = XMMatrixTranspose(from)*to;
+            const auto invProj = XMMatrixInverse(nullptr,proj);
+            for (float x : {-1.0F,1.0F}) for (float y : {-1.0F,1.0F}) {
+                const auto ray = XMVector3TransformCoord(XMVectorSet(x,y,0.5F,1),invProj);
+                for (bool reverse : {false,true}) {
+                    const auto rotated = XMVector3TransformNormal(ray,reverse ? XMMatrixTranspose(relative) : relative);
+                    XMFLOAT4 p;
+                    XMStoreFloat4(&p,XMVector4Transform(XMVectorSetW(rotated,0),proj));
+                    const float w = std::max(0.0001F,p.w);
+                    const Margins sides{-p.x/w,p.x/w,-p.y/w,p.y/w};
+                    for (unsigned i=0; i<4; ++i) {
+                        const float gain = incoming && !reverse ? 1.15F : 1.04F;
+                        current[i] = std::max(current[i],0.06F+gain*std::max(0.0F,sides[i]-1));
+                    }
+                }
+            }
+        };
+        include(previous,false);
+        if (view.shaderpackReferenceView) include(&*view.shaderpackReferenceView,true);
+        Margins guard{};
+        for (unsigned i=0; i<4; ++i)
+            guard[i] = std::min(9.0F,std::max({current[i], recent[0][i], recent[1][i]*0.5F,
+                                                view.shaderpackUncertainView ? 0.06F : 0.0F}));
+        recent[1] = recent[0];
+        recent[0] = current;
+        // Map the whole off-centre interval [-1-low,1+high] back to clip [-w,w].
+        for (unsigned c=0; c<2; ++c) {
+            const float low = guard[2*c], high = guard[2*c+1];
+            if (low == 0 && high == 0) continue;
+            const float scale = 2.0F/(2.0F+low+high), offset = 0.5F*(low-high)*scale;
+            for (unsigned r=0; r<4; ++r)
+                projection[4*r+c] = scale*projection[4*r+c] + offset*projection[4*r+3];
+        }
+    }
+};
 
 // Extract 6 inward-pointing normalized frustum planes for row-vector mul(v, viewProj) with D3D Z in [0, 1].
 // Reverse-Z only swaps what 0 and w mean, so the six clip inequalities are identical; no mode flag is needed.
@@ -754,6 +808,8 @@ struct V2GpuRenderer::Impl {
     std::uint32_t exportSerial{};
     float previousExportRadius{};
     std::array<float,4> timingPacket{};
+    std::array<float,4> timingCamera{};
+    VoxyGuard voxyGuard;
     std::uint64_t timingIdentity{}, timingFence{};
 
     // Photon reports its own clock and mode. Never substitute presentation count:
@@ -775,6 +831,9 @@ struct V2GpuRenderer::Impl {
 
     void readTiming(ID3D12GraphicsCommandList* list, const HostFrameAttachments& att, FrameReadbackSlot& slot) {
         if (!att.shaderpackTiming) return;
+        const auto desc = att.shaderpackTiming->GetDesc();
+        if ((desc.Width != 1 && desc.Width != 2) || desc.Height != 1 ||
+            desc.Format != DXGI_FORMAT_R32G32B32A32_FLOAT) return;
         if (!slot.timingReadback)
             slot.timingReadback = makeBuffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
                                              D3D12_RESOURCE_STATE_COPY_DEST);
@@ -785,7 +844,8 @@ struct V2GpuRenderer::Impl {
         src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         dst.pResource = slot.timingReadback.Get();
         dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT,1,1,1,D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
+        const auto width = static_cast<UINT>(src.pResource->GetDesc().Width);
+        dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT,width,1,1,D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
         auto barrier = transition(src.pResource, att.shaderpackTimingState, D3D12_RESOURCE_STATE_COPY_SOURCE);
         const bool change = !(att.shaderpackTimingState & D3D12_RESOURCE_STATE_COPY_SOURCE);
         if (change) list->ResourceBarrier(1, &barrier);
@@ -1733,9 +1793,18 @@ struct V2GpuRenderer::Impl {
         }
         if (attachments.shaderpackTarget) {
             // 给光影重投影留出边缘余量；裁剪、绘制和投影帧头使用同一个矩阵。
-            const auto* reference = timedVoxy && view.shaderpackReferenceView ? &*view.shaderpackReferenceView :
-                                    hasPrevFrameDepth ? &prevView : nullptr;
-            const auto guardScale = shaderpackGuard(view, reference, timedVoxy);
+            const auto* previous = hasPrevFrameDepth ? &prevView : nullptr;
+            std::array<float,2> guardScale{1,1};
+            if (timedVoxy) {
+                if (!previous || voxyGuard.identity != attachments.shaderpackIdentity) {
+                    voxyGuard = {};
+                    voxyGuard.identity = attachments.shaderpackIdentity;
+                    previous = nullptr;
+                }
+                voxyGuard.apply(lodProjection,view,previous);
+            } else {
+                guardScale = legacyShaderpackGuard(view,previous);
+            }
             for (std::size_t row = 0; row < 4; ++row) {
                 lodProjection[4 * row] *= guardScale[0];
                 lodProjection[4 * row + 1] *= guardScale[1];
@@ -2413,10 +2482,13 @@ struct V2GpuRenderer::Impl {
             slot.hasPendingReadback = false;
             if (slot.timingSource) {
                 if (slot.epoch == worldEpoch && slot.fence > timingFence) {
-                    const D3D12_RANGE range{0, sizeof(timingPacket)}, none{};
+                    const bool hasCamera = slot.timingSource->GetDesc().Width == 2;
+                    const D3D12_RANGE range{0, sizeof(timingPacket)*(hasCamera ? 2u : 1u)}, none{};
                     void* ptr{};
                     if (SUCCEEDED(slot.timingReadback->Map(0, &range, &ptr))) {
                         std::memcpy(timingPacket.data(), ptr, sizeof(timingPacket));
+                        timingCamera = {};
+                        if (hasCamera) std::memcpy(timingCamera.data(),static_cast<float*>(ptr)+4,sizeof(timingCamera));
                         slot.timingReadback->Unmap(0, &none);
                         timingIdentity = slot.timingIdentity;
                         timingFence = slot.fence;
@@ -2624,6 +2696,21 @@ void V2GpuRenderer::setWorldEpoch(std::int64_t epoch) {
 }
 
 std::int64_t V2GpuRenderer::worldEpoch() const noexcept { return impl_->worldEpoch; }
+
+std::uint32_t V2GpuRenderer::shaderpackExportSerial() const noexcept { return impl_->exportSerial; }
+
+VoxyCameraFeedback V2GpuRenderer::shaderpackCameraFeedback(std::uint64_t identity) const noexcept {
+    const auto& [u,v,fx,fy] = impl_->timingCamera;
+    const float serial = impl_->timingPacket[0];
+    if (!identity || identity != impl_->timingIdentity || impl_->timingPacket[3] != -8192.0F ||
+        !(serial >= 1 && serial <= 16777215 && std::floor(serial) == serial) ||
+        !(std::abs(u) <= 1 && std::abs(v) <= 1 && fx > 0 && fy > 0 && std::isfinite(fx) && std::isfinite(fy))) return {};
+    const float z = 1-std::abs(u)-std::abs(v);
+    const float x = z < 0 ? std::copysign(1-std::abs(v),u) : u;
+    const float y = z < 0 ? std::copysign(1-std::abs(u),v) : v;
+    const float length = std::sqrt(x*x+y*y+z*z);
+    return {static_cast<std::uint32_t>(serial),{x/length,y/length,z/length},{fx,fy}};
+}
 
 void V2GpuRenderer::setStyleTable(std::span<const GpuQuadStyle> span) {
     impl_->styleCpu.assign(span.begin(), span.end());
