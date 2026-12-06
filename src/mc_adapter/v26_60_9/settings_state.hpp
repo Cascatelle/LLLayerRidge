@@ -20,7 +20,7 @@ inline constexpr float kCoarsenRatio = 0.95F;
 enum class LoadingHudPosition { Off, UpperLeft, UpperCenter, UpperRight };
 
 enum class LeavesMode { Follow, Transparent, Opaque };
-enum class QualityPreset { Low, Balanced, High, Custom };
+enum class QualityPreset { Low, Balanced, High, Ultra, Custom };
 
 inline bool transparentLeaves(LeavesMode mode, bool gameSetting) {
     return mode == LeavesMode::Follow ? gameSetting : mode == LeavesMode::Transparent;
@@ -30,7 +30,7 @@ struct ThresholdPair {
     float first, second;
     bool operator==(const ThresholdPair&) const = default;
 };
-inline constexpr std::array<ThresholdPair, 4> detailLevels{{{16, 9}, {4, 2.25F}, {2, 1.25F}, {1, 0.65F}}};
+inline constexpr std::array<ThresholdPair, 5> detailLevels{{{16, 9}, {4, 2.25F}, {2, 1.25F}, {1, 0.65F}, {0.5F, 0.32F}}};
 inline constexpr std::array<ThresholdPair, 4> fogLevels{{{180, 1200}, {280, 2400}, {420, 3800}, {640, 6000}}};
 inline constexpr std::array<float, 4> aoLevels{0, 0.30F, render::v2::kStandardAoStrength, 0.78F};
 
@@ -54,25 +54,33 @@ inline void applyPreset(PanelSettings& s, QualityPreset preset) {
     using namespace render::v2;
     if (preset == QualityPreset::Custom) return;
     const auto index = static_cast<unsigned>(preset);
-    constexpr std::array<unsigned, 3> radii{64, 128, 256};
-    constexpr std::array leaves{LeavesMode::Opaque, LeavesMode::Follow, LeavesMode::Transparent};
+    constexpr std::array<unsigned, 4> radii{64, 128, 256, 384};
+    constexpr std::array leaves{LeavesMode::Opaque, LeavesMode::Follow, LeavesMode::Transparent, LeavesMode::Transparent};
     s.radius = radii[index];
-    s.subdividePxSq = detailLevels[index].first;
-    s.coarsenPxSq = detailLevels[index].second;
+    const auto detail = preset == QualityPreset::Ultra ? detailLevels.back() : detailLevels[index];
+    s.subdividePxSq = detail.first;
+    s.coarsenPxSq = detail.second;
     s.leavesMode = leaves[index];
     s.quality = {};
     if (preset == QualityPreset::Low) {
-        s.quality = {0.0F, false, false, false, VramBudgetMode::Low, UploadBudgetMode::Smooth, SunShadowQuality::Off};
-    } else if (preset == QualityPreset::High) {
+        s.quality = {0.0F, TerrainFilterMode::Fast, false, WaterQuality::Simple, VramBudgetMode::Low,
+                     UploadBudgetMode::Smooth, SunShadowQuality::Off, false};
+    } else if (preset == QualityPreset::High || preset == QualityPreset::Ultra) {
         s.quality.aoStrength = aoLevels.back();
         s.quality.sunShadows = SunShadowQuality::High;
         s.quality.vramBudgetMode = VramBudgetMode::High;
         s.quality.uploadBudgetMode = UploadBudgetMode::Fast;
+        if (preset == QualityPreset::Ultra) {
+            s.quality.terrainFilter = TerrainFilterMode::Aniso4x;
+            s.quality.waterQuality = WaterQuality::Ultra;
+            s.quality.sunShadows = SunShadowQuality::Ultra;
+            s.quality.vramBudgetMode = VramBudgetMode::Ultra;
+        }
     }
 }
 
 inline QualityPreset qualityPreset(const PanelSettings& s) {
-    for (auto preset : {QualityPreset::Low, QualityPreset::Balanced, QualityPreset::High}) {
+    for (auto preset : {QualityPreset::Low, QualityPreset::Balanced, QualityPreset::High, QualityPreset::Ultra}) {
         auto candidate = s;
         applyPreset(candidate, preset);
         if (candidate == s) return preset;

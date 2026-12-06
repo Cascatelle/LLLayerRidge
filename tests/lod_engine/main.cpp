@@ -792,8 +792,7 @@ void testScopedResidency(const fs::path& path) {
     std::size_t total{};
     for(const auto& [key,bytes] : live) total+=bytes;
     cfg.nodeStreamBudgetBytes=total-live.at(nearLeaf);
-    const std::array refresh{farLeaf};
-    stream.changed(refresh);
+    // Even a stationary view with no new builds trims pages after a live budget cut.
     for(int i=0;i<8;++i) stream.publish(camera,colors);
     check(live.contains(farLeaf) && !live.contains(nearLeaf),"Scoped village must displace detail behind camera");
     const auto settled=mutations;
@@ -1769,6 +1768,8 @@ void testImport(const fs::path& path) {
     until([&] { return engine.updateCamera({32, 0, 0, 64, 0, 0}); }, "Import cache camera contention");
     until([&] { return engine.stats().storedTiles == 10 && engine.stats().activeTiles > 0; }, "Import cache did not reopen");
     check(!engine.stats().importedTiles, "Warm cache imported the same dimension again");
+    check(!engine.setNodeStreamBudget(31,128u << 20), "Stale session changed stream budget");
+    until([&]{return engine.setNodeStreamBudget(32,1024u << 20);}, "Could not grow a live stream budget");
     check(!engine.setRadius(31,32), "A stale settings window changed a new session");
     until([&]{return engine.setRadius(32,32);}, "Could not resize a live session");
     const auto oldRevision = db.getTile(imported->key)->revision;

@@ -103,6 +103,7 @@ public:
     /// @{
     /// @brief Producer entry points. They never wait for the worker; false means "retry on a later frame".
     [[nodiscard]] bool openWorld(const WorldSessionConfig& config);
+    [[nodiscard]] bool setNodeStreamBudget(std::int64_t epoch, std::size_t bytes);
     [[nodiscard]] bool setRadius(std::int64_t epoch, unsigned chunks);
     [[nodiscard]] bool updateCamera(Camera camera);
     [[nodiscard]] bool updateLoadedChunks(std::int64_t epoch, LoadedChunks&& loaded);

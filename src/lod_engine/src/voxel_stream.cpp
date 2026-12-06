@@ -447,11 +447,6 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         retiring_.erase(key);
     }
 
-    const auto hasWaiting = [&] { return !unranked_.empty() || !waitingMissing_.empty() || !waitingRefresh_.empty(); };
-    if ((!meshWorkers_ || meshWorkers_->completed.empty()) &&
-        (!hasWaiting() || (meshWorkers_ && !meshWorkers_->jobSlots())))
-        return (!deliveryBlocked && !retiring_.empty()) || (meshWorkers_ && meshWorkers_->ready());
-
     const RankingView view(camera);
     // An ancestor covers its descendants at a lower distance in cell units and wins ties.
     const auto evictionPriority = [](const Candidate& a, const Candidate& b) {
@@ -472,6 +467,21 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         });
         rankedVictims = true;
     };
+
+    // A lower live budget must also retire idle fine pages. Keep roots and cap queue work per tick.
+    if (bytes_ > config_.nodeStreamBudgetBytes && !deliveryBlocked) {
+        rankVictims();
+        for (unsigned i = 0; i < 24 && bytes_ > config_.nodeStreamBudgetBytes && !victims.empty(); ++i) {
+            const auto victim = victims.back().key;
+            victims.pop_back();
+            if (!retire(victim)) return false;
+        }
+        if (bytes_ > config_.nodeStreamBudgetBytes && !victims.empty()) return true;
+    }
+    const auto hasWaiting = [&] { return !unranked_.empty() || !waitingMissing_.empty() || !waitingRefresh_.empty(); };
+    if ((!meshWorkers_ || meshWorkers_->completed.empty()) &&
+        (!hasWaiting() || (meshWorkers_ && !meshWorkers_->jobSlots())))
+        return (!deliveryBlocked && !retiring_.empty()) || (meshWorkers_ && meshWorkers_->ready());
 
     const auto deliver = [&](const Candidate& candidate, MeshWorkers::Result* built) {
         const auto key = candidate.key;

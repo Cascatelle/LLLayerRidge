@@ -1523,6 +1523,19 @@ void testV2B1B2B3() {
         require(lowBudget.poolTargetBytes < autoBudget.poolTargetBytes && autoBudget.poolTargetBytes < highBudget.poolTargetBytes &&
                 autoBudget.poolTargetBytes == (autoBudget.localBudgetBytes - autoBudget.localBudgetBytes / 3) / 2,
                 "VRAM strategies must bracket the original auto pool target");
+        const auto ultraBudget = renderer.refreshBudget(nullptr, VramBudgetMode::Ultra);
+        require(ultraBudget.poolTargetBytes > highBudget.poolTargetBytes &&
+                ultraBudget.poolTargetBytes < ultraBudget.localBudgetBytes, "Ultra leaves DXGI headroom");
+        renderer.setSimulatedBudgetBytes(24ULL << 30);
+        require(renderer.refreshBudget(nullptr,VramBudgetMode::Ultra).poolTargetBytes == (1ULL << 30),
+                "Ultra must respect the single raw SRV ceiling");
+        renderer.setSimulatedBudgetBytes(1ULL << 20);
+        require(renderer.refreshBudget(nullptr,VramBudgetMode::Ultra).poolTargetBytes <= (1ULL << 20),
+                "A DXGI budget smaller than a page still caps the Ultra target");
+        require(nodeStreamBudgetBytes(VramBudgetMode::Low) == (128u << 20) &&
+                nodeStreamBudgetBytes(VramBudgetMode::Auto) == (256u << 20) &&
+                nodeStreamBudgetBytes(VramBudgetMode::High) == (512u << 20) &&
+                nodeStreamBudgetBytes(VramBudgetMode::Ultra) == (1024u << 20), "CPU streaming limits by VRAM mode");
         renderer.refreshBudget();
         renderer.setSimulatedBudgetBytes(12ULL * 1024ULL * 1024ULL * 1024ULL);
         const auto recovered = renderer.budget();
@@ -2778,8 +2791,8 @@ void testV2B1B2B3() {
             check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset Arke quality list");
             attSp.submissionFence = gpu.nextFence + 1;
             oSp.quality.aoStrength = 0;
-            oSp.quality.fancyWater = false;
-            oSp.quality.sunShadows = SunShadowQuality::High;
+            oSp.quality.waterQuality = WaterQuality::Ultra;
+            oSp.quality.sunShadows = SunShadowQuality::Ultra;
             oSp.quality.detailSharpen = false;
             spRenderer.recordPass(gpu.list.Get(), vSp, attSp, oSp, gpu.queue.Get());
             gpu.runAndWait();
@@ -2873,6 +2886,33 @@ void testV2B1B2B3() {
             require(interiorGlassTiles && glassOverTerrain,"Export must preserve terrain behind translucent glass");
             std::cout << "PASS B3 Arke glass coverage: " << interiorGlassTiles << " full tiles, "
                       << glassOverTerrain << " with farther terrain\n";
+            // At distance, micro-detail may alter the packed albedo word only, including submerged beds.
+            const auto farSurface = [&](bool microDetail) {
+                check(gpu.alloc->Reset(), "Reset far material allocator");
+                check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset far material list");
+                attSp.submissionFence = gpu.nextFence + 1;
+                oSp.quality.microDetail = microDetail;
+                spRenderer.recordPass(gpu.list.Get(), vSp, attSp, oSp, gpu.queue.Get());
+                gpu.runAndWait();
+                spRenderer.collectCompleted(attSp.submissionFence);
+                const auto bytes = readbackRgba(gpu, spTarget.Get(), W, H, D3D12_RESOURCE_STATE_RENDER_TARGET, 16);
+                std::vector<std::array<float,4>> pixels(W * H);
+                std::memcpy(pixels.data(), bytes.data(), bytes.size());
+                return pixels;
+            };
+            vSp.cameraPosDouble = {16, 100, -325};
+            const auto plain = farSurface(false);
+            const auto detailed = farSurface(true);
+            unsigned changedAlbedos = 0;
+            for (unsigned i = 0; i < plain.size(); ++i) {
+                if (plain[i] == detailed[i]) continue;
+                require(plain[i][3] > 0 && plain[i][1] == detailed[i][1] && plain[i][2] == detailed[i][2] &&
+                        plain[i][3] == detailed[i][3], "Micro-detail modified Arke metadata, normal, light or depth");
+                ++changedAlbedos;
+            }
+            require(changedAlbedos > 0, "Distant Arke terrain albedos must respond to micro-detail");
+            std::cout << "PASS Arke distant micro-detail changed only albedo on " << changedAlbedos << " pixels\n";
+            vSp.cameraPosDouble = {16, 10, -24};
             // Leave node culling wide open so this also checks pages that straddle the stream edge.
             vSp.terrainRadius = 40.0F;
             check(gpu.alloc->Reset(), "Reset radius allocator");
@@ -2940,6 +2980,16 @@ void testPanelQualitySettings() {
     const auto path = std::filesystem::temp_directory_path() /
         std::format("3lr-panel-test-{}-{}.json", GetCurrentProcessId(), GetTickCount64());
     std::ofstream(path) << R"({"privateOption":73,"lodSubdividePxSq":7.25,"lodCoarsenPxSq":3.5,"lodFogStart":321,"lodFogEnd":4321})";
+    for (bool value : {false, true}) {
+        saveLodSettings(path, {{"twoTapTerrainFilter",value},{"fancyWater",value}});
+        const auto migrated = loadConfig(path).quality;
+        require(migrated.terrainFilter == (value ? TerrainFilterMode::Standard : TerrainFilterMode::Fast) &&
+                migrated.waterQuality == (value ? WaterQuality::Standard : WaterQuality::Simple) && migrated.microDetail,
+                "Legacy filter and water booleans retain meaning, missing micro-detail defaults on");
+        std::ifstream original(path);
+        const auto json = nlohmann::json::parse(original);
+        require(json.at("twoTapTerrainFilter") == value && json.at("fancyWater") == value, "Preserve existing booleans");
+    }
     const auto old = loadConfig(path);
     const auto initial = panelSettings(old);
     require(old.quality.sunShadows == SunShadowQuality::Low, "Old configs must use six-tap sun shadows");
@@ -2987,7 +3037,7 @@ void testPanelQualitySettings() {
     const auto reopened = loadConfig(path, true);
     require(reopened.panelEnglish && reopened.lodFogStart == 345 && reopened.lodSubdividePxSq == 7.25F &&
             reopened.lodCoarsenPxSq == 3.5F && reopened.lodFogEnd == 4321, "Apply must preserve custom values");
-    for (auto preset : {QualityPreset::Low, QualityPreset::Balanced, QualityPreset::High}) {
+    for (auto preset : {QualityPreset::Low, QualityPreset::Balanced, QualityPreset::High, QualityPreset::Ultra}) {
         draft = panelSettings(reopened);
         applyPreset(draft, preset);
         require(qualityPreset(draft) == preset && draft.fogStart == 345 && draft.english,
@@ -3004,11 +3054,24 @@ void testPanelQualitySettings() {
                 bridgeSettings(parsed).uploadBudgetMode == draft.quality.uploadBudgetMode, "Render option propagation");
         if (preset == QualityPreset::Low)
             require(draft.radius == 64 && draft.subdividePxSq == 16 && draft.coarsenPxSq == 9 &&
-                    draft.leavesMode == LeavesMode::Opaque && draft.quality == QualityOptions{0,false,false,false,VramBudgetMode::Low,UploadBudgetMode::Smooth,SunShadowQuality::Off}, "Low preset");
+                    draft.leavesMode == LeavesMode::Opaque && draft.quality == QualityOptions{0,TerrainFilterMode::Fast,false,WaterQuality::Simple,VramBudgetMode::Low,UploadBudgetMode::Smooth,SunShadowQuality::Off,false}, "Low preset");
+        if (preset == QualityPreset::Low) {
+            auto legacy = nlohmann::json::parse(std::ifstream(path));
+            legacy.erase("lodMicroDetail");
+            legacy["twoTapTerrainFilter"] = legacy["fancyWater"] = false;
+            std::ofstream(path) << legacy.dump();
+            require(qualityPreset(panelSettings(loadConfig(path))) == QualityPreset::Low,
+                    "A saved legacy Low preset keeps its label and disables micro-detail");
+        }
         if (preset == QualityPreset::High)
             require(draft.radius == 256 && draft.subdividePxSq == 2 && draft.coarsenPxSq == 1.25F &&
-                    draft.leavesMode == LeavesMode::Transparent && draft.quality == QualityOptions{0.78F,true,true,true,VramBudgetMode::High,UploadBudgetMode::Fast,SunShadowQuality::High}, "High preset");
-        draft.quality.fancyWater = !draft.quality.fancyWater;
+                    draft.leavesMode == LeavesMode::Transparent && draft.quality == QualityOptions{0.78F,TerrainFilterMode::Standard,true,WaterQuality::Standard,VramBudgetMode::High,UploadBudgetMode::Fast,SunShadowQuality::High}, "High preset");
+        if (preset == QualityPreset::Ultra)
+            require(draft.radius == 384 && draft.subdividePxSq == 0.5F && draft.coarsenPxSq == 0.32F &&
+                    draft.leavesMode == LeavesMode::Transparent && draft.quality == QualityOptions{
+                        0.78F,TerrainFilterMode::Aniso4x,true,WaterQuality::Ultra,VramBudgetMode::Ultra,
+                        UploadBudgetMode::Fast,SunShadowQuality::Ultra,true}, "Ultra preset");
+        draft.quality.microDetail = !draft.quality.microDetail;
         require(qualityPreset(draft) == QualityPreset::Custom, "Manual changes must detach the preset");
     }
     require(transparentLeaves(LeavesMode::Follow, true) && !transparentLeaves(LeavesMode::Follow, false) &&
@@ -3016,6 +3079,9 @@ void testPanelQualitySettings() {
             "Explicit foliage modes override game settings");
     std::ifstream input(path);
     const auto saved = nlohmann::json::parse(input);
+    require(saved.at("twoTapTerrainFilter") == "aniso4x" && saved.at("fancyWater") == "ultra" &&
+            saved.at("lodSunShadows") == "ultra" && saved.at("vramBudgetMode") == "ultra" &&
+            saved.at("lodMicroDetail") == true, "Ultra settings persist by name");
     require(saved.at("privateOption") == 73, "Preserve unknown config keys");
     input.close();
     saveLodSettings(path, {{"uploadBudgetMode","invalid"}});

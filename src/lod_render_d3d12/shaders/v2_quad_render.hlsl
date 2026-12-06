@@ -42,6 +42,7 @@ cbuffer FrameConstants : register(b1) {
     uint renderFlags;
     float4 skyLightColor;
     float4 sunriseColor;
+    float4 cameraPhase; // camera world position modulo 1024 blocks
 };
 
 StructuredBuffer<GpuNodeRecord> nodes : register(t0);
@@ -59,6 +60,7 @@ struct VSOutput {
     nointerpolation uint styleFlags : TEXCOORD5;
     float ao : TEXCOORD6;
     float viewDepth : TEXCOORD7;
+    float3 worldPhase : TEXCOORD8;
     float4 color : COLOR;
 };
 
@@ -188,6 +190,9 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
 
     VSOutput output;
     output.relativePosition = local + node.originRelAndScale.xyz;
+    // Node origins are integral. Wrap the origin before interpolation, never the individual corners.
+    float3 origin = round(node.originRelAndScale.xyz + cameraPhase.xyz);
+    output.worldPhase = local + (origin - 1024.0 * floor(origin / 1024.0));
     output.position = mul(float4(output.relativePosition, 1.0), viewProjection);
     output.normal = model ? modelNormal : !plant ? kFaceNormal[face] : head ? float3(-1, 0, 0) :
         float3(face == 5u ? -0.70710678 : 0.70710678, 0, 0.70710678);
@@ -264,6 +269,22 @@ float coverageThreshold(float2 position) {
     return (float(bayer[4u*xy.y + xy.x]) + 0.5) / 16.0;
 }
 
+// Periodic, band-limited value noise. Integer periods divide the 1024-block world phase.
+float terrainHash(int2 cell, uint period) {
+    uint2 xy = uint2(cell) & (period - 1u);
+    uint h = xy.x * 1597334677u ^ xy.y * 3812015801u;
+    h = (h ^ (h >> 16u)) * 2246822519u;
+    return float(h >> 8u) * (2.0 / 16777216.0) - 1.0;
+}
+
+float terrainNoise(float2 uv, uint period) {
+    int2 cell = int2(floor(uv));
+    float2 t = frac(uv);
+    t = t * t * (3.0 - 2.0 * t);
+    return lerp(lerp(terrainHash(cell, period), terrainHash(cell + int2(1,0), period), t.x),
+                lerp(terrainHash(cell + int2(0,1), period), terrainHash(cell + 1, period), t.x), t.y);
+}
+
 float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent) {
     float4 albedo = input.color;
     float3 n = input.normal;
@@ -280,8 +301,10 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent) {
         float footprint = max(1.0, length(major));
         float minor = max(1.0, abs(dx.x * dy.y - dx.y * dy.x) / footprint);
         bool terrain = !isCutout && !isTranslucent && (input.styleFlags & (1u | 32u)) == 0u;
-        bool twoTaps = (renderFlags & 1u) == 0u && terrain && (input.faceTexture & (1u << 28u)) == 0u && footprint > 2.0 * minor && minor < 16.0 && footprint < 32.0;
-        float mip = log2(twoTaps ? max(minor, footprint * 0.5) : footprint);
+        bool oblique = terrain && (input.faceTexture & (1u << 28u)) == 0u && footprint > 2.0 * minor && minor < 16.0;
+        bool fourTaps = (renderFlags & 32u) != 0u && oblique;
+        bool twoTaps = (renderFlags & 1u) == 0u && oblique && footprint < 32.0;
+        float mip = log2(fourTaps ? max(minor, footprint * 0.25) : twoTaps ? max(minor, footprint * 0.5) : footprint);
         if (terrain) mip -= 0.72 * smoothstep(1.3, 3.5, footprint);
         mip = clamp(mip, 0.0, 4.0);
         uint dense = isCutout ? faceAtlas.Load(((face - 1u) * kFaceStride + 1u) * 4u) : 0u;
@@ -296,9 +319,18 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent) {
             face += frame;
             if ((anim >> 31u) != 0u && ((renderFlags & 2u) == 0u || (input.styleFlags & 1u) == 0u)) blend = float(animationTick % duration) / float(duration);
         }
-        float2 offset = twoTaps ? major / 64.0 : 0.0;
-        float4 tex = sampleAtlasTrilinear(face, uv - offset, mip);
-        if (twoTaps) tex = 0.5 * (tex + sampleAtlasTrilinear(face, uv + offset, mip));
+        float4 tex;
+        if (fourTaps && mip < 4.0) {
+            float2 stepUV = major / 16.0;
+            tex = 0.25 * (sampleAtlasTrilinear(face, uv - 0.375 * stepUV, mip)
+                        + sampleAtlasTrilinear(face, uv - 0.125 * stepUV, mip)
+                        + sampleAtlasTrilinear(face, uv + 0.125 * stepUV, mip)
+                        + sampleAtlasTrilinear(face, uv + 0.375 * stepUV, mip));
+        } else {
+            float2 offset = twoTaps ? major / 64.0 : 0.0;
+            tex = sampleAtlasTrilinear(face, uv - offset, mip);
+            if (twoTaps) tex = 0.5 * (tex + sampleAtlasTrilinear(face, uv + offset, mip));
+        }
         if (blend > 0.0) tex = lerp(tex, sampleAtlasTrilinear(next, uv, mip), blend);
         bool maskedTint = (input.faceTexture & (1u << 17u)) != 0u;
         albedo.rgb = tex.rgb * lerp(1.0, input.color.rgb, maskedTint ? tex.a : 1.0);
@@ -325,6 +357,18 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent) {
             albedo.a = tex.a;
         } else if (isTranslucent || ((input.faceTexture & (1u << 19u)) != 0u)) {
             albedo.a *= tex.a;
+        }
+    }
+    if ((renderFlags & 128u) != 0u && (input.styleFlags & 65536u) != 0u) {
+        float3 w = input.worldPhase;
+        float2 broad = (w.xz + float2(w.y, -w.y)) / 32.0;
+        float2 fine = float2(w.z + w.x, w.y - w.x) / 8.0;
+        float2 broadWidth = fwidth(broad), fineWidth = fwidth(fine);
+        float fade = smoothstep(120.0, 360.0, length(input.relativePosition));
+        if (fade > 0.0) {
+            float a = terrainNoise(broad, 32u) * saturate(1.0 - max(broadWidth.x, broadWidth.y));
+            float b = terrainNoise(fine, 128u) * saturate(1.0 - max(fineWidth.x, fineWidth.y));
+            albedo.rgb *= 1.0 + fade * (0.034 * a + 0.020 * b);
         }
     }
     clip(albedo.a - 0.5 / 255.0);
@@ -401,7 +445,19 @@ float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent
     float fogRange = terrainFogRange(length(input.relativePosition), fogColorStart.w, fogEndPadding.x, (renderFlags & 16u) != 0u);
     float fog = terrainFogOpacity(fogRange);
     if (isWater && (renderFlags & 2u) == 0u) {
-        float cosine = saturate(dot(n, -input.relativePosition / max(length(input.relativePosition), 0.001)));
+        float3 eye = -input.relativePosition / max(length(input.relativePosition), 0.001);
+        float3 waterNormal = n;
+        bool ripples = (renderFlags & 64u) != 0u && n.y > 0.5;
+        if (ripples) {
+            float2 p = input.worldPhase.xz;
+            float2 phase = float2(dot(p, float2(61, 23)), dot(p, float2(-29, 47))) / 1024.0;
+            float2 band = saturate(1.0 - 2.0 * fwidth(phase));
+            float time = float(animationTick & 4095u) / 4096.0;
+            float2 wave = cos(6.2831853 * frac(phase + time * float2(37, -27))) * band;
+            float fade = 1.0 - smoothstep(480.0, 2200.0, length(input.relativePosition));
+            waterNormal = normalize(n + fade * float3(0.045 * wave.x - 0.022 * wave.y, 0, 0.018 * wave.x + 0.038 * wave.y));
+        }
+        float cosine = saturate(dot(waterNormal, eye));
         float fresnel = 0.02 + 0.98 * pow(1.0 - cosine, 5.0);
         // The biome value is a tint. At grazing angles the longer optical path
         // hides the bed; blending a fixed alpha over the sky bleaches deep water.
@@ -433,6 +489,11 @@ float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent
         }
         float reflectionStrength = classicWater ? lerp(0.002, lerp(0.018,0.005,classicDay), farWater) : 0.075;
         surface = lerp(surface, reflectionSky.rgb, reflectionStrength * fresnel);
+        if (ripples) {
+            float glint = pow(saturate(dot(reflect(-sunDir, waterNormal), eye)), 44.0);
+            glint *= smoothstep(0.0, 0.20, sunDir.y) * input.light.x * sunAndSkyLight.w * (1.0 - rain) * (1.0 - rain);
+            surface += float3(0.12, 0.105, 0.085) * glint;
+        }
     } else if (!isWater && (renderFlags & 4u) == 0u) {
         float distanceWeight = smoothstep(max(240.0, fogColorStart.w), max(1024.0, 2.0 * fogColorStart.w), length(input.relativePosition));
         float aerial = 0.011 * distanceWeight * ((renderFlags & 16u) != 0u ? fogRange : 1.0);

@@ -1394,13 +1394,14 @@ struct LodEngine::Impl {
             std::optional<std::packaged_task<void()>> cacheWork;
             std::deque<GeneratedColumn> columns;
             std::optional<std::pair<std::int64_t, unsigned>> radius;
+            std::optional<std::pair<std::int64_t, std::size_t>> streamBudget;
             std::int64_t refreshEpoch{}, uploadEpoch{}, targetEpoch{};
             auto deadline = Clock::now() + (std::exchange(streamReady, false) ? 0ms : 16ms);
             if (session) for (const auto& [_, due] : session->dirty) deadline = std::min(deadline, due);
             {
                 std::unique_lock lock(mutex);
                 wake.wait_until(lock, deadline, [&] {
-                    return stop.stop_requested() || queued.load() || !generated.empty() || open || nextCamera || nextLoaded || nextRadius || nextRefresh || nextUpload ||
+                    return stop.stop_requested() || queued.load() || !generated.empty() || open || nextCamera || nextLoaded || nextRadius || nextStreamBudget || nextRefresh || nextUpload ||
                            maintenance || nextDimensionWork || (session && (session->config.worldEpoch != desiredEpoch ||
                                (session->stream && session->stream->meshResultsReady())));
                 });
@@ -1410,6 +1411,7 @@ struct LodEngine::Impl {
                 camera.swap(nextCamera);
                 loaded.swap(nextLoaded);
                 radius.swap(nextRadius);
+                streamBudget.swap(nextStreamBudget);
                 refreshEpoch = std::exchange(nextRefresh, 0);
                 uploadEpoch = std::exchange(nextUpload, 0);
                 targetEpoch = desiredEpoch.load();
@@ -1531,6 +1533,10 @@ struct LodEngine::Impl {
                     session->sampleNodeCount();
                     session->finishingClear = result == CacheState::Cleared && session->stream->awaitingClearRemovals();
                     publishSummary(*session, session->finishingClear ? CacheState::Clearing : result);
+                }
+                if (streamBudget && streamBudget->first == cfg.worldEpoch) {
+                    session->config.nodeStreamBudgetBytes = streamBudget->second;
+                    if (session->stream) session->stream->retryDeferred();
                 }
                 if (radius && radius->first == cfg.worldEpoch && radius->second != cfg.lodRadiusChunks) {
                     session->config.lodRadiusChunks = radius->second;
@@ -1657,6 +1663,7 @@ struct LodEngine::Impl {
     std::atomic<std::int64_t> reopenEpoch{};
     std::optional<Camera> nextCamera;
     std::optional<std::pair<std::int64_t, unsigned>> nextRadius;
+    std::optional<std::pair<std::int64_t, std::size_t>> nextStreamBudget;
     std::int64_t nextRefresh{};
     std::int64_t nextUpload{};
     std::optional<std::pair<std::int64_t, LoadedChunks>> nextLoaded;
@@ -1775,6 +1782,14 @@ bool LodEngine::submitGeneratedColumn(std::int64_t epoch, int dim, std::uint64_t
     std::unique_lock lock(impl_->mutex, std::try_to_lock);
     if (!lock || epoch != impl_->desiredEpoch || impl_->generated.size() >= 32 || cacheStatus(epoch).busy()) return false;
     impl_->generated.push_back({epoch, dim, revision, std::move(sections), std::move(committed), estimateSky, prepareRequestedColumn});
+    impl_->wake.notify_one();
+    return true;
+}
+
+bool LodEngine::setNodeStreamBudget(std::int64_t epoch, std::size_t bytes) {
+    std::unique_lock lock(impl_->mutex, std::try_to_lock);
+    if (!lock || epoch <= 0 || impl_->desiredEpoch != epoch) return false;
+    impl_->nextStreamBudget.emplace(epoch, bytes);
     impl_->wake.notify_one();
     return true;
 }

@@ -338,6 +338,7 @@ private:
     std::atomic_bool reloadRequested_{}, liveEnabled_{}, panelEnglish_{};
     std::atomic_uint radiusChunks_{128};
     unsigned openedRadius_{};
+    std::size_t openedStreamBudget_{};
     bool reloadDown_{};
     std::atomic<std::int64_t> refreshScanEpoch_{};
     std::atomic<std::int64_t> missedEditEpoch_{};
@@ -375,6 +376,7 @@ private:
         autoRepairEnabled_ = config.experimentalAutoRepairColumns && config.enableSingleplayerPreImport && !config.debugDisableDemandImport;
         leavesMode_ = config.leavesMode;
         meshWorkers_ = config.meshWorkers;
+        streamBudget_ = render::v2::nodeStreamBudgetBytes(config.quality.vramBudgetMode);
         {
             std::lock_guard requests(pauseMutex_);
             appliedPanel_ = panelSettings(config);
@@ -425,6 +427,7 @@ private:
     lod_engine::CacheState queuedMaintenanceState_{}; // guarded by pauseMutex_
     std::atomic<ui::LeavesMode> leavesMode_{ui::LeavesMode::Follow};
     std::atomic_uint meshWorkers_{2};
+    std::atomic_size_t streamBudget_{render::v2::nodeStreamBudgetBytes(render::v2::VramBudgetMode::Auto)};
     std::optional<PauseRequest> pauseRequest_;
     std::optional<ui::PauseMenuDebugOptions> pauseDebugRequest_;
     bool pauseMenuInstalled_{}, loadingHudInstalled_{};
@@ -1406,6 +1409,7 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         session.traceLodStreaming = config_.traceLodStreaming;
         session.watchedLodNode = config_.debugWatchedLodNode;
         session.meshWorkers = meshWorkers_.load();
+        session.nodeStreamBudgetBytes = streamBudget_.load();
         session.dimensionCleared = [this](std::int64_t epoch) {
             std::lock_guard target(targetMutex_);
             if (epoch == generationEpoch_ && epoch == liveEpoch_) {
@@ -1442,6 +1446,7 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
             return;
         }
         openedRadius_ = radius;
+        openedStreamBudget_ = session.nodeStreamBudgetBytes;
         deferredOpenEpoch_ = 0;
         liveDimension_ = dim;
         liveTransparentLeaves_ = transparentLeaves;
@@ -1465,6 +1470,8 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         if (std::max(std::abs(x),std::abs(z)) > 0.05F)
             generationSide_ = std::abs(x) > std::abs(z) ? (x > 0 ? 1u : 3u) : (z > 0 ? 2u : 0u);
     }
+    const auto budget = streamBudget_.load();
+    if (budget != openedStreamBudget_ && engine_->setNodeStreamBudget(liveEpoch_, budget)) openedStreamBudget_ = budget;
     if (openedRadius_ != radius && engine_->setRadius(liveEpoch_, radius)) {
         openedRadius_ = radius;
     }

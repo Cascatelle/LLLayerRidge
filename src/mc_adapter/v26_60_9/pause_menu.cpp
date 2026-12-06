@@ -493,7 +493,7 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
         };
         const auto lod = Section::Lod, quality = Section::Display;
         choice(lod, "preset", {"画面预设", "Preset"},
-            std::array{Choice{"低配","Low"}, Choice{"均衡","Balanced"}, Choice{"高画质","High"}, Choice{"自定义","Custom"}},
+            std::array{Choice{"低配","Low"}, Choice{"均衡","Balanced"}, Choice{"高画质","High"}, Choice{"极致","Ultra"}, Choice{"自定义","Custom"}},
             [](auto& f) { return unsigned(f.preset); },
             [](auto& f, auto i) {
                 f.preset = QualityPreset(i);
@@ -503,14 +503,14 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
                 f.radiusValid = true;
             });
         choice(lod, "detail", {"远景细节", "Terrain detail"},
-            std::array{Choice{"低","Low"}, Choice{"中","Medium"}, Choice{"高","High"}, Choice{"极高","Ultra"}},
+            std::array{Choice{"低","Low"}, Choice{"中","Medium"}, Choice{"高","High"}, Choice{"极高","Very high"}, Choice{"极致","Ultra"}},
             [indexOf](auto& f) { return indexOf(detailLevels, ThresholdPair{f.draft.subdividePxSq, f.draft.coarsenPxSq}); },
             [](auto& f, auto i) {
                 f.draft.subdividePxSq = detailLevels[i].first;
                 f.draft.coarsenPxSq = detailLevels[i].second;
             }, true);
         choice(lod, "vram", {"显存策略", "VRAM budget"},
-            std::array{Choice{"省显存","Low"}, Choice{"自动","Auto"}, Choice{"宽裕","High"}},
+            std::array{Choice{"省显存","Low"}, Choice{"自动","Auto"}, Choice{"宽裕","High"}, Choice{"极致","Ultra"}},
             [](auto& f) { return unsigned(f.draft.quality.vramBudgetMode); },
             [](auto& f, auto i) { f.draft.quality.vramBudgetMode = render::v2::VramBudgetMode(i); }, true);
         choice(lod, "upload", {"加载流畅度", "Upload budget"},
@@ -530,7 +530,7 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
             [indexOf](auto& f) { return indexOf(aoLevels, f.draft.quality.aoStrength); },
             [](auto& f, auto i) { f.draft.quality.aoStrength = aoLevels[i]; }, true);
         choice(quality, "sun_shadows", {"远景太阳阴影", "Distant sun shadows"},
-            std::array{Choice{"关闭","Off"}, Choice{"低","Low"}, Choice{"高","High"}},
+            std::array{Choice{"关闭","Off"}, Choice{"低","Low"}, Choice{"高","High"}, Choice{"极致","Ultra"}},
             [](auto& f) { return unsigned(f.draft.quality.sunShadows); },
             [](auto& f, auto i) { f.draft.quality.sunShadows = render::v2::SunShadowQuality(i); }, true);
         choice(quality, "leaves", {"远景树叶", "Leaves"},
@@ -542,9 +542,16 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
                 [field](auto& f) { return unsigned(f.draft.quality.*field); },
                 [field](auto& f, auto i) { f.draft.quality.*field = i != 0; }, true);
         };
-        qualityToggle("filter", {"纹理过滤","Terrain filter"}, {"性能","Single tap"}, {"标准","Two taps"}, &render::v2::QualityOptions::twoTapTerrainFilter);
+        choice(quality, "filter", {"纹理过滤","Terrain filter"},
+            std::array{Choice{"性能 1×","Fast 1x"}, Choice{"标准 2×","Standard 2x"}, Choice{"极致 4×","Aniso 4x"}},
+            [](auto& f) { return unsigned(f.draft.quality.terrainFilter); },
+            [](auto& f, auto i) { f.draft.quality.terrainFilter = render::v2::TerrainFilterMode(i); }, true);
+        qualityToggle("micro_detail", {"远景微质感","Distant micro-detail"}, {"关闭","Off"}, {"开启","On"}, &render::v2::QualityOptions::microDetail);
         qualityToggle("sharpen", {"细节锐化","Detail sharpen"}, {"关","Off"}, {"开","On"}, &render::v2::QualityOptions::detailSharpen);
-        qualityToggle("water", {"水面品质","Water"}, {"简约","Simple"}, {"标准","Standard"}, &render::v2::QualityOptions::fancyWater);
+        choice(quality, "water", {"水面品质","Water"},
+            std::array{Choice{"简约","Simple"}, Choice{"标准","Standard"}, Choice{"极致（波纹）","Ultra (ripples)"}},
+            [](auto& f) { return unsigned(f.draft.quality.waterQuality); },
+            [](auto& f, auto i) { f.draft.quality.waterQuality = render::v2::WaterQuality(i); }, true);
         constexpr std::array brightness{0.10F, 0.15F, 0.20F, 0.24F, 0.30F, 0.40F, 0.50F, 0.60F, 0.70F, 0.80F, 0.90F, 1.00F};
         choice(quality, "radiance", {"灵动视效亮度","Vibrant Visuals brightness"},
             std::array{Choice{"0.10","0.10"}, Choice{"0.15","0.15"}, Choice{"0.20","0.20"}, Choice{"0.24","0.24"},

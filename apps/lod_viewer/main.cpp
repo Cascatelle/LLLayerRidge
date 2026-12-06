@@ -536,13 +536,14 @@ int v2HeadlessSmoke(const std::optional<std::filesystem::path>& pngOut) {
     cam.yaw = 0.08F;
     cam.pitch = -0.26F;
 
-    auto renderOnce = [&](const Camera& c, bool enableHiZ, SunShadowQuality shadows = SunShadowQuality::Low) {
+    auto renderOnce = [&](const Camera& c, bool enableHiZ, QualityOptions quality = {}, unsigned tick = 0) {
         auto frame = frameView(c, width, height, false, 4096.0F);
         frame.outputSrgbEncode = true;
         frame.enableDepthCompare = false;
         V2PassOptions opts{};
         opts.enableHiZ = enableHiZ;
-        opts.quality.sunShadows = shadows;
+        opts.quality = quality;
+        frame.animationTick = tick;
         opts.enableLodSelection = true;
         commands.begin();
         list->ClearRenderTargetView(rtv, kSky.data(), 0, nullptr);
@@ -581,8 +582,8 @@ int v2HeadlessSmoke(const std::optional<std::filesystem::path>& pngOut) {
     require(drawnPixels > 5000 && clearPixels > 1000, "V2 smoke readback must show rich terrain and sky");
     require(maxDiff <= 1, "Hi-Z ON and Hi-Z OFF must match on visible joint fixture");
 
-    const auto unshadowed = renderOnce(cam, false, SunShadowQuality::Off);
-    const auto highShadows = renderOnce(cam, false, SunShadowQuality::High);
+    const auto unshadowed = renderOnce(cam, false, {.sunShadows = SunShadowQuality::Off});
+    const auto highShadows = renderOnce(cam, false, {.sunShadows = SunShadowQuality::High});
     std::size_t lowChanged{}, highChanged{};
     for (std::size_t i = 0; i < unshadowed.size(); ++i) {
         require(unshadowed[i][3] == refPixels[i][3] && unshadowed[i][3] == highShadows[i][3],
@@ -594,6 +595,18 @@ int v2HeadlessSmoke(const std::optional<std::filesystem::path>& pngOut) {
     require(lowChanged > 0 && highChanged > 0 && refPixels != highShadows,
             "Both sun shadow presets must cast distinct visible shadows in the joint scene");
     std::cout << "Sun shadow pixels vs Off: Low=" << lowChanged << ", High=" << highChanged << "\n";
+    const auto ultraShadows = renderOnce(cam, false, {.sunShadows = SunShadowQuality::Ultra});
+    require(ultraShadows != highShadows && ultraShadows != unshadowed, "Ultra shadow march must change the fixture");
+    const QualityOptions ripples{.waterQuality = WaterQuality::Ultra};
+    require(renderOnce(cam, false, ripples, 0) != renderOnce(cam, false, ripples, 27),
+            "Ultra water normals must animate in the built-in composite");
+    const QualityOptions noDetail{.microDetail = false};
+    require(refPixels == renderOnce(cam, false, noDetail), "Micro-detail must leave nearby terrain unchanged");
+    Camera farCam = cam;
+    farCam.position = {16.0, 20.0, -325.0};
+    farCam.pitch = -0.05F;
+    require(renderOnce(farCam, false) != renderOnce(farCam, false, noDetail),
+            "Distant natural terrain must receive world-space micro-detail");
     // Verify teleport + turn + near-plane straddle never drops visible geometry.
     Camera nearCam{};
     nearCam.position = {16.0, 6.0, 1.5}; // Straddling inside node (0,0,0)
@@ -609,6 +622,28 @@ int v2HeadlessSmoke(const std::optional<std::filesystem::path>& pngOut) {
         auto copy = hizPixels;
         writePng(*pngOut, width, height, copy);
     }
+
+    // Oblique striped ground with a complete mip chain distinguishes all three tap patterns.
+    auto atlas = std::make_shared<horizon::lod::FaceTextureAtlas>();
+    auto& face = atlas->faces.emplace_back();
+    unsigned offset = 0;
+    for (unsigned width = 16; width; width /= 2) {
+        for (unsigned y = 0; y < width; ++y) for (unsigned x = 0; x < width; ++x) {
+            const unsigned grey = width == 1 ? 128 : ((x + y) % 2 ? 224 : 32);
+            face[offset++] = 0xff000000u | (grey * 0x010101u);
+        }
+    }
+    const auto entries = fixture.styles.entries();
+    std::vector<GpuQuadStyle> striped(entries.begin(), entries.end());
+    for (auto& style : striped)
+        if ((style.channelAndFlags >> 8u) & kStyleFlagNaturalTerrain) style.faceTextures.fill(1);
+    renderer.setTextureAtlas(atlas);
+    renderer.setStyleTable(striped);
+    const auto standard = renderOnce(cam, false);
+    const auto fast = renderOnce(cam, false, {.terrainFilter = TerrainFilterMode::Fast});
+    const auto aniso = renderOnce(cam, false, {.terrainFilter = TerrainFilterMode::Aniso4x});
+    require(aniso != standard && aniso != fast && standard != fast, "Oblique texture filter tiers must be distinct");
+    std::cout << "PASS Ultra shadow march, animated water, distance-gated micro-detail and four-tap terrain\n";
 
     const auto mb = renderer.megaBufferStats();
     const bool validated = commands.validateDebugMessages();

@@ -62,6 +62,17 @@ MaterialChannel classifyChannel(std::string_view name, const MaterialStyle& styl
     return MaterialChannel::Opaque;
 }
 
+bool naturalTerrain(std::string_view name) noexcept {
+    if (!name.starts_with("minecraft:")) return false;
+    name.remove_prefix(10);
+    constexpr std::array blocks{"grass", "grass_block", "dirt", "coarse_dirt", "rooted_dirt", "podzol",
+        "mycelium", "mud", "clay", "gravel", "sand", "red_sand", "sandstone", "red_sandstone",
+        "stone", "granite", "diorite", "andesite", "deepslate", "calcite", "tuff", "dripstone_block",
+        "snow", "moss_block", "pale_moss_block", "terracotta", "hardened_clay", "netherrack",
+        "basalt", "blackstone", "soul_soil", "soul_sand", "end_stone"};
+    return std::ranges::find(blocks, name) != blocks.end();
+}
+
 bool stairModel(std::string_view name, unsigned shape) noexcept {
     return name.ends_with("_stairs") && (isStairShape(shape) || hasStairCorner(shape));
 }
@@ -658,6 +669,8 @@ std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view
     const auto box = boxForShape(material, shape, nonFull);
 
     std::uint32_t flags = channel == MaterialChannel::Water ? 0u : emissionFlags(colors.emission(material));
+    if (channel == MaterialChannel::Opaque && !nonFull && !(flags & kStyleFlagEmissive) && naturalTerrain(material))
+        flags |= kStyleFlagNaturalTerrain;
     if (channel == MaterialChannel::Water) flags |= kStyleFlagWater;
     if (channel == MaterialChannel::Cutout) flags |= kStyleFlagCutout;
     if (channel == MaterialChannel::Cutout && isLeafBlock(material))

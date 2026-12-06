@@ -28,16 +28,19 @@ struct alignas(16) CompositeConstants {
     std::array<float, 4> sunDirInView{};
     Matrix4 lodProjection{};
     std::uint32_t shadowSteps{};
+    std::uint32_t shadowFlags{};
 };
 static_assert(offsetof(CompositeConstants, sunDirInView) == 240);
 static_assert(offsetof(CompositeConstants, lodProjection) == 256);
 static_assert(offsetof(CompositeConstants, shadowSteps) == 320);
+static_assert(offsetof(CompositeConstants, shadowFlags) == 324);
 static_assert(sizeof(CompositeConstants) == 336);
 
 inline void setCompositeSun(CompositeConstants& c, const FrameViewContext& frame, RenderMode mode,
                             SunShadowQuality quality) {
     c.sunDirInView = {};
     c.shadowSteps = 0;
+    c.shadowFlags = 0;
     if (quality == SunShadowQuality::Off || mode == RenderMode::ArkeShaderpack || mode == RenderMode::ArkeL1Composite)
         return;
     const auto [x, y, z] = frame.sunDirection;
@@ -52,7 +55,9 @@ inline void setCompositeSun(CompositeConstants& c, const FrameViewContext& frame
     const float clear = 1.0F - std::clamp(frame.rain, 0.0F, 1.0F);
     c.sunDirInView = {direction[0]/length, direction[1]/length, direction[2]/length,
                       elevation * elevation * (3 - 2 * elevation) * clear * clear};
-    c.shadowSteps = quality == SunShadowQuality::High ? 12u : 6u;
+    const bool ultra = quality == SunShadowQuality::Ultra;
+    c.shadowSteps = ultra ? 20u : quality == SunShadowQuality::High ? 12u : 6u;
+    c.shadowFlags = ultra ? 1u : 0u;
 }
 
 } // namespace horizon::render::v2

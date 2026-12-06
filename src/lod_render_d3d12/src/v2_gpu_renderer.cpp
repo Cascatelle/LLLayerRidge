@@ -71,7 +71,8 @@ D3D12_RESOURCE_BARRIER transition(ID3D12Resource* res, D3D12_RESOURCE_STATES bef
 }
 
 ComPtr<ID3D12Resource> makeBuffer(ID3D12Device* device, D3D12_HEAP_TYPE heapType, std::uint64_t bytes,
-                                  D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
+                                  D3D12_RESOURCE_STATES state, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE,
+                                  bool allowOutOfMemory = false) {
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = heapType;
     heap.CreationNodeMask = 1;
@@ -88,8 +89,10 @@ ComPtr<ID3D12Resource> makeBuffer(ID3D12Device* device, D3D12_HEAP_TYPE heapType
     // D3D12 buffers on DEFAULT heap always start in COMMON and implicitly promote on first use.
     const auto initialState = (heapType == D3D12_HEAP_TYPE_DEFAULT) ? D3D12_RESOURCE_STATE_COMMON : state;
     ComPtr<ID3D12Resource> res;
-    check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, initialState, nullptr,
-                                          IID_PPV_ARGS(res.GetAddressOf())), "CreateBuffer");
+    const auto result = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, initialState, nullptr,
+                                                        IID_PPV_ARGS(res.GetAddressOf()));
+    if (allowOutOfMemory && result == E_OUTOFMEMORY) return {};
+    check(result, "CreateBuffer");
     return res;
 }
 
@@ -285,13 +288,14 @@ struct alignas(256) DrawFrameConstants {
     float shaderpackRadius{};
     float aoStrength{kStandardAoStrength};
     std::uint32_t renderFlags{};
-    std::array<float, 4> skyLightColor{}, sunriseColor{};
+    std::array<float, 4> skyLightColor{}, sunriseColor{}, cameraPhase{};
 };
 static_assert(sizeof(DrawFrameConstants) == 256);
 static_assert(offsetof(DrawFrameConstants, aoStrength) == 136);
 static_assert(offsetof(DrawFrameConstants, renderFlags) == 140);
 static_assert(offsetof(DrawFrameConstants, skyLightColor) == 144);
 static_assert(offsetof(DrawFrameConstants, sunriseColor) == 160);
+static_assert(offsetof(DrawFrameConstants, cameraPhase) == 176);
 static_assert(DrawFrameConstants{}.aoStrength == kStandardAoStrength);
 
 constexpr std::size_t kPackHeaderOffset =
@@ -321,6 +325,9 @@ constexpr std::uint32_t kSimpleWater = 2;
 constexpr std::uint32_t kHostAerial = 4;
 constexpr std::uint32_t kDeferredLighting = 8;
 constexpr std::uint32_t kLiveFog = 16;
+constexpr std::uint32_t kAniso4x = 32;
+constexpr std::uint32_t kUltraWater = 64;
+constexpr std::uint32_t kMicroDetail = 128;
 
 struct FreeSpan {
     std::uint32_t offsetQuads{};
@@ -844,6 +851,8 @@ struct V2GpuRenderer::Impl {
     }
 
     bool growMegaBuffer(ID3D12GraphicsCommandList* list, std::uint64_t requiredExtraBytes, std::uint64_t fence) {
+        if (budgetInfo.poolTargetBytes <= megaCapacityBytes) return false;
+        if (budgetMode == VramBudgetMode::Ultra) refreshBudget(nullptr);
         const auto targetCap = std::min<std::uint64_t>(budgetInfo.poolTargetBytes, kMaxMegaBufferBytes);
         const auto needed = megaCapacityBytes + std::max(requiredExtraBytes, kPageBytes);
         const auto grown = std::min<std::uint64_t>(
@@ -851,7 +860,12 @@ struct V2GpuRenderer::Impl {
             std::max(targetCap, kPageBytes));
         if (grown <= megaCapacityBytes) return false;
 
-        auto nextBuf = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT, grown, D3D12_RESOURCE_STATE_COPY_DEST);
+        auto nextBuf = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT, grown, D3D12_RESOURCE_STATE_COPY_DEST,
+                                  D3D12_RESOURCE_FLAG_NONE, true);
+        if (!nextBuf) {
+            budgetInfo.poolTargetBytes = megaCapacityBytes;
+            return false;
+        }
         if (megaBufferState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
             const auto b = transition(megaBuffer.Get(), megaBufferState, D3D12_RESOURCE_STATE_COPY_SOURCE);
             list->ResourceBarrier(1, &b);
@@ -1082,8 +1096,16 @@ struct V2GpuRenderer::Impl {
         } else if (budgetMode == VramBudgetMode::High) {
             target = usable - usable / 3;
             pressureStart = 0.85;
+        } else if (budgetMode == VramBudgetMode::Ultra) {
+            target = usable - usable / 5;
+            pressureStart = 0.90;
+            // Growth temporarily holds both buffers until a GPU fence completes.
+            const auto freeBytes = info.localBudgetBytes - std::min(info.localBudgetBytes, info.localUsageBytes);
+            target = std::min(target, std::max(megaCapacityBytes, freeBytes));
         }
         info.poolTargetBytes = std::clamp(target, kPageBytes, kMaxMegaBufferBytes);
+        if (budgetMode == VramBudgetMode::Ultra)
+            info.poolTargetBytes = std::min(info.poolTargetBytes, info.localBudgetBytes);
 
         const double usageRatio = info.poolTargetBytes > 0
             ? static_cast<double>(megaStats.liveUsedBytes) / static_cast<double>(info.poolTargetBytes)
@@ -1839,13 +1861,18 @@ struct V2GpuRenderer::Impl {
 
         DrawFrameConstants drawCb{};
         drawCb.aoStrength = options.quality.aoStrength;
-        drawCb.renderFlags = (options.quality.twoTapTerrainFilter ? 0u : kDisableTwoTap) |
-                             (options.quality.fancyWater ? 0u : kSimpleWater) |
+        drawCb.renderFlags = (options.quality.terrainFilter == TerrainFilterMode::Fast ? kDisableTwoTap : 0u) |
+                             (options.quality.terrainFilter == TerrainFilterMode::Aniso4x ? kAniso4x : 0u) |
+                             (options.quality.waterQuality == WaterQuality::Simple ? kSimpleWater : 0u) |
+                             (options.quality.waterQuality == WaterQuality::Ultra ? kUltraWater : 0u) |
+                             (options.quality.microDetail ? kMicroDetail : 0u) |
                              (view.useHostSkyFog && attachments.hostColorSrv ? kHostAerial : 0u) |
                              (view.deferredLighting ? kDeferredLighting : 0u) |
                              (view.terrainRadius > 0 ? kLiveFog : 0u);
         drawCb.skyLightColor = view.skyLightColor;
         drawCb.sunriseColor = view.sunriseColor;
+        for (unsigned axis = 0; axis < 3; ++axis)
+            drawCb.cameraPhase[axis] = static_cast<float>(std::remainder(view.cameraPosDouble[axis], 1024.0));
         drawCb.viewProjection = lodViewProj;
         drawCb.fogColorStart = {view.fogColor[0], view.fogColor[1], view.fogColor[2], view.fogStart};
         drawCb.fogEndPadding = {view.fogEnd, view.ambientLight,
@@ -2190,7 +2217,7 @@ struct V2GpuRenderer::Impl {
             comp.skyLightScale = view.skyLightScale;
             comp.terrainRadius = view.terrainRadius;
             if (!options.quality.detailSharpen) comp.depthFlags |= kCompDisableDetailSharpen;
-            if (!options.quality.fancyWater) comp.depthFlags |= kCompDisableWaterReflection;
+            if (options.quality.waterQuality == WaterQuality::Simple) comp.depthFlags |= kCompDisableWaterReflection;
             if (hasSrvDepth) comp.depthFlags |= kCompHasSceneDepth;
             if (view.sceneDepthIsReverseZ) comp.depthFlags |= kCompSceneReverseZ;
             if (view.clearDepthOnly) comp.depthFlags |= kCompClearDepthOnly;

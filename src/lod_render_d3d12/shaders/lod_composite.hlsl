@@ -33,6 +33,7 @@ cbuffer CompositeConstants : register(b0) {
     float4 sunDirInView;
     row_major float4x4 lodProjection;
     uint shadowSteps;
+    uint shadowFlags;
 #endif
 };
 
@@ -124,6 +125,12 @@ float sunOcclusion(float3 receiver, int2 pixel) {
     clip = mul(float4(origin, 1), lodProjection);
     float4 direction = mul(float4(sunDirInView.xyz, 0), lodProjection);
     float reach = max(0.55, footprint);
+    bool ultra = (shadowFlags & 1u) != 0u;
+    if (ultra) {
+        // Fixed pixel phase avoids temporal shimmer while breaking up march bands.
+        float noise = frac(52.9829189 * frac(dot(float2(pixel), float2(0.06711056, 0.00583715))));
+        reach *= lerp(0.7, 1.3, noise);
+    }
     float strongest = 0, supported = 0;
     int2 lastHit = pixel;
     [loop] for (uint i = 0; i < shadowSteps; ++i) {
@@ -138,7 +145,7 @@ float sunOcclusion(float3 receiver, int2 pixel) {
             float2 sampleNdc = (float2(at) + 0.5) / viewport.zw * float2(2, -2) + float2(-1, 1);
             float gap = abs(origin.z + reach * sunDirInView.z) - viewSpaceZ(sampleNdc, depth, inverseLodProjection);
             float width = max(0.4, footprint);
-            float thickness = min(8.0, 1.0 + 0.27 * reach) + bias;
+            float thickness = (ultra ? min(13.0, 1.0 + 0.22 * reach) : min(8.0, 1.0 + 0.27 * reach)) + bias;
             float hit = smoothstep(bias, bias + width, gap) * (1.0 - smoothstep(thickness, thickness + width, gap));
             if (hit > supported && any(at != lastHit) && sunMask.Load(int3(at, 0)) > 0) {
                 float2 edge = min(uv, 1.0 - uv) * viewport.zw;
@@ -149,7 +156,8 @@ float sunOcclusion(float3 receiver, int2 pixel) {
                 if (supported >= 0.995) break;
             }
         }
-        reach = shadowSteps == 6 ? reach * 1.75 + 0.65 : reach * 1.28 + 0.38;
+        reach = ultra ? reach * 1.24 + 0.48 : shadowSteps == 6 ? reach * 1.75 + 0.65 : reach * 1.28 + 0.38;
+        if (ultra && reach > 192.0) break;
     }
     // A single thin silhouette gets a softer shadow than a supported depth interval.
     return lerp(strongest, supported, 0.35);

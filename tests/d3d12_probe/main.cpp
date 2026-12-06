@@ -170,14 +170,16 @@ void testCompositeSunConstants() {
         check(c.shadowSteps == 12 && c.sunDirInView[3] == 1 &&
               std::abs(c.sunDirInView[1] - 0.7071F) < 0.001F && std::abs(c.sunDirInView[2] + 0.7071F) < 0.001F,
               "sun direction must rotate as a vector, independent of camera translation");
+        setCompositeSun(c, frame, mode, SunShadowQuality::Ultra);
+        check(c.shadowSteps == 20 && c.shadowFlags == 1, "Ultra uses a jittered 20-step march");
         setCompositeSun(c, frame, mode, SunShadowQuality::Low);
-        check(c.shadowSteps == 6, "low quality uses six taps");
+        check(c.shadowSteps == 6 && !c.shadowFlags, "low quality uses six taps");
         setCompositeSun(c, frame, mode, SunShadowQuality::Off);
         check(!c.shadowSteps && c.sunDirInView[3] == 0, "off must disable ray marching");
     }
     for (auto mode : {RenderMode::ArkeShaderpack, RenderMode::ArkeL1Composite}) {
-        setCompositeSun(c, frame, mode, SunShadowQuality::High);
-        check(!c.shadowSteps, "native contact shadow must not enter Arke");
+        setCompositeSun(c, frame, mode, SunShadowQuality::Ultra);
+        check(!c.shadowSteps && !c.shadowFlags, "native contact shadow must not enter Arke");
     }
     frame.rain = 0.5F;
     setCompositeSun(c, frame, RenderMode::VanillaDeferredHdr, SunShadowQuality::Low);

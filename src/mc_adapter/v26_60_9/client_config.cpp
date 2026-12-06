@@ -24,8 +24,10 @@ namespace {
 using Json = nlohmann::json;
 namespace probe = rd::probe;
 
-constexpr std::array shadowNames{"off", "low", "high"};
-constexpr std::array vramNames{"low", "auto", "high"};
+constexpr std::array filterNames{"fast", "standard", "aniso4x"};
+constexpr std::array waterNames{"simple", "standard", "ultra"};
+constexpr std::array shadowNames{"off", "low", "high", "ultra"};
+constexpr std::array vramNames{"low", "auto", "high", "ultra"};
 constexpr std::array uploadNames{"smooth", "balanced", "fast"};
 constexpr std::array leavesNames{"follow", "transparent", "opaque"};
 
@@ -35,6 +37,14 @@ Enum readMode(const Json& json, const char* key, Enum fallback, const std::array
     const auto entry = std::ranges::find(names, name);
     if (entry == names.end()) throw std::invalid_argument(std::string("Unknown ") + key + ": " + name);
     return static_cast<Enum>(entry - names.begin());
+}
+
+// Keep the original keys editable in existing configs: false/true mean the first two levels.
+template<class Enum, std::size_t N>
+Enum readLegacyQuality(const Json& json, const char* key, Enum fallback, const std::array<const char*, N>& names) {
+    const auto it = json.find(key);
+    if (it != json.end() && it->is_boolean()) return static_cast<Enum>(it->get<bool>() ? 1 : 0);
+    return readMode(json, key, fallback, names);
 }
 
 std::uint64_t readUnsigned(const Json& json, const char* key, std::uint64_t fallback) {
@@ -118,8 +128,8 @@ nlohmann::json panelValues(const ui::PanelSettings& s) {
             {"lodFogStart", s.fogStart}, {"lodFogEnd", s.fogEnd}, {"hdrRadianceScale", s.hdrRadianceScale},
             {"meshWorkers", s.meshWorkers}, {"loadingHudPosition", unsigned(s.loadingHudPosition)},
             {"panelLanguage", s.english ? "en-US" : "zh-CN"}, {"leavesMode", leavesNames[unsigned(s.leavesMode)]},
-            {"aoStrength", q.aoStrength}, {"twoTapTerrainFilter", q.twoTapTerrainFilter},
-            {"detailSharpen", q.detailSharpen}, {"fancyWater", q.fancyWater},
+            {"aoStrength", q.aoStrength}, {"twoTapTerrainFilter", filterNames[unsigned(q.terrainFilter)]},
+            {"detailSharpen", q.detailSharpen}, {"fancyWater", waterNames[unsigned(q.waterQuality)]}, {"lodMicroDetail", q.microDetail},
             {"lodSunShadows", shadowNames[unsigned(q.sunShadows)]},
             {"vramBudgetMode", vramNames[unsigned(q.vramBudgetMode)]},
             {"uploadBudgetMode", uploadNames[unsigned(q.uploadBudgetMode)]}};
@@ -178,9 +188,10 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
     q.aoStrength = json.value("aoStrength", q.aoStrength);
     if (!std::isfinite(q.aoStrength) || q.aoStrength < 0 || q.aoStrength > 1)
         throw std::invalid_argument("aoStrength must be between 0 and 1");
-    q.twoTapTerrainFilter = json.value("twoTapTerrainFilter", q.twoTapTerrainFilter);
+    q.terrainFilter = readLegacyQuality(json, "twoTapTerrainFilter", q.terrainFilter, filterNames);
     q.detailSharpen = json.value("detailSharpen", q.detailSharpen);
-    q.fancyWater = json.value("fancyWater", q.fancyWater);
+    q.waterQuality = readLegacyQuality(json, "fancyWater", q.waterQuality, waterNames);
+    q.microDetail = json.value("lodMicroDetail", q.microDetail);
     q.sunShadows = readMode(json, "lodSunShadows", q.sunShadows, shadowNames);
     q.vramBudgetMode = readMode(json, "vramBudgetMode", q.vramBudgetMode, vramNames);
     q.uploadBudgetMode = readMode(json, "uploadBudgetMode", q.uploadBudgetMode, uploadNames);
@@ -224,6 +235,12 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
         readUnsigned(json, "maxSampledSubChunksPerCapture", probe::kSubChunkCapacity), probe::kSubChunkCapacity));
     config.autoCaptureOnceAfterFrames = readUnsigned(json, "autoCaptureOnceAfterFrames", 0);
 
+    if (!json.contains("lodMicroDetail")) {
+        // Preserve a saved pre-Ultra Low preset; all other old configurations default to micro-detail on.
+        auto legacy = panelSettings(config);
+        legacy.quality.microDetail = false;
+        q.microDetail = ui::qualityPreset(legacy) != ui::QualityPreset::Low;
+    }
     const auto original = json;
     json["enableM0CaptureHotkey"] = config.enableM0CaptureHotkey;
     json["traceNativeTerrainBuild"] = config.traceNativeTerrainBuild;
@@ -239,9 +256,10 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
     json["traceLodStreaming"] = config.traceLodStreaming;
     if (config.debugWatchedLodNode) json["debugWatchedLodNode"] = *config.debugWatchedLodNode;
     json["aoStrength"] = q.aoStrength;
-    json["twoTapTerrainFilter"] = q.twoTapTerrainFilter;
+    if (!json.contains("twoTapTerrainFilter")) json["twoTapTerrainFilter"] = filterNames[unsigned(q.terrainFilter)];
     json["detailSharpen"] = q.detailSharpen;
-    json["fancyWater"] = q.fancyWater;
+    if (!json.contains("fancyWater")) json["fancyWater"] = waterNames[unsigned(q.waterQuality)];
+    json["lodMicroDetail"] = q.microDetail;
     json["lodSunShadows"] = shadowNames[unsigned(q.sunShadows)];
     json["vramBudgetMode"] = vramNames[unsigned(q.vramBudgetMode)];
     json["uploadBudgetMode"] = uploadNames[unsigned(q.uploadBudgetMode)];
