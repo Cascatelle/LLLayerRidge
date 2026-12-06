@@ -205,7 +205,10 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
         output.voxelPosition = torchUv + float3(7.0 / 16.0, 0, 7.0 / 16.0);
     }
     output.faceTexture = style.faceTextures[model ? 5u : face];
-    output.styleFlags = styleFlags;
+    // Water uses a separate signed payload. For solids the high interpolator byte
+    // is free, including for models whose tint word is occupied by packed UVs.
+    uint materialId = (model ? style.faceTextures[4] : style.textureTintRgb) >> 24u;
+    output.styleFlags = styleFlags | (materialId << 24u);
     output.ao = (styleFlags & 1u) != 0u ? float((hi >> 20u) & 255u) : float(cornerAo) / 3.0;
     if (plant) output.ao = aux == 0u && !head ? 0.4 * (1.0 - cv) : 0.0;
     output.viewDepth = abs(output.position.w);
@@ -589,6 +592,7 @@ float4 packShaderpackSurface(VSOutput input, bool isCutout) {
     uint material = (input.styleFlags & 16u) != 0u ? 3u :
                     (input.styleFlags & 2048u) != 0u ? 4u :
                     (isCutout || ((input.styleFlags & 2u) != 0u) || ((input.faceTexture & (1u << 18u)) != 0u)) ? 1u : 0u;
+    if ((renderFlags & 256u) != 0u) material = input.styleFlags >> 24u;
     uint coverage = uint(round(saturate(albedo.a) * 255.0));
     // Default strength exports the original AO byte. Only the blue word's high byte is scaled.
     uint occlusion = uint(round(saturate(input.ao * (aoStrength / 0.58)) * 255.0));

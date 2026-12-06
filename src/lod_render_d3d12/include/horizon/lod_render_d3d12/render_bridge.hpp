@@ -78,6 +78,7 @@ struct HostFrameAttachments {
                                     ID3D12Resource* transparent, void*) noexcept;
     InspectLodDepth inspectLodDepth{};
     void* inspectLodDepthContext{};
+    bool shaderpackMaterialIds{}; // Single-texture opt-in. Legacy packs receive v1 kinds.
 };
 
 class IRenderBridge {

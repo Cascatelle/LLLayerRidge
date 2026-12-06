@@ -328,6 +328,7 @@ constexpr std::uint32_t kLiveFog = 16;
 constexpr std::uint32_t kAniso4x = 32;
 constexpr std::uint32_t kUltraWater = 64;
 constexpr std::uint32_t kMicroDetail = 128;
+constexpr std::uint32_t kShaderpackMaterialIds = 256;
 
 struct FreeSpan {
     std::uint32_t offsetQuads{};
@@ -743,9 +744,10 @@ struct V2GpuRenderer::Impl {
     }
 
     void writeShaderpackHeader(ID3D12GraphicsCommandList* list, ID3D12Resource* target,
-                               float radius, const Matrix4& projection, FrameReadbackSlot& slot) {
+                               float radius, const Matrix4& projection, FrameReadbackSlot& slot, bool materialIds) {
         std::array<std::array<float,4>,5> header{};
         header[0][0] = radius;
+        header[4][0] = materialIds ? 1.0F : 0.0F;
         header[4][3] = -2048.0F; // Long-range water carries three bits of surface skylight.
         // The reader transforms its current world ray into this recorded pass's clip X/Y/W.
         // Nonnegative RGB and negative A keep metadata invisible to older surface/water readers.
@@ -1671,6 +1673,9 @@ struct V2GpuRenderer::Impl {
         // Determine Hi-Z depth source & detect camera teleport / fast turn for prev-frame LOD depth safety.
         // Classic / MSAA / HW-DSV / ArkeShaderpack or frames without a valid compute-readable 1x SRV depth skip Hi-Z.
         const bool exportingShaderpack = (attachments.shaderpackTarget != nullptr);
+        // Smaller targets cannot advertise the material format in header texel (4,0).
+        const bool exportMaterialIds = exportingShaderpack && attachments.shaderpackMaterialIds &&
+                                       attachments.shaderpackTarget->GetDesc().Width >= 5;
         const bool allowHostHiZ = (mode != RenderMode::VanillaClassicDx12) && !exportingShaderpack;
         const bool allowPrevFrameHiZ = (mode == RenderMode::StandaloneViewer) && !exportingShaderpack;
         const bool hostDepthUsable = options.enableHiZ && options.useHostDepthForHiZ && allowHostHiZ &&
@@ -1866,6 +1871,7 @@ struct V2GpuRenderer::Impl {
                              (options.quality.waterQuality == WaterQuality::Simple ? kSimpleWater : 0u) |
                              (options.quality.waterQuality == WaterQuality::Ultra ? kUltraWater : 0u) |
                              (options.quality.microDetail ? kMicroDetail : 0u) |
+                             (exportMaterialIds ? kShaderpackMaterialIds : 0u) |
                              (view.useHostSkyFog && attachments.hostColorSrv ? kHostAerial : 0u) |
                              (view.deferredLighting ? kDeferredLighting : 0u) |
                              (view.terrainRadius > 0 ? kLiveFog : 0u);
@@ -2094,7 +2100,7 @@ struct V2GpuRenderer::Impl {
                 }
             }
             const float headerRadius = view.terrainRadius > 0.0F ? view.terrainRadius : options.maxRadiusBlocks;
-            writeShaderpackHeader(list, attachments.shaderpackTarget, headerRadius, lodViewProj, frameSlot);
+            writeShaderpackHeader(list, attachments.shaderpackTarget, headerRadius, lodViewProj, frameSlot, exportMaterialIds);
             if (frameSlot.hasTimestamps) {
                 list->EndQuery(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 3);
                 list->ResolveQueryData(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase,

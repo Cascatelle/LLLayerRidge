@@ -72,7 +72,7 @@ std::uint8_t blockShape(const Block& block, std::string_view name) {
     if (decor && decor != lod::kLadderShape && decor != lod::kCampfireShape) return decor;
     if (name.ends_with("_wall")) return lod::kWallShape;
     const bool stairs = name.ends_with("_stairs");
-    if (!decor && name != "minecraft:oak_fence" && name != "minecraft:wheat" && !lod::isFenceGate(name) && !lod::isLantern(name) && !lod::isAnvil(name) && !lod::isTorch(name) && name != "minecraft:bamboo" && !lod::isChain(name) && !lod::isChorus(name) && !stairs && !lod::isSingleSlab(name) && name != "minecraft:snow_layer" && name != "minecraft:portal" && !lod::isTrapdoor(name) && name != "minecraft:end_rod" && !lod::isGrassPlant(name) && !lod::isPillar(name) && !lod::isWaterBlock(name) && name != "minecraft:seagrass") return 0;
+    if (!decor && name != "minecraft:oak_fence" && name != "minecraft:wheat" && !lod::isFenceGate(name) && !lod::isLantern(name) && !lod::isAnvil(name) && !lod::isTorch(name) && name != "minecraft:bamboo" && !lod::isChain(name) && !lod::isChorus(name) && !stairs && !lod::isSingleSlab(name) && name != "minecraft:snow_layer" && name != "minecraft:portal" && !lod::isTrapdoor(name) && name != "minecraft:end_rod" && !lod::isGrassPlant(name) && !lod::isTallFlower(name) && !lod::isPillar(name) && !lod::isWaterBlock(name) && name != "minecraft:seagrass") return 0;
     const auto& root = *block.mSerializationId;
     const auto found = root.mTags.find("states");
     if (found == root.mTags.end() || found->second.index() != Tag::Compound) return decor;

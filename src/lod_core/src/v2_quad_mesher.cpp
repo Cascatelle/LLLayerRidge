@@ -1,4 +1,5 @@
 #include "horizon/lod_core/v2_quad_mesher.hpp"
+#include "photon_material.hpp"
 #include "stair_geometry.hpp"
 #include "decorative_geometry.hpp"
 
@@ -7,6 +8,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 
 namespace horizon::lod::v2 {
 namespace {
@@ -138,7 +140,8 @@ unsigned emissionFlags(std::uint8_t level) {
     return level ? kStyleFlagEmissive | (unsigned(level) << 12) : 0u;
 }
 
-CompiledModel compileModel(const BlockModel& model, QuadStyleTable& styles, std::uint8_t emission) {
+CompiledModel compileModel(const BlockModel& model, QuadStyleTable& styles, std::uint8_t emission,
+                           std::uint8_t materialId) {
     CompiledModel compiled;
     for (const auto& face : model) {
         const bool blend = (face.texture & kFaceGlass) != 0;
@@ -170,6 +173,7 @@ CompiledModel compileModel(const BlockModel& model, QuadStyleTable& styles, std:
             auto& uvs = i<2 ? style.boxMinMax : style.textureTintRgb;
             uvs |= (unsigned(face.uv[j][0]) | (unsigned(face.uv[j][1]) << 8)) << (16*(i%2));
         }
+        style.faceTextures[4] |= std::uint32_t(materialId) << 24;
         style.faceTextures[5] = face.texture;
         compiled.draws.push_back({channel,styles.internRaw(style),face.doubleSided && !cutout});
     }
@@ -286,6 +290,7 @@ struct SampledVoxel {
     std::uint8_t skyLight{};
     std::uint8_t blockLight{};
     std::uint8_t emission{};
+    std::uint8_t modelMaterial{};
     bool hasExtraWater{};
     std::uint16_t extraMaterialId{};
     std::uint8_t extraShape{};
@@ -315,6 +320,7 @@ SampledVoxel classifyVoxel(const VoxelNodeView& node, const Cell& cell, const Co
             out.mainMaterialId = cell.materialId;
             out.mainShape = cell.shape ? cell.shape : defaultShape(name);
             out.model = colors.model(name);
+            if (out.model) out.modelMaterial = photonMaterial(name,out.mainShape,out.emission);
             const auto ch = classifyChannel(name, style);
             out.mainWater = (ch == MaterialChannel::Water);
             out.mainTranslucent = (ch == MaterialChannel::Translucent);
@@ -704,7 +710,8 @@ std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view
     bool nonFull = false;
     const auto box = boxForShape(material, shape, nonFull);
 
-    std::uint32_t flags = channel == MaterialChannel::Water ? 0u : emissionFlags(colors.emission(material,shape));
+    const auto emission = channel == MaterialChannel::Water ? std::uint8_t{} : colors.emission(material,shape);
+    std::uint32_t flags = emissionFlags(emission);
     if (channel == MaterialChannel::Opaque && !nonFull && !(flags & kStyleFlagEmissive) && naturalTerrain(material))
         flags |= kStyleFlagNaturalTerrain;
     if (channel == MaterialChannel::Water) flags |= kStyleFlagWater;
@@ -739,6 +746,8 @@ std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view
     const auto tintByte=[](float x) {return static_cast<std::uint32_t>(std::lround(std::clamp(x,0.0F,1.0F)*255.0F));};
     gpu.textureTintRgb = tintByte(tinted.textureTint[0]) | (tintByte(tinted.textureTint[1])<<8) |
                          (tintByte(tinted.textureTint[2])<<16);
+    if (channel != MaterialChannel::Water)
+        gpu.textureTintRgb |= std::uint32_t(photonMaterial(material,shape,emission)) << 24;
 
     const auto id = append(gpu);
     lookup_.emplace(std::move(key), id);
@@ -980,7 +989,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
 
     MeshSamples center(node, colors);
     center.restoreLight();
-    std::map<std::pair<const BlockModel*,std::uint8_t>,CompiledModel> modelDraws;
+    std::map<std::tuple<const BlockModel*,std::uint8_t,std::uint8_t>,CompiledModel> modelDraws;
     std::unordered_map<unsigned,unsigned> stairMasks;
     auto stairMask = [&](int x, int y, int z, unsigned shape) {
         if (hasStairCorner(shape) && colors.nativeModels) {
@@ -1125,8 +1134,8 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
 
                     const bool plant = cur.mainPlant && !cur.model;
                     if (cur.model && f == 0) {
-                        auto [it, inserted] = modelDraws.try_emplace(std::pair{cur.model,cur.emission});
-                        if (inserted) it->second = compileModel(*cur.model,styles,cur.emission);
+                        auto [it, inserted] = modelDraws.try_emplace(std::tuple{cur.model,cur.emission,cur.modelMaterial});
+                        if (inserted) it->second = compileModel(*cur.model,styles,cur.emission,cur.modelMaterial);
                         UnpackedQuad q{};
                         q.x=x; q.y=y; q.z=z; q.skyLight=cur.skyLight; q.blockLight=cur.blockLight;
                         const auto& compiled = it->second;

@@ -1163,7 +1163,7 @@ void testPartialWallCoverage(GpuHarness& gpu, const FrameViewContext& view,
                 residentStyles.internResident(filler);
             }
             std::vector<GpuQuadStyle> local(styles.entries().begin(), styles.entries().end());
-            for (auto& entry : local) entry.textureTintRgb ^= 0x80000000u; // Unused high byte.
+            for (auto& entry : local) entry.textureTintRgb ^= 0x80000000u; // Distinct shaderpack material ID.
             auto extended = whole;
             remapQuadStyles(extended, local, residentStyles);
             require(!extended.residentStyleIds.empty() && extended.residentStyleIds.front() > 65535,
@@ -2729,7 +2729,8 @@ void testV2B1B2B3() {
             grassMaterial.faces.fill(2u | kFaceCutout);
             fernMaterial.faces.fill(3u | kFaceCutout);
             glassColors.replaceOverrides({{"minecraft:blue_stained_glass", glassMaterial},
-                                         {"minecraft:short_grass", grassMaterial}, {"minecraft:fern", fernMaterial}});
+                                         {"minecraft:short_grass", grassMaterial}, {"minecraft:fern", fernMaterial},
+                                         {"minecraft:tall_grass", grassMaterial}});
             auto glassFixture = makeJointV2FixtureScene(glassColors,0x1234ULL);
             auto& surfaceNode = glassFixture.nodes[1];
             const auto grassId = static_cast<std::uint16_t>(surfaceNode.materialPalette.size());
@@ -2737,6 +2738,21 @@ void testV2B1B2B3() {
             surfaceNode.materialPalette.emplace_back("minecraft:fern");
             for (int x = 10; x < 22; ++x)
                 surfaceNode.voxels[voxelIndex(x, 5, 1)].materialId = grassId + (x & 1);
+            // The tall-grass halves deliberately collide with v1's emitter and foliage codes.
+            struct Swatch { const char* name; std::uint8_t shape{}; };
+            constexpr Swatch swatches[]{
+                {"minecraft:tall_grass",0xc0}, {"minecraft:tall_grass",0xc1}, {"minecraft:sand"},
+                {"minecraft:packed_ice"}, {"minecraft:red_sand"}, {"minecraft:quartz_block"},
+                {"minecraft:oxidized_copper"}, {"minecraft:lightning_rod"}, {"minecraft:torch"},
+                {"minecraft:snow_block"}
+            };
+            for (unsigned i=0; i<std::size(swatches); ++i) {
+                const auto id = static_cast<std::uint16_t>(surfaceNode.materialPalette.size());
+                surfaceNode.materialPalette.emplace_back(swatches[i].name);
+                auto& cell = surfaceNode.voxels[voxelIndex(6+2*i,11,2)];
+                cell.materialId = id;
+                cell.shape = swatches[i].shape;
+            }
             const auto below = glassFixture.nodes[0].view();
             const auto east = glassFixture.nodes[2].view();
             std::array<const VoxelNodeView*, 6> neighbours{};
@@ -2830,6 +2846,48 @@ void testV2B1B2B3() {
             require(shadedPixels > 0 && std::memcmp(expected.data(), aoOff.data(), aoOff.size()) == 0,
                     "AO off must clear occlusion and preserve every other Arke byte");
             oSp.quality = {};
+
+            // Render exactly the same view with the extended single-texture contract.
+            // Apart from the advertised format and the material byte, compare every bit.
+            using namespace horizon::rd::live;
+            constexpr float legacyClear[]{0.125F,0.25F,0.5F,0};
+            constexpr float materialClear[]{0.125F,0.375F,0.5F,0};
+            constexpr float unrelatedClear[]{0.125F,0.375F,0.5F,1};
+            static_assert(shaderpackClearPayload(legacyClear) == ShaderpackPayload::Legacy);
+            static_assert(shaderpackClearPayload(materialClear) == ShaderpackPayload::MaterialIds);
+            static_assert(shaderpackClearPayload(unrelatedClear) == ShaderpackPayload::None);
+            static_assert(shaderpackClearPayload(nullptr) == ShaderpackPayload::None);
+            check(gpu.alloc->Reset(), "Reset material ID allocator");
+            check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset material ID list");
+            attSp.submissionFence = gpu.nextFence + 1;
+            attSp.shaderpackMaterialIds = true;
+            spRenderer.recordPass(gpu.list.Get(), vSp, attSp, oSp, gpu.queue.Get());
+            gpu.runAndWait();
+            spRenderer.collectCompleted(attSp.submissionFence);
+            const auto materialBytes = readbackRgba(gpu, spTarget.Get(), W, H, D3D12_RESOURCE_STATE_RENDER_TARGET, 16);
+            std::vector<std::array<float,4>> materialPx(px.size());
+            std::memcpy(materialPx.data(),materialBytes.data(),materialBytes.size());
+            std::array<unsigned,256> materialCounts{};
+            for (std::size_t i=0; i<px.size(); ++i) {
+                auto actual = materialPx[i];
+                if (i == 4) {
+                    require(actual[0] == 1 && px[i][0] == 0, "Material format advertised only for opt-in");
+                    actual[0] = 0;
+                } else if (actual[3] > 0 && actual[2] >= 0 && px[i][2] >= 0) {
+                    const auto packed = static_cast<unsigned>(actual[2]);
+                    const auto legacy = static_cast<unsigned>(px[i][2]) & 255u;
+                    ++materialCounts[packed & 255u];
+                    if (legacy == 4u) require((packed & 255u) == 5u, "Legacy foliage becomes Photon leaves");
+                    if (legacy == 3u) require((packed & 255u) == 36u, "Legacy emitter becomes Photon emission");
+                    if ((packed & 255u) >= 2u && (packed & 255u) <= 4u)
+                        require(legacy == 1u, "All plant halves keep the old plant kind in legacy mode");
+                    actual[2] = static_cast<float>((packed & ~255u) | legacy);
+                }
+                require(actual == px[i], "Non-material channels, water and sky must survive opt-in exactly");
+            }
+            for (const auto mask : {0,2,3,4,5,7,8,9,13,27,28,36,80,87})
+                if (!materialCounts[mask]) throw std::runtime_error(std::format("Missing Photon GPU material {}", mask));
+            attSp.shaderpackMaterialIds = false;
 
             // 1) Header texel (0, 0) = (terrainRadius, 0, 0, 0)
             require(std::abs(px[0][0] - 2048.0F) < 1e-3F && px[0][1] == 0.0F && px[0][2] == 0.0F && px[0][3] == 0.0F,

@@ -226,6 +226,13 @@ struct GpuQuadStyle {
     std::array<float, 3> sideColor{1, 1, 1};
     std::uint32_t textureTintRgb{0xffffffu};    // Linear biome tint for faces marked kFaceTint.
 
+    // Ordinary faces use RGB tint and authored faces use an RGB normal. In both
+    // cases the unused fourth byte holds the Photon block.properties mask.
+    [[nodiscard]] std::uint8_t shaderpackMaterialId() const noexcept {
+        return static_cast<std::uint8_t>(((channelAndFlags & (kStyleFlagModelFace << 8))
+            ? faceTextures[4] : textureTintRgb) >> 24);
+    }
+
     bool operator==(const GpuQuadStyle&) const = default;
 };
 

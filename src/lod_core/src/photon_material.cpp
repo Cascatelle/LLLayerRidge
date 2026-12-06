@@ -1,0 +1,83 @@
+#include "photon_material.hpp"
+#include "horizon/lod_core/types.hpp"
+
+#include <algorithm>
+#include <iterator>
+
+namespace horizon::lod::v2 {
+namespace {
+
+enum class State { Any, Lower, Upper, AxisX, AxisY, AxisZ, Lit, Unlit };
+struct Rule {
+    std::string_view name;
+    std::uint8_t mask;
+    State state{State::Any};
+};
+constexpr Rule rules[]{
+#include "photon_materials.inc"
+};
+
+std::string_view javaName(std::string_view name) noexcept {
+    // Bedrock's grass is the terrain block. Java's historical "grass" is short grass.
+    if (name == "grass") return "grass_block";
+    if (name == "tallgrass") return "short_grass";
+    if (name == "double_plant") return "tall_grass";
+    if (name == "waterlily") return "lily_pad";
+    if (name == "red_flower" || name == "yellow_flower") return "poppy";
+    if (name == "waxed_copper") return "waxed_copper_block";
+    if (name == "beetroot") return "beetroots";
+    if (name == "reeds") return "sugar_cane";
+    if (name == "hardened_clay") return "terracotta";
+    if (name == "snow_layer") return "snow";
+    if (name == "deadbush") return "dead_bush";
+    return name;
+}
+
+} // namespace
+
+std::uint64_t photonMaterialFingerprint() noexcept {
+    // Regenerating the table also invalidates derived pages in customized builds.
+    static constexpr auto hash = [] {
+        std::uint64_t value = 14695981039346656037ULL;
+        const auto add = [&](std::uint8_t byte) { value = (value ^ byte) * 1099511628211ULL; };
+        for (const auto& rule : rules) {
+            for (const char ch : rule.name) add(static_cast<std::uint8_t>(ch));
+            add(0);
+            add(rule.mask);
+            add(static_cast<std::uint8_t>(rule.state));
+        }
+        return value;
+    }();
+    return hash;
+}
+
+std::uint8_t photonMaterial(std::string_view material, std::uint8_t shape, std::uint8_t emission) noexcept {
+    if (shape == kExtinguishedCampfireShape || material == "minecraft:unlit_redstone_torch") return 0;
+    if (emission) return 36;
+    if (!material.starts_with("minecraft:")) return 0;
+    if (isLeafBlock(material)) return 5;
+    const auto name = javaName(material.substr(10));
+    if (name == "magma_block" || name == "soul_wall_torch" || name == "redstone_wall_torch") return 36;
+    if (name == "pitcher_plant") return shape == 0xc1 ? 4 : 3;
+    if (name == "torchflower") return 2;
+    if (name == "snow_block" || name == "powder_snow") return 80;
+    if (name == "lily_pad" || name == "nether_wart" || name == "pumpkin_stem" || name == "melon_stem") return 2;
+    if (name == "iron_block" || name == "gold_block" || name == "netherite_block") return 13;
+    if (name == "seagrass" && (shape == kLowerSeagrassShape || shape == kUpperSeagrassShape))
+        return shape == kUpperSeagrassShape ? 4 : 3;
+    // Water has its own signed payload; its header and vertex tint stay byte-identical.
+    if (isWaterBlock(material)) return 0;
+
+    const auto half = shape == 0xc1 || shape == kUpperSeagrassShape ? State::Upper : State::Lower;
+    const auto axis = shape == 0xe1 ? State::AxisX : shape == 0xe2 ? State::AxisZ : State::AxisY;
+    auto it = std::lower_bound(std::begin(rules), std::end(rules), name,
+        [](const Rule& rule, std::string_view key) { return rule.name < key; });
+    std::uint8_t fallback = isSingleFlower(material) ? 2 : 0;
+    for (; it != std::end(rules) && it->name == name; ++it) {
+        if (it->state == State::Any) fallback = it->mask;
+        else if (it->state == half || it->state == axis || it->state == State::Unlit) return it->mask;
+    }
+    return fallback;
+}
+
+} // namespace horizon::lod::v2

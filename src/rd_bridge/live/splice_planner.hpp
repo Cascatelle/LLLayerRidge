@@ -16,6 +16,15 @@ constexpr bool isShaderpackTerrainInput(AttachmentName name) noexcept {
     return name == AttachmentName::Colortex15Main || name == AttachmentName::Colortex16Main;
 }
 
+enum class ShaderpackPayload { None, Legacy, MaterialIds };
+constexpr ShaderpackPayload shaderpackClearPayload(const float* rgba) noexcept {
+    if (!rgba || rgba[0] != 0.125F || rgba[2] != 0.5F || rgba[3] != 0.0F)
+        return ShaderpackPayload::None;
+    if (rgba[1] == 0.25F) return ShaderpackPayload::Legacy;
+    if (rgba[1] == 0.375F) return ShaderpackPayload::MaterialIds;
+    return ShaderpackPayload::None;
+}
+
 struct Attachment {
     ID3D12Resource* resource{}; // Identity only in the planner. Never dereferenced here.
     std::uint64_t identity{};

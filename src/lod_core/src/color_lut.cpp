@@ -1,5 +1,6 @@
 #include "horizon/lod_core/color_lut.hpp"
 #include "block_light.hpp"
+#include "photon_material.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -399,7 +400,8 @@ std::uint64_t ColorLut::meshFingerprint() const {
     };
 
     // Mesh generation revision. Rebuild derived pages while retaining recorded voxels.
-    add(std::uint32_t{14});
+    add(std::uint32_t{15});
+    add(v2::photonMaterialFingerprint());
     add(lilyPadTint_);
     size(emissions_);
     for (const auto& [id, level] : emissions_) { text(id); add(level); }

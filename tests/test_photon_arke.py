@@ -9,9 +9,25 @@ from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import prepare_photon_arke as photon
+import import_photon_materials as materials
 
 
 class PhotonFogTests(unittest.TestCase):
+    def test_material_rules(self):
+        rules = materials.parse_properties("""#if MC_VERSION >= 11300
+block.10002 = wheat minecraft:poppy %flowers tags_leaves other:alien
+block.10003 = tall_grass:half=lower
+block.10004 = minecraft:tall_grass:half=upper
+block.10036 = campfire:lit=true
+block.10255 = example
+block.10256 = overflow
+#else
+block.10009 = wheat
+#endif""")
+        self.assertEqual(rules, {("wheat", "Any"): 2, ("poppy", "Any"): 2,
+                                 ("tall_grass", "Lower"): 3, ("tall_grass", "Upper"): 4,
+                                 ("campfire", "Lit"): 36, ("example", "Any"): 255})
+
     def test_shared_curve_and_header_fallback(self):
         fog = photon.BORDER_FOG_GLSL
         self.assertIn("float horizonBorderFog(vec3 scenePos, vec3 worldDir)", fog)
@@ -50,6 +66,16 @@ class PhotonPackTests(unittest.TestCase):
             self.assertIn(photon.BORDER_FOG_GLSL, shader)
             self.assertEqual(shader.count(f"horizonBorderFog({position}, direction_world)"), 1)
 
+    def test_photon_material_table_and_opt_in(self):
+        raw = self.shader(self.native, "block.properties")
+        table = Path(__file__).resolve().parents[1] / "src/lod_core/src/photon_materials.inc"
+        self.assertEqual(materials.render_table(materials.parse_properties(raw)), table.read_text(encoding="utf8"))
+        path = "include/buffers.glsl"
+        buffers = self.shader(self.adapted, path)
+        legacy = photon.patch_shader(path, self.shader(self.native, path), legacy_materials=True)
+        self.assertIn("vec4(0.125, 0.375, 0.5, 0.0)", buffers)
+        self.assertEqual(buffers.replace("0.125, 0.375", "0.125, 0.25"), legacy)
+
     def test_only_exported_vegetation_overrides_native_diffuse(self):
         path = "include/lighting/diffuse_lighting.glsl"
         native = self.shader(self.native, path)
@@ -63,9 +89,14 @@ class PhotonPackTests(unittest.TestCase):
         self.assertIn('#define HORIZON_DEFERRED_SSS\n#include "/include/lighting/diffuse_lighting.glsl"', d4)
         self.assertLess(d4.index('#include "/include/utility/space_conversion.glsl"'), d4.index("bool horizonRaySample("))
         self.assertIn("bool hbVisible = depth >= 1.0 && hb.w > 0.0;", d4)
-        self.assertIn("bool hbVegetation = hbVisible && (hbKind == 1u || hbKind == 4u);", d4)
+        self.assertIn("bool hbVegetation = hbVisible && hbMaterial >= 2u && hbMaterial <= 5u;", d4)
         self.assertIn("sss_depth,\n            hbVegetation,", d4)
-        self.assertIn("hbLeaf ? 5u : hbKind == 1u ? 2u : hbKind == 3u ? 36u : 0u", d4)
+        self.assertIn("bool hbLeaf = hbVisible && hbMaterial == 5u;", d4)
+        self.assertIn("if (hbVisible && hb.z >= 0.0)", d4)
+        self.assertIn("format.x == 1.0 && format.w == -2048.0 ? kind", d4)
+        self.assertIn("kind == 1u ? 2u : kind == 3u ? 36u : kind == 4u ? 5u : 0u", d4)
+        self.assertIn("material_mask = hbMaterial;", d4)
+        self.assertIn("else if (hbMaterial == 36u)", d4)
         self.assertIn("if (hbVegetation) sss_depth_distant = horizonPlantSssDepth(shadow_distant);", d4)
         self.assertIn("else shadow_distant = get_screen_space_shadows(", d4)
 

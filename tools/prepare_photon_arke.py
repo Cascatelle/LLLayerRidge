@@ -291,7 +291,7 @@ def replace_one(source, before, after):
     return source.replace(before, after, 1)
 
 
-def patch_shader(name, source):
+def patch_shader(name, source, *, legacy_materials=False):
     if name == "include/lighting/diffuse_lighting.glsl":
         # Only d4 opts into the extra argument. Every other program keeps Photon's signature.
         source = replace_one(source, "    float ambient_sss,\n    float sss_depth,", """    float ambient_sss,
@@ -311,8 +311,9 @@ def patch_shader(name, source):
     lighting += diffuse * shadows + bounced + sss;""")
     if name == "include/buffers.glsl":
         source = replace_one(source, "colortex15Format = R32F;", "colortex15Format = RGBA32F;")
-        return replace_one(source, "colortex15Clear = false;", """colortex15Clear = true;
-const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
+        green = "0.25" if legacy_materials else "0.375"
+        return replace_one(source, "colortex15Clear = false;", f"""colortex15Clear = true;
+const vec4 colortex15ClearColor = vec4(0.125, {green}, 0.5, 0.0);""")
     if name == "include/misc/distant_water.glsl":
         # Horizon's surface already includes the Bedrock fluid height offset.
         source = replace_one(source, "position_world - vec3(0.0, rcp(8.0), 0.0)", "position_world")
@@ -520,9 +521,15 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
     vec4 hb = vec4(0.0);
     if (depth >= 1.0) hb = horizonSurface(texel, hbScale, hbTexel);
     bool hbVisible = depth >= 1.0 && hb.w > 0.0;
-    uint hbKind = uint(max(hb.z, 0.0)) & 255u;
-    bool hbLeaf = hbVisible && hbKind == 4u;
-    bool hbVegetation = hbVisible && (hbKind == 1u || hbKind == 4u);
+    uint hbMaterial = 0u;
+    if (hbVisible && hb.z >= 0.0) {
+        uint kind = uint(hb.z) & 255u;
+        vec4 format = textureSize(colortex15, 0).x >= 5 ? texelFetch(colortex15, ivec2(4, 0), 0) : vec4(0.0);
+        hbMaterial = format.x == 1.0 && format.w == -2048.0 ? kind :
+                     kind == 1u ? 2u : kind == 3u ? 36u : kind == 4u ? 5u : 0u;
+    }
+    bool hbLeaf = hbVisible && hbMaterial == 5u;
+    bool hbVegetation = hbVisible && hbMaterial >= 2u && hbMaterial <= 5u;
     if (hbVisible) depth = max(hand_depth, horizonDepth(depth, hb.w));
 
     // Check for LoD terrain""")
@@ -533,12 +540,12 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
             albedo = horizonAlbedo(hb, hbTexel, hbScale);
             flat_normal = decode_unit_vector(vec2(nl & 255u, (nl >> 8) & 255u) / 255.0);
             light_levels = vec2((nl >> 20) & 15u, (nl >> 16) & 15u) / 15.0;
-            material_mask = hbLeaf ? 5u : hbKind == 1u ? 2u : hbKind == 3u ? 36u : 0u;
+            material_mask = hbMaterial;
             overlays = vec4(0.0);
         }
         uint overlay_id =""")
         source = replace_one(source, "        bool parallax_shadow = false;", "        bool parallax_shadow = false;\n        if (!hbVisible) {")
-        source = replace_one(source, "        // Rain puddles", """        } else if (hbKind == 3u) {
+        source = replace_one(source, "        // Rain puddles", """        } else if (hbMaterial == 36u) {
             material.emission = max(material.emission, material.albedo * light_levels.x * light_levels.x);
         }
 
@@ -602,7 +609,7 @@ FILES = {"include/lighting/diffuse_lighting.glsl", "include/misc/distant_water.g
          "program/c1_blend_layers.fsh", "program/c2_dof.fsh", "program/c4_taa_exposure.fsh"}
 
 
-def build_variant(original, output):
+def build_variant(original, output, *, legacy_materials=False):
     if output.exists() or original.resolve() == output.resolve():
         raise ValueError("Choose an unused output filename. The input pack is preserved.")
     with zipfile.ZipFile(original) as source:
@@ -612,7 +619,8 @@ def build_variant(original, output):
             if len(paths) != 1:
                 raise ValueError("Expected Photon 1.4 file " + suffix)
             path = paths[0]
-            changes[path] = patch_shader(suffix, source.read(path).decode("utf-8").replace("\r\n", "\n")).encode()
+            changes[path] = patch_shader(suffix, source.read(path).decode("utf-8").replace("\r\n", "\n"),
+                                         legacy_materials=legacy_materials).encode()
         with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as temp:
             filename = temp.name
         try:
@@ -629,5 +637,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("original", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--legacy-materials", action="store_true", help="Use the legacy clear signature for older 3LR releases")
     args = parser.parse_args()
-    build_variant(args.original, args.output)
+    build_variant(args.original, args.output, legacy_materials=args.legacy_materials)

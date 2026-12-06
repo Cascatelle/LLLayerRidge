@@ -39,6 +39,7 @@ constexpr std::size_t kMaxPasses = 512;
 constexpr std::size_t kMaxResources = 32768;
 constexpr std::size_t kMaxDescriptors = 65536;
 constexpr GUID kAttachmentIdentity{0xc95efcac, 0x98e1, 0x4164, {0x94, 0x54, 0x7a, 0x97, 0x23, 0x24, 0x9d, 0x71}};
+constexpr GUID kMaterialIdStorage{0x9cfc9231, 0xfc69, 0x49e3, {0xba,0xcf,0xdf,0xa3,0x08,0x55,0x32,0xf5}};
 constexpr GUID kShaderpackStorage{0x1f332ab9, 0x332c, 0x4bcb, {0xa6,0x91,0x76,0x67,0xa4,0x11,0xb0,0x0f}};
 constexpr auto kPixelResource = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
@@ -334,6 +335,7 @@ struct D3d12RenderBridge::Impl {
         std::uint64_t lastUse{};
     };
     struct ShaderpackInput {
+        ShaderpackPayload payload{};
         std::uint64_t identity{};
         ComPtr<ID3D12Resource> texture;
         ComPtr<ID3D12DescriptorHeap> rtv;
@@ -801,8 +803,8 @@ struct D3d12RenderBridge::Impl {
     // Opt-in marker specified by the shader pack. No host pipeline bindings are changed.
     void clearColor(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE handle,
                     const FLOAT* color, UINT rectCount, const D3D12_RECT*) {
-        if (rectCount || !color || color[0] != 0.125F || color[1] != 0.25F ||
-            color[2] != 0.5F || color[3] != 0.0F) return;
+        const auto payload = shaderpackClearPayload(color);
+        if (rectCount || payload == ShaderpackPayload::None) return;
         if (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
         const auto target = attachment(rtvs, handle);
         if (!isShaderpackTerrainInput(target.name) || target.format != DXGI_FORMAT_R32G32B32A32_FLOAT ||
@@ -814,10 +816,12 @@ struct D3d12RenderBridge::Impl {
         InternalScope scope;
         const auto desc = target.resource->GetDesc();
         if (desc.DepthOrArraySize != 1) return;
-        if (!currentInput || currentInput->identity != target.identity) {
+        if (!currentInput || currentInput->identity != target.identity || currentInput->payload != payload) {
             ComPtr<ID3D12Device> device;
             if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return;
             auto input = std::make_shared<ShaderpackInput>();
+            input->payload = payload;
+            const auto& storage = payload == ShaderpackPayload::MaterialIds ? kMaterialIdStorage : kShaderpackStorage;
             auto single = desc;
             single.MipLevels = 1;
             single.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
@@ -827,11 +831,11 @@ struct D3d12RenderBridge::Impl {
             clear.Format = single.Format;
             // A host may return to a previous texture while its older command lists are in flight.
             UINT size = sizeof(ID3D12Resource*);
-            if (FAILED(target.resource->GetPrivateData(kShaderpackStorage, &size, input->texture.GetAddressOf()))) {
+            if (FAILED(target.resource->GetPrivateData(storage, &size, input->texture.GetAddressOf()))) {
                 if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &single,
                         D3D12_RESOURCE_STATE_RENDER_TARGET, &clear, IID_PPV_ARGS(&input->texture)))) return;
                 // Retain the copy source for the same GPU lifetime as Arke's destination.
-                if (FAILED(target.resource->SetPrivateDataInterface(kShaderpackStorage, input->texture.Get()))) return;
+                if (FAILED(target.resource->SetPrivateDataInterface(storage, input->texture.Get()))) return;
             }
             input->rtv = makeHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
             device->CreateRenderTargetView(input->texture.Get(), nullptr, input->rtv->GetCPUDescriptorHandleForHeapStart());
@@ -1461,7 +1465,10 @@ struct D3d12RenderBridge::Impl {
                     : cfg.lodFar;
 
                 render::FrameViewContext view{};
-                if (packInput) att.shaderpackTarget = packInput->texture.Get();
+                if (packInput) {
+                    att.shaderpackTarget = packInput->texture.Get();
+                    att.shaderpackMaterialIds = packInput->payload == ShaderpackPayload::MaterialIds;
+                }
                 view.view = cam.view;
                 view.proj = cam.proj;
                 view.invProj = cam.invProj;

@@ -87,7 +87,7 @@ inline bool isGrassPlant(std::string_view name) noexcept {
 }
 inline bool isTallFlower(std::string_view name) noexcept {
     return name == "minecraft:sunflower" || name == "minecraft:lilac" || name == "minecraft:rose_bush" ||
-           name == "minecraft:peony" || name == "minecraft:double_plant";
+           name == "minecraft:peony" || name == "minecraft:pitcher_plant" || name == "minecraft:double_plant";
 }
 inline bool isWaterBlock(std::string_view name) noexcept {
     return name == "minecraft:water" || name == "minecraft:flowing_water";
@@ -121,7 +121,7 @@ inline bool isSingleFlower(std::string_view name) noexcept {
         name == "deadbush" || name == "dead_bush" || name == "cactus_flower" || name == "short_dry_grass" || name == "tall_dry_grass" ||
         name == "crimson_roots" || name == "warped_roots" || name == "nether_sprouts" ||
         name == "crimson_fungus" || name == "warped_fungus" || name == "open_eyeblossom" ||
-        name == "closed_eyeblossom" || name == "mangrove_propagule" || name == "pitcher_plant" ||
+        name == "closed_eyeblossom" || name == "mangrove_propagule" ||
         name == "weeping_vines" || name == "twisting_vines" || name == "pale_hanging_moss" ||
         name == "cave_vines" || name.starts_with("cave_vines_") || name == "spore_blossom" ||
         name == "small_dripleaf_block" || name == "potatoes" || name == "melon_stem";

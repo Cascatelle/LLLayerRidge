@@ -45,6 +45,41 @@ SubChunkSnapshot airSection(std::int32_t x, std::int32_t z, std::int16_t y = 0) 
 
 constexpr std::size_t column(std::size_t x, std::size_t z) { return z * kTileCols + x; }
 
+void testPhotonMaterials() {
+    using namespace horizon::lod::v2;
+    static_assert(sizeof(CompactQuad) == 8 && sizeof(GpuQuadStyle) == 64);
+    ColorLut colors;
+    QuadStyleTable styles;
+    const auto verify = [&](std::string_view block, unsigned mask, std::uint8_t shape = 0) {
+        const std::string id = "minecraft:" + std::string(block);
+        const auto index = styles.intern(id, "minecraft:plains", shape, colors);
+        check(styles.entries()[index].shaderpackMaterialId() == mask, id);
+    };
+    for (auto name : {"short_grass","tallgrass","fern","poppy","wheat","carrots","potatoes",
+                      "beetroot","beetroots","waterlily","lily_pad","red_flower"}) verify(name,2);
+    for (auto name : {"tall_grass","large_fern","sunflower","lilac","peony","rose_bush","double_plant","pitcher_plant"}) {
+        verify(name,3,0xc0);
+        verify(name,4,0xc1);
+    }
+    verify("seagrass",3,kLowerSeagrassShape);
+    verify("seagrass",4,kUpperSeagrassShape);
+    for (auto name : {"oak_leaves","cherry_leaves","azalea_leaves_flowered","pale_oak_leaves","leaves2"}) verify(name,5);
+    for (auto name : {"sand","sandstone","chiseled_sandstone"}) verify(name,7);
+    for (auto name : {"ice","packed_ice","blue_ice"}) verify(name,8);
+    for (auto name : {"red_sand","red_sandstone","smooth_red_sandstone"}) verify(name,9);
+    for (auto name : {"quartz_block","diamond_block","emerald_block","lapis_block","iron_block","gold_block","netherite_block"}) verify(name,13);
+    for (auto name : {"copper_block","waxed_copper","waxed_weathered_cut_copper","oxidized_copper"}) verify(name,27);
+    for (auto name : {"waxed_oxidized_lightning_rod","lightning_rod","copper_grate"}) verify(name,28);
+    for (auto name : {"glowstone","sea_lantern","lantern","torch","redstone_torch","beacon","lava",
+                      "magma","pearlescent_froglight","soul_campfire","campfire"}) verify(name,36);
+    verify("campfire",0,kExtinguishedCampfireShape);
+    verify("soul_campfire",0,kExtinguishedCampfireShape);
+    verify("unlit_redstone_torch",0);
+    for (auto name : {"snow","snow_layer","snow_block","powder_snow"}) verify(name,80);
+    for (auto name : {"stone","grass","grass_block","water","unlisted_solid"}) verify(name,0);
+    verify("blue_stained_glass",87);
+}
+
 void testIngest() {
     const ColorLut colors;
     const auto key = lod0KeyForChunk(37, 0, -1, -1);
@@ -270,6 +305,8 @@ void testPackBlockModels() {
     page.voxels[voxelIndex(2,4,3)].materialId = 1; // Existing cache, no shape byte.
     QuadStyleTable styles;
     const auto pageMesh = buildNodeQuadMesh(page.view(),colors,styles);
+    for (const auto& style : styles.entries().subspan(1))
+        check(style.shaderpackMaterialId() == 36, "Authored model faces retain their intrinsic emission class");
     for (const auto& face : *model) {
         const bool blend = (face.texture & kFaceGlass) != 0;
         const auto& quads = pageMesh.channels[unsigned(blend ? MaterialChannel::Translucent : MaterialChannel::Cutout)];
@@ -1424,6 +1461,7 @@ void testCoarseContactFacesRestored() {
 
 int main() {
     try {
+        testPhotonMaterials();
         testIngest();
         testDownsample();
         testGreedyMeshing();
