@@ -2920,7 +2920,14 @@ void testV2B1B2B3() {
             check(gpu.alloc->Reset(), "Reset Voxy allocator");
             check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset Voxy list");
             attSp.submissionFence = gpu.nextFence + 1;
-            spRenderer.recordPass(gpu.list.Get(), vSp, attSp, oSp, gpu.queue.Get());
+            // Match the intentionally wider legacy projection for the bitwise payload comparison.
+            auto sameRaster = vSp;
+            sameRaster.shaderpackReferenceView = vSp.view;
+            for (unsigned row=0; row<4; ++row) {
+                sameRaster.lodProjReverseZ[4*row] *= 1.0F/1.06F;
+                sameRaster.lodProjReverseZ[4*row+1] *= 1.0F/1.06F;
+            }
+            spRenderer.recordPass(gpu.list.Get(), sameRaster, attSp, oSp, gpu.queue.Get());
             gpu.runAndWait();
             spRenderer.collectCompleted(attSp.submissionFence);
             const auto layer = [&](ID3D12Resource* resource) {
@@ -2930,10 +2937,10 @@ void testV2B1B2B3() {
                 return pixels;
             };
             const auto bed = layer(spTarget.Get()), front = layer(frontTarget.Get());
-            require(std::equal(bed.begin(), bed.begin()+5, front.begin()) && bed[0][0] == vSp.terrainRadius &&
+            require(std::equal(bed.begin(), bed.begin()+7, front.begin()) && bed[0][0] == vSp.terrainRadius &&
                     bed[4][0] == 2 && bed[4][3] == -4096, "Both Voxy layers carry the same versioned camera header");
             unsigned underWater{}, glassPixels{}, checkedAo{};
-            for (std::size_t i=5; i<bed.size(); ++i) {
+            for (std::size_t i=7; i<bed.size(); ++i) {
                 require(bed[i][2] >= 0 && front[i][2] >= 0, "Voxy alpha and AO words are independent unsigned RGB24 values");
                 if (front[i][3] > 0) {
                     const auto word = static_cast<unsigned>(front[i][2]);
@@ -2953,6 +2960,66 @@ void testV2B1B2B3() {
                 }
             }
             require(underWater && glassPixels && checkedAo, "Dual readback must include submerged beds, glass alpha and terrain AO");
+            require(bed[5] == std::array<float,4>{1,0,0,-4097} && bed[6][3] == -4098,
+                    "Cold Voxy export must advertise a full-resolution unjittered viewport");
+            const auto projectionHeader = [&](const Matrix4& reference) {
+                auto frame = vSp;
+                frame.shaderpackReferenceView = reference;
+                check(gpu.alloc->Reset(), "Reset Voxy guard allocator");
+                check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset Voxy guard list");
+                attSp.submissionFence = gpu.nextFence + 1;
+                spRenderer.recordPass(gpu.list.Get(), frame, attSp, oSp, gpu.queue.Get());
+                gpu.runAndWait();
+                spRenderer.collectCompleted(attSp.submissionFence);
+                return layer(spTarget.Get())[1];
+            };
+            const auto still = projectionHeader(vSp.view);
+            unsigned largest = unsigned(std::max_element(still.begin(),still.begin()+3)-still.begin());
+            require(std::abs(still[largest]/bed[1][largest]-1.06F) < 1e-5F,
+                    "Same-frame Voxy must use every pixel of the native field of view");
+            XMFLOAT4X4 rotated;
+            XMStoreFloat4x4(&rotated, viewM * XMMatrixRotationY(0.2F));
+            auto otherView = vSp.view;
+            std::memcpy(otherView.data(), &rotated, sizeof(rotated));
+            const auto moving = projectionHeader(otherView);
+            require(moving[largest] < still[largest] && moving[largest] >= still[largest]/1.601F,
+                    "Different capture orientations require a bounded angular guard");
+            // Feed a completed Photon frame through a genuine 1x1 RT -> readback copy.
+            ComPtr<ID3D12DescriptorHeap> timingHeap;
+            check(gpu.device->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&timingHeap)), "Timing RTV heap");
+            const auto timingRtv = timingHeap->GetCPUDescriptorHandleForHeapStart();
+            attSp.shaderpackTimingState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            attSp.shaderpackIdentity = 17;
+            auto sampleTiming = [&](const std::array<float,4>& packet) {
+                auto clear = spClr;
+                std::copy(packet.begin(),packet.end(),clear.Color);
+                auto timingTexture = makeTex(gpu.device.Get(), 1, 1, clear.Format, 1,
+                    D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, &clear);
+                gpu.device->CreateRenderTargetView(timingTexture.Get(), nullptr, timingRtv);
+                attSp.shaderpackTiming = timingTexture.Get();
+                check(gpu.alloc->Reset(), "Reset timing allocator");
+                check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset timing list");
+                gpu.list->ClearRenderTargetView(timingRtv,packet.data(),0,nullptr);
+                attSp.submissionFence = gpu.nextFence + 1;
+                spRenderer.recordPass(gpu.list.Get(), vSp, attSp, oSp, gpu.queue.Get());
+                gpu.runAndWait();
+                spRenderer.collectCompleted(attSp.submissionFence);
+                return layer(spTarget.Get());
+            };
+            const float serial = layer(spTarget.Get())[4][2];
+            sampleTiming({serial, 100, -0.75F, -8192});
+            const auto timed = sampleTiming({serial + 1, 101, -0.75F, -8192});
+            const auto expectedPhase = [](float step) {
+                const float v = 102.0F*step + 0.5F;
+                return (2.0F*(v-std::floor(v))-1.0F)/float(W)/0.75F;
+            };
+            require(timed[5][0] == 0.75F && std::abs(timed[5][1]-expectedPhase(1.3247179572F)) < 1e-7F &&
+                    std::abs(timed[5][2]-expectedPhase(1.7548776662F)) < 1e-7F,
+                    "TAAU must rasterize the actual Photon frame in its scaled viewport");
+            ++attSp.shaderpackIdentity;
+            const auto cold = sampleTiming({0,0,0,0});
+            require(cold[5] == std::array<float,4>{1,0,0,-4097}, "A different pack cannot inherit the previous clock");
+            attSp.shaderpackTiming = nullptr;
             attSp.shaderpackTranslucentTarget = nullptr;
             attSp.shaderpackTranslucentRtv = {};
 

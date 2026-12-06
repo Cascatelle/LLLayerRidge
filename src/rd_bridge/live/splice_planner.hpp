@@ -12,7 +12,7 @@ namespace horizon::rd::live {
 struct CameraState;
 
 enum class AttachmentName { Other, Depthtex0, ArkeFinal, Colortex15Main, Colortex16Main, Colortex17Main,
-                            Colortex18Main, Colortex19Main, Colortex20Main };
+                            Colortex18Main, Colortex19Main, Colortex20Main, VoxyTiming };
 constexpr bool isShaderpackTerrainInput(AttachmentName name) noexcept {
     return name == AttachmentName::Colortex15Main || name == AttachmentName::Colortex16Main;
 }

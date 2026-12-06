@@ -8,6 +8,8 @@ VERTEX = """#version 400 compatibility
 void main() { gl_Position = vec4(gl_Vertex.xy * 2.0 - 1.0, 0.0, 1.0); }
 """
 FORMATS = """
+const int colortex21Format = RGBA32F;
+const bool colortex21Clear = false;
 const int colortex17Format = RGBA32F;
 const int colortex18Format = RGBA32F;
 const int colortex19Format = R32F;
@@ -159,7 +161,7 @@ def virtual_sources(native):
     edit("program/gbuffers_all_translucent.fsh", "if (normal.y > 0.99)", "if (hbActive() && normal.y > 0.99)")
     edit("program/final.fsh", "            dhProjectionInverse,", "            lod_projection_matrix_inverse,")
     changes["program/horizon_translucent.glsl"] = translucent_shader(native["program/voxy_translucent.glsl"])
-    for name in ("format","sample","unpack"):
+    for name in ("format","sample","unpack","timing"):
         changes["include/horizon/"+name+".glsl"] = (ASSETS/(name+".glsl")).read_text()
     # Arke automatically flips post-pass outputs. Shift program-specific settings with their programs.
     def shift(m):
@@ -167,6 +169,7 @@ def virtual_sources(native):
     changes["shaders.properties"] = re.sub(
         r"(?:(?<=/)|(?<=flip\.)|(?<=scale\.)|(?<=blend\.))(deferred|composite)(\d*)(?=[_.])",
         shift, native["shaders.properties"])
+    changes["shaders.properties"] += "\nsize.buffer.colortex21 = 1 1\n"
     for world, define in WORLDS.items():
         for name,source in native.items():
             match = re.fullmatch(world+r"/(deferred|composite)(\d*)(_.*)?\.(fsh|vsh|csh)",name)
@@ -181,7 +184,8 @@ def virtual_sources(native):
             if enabled and stage == "fsh":
                 source = replace(source,"#version 400 compatibility","#version 400 compatibility\n#define VOXY")
             changes[dest] = source
-        for stage,inc in (("deferred","include/horizon/unpack.glsl"),("composite","program/horizon_translucent.glsl")):
+        for stage,inc in (("deferred","include/horizon/unpack.glsl"),("composite","program/horizon_translucent.glsl"),
+                          ("deferred6","include/horizon/timing.glsl")):
             changes[f"{world}/{stage}.vsh"] = VERTEX
             changes[f"{world}/{stage}.fsh"] = f'#version 400 compatibility\n#define {define}\n#define fsh\n#define VOXY\n#include "/{inc}"\n'
     return changes

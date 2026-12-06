@@ -93,11 +93,31 @@ class PhotonPackTests(unittest.TestCase):
         self.assertIn("bed.w : hbRadius())-front.w", trans)
         self.assertNotIn("horizonContactShadow", self.shader(self.dual,"program/d4_deferred_shading.fsh"))
 
+    def test_same_frame_raster_contract(self):
+        properties = self.shader(self.dual, "shaders.properties")
+        self.assertIn("size.buffer.colortex21 = 1 1", properties)
+        self.assertIn("vec2(jitter_x / viewWidth, jitter_y / viewWidth)", properties)
+        timing = self.shader(self.dual, "include/horizon/timing.glsl")
+        self.assertIn("mode = -taau_render_scale", timing)
+        self.assertIn("hbActive() ? vec4", timing)
+        sample = self.shader(self.dual, "include/horizon/sample.glsl")
+        self.assertIn("return taa_offset / taau_render_scale", sample)
+        self.assertIn("return 0.66 * taa_offset", sample)
+        self.assertLess(sample.index("if (!hbActive()) return false"), sample.index("if (direct)"))
+        self.assertIn("extent.y-1-pixel.y", sample)
+        self.assertIn("extended ? 7 : 5", sample)
+        # The history projection belongs to Photon. It takes previous FOV and eye,
+        # independently of the current jitter or raw export guard.
+        self.assertIn("hbProjection(gbufferPreviousProjection", self.shader(self.dual, "include/misc/lod_mod_support.glsl"))
+        for name in ("program/c4_taa_exposure.fsh", "include/utility/space_conversion.glsl"):
+            self.assertEqual(self.shader(self.dual, name), self.shader(self.native, name))
+        self.assertNotIn("colortex21", self.shader(self.adapted, "include/buffers.glsl"))
+
     def test_virtual_voxy_native_pass_order(self):
         for world in ("world0", "world-1", "world1"):
             wrappers = re.compile(re.escape(self.prefix + world) + r"/(deferred|composite)(\d*)(_\w+)?\.(fsh|vsh|csh)$")
             expected = {self.prefix + world + "/" + group + "." + stage
-                        for group in ("deferred","composite") for stage in ("fsh","vsh")}
+                        for group in ("deferred","deferred6","composite") for stage in ("fsh","vsh")}
             for filename in self.native.namelist():
                 match = wrappers.fullmatch(filename)
                 if match:

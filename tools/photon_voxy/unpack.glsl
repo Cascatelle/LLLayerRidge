@@ -6,6 +6,7 @@ uniform mat4 gbufferProjection;
 uniform mat4 gbufferProjectionInverse;
 uniform mat4 gbufferModelViewInverse;
 uniform vec2 taa_offset;
+uniform vec3 cameraPosition;
 #include "/include/horizon/sample.glsl"
 #include "/include/utility/encoding.glsl"
 layout(location=0) out vec4 gbuffer;

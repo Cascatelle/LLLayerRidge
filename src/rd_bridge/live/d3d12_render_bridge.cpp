@@ -345,6 +345,13 @@ struct D3d12RenderBridge::Impl {
     struct Recording {
         std::shared_ptr<ShaderpackInput> shaderpack;
         std::shared_ptr<ShaderpackInput> translucent;
+        // State at list entry, before Arke changes or draws to the feedback target.
+        struct TimingTarget {
+            ComPtr<ID3D12Resource> resource;
+            D3D12_RESOURCE_STATES before{};
+            bool usable{};
+        };
+        std::array<TimingTarget, 2> timing{};
         bool consumesTranslucent{};
         bool consumesInput{};
         CommandListSummary summary{.complete=false};
@@ -380,6 +387,11 @@ struct D3d12RenderBridge::Impl {
     std::unordered_map<const void*, IDXGISwapChain*> swapAliases;
     IDXGISwapChain* mainSwap{};
     std::uint64_t mainPresentCount{};
+    struct VoxyCameraSample {
+        std::uint64_t present{}, input{}, generation{};
+        std::shared_ptr<const CameraState> clear, depth;
+    };
+    std::array<VoxyCameraSample,2> voxyCameras{};
     std::condition_variable_any queueSpace;
     std::deque<std::vector<lod::TileUpdate>> pending;
     std::size_t pendingCount{};
@@ -623,7 +635,8 @@ struct D3d12RenderBridge::Impl {
             label == L"colortex17 main" ? AttachmentName::Colortex17Main :
             label == L"colortex18 main" ? AttachmentName::Colortex18Main :
             label == L"colortex19 main" ? AttachmentName::Colortex19Main :
-            label == L"colortex20 main" ? AttachmentName::Colortex20Main : AttachmentName::Other;
+            label == L"colortex20 main" ? AttachmentName::Colortex20Main :
+            (label == L"colortex21 main" || label == L"colortex21 alt") ? AttachmentName::VoxyTiming : AttachmentName::Other;
         if (kind == AttachmentName::Other && !resources.contains(reinterpret_cast<ID3D12Resource*>(object))) return;
         ComPtr<ID3D12Resource> resource;
         if (SUCCEEDED(object->QueryInterface(IID_PPV_ARGS(&resource))) && isAttachment(resource->GetDesc())) {
@@ -714,6 +727,7 @@ struct D3d12RenderBridge::Impl {
     void reset(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator*, ID3D12PipelineState*) {
         auto& record = recording(list);
         if (&record == &untrackedList) return;
+        record.timing = {};
         record.consumesTranslucent = false;
         record.translucent.reset();
         record.summary.shaderpackTranslucent.reset();
@@ -891,7 +905,24 @@ struct D3d12RenderBridge::Impl {
             if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) continue;
             const auto& transition = barrier.Transition;
             const auto found = resources.find(transition.pResource);
-            if (found == resources.end() || !trackedState(found->second.desc.Format)) continue;
+            if (found == resources.end()) continue;
+            if (found->second.name == AttachmentName::VoxyTiming) {
+                const auto& desc = found->second.desc;
+                if (desc.Width == 1 && desc.Height == 1 && desc.MipLevels == 1 && desc.SampleDesc.Count == 1 &&
+                    desc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT) {
+                    for (auto& slot : recording(list).timing) {
+                        if (slot.resource.Get() == transition.pResource) break;
+                        if (!slot.resource) {
+                            slot.resource = transition.pResource;
+                            slot.before = transition.StateBefore;
+                            slot.usable = barrier.Flags == D3D12_RESOURCE_BARRIER_FLAG_NONE;
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            if (!trackedState(found->second.desc.Format)) continue;
             const auto& desc = found->second.desc;
             auto& summary = recording(list).summary;
             auto& state = summary.endStates[found->second.identity];
@@ -1139,6 +1170,9 @@ struct D3d12RenderBridge::Impl {
 
         std::optional<SplicePlan> plan;
         std::shared_ptr<ShaderpackInput> packInput, packTranslucent;
+        ComPtr<ID3D12Resource> packTiming;
+        D3D12_RESOURCE_STATES timingState{};
+        std::optional<render::Matrix4> packReferenceView;
         bool consumePackInput{};
         CameraState cam{};
         std::int64_t depthCameraQpc{};
@@ -1235,14 +1269,42 @@ struct D3d12RenderBridge::Impl {
                     consumePackInput = record.consumesInput && (!packTranslucent || record.consumesTranslucent);
                     // 适配包必须使用自己的采样视图；不能借别的深度通道的相机。
                     recordedCamera = record.shaderpackCamera;
+                    if (packTranslucent) {
+                        // Only inspect the list immediately following our splice. Its first
+                        // transition supplies the exact prior state without a queue-wide guess.
+                        for (const auto& slot : record.timing) {
+                            if (slot.usable) {
+                                packTiming = slot.resource;
+                                timingState = slot.before;
+                                break;
+                            }
+                        }
+                    }
                 } else {
+                    state->voxyCameras = {};
                     state->currentInput.reset();
                     state->currentTranslucent.reset();
                 }
                 // 使用选中深度批次的矩阵，不从提交时正在录制的下一帧重新取样。
-                const bool pairedCamera = recordedCamera && recordedCamera->inLevel &&
-                    recordedCamera->worldEpoch == cam.worldEpoch && recordedCamera->qpc <= cam.qpc &&
-                    cam.qpc - recordedCamera->qpc < state->frequency / 2;
+                const auto paired = [&](const std::shared_ptr<const CameraState>& sample) {
+                    return sample && sample->inLevel && sample->worldEpoch == cam.worldEpoch &&
+                           sample->qpc <= cam.qpc && cam.qpc - sample->qpc < state->frequency / 2;
+                };
+                if (packTiming && packTranslucent) {
+                    // Arke 0.1.9 supplies the preceding present's Bedrock view, FOV and
+                    // eye to Photon. The clear and depth snapshots in this list are newer.
+                    auto& current = state->voxyCameras[present % 2];
+                    const auto& prior = state->voxyCameras[(present + 1) % 2];
+                    const bool currentValid = paired(recordedCamera) && recordedCamera->drawLod &&
+                                              cam.drawLod && state->drawPermitted;
+                    current = currentValid ? VoxyCameraSample{present, packInput->identity, state->resourceGeneration,
+                                                              recordedCamera, plan->depthCamera} : VoxyCameraSample{};
+                    const bool consecutive = currentValid && prior.present + 1 == present &&
+                        prior.input == current.input && prior.generation == current.generation && paired(prior.clear);
+                    recordedCamera = consecutive ? prior.clear : nullptr;
+                    if (consecutive && paired(prior.depth)) packReferenceView = prior.depth->view;
+                }
+                const bool pairedCamera = paired(recordedCamera);
                 if (plan->mode == RenderMode::ArkeShaderpack && !pairedCamera) {
                     consumePackInput = false;
                 }
@@ -1490,6 +1552,10 @@ struct D3d12RenderBridge::Impl {
                 if (packInput) {
                     att.shaderpackTarget = packInput->texture.Get();
                     if (packTranslucent) {
+                        view.shaderpackReferenceView = packReferenceView;
+                        att.shaderpackIdentity = packInput->identity;
+                        att.shaderpackTiming = packTiming.Get();
+                        att.shaderpackTimingState = timingState;
                         att.shaderpackTranslucentTarget = packTranslucent->texture.Get();
                         att.shaderpackTranslucentRtv = packTranslucent->rtv->GetCPUDescriptorHandleForHeapStart();
                     }
@@ -1841,6 +1907,7 @@ bool D3d12RenderBridge::stop() noexcept {
         state.rtvs.clear();
         state.dsvs.clear();
         state.recordings.clear();
+        state.voxyCameras = {};
         state.currentInput.reset();
         state.currentTranslucent.reset();
         state.listAliases.clear();

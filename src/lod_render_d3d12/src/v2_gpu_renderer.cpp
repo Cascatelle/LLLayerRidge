@@ -160,8 +160,10 @@ Matrix4 storeMatrix(const XMMATRIX& src) {
 // Cover the incoming screen edges even when the shaderpack sample and the
 // recorded pass are separated by a frame of camera rotation. Both projections
 // are camera-relative; translating the eye must not change the angular margin.
-std::array<float,2> shaderpackGuard(const FrameViewContext& view, const Matrix4* previousView) {
-    std::array<float,2> extent{1.06F,1.06F};
+std::array<float,2> shaderpackGuard(const FrameViewContext& view, const Matrix4* previousView, bool virtualVoxy) {
+    if (virtualVoxy && (!previousView || *previousView == view.view)) return {1.0F,1.0F};
+    const float minimum = virtualVoxy ? 1.0F : 1.06F;
+    std::array<float,2> extent{minimum, minimum};
     if (previousView) {
         auto previousRotation = loadMatrix(*previousView);
         previousRotation.r[3] = XMVectorSet(0,0,0,1);
@@ -174,8 +176,11 @@ std::array<float,2> shaderpackGuard(const FrameViewContext& view, const Matrix4*
             XMFLOAT4 clip;
             XMStoreFloat4(&clip,XMVector4Transform(XMVectorSetW(rotated,0.0F),proj));
             const auto w = std::max(0.0001F,clip.w);
-            extent[0] = std::max(extent[0],0.04F + std::abs(clip.x)/w);
-            extent[1] = std::max(extent[1],0.04F + std::abs(clip.y)/w);
+            const auto margin = [virtualVoxy](float ratio) {
+                return virtualVoxy ? 1.0F + 1.1F * std::max(0.0F, ratio - 1.0F) : 0.04F + ratio;
+            };
+            extent[0] = std::max(extent[0],margin(std::abs(clip.x)/w));
+            extent[1] = std::max(extent[1],margin(std::abs(clip.y)/w));
         }
     }
     return {1.0F/std::min(extent[0],1.6F),1.0F/std::min(extent[1],1.6F)};
@@ -371,6 +376,8 @@ struct ResidentNode {
 };
 
 struct FrameReadbackSlot {
+    ComPtr<ID3D12Resource> timingReadback, timingSource;
+    std::uint64_t timingIdentity{};
     ComPtr<ID3D12Resource> statsReadback;
     ComPtr<ID3D12Resource> requestsReadback;
     ComPtr<ID3D12Resource> timestampReadback;
@@ -746,11 +753,53 @@ struct V2GpuRenderer::Impl {
 
     std::uint32_t exportSerial{};
     float previousExportRadius{};
+    std::array<float,4> timingPacket{};
+    std::uint64_t timingIdentity{}, timingFence{};
+
+    // Photon reports its own clock and mode. Never substitute presentation count:
+    // skipped exports, F9 and pack reloads can change the relative phase.
+    std::array<float,3> voxyRaster(std::uint64_t identity, UINT width) const {
+        const auto [serial, frame, mode, magic] = timingPacket;
+        const float age = float(exportSerial + 1) - serial;
+        if (!width || !identity || identity != timingIdentity || magic != -8192.0F ||
+            !(serial >= 1 && age >= 1 && age <= 16 && frame >= 0 && frame < 16777216) ||
+            !(mode == 1 || (mode <= -0.5F && mode >= -1))) return {1,0,0};
+        const float scale = mode < 0 ? -mode : 1.0F;
+        const float gain = mode < 0 ? 1.0F / scale : 0.66F;
+        const auto jitter = [&](float step) {
+            const float p = (frame + age) * step + 0.5F;
+            return (2.0F * (p - std::floor(p)) - 1.0F) / float(width) * gain;
+        };
+        return {scale, jitter(1.3247179572F), jitter(1.7548776662F)};
+    }
+
+    void readTiming(ID3D12GraphicsCommandList* list, const HostFrameAttachments& att, FrameReadbackSlot& slot) {
+        if (!att.shaderpackTiming) return;
+        if (!slot.timingReadback)
+            slot.timingReadback = makeBuffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
+                                             D3D12_RESOURCE_STATE_COPY_DEST);
+        slot.timingSource = att.shaderpackTiming;
+        slot.timingIdentity = att.shaderpackIdentity;
+        D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+        src.pResource = slot.timingSource.Get();
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        dst.pResource = slot.timingReadback.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint.Footprint = {DXGI_FORMAT_R32G32B32A32_FLOAT,1,1,1,D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
+        auto barrier = transition(src.pResource, att.shaderpackTimingState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        const bool change = !(att.shaderpackTimingState & D3D12_RESOURCE_STATE_COPY_SOURCE);
+        if (change) list->ResourceBarrier(1, &barrier);
+        list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+        if (change) {
+            std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+            list->ResourceBarrier(1, &barrier);
+        }
+    }
 
     void writeShaderpackHeader(ID3D12GraphicsCommandList* list, ID3D12Resource* target,
                                float radius, const Matrix4& projection, FrameReadbackSlot& slot,
-                               bool materialIds, ID3D12Resource* translucent) {
-        std::array<std::array<float,4>,5> header{};
+                               bool materialIds, ID3D12Resource* translucent, const std::array<float,3>& raster) {
+        std::array<std::array<float,4>,7> header{};
         header[0][0] = radius;
         header[4][0] = materialIds ? 1.0F : 0.0F;
         header[4][3] = -2048.0F; // Long-range water carries three bits of surface skylight.
@@ -758,6 +807,9 @@ struct V2GpuRenderer::Impl {
             exportSerial = (exportSerial % 0x00ffffffu) + 1;
             header[4] = {2.0F, previousExportRadius > 0 ? previousExportRadius : radius,
                          static_cast<float>(exportSerial), -4096.0F};
+            header[5] = {raster[0], raster[1], raster[2], -4097.0F};
+            header[6] = {float(slot.cameraPosition[0]), float(slot.cameraPosition[1]),
+                         float(slot.cameraPosition[2]), -4098.0F};
             previousExportRadius = radius;
         }
         // The reader transforms its current world ray into this recorded pass's clip X/Y/W.
@@ -777,7 +829,7 @@ struct V2GpuRenderer::Impl {
         from.pResource = slot.cbUpload.Get();
         from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
         from.PlacedFootprint.Offset = kPackHeaderOffset;
-        const UINT width = static_cast<UINT>(std::min<UINT64>(target->GetDesc().Width, header.size()));
+        const UINT width = static_cast<UINT>(std::min<UINT64>(target->GetDesc().Width, translucent && target->GetDesc().Width >= 7 ? 7 : 5));
         from.PlacedFootprint.Footprint = {
             DXGI_FORMAT_R32G32B32A32_FLOAT, width, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
         to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -1672,12 +1724,23 @@ struct V2GpuRenderer::Impl {
         // Compute current camera viewProj (Reverse-Z for LOD draw).
         const XMMATRIX viewMat = loadMatrix(view.view);
         auto lodProjection = view.lodProjReverseZ;
+        const bool timedVoxy = attachments.shaderpackTarget && attachments.shaderpackTranslucentTarget &&
+            attachments.shaderpackTranslucentRtv.ptr && attachments.shaderpackTarget->GetDesc().Width >= 7;
+        std::array<float,3> raster{1,0,0};
+        if (timedVoxy && attachments.shaderpackTiming) {
+            readTiming(list, attachments, frameSlot);
+            raster = voxyRaster(attachments.shaderpackIdentity, width);
+        }
         if (attachments.shaderpackTarget) {
             // 给光影重投影留出边缘余量；裁剪、绘制和投影帧头使用同一个矩阵。
-            const auto guardScale = shaderpackGuard(view, hasPrevFrameDepth ? &prevView : nullptr);
+            const auto* reference = timedVoxy && view.shaderpackReferenceView ? &*view.shaderpackReferenceView :
+                                    hasPrevFrameDepth ? &prevView : nullptr;
+            const auto guardScale = shaderpackGuard(view, reference, timedVoxy);
             for (std::size_t row = 0; row < 4; ++row) {
                 lodProjection[4 * row] *= guardScale[0];
                 lodProjection[4 * row + 1] *= guardScale[1];
+                lodProjection[4 * row] += raster[1] * lodProjection[4 * row + 3];
+                lodProjection[4 * row + 1] += raster[2] * lodProjection[4 * row + 3];
             }
         }
         const auto lodProj = loadMatrix(lodProjection);
@@ -2043,7 +2106,8 @@ struct V2GpuRenderer::Impl {
         }
         list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0F, 0, 0, nullptr);
 
-        const D3D12_VIEWPORT localVp{0.0F, 0.0F, static_cast<float>(width), static_cast<float>(height), 0.0F, 1.0F};
+        const D3D12_VIEWPORT localVp{0.0F, height * (1.0F - raster[0]),
+                                      width * raster[0], height * raster[0], 0.0F, 1.0F};
         const D3D12_RECT localScissor{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
         list->RSSetViewports(1, &localVp);
         list->RSSetScissorRects(1, &localScissor);
@@ -2119,7 +2183,7 @@ struct V2GpuRenderer::Impl {
             }
             const float headerRadius = view.terrainRadius > 0.0F ? view.terrainRadius : options.maxRadiusBlocks;
             writeShaderpackHeader(list, attachments.shaderpackTarget, headerRadius, lodViewProj, frameSlot, exportMaterialIds,
-                                  dualExport ? attachments.shaderpackTranslucentTarget : nullptr);
+                                  dualExport ? attachments.shaderpackTranslucentTarget : nullptr, raster);
             if (frameSlot.hasTimestamps) {
                 list->EndQuery(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 3);
                 list->ResolveQueryData(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase,
@@ -2347,6 +2411,19 @@ struct V2GpuRenderer::Impl {
         for (auto& slot : frames) {
             if (!slot.hasPendingReadback || slot.fence > completed) continue;
             slot.hasPendingReadback = false;
+            if (slot.timingSource) {
+                if (slot.epoch == worldEpoch && slot.fence > timingFence) {
+                    const D3D12_RANGE range{0, sizeof(timingPacket)}, none{};
+                    void* ptr{};
+                    if (SUCCEEDED(slot.timingReadback->Map(0, &range, &ptr))) {
+                        std::memcpy(timingPacket.data(), ptr, sizeof(timingPacket));
+                        slot.timingReadback->Unmap(0, &none);
+                        timingIdentity = slot.timingIdentity;
+                        timingFence = slot.fence;
+                    }
+                }
+                slot.timingSource.Reset();
+            }
 
             GpuCullStats gpuStats{};
             {
@@ -2539,6 +2616,8 @@ V2GpuRenderer::~V2GpuRenderer() = default;
 void V2GpuRenderer::setWorldEpoch(std::int64_t epoch) {
     if (impl_->worldEpoch != epoch) {
         impl_->worldEpoch = epoch;
+        impl_->timingIdentity = 0;
+        impl_->previousExportRadius = 0;
         impl_->pendingRequests.clear();
         impl_->hasPrevFrameDepth = false;
     }
