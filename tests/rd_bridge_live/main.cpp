@@ -2757,7 +2757,7 @@ void testV2B1B2B3() {
                 {"minecraft:tall_grass",0xc0}, {"minecraft:tall_grass",0xc1}, {"minecraft:sand"},
                 {"minecraft:packed_ice"}, {"minecraft:red_sand"}, {"minecraft:quartz_block"},
                 {"minecraft:oxidized_copper"}, {"minecraft:lightning_rod"}, {"minecraft:torch"},
-                {"minecraft:snow_block"}
+                {"minecraft:snow_block"}, {"minecraft:sea_lantern"}
             };
             for (unsigned i=0; i<std::size(swatches); ++i) {
                 const auto id = static_cast<std::uint16_t>(surfaceNode.materialPalette.size());
@@ -2891,14 +2891,15 @@ void testV2B1B2B3() {
                     const auto legacy = static_cast<unsigned>(px[i][2]) & 255u;
                     ++materialCounts[packed & 255u];
                     if (legacy == 4u) require((packed & 255u) == 5u, "Legacy foliage becomes Photon leaves");
-                    if (legacy == 3u) require((packed & 255u) == 36u, "Legacy emitter becomes Photon emission");
+                    if (legacy == 3u) require((packed & 255u) == 36u || (packed & 255u) == 32u,
+                        "The legacy emitter kind covers both torch and sea lantern swatches");
                     if ((packed & 255u) >= 2u && (packed & 255u) <= 4u)
                         require(legacy == 1u, "All plant halves keep the old plant kind in legacy mode");
                     actual[2] = static_cast<float>((packed & ~255u) | legacy);
                 }
                 require(actual == px[i], "Non-material channels, water and sky must survive opt-in exactly");
             }
-            for (const auto mask : {0,2,3,4,5,7,8,9,13,27,28,36,80,87})
+            for (const auto mask : {0,2,3,4,5,7,8,9,13,27,28,32,36,80,87})
                 if (!materialCounts[mask]) throw std::runtime_error(std::format("Missing Photon GPU material {}", mask));
             attSp.shaderpackMaterialIds = false;
 

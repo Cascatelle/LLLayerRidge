@@ -70,10 +70,24 @@ void testPhotonMaterials() {
     for (auto name : {"quartz_block","diamond_block","emerald_block","lapis_block","iron_block","gold_block","netherite_block"}) verify(name,13);
     for (auto name : {"copper_block","waxed_copper","waxed_weathered_cut_copper","oxidized_copper"}) verify(name,27);
     for (auto name : {"waxed_oxidized_lightning_rod","lightning_rod","copper_grate"}) verify(name,28);
-    for (auto name : {"glowstone","sea_lantern","lantern","torch","redstone_torch","beacon","lava",
-                      "magma","pearlescent_froglight","soul_campfire","campfire"}) verify(name,36);
-    verify("campfire",0,kExtinguishedCampfireShape);
-    verify("soul_campfire",0,kExtinguishedCampfireShape);
+    verify("sea_lantern",32);
+    verify("end_rod",33);
+    for (auto name : {"glowstone","lantern","lit_redstone_lamp"}) verify(name,35);
+    for (auto name : {"torch","campfire","lit_campfire","lit_furnace","lit_smoker","lit_blast_furnace"}) verify(name,36);
+    for (auto name : {"redstone_torch","redstone_wall_torch","lit_redstone_ore","lit_deepslate_redstone_ore"}) verify(name,38);
+    for (auto name : {"lava","flowing_lava"}) verify(name,39);
+    for (auto name : {"magma","magma_block","shroomlight"}) verify(name,40);
+    verify("lit_pumpkin",42);
+    for (auto name : {"soul_lantern","soul_torch","soul_wall_torch","soul_fire","soul_campfire","lit_soul_campfire"}) verify(name,43);
+    verify("beacon",44);
+    verify("sculk",46);
+    verify("ochre_froglight",51);
+    verify("verdant_froglight",52);
+    verify("pearlescent_froglight",53);
+    for (auto name : {"portal","nether_portal"}) verify(name,62);
+    for (auto name : {"campfire","soul_campfire","lit_campfire","lit_soul_campfire"}) verify(name,30,kExtinguishedCampfireShape);
+    for (auto name : {"furnace","blast_furnace","smoker","redstone_lamp","redstone_ore","deepslate_redstone_ore"}) verify(name,0);
+    verify("copper_bulb",27); // Photon has a distinct non-emitting copper rule.
     verify("unlit_redstone_torch",0);
     for (auto name : {"snow","snow_layer","snow_block","powder_snow"}) verify(name,80);
     for (auto name : {"stone","grass","grass_block","water","unlisted_solid"}) verify(name,0);
@@ -275,6 +289,9 @@ void testPackBlockModels() {
           colors.emission("minecraft:redstone_lamp")==0 && colors.emission("minecraft:stone")==0,
           "Only emitting vanilla and pack blocks should light up at night");
     check(model && model->size()==2 && colors.atlas(),"Visible bones and explicitly assigned model faces");
+    v2::QuadStyleTable customStyles;
+    const auto signalStyle = customStyles.intern("qa:signal", "minecraft:plains", 0, colors);
+    check(customStyles.entries()[signalStyle].shaderpackMaterialId() == 36, "Unlisted emissive uses the generic Photon mask");
     const auto& side=model->front();
     const auto& top=model->back();
     check((top.texture & kFaceCutout) && (side.texture & kFaceGlass) && top.doubleSided && side.doubleSided,"Separate cutout and blend materials");

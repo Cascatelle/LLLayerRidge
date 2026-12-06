@@ -139,9 +139,25 @@ class PhotonPackTests(unittest.TestCase):
         self.assertIn("format.x == 1.0 && format.w == -2048.0 ? kind", d4)
         self.assertIn("kind == 1u ? 2u : kind == 3u ? 36u : kind == 4u ? 5u : 0u", d4)
         self.assertIn("material_mask = hbMaterial;", d4)
-        self.assertIn("else if (hbMaterial == 36u)", d4)
+        self.assertIn("else if (hbMaterial >= 32u && hbMaterial <= 63u && hbMaterial != 46u)", d4)
         self.assertIn("if (hbVegetation) sss_depth_distant = horizonPlantSssDepth(shadow_distant);", d4)
         self.assertIn("else shadow_distant = get_screen_space_shadows(", d4)
+
+    def test_virtual_translucency_ownership(self):
+        shader = self.shader(self.dual, "program/horizon_translucent.glsl").split("void main() {")[1]
+        # All early exits must preserve native color and leave the virtual water G-buffer empty.
+        ordered = [
+            "fragment_color = native;", "gbuffer_data = vec4(0);",
+            "texelFetch(depthtex1,pixel,0).r < 1.0", "float depth0 = texelFetch(depthtex0,pixel,0).r;",
+            "if (depth0 < 1.0 && front.w <= screen_to_view_space_depth(gbufferProjectionInverse, depth0) + 1.0) return;",
+            "voxy_emitFragment(p);", "native + fragment_color * (1.0-native.a)",
+        ]
+        offsets = [shader.index(anchor) for anchor in ordered]
+        self.assertEqual(offsets, sorted(offsets))
+        blend = self.shader(self.dual, "program/c1_blend_layers.fsh")
+        self.assertIn("float z_lod = hbFront.w;", blend)
+        self.assertIn("const float error_margin = 1.0;", blend)
+        self.assertIn("z_lod > z_mc + error_margin && back_depth == 1.0", blend)
 
 
 if __name__ == "__main__":

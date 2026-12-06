@@ -30,6 +30,13 @@ std::string_view javaName(std::string_view name) noexcept {
     if (name == "hardened_clay") return "terracotta";
     if (name == "snow_layer") return "snow";
     if (name == "deadbush") return "dead_bush";
+    if (name == "magma") return "magma_block";
+    if (name == "flowing_lava") return "lava";
+    if (name == "portal") return "nether_portal";
+    if (name == "lit_pumpkin") return "jack_o_lantern";
+    if (name == "lit_furnace" || name == "lit_blast_furnace" || name == "lit_smoker" ||
+        name == "lit_redstone_lamp" || name == "lit_redstone_ore" || name == "lit_deepslate_redstone_ore" ||
+        name == "lit_campfire" || name == "lit_soul_campfire") return name.substr(4);
     return name;
 }
 
@@ -52,12 +59,11 @@ std::uint64_t photonMaterialFingerprint() noexcept {
 }
 
 std::uint8_t photonMaterial(std::string_view material, std::uint8_t shape, std::uint8_t emission) noexcept {
-    if (shape == kExtinguishedCampfireShape || material == "minecraft:unlit_redstone_torch") return 0;
-    if (emission) return 36;
-    if (!material.starts_with("minecraft:")) return 0;
+    if (material == "minecraft:unlit_redstone_torch") return 0;
+    const bool lit = emission != 0 && shape != kExtinguishedCampfireShape;
+    if (!material.starts_with("minecraft:")) return lit ? 36 : 0;
     if (isLeafBlock(material)) return 5;
     const auto name = javaName(material.substr(10));
-    if (name == "magma_block" || name == "soul_wall_torch" || name == "redstone_wall_torch") return 36;
     if (name == "pitcher_plant") return shape == 0xc1 ? 4 : 3;
     if (name == "torchflower") return 2;
     if (name == "snow_block" || name == "powder_snow") return 80;
@@ -70,14 +76,17 @@ std::uint8_t photonMaterial(std::string_view material, std::uint8_t shape, std::
 
     const auto half = shape == 0xc1 || shape == kUpperSeagrassShape ? State::Upper : State::Lower;
     const auto axis = shape == 0xe1 ? State::AxisX : shape == 0xe2 ? State::AxisZ : State::AxisY;
+    const auto lightState = lit ? State::Lit : State::Unlit;
     auto it = std::lower_bound(std::begin(rules), std::end(rules), name,
         [](const Rule& rule, std::string_view key) { return rule.name < key; });
-    std::uint8_t fallback = isSingleFlower(material) ? 2 : 0;
+    const Rule* anyState = nullptr;
     for (; it != std::end(rules) && it->name == name; ++it) {
-        if (it->state == State::Any) fallback = it->mask;
-        else if (it->state == half || it->state == axis || it->state == State::Unlit) return it->mask;
+        if (it->state == State::Any) anyState = it;
+        else if (it->state == half || it->state == axis || it->state == lightState) return it->mask;
     }
-    return fallback;
+    if (anyState) return anyState->mask;
+    if (lit) return 36;
+    return isSingleFlower(material) ? 2 : 0;
 }
 
 } // namespace horizon::lod::v2

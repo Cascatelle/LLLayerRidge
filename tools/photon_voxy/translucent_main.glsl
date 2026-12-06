@@ -5,6 +5,9 @@ void main() {
     gbuffer_data = vec4(0);
     vec4 bed, front;
     if (texelFetch(depthtex1,pixel,0).r < 1.0 || !hbLayers(pixel,bed,front) || front.w <= 0.0) return;
+    float depth0 = texelFetch(depthtex0,pixel,0).r;
+    // Photon c1 treats only a layer more than one block behind native translucency as distinct.
+    if (depth0 < 1.0 && front.w <= screen_to_view_space_depth(gbufferProjectionInverse, depth0) + 1.0) return;
     uint word = uint(front.z);
     bool water = (word & (2u<<16)) != 0u;
     vec3 rgb = hbRgb(front.x);

@@ -545,7 +545,7 @@ const vec4 colortex15ClearColor = vec4(0.125, {green}, 0.5, 0.0);""")
         }
         uint overlay_id =""")
         source = replace_one(source, "        bool parallax_shadow = false;", "        bool parallax_shadow = false;\n        if (!hbVisible) {")
-        source = replace_one(source, "        // Rain puddles", """        } else if (hbMaterial == 36u) {
+        source = replace_one(source, "        // Rain puddles", """        } else if (hbMaterial >= 32u && hbMaterial <= 63u && hbMaterial != 46u) {
             material.emission = max(material.emission, material.albedo * light_levels.x * light_levels.x);
         }
 

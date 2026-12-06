@@ -8,16 +8,20 @@
 namespace horizon::lod::detail {
 
 std::uint8_t vanillaEmission(std::string_view n) noexcept {
-    if (n == "minecraft:lava" || n == "minecraft:flowing_lava" || n == "minecraft:fire" || n == "minecraft:campfire") return 15;
-    if (n == "minecraft:crying_obsidian" || n == "minecraft:soul_fire" || n == "minecraft:soul_campfire") return 10;
-    if (n == "minecraft:redstone_torch") return 7;
-    if (n == "minecraft:magma") return 3;
+    if (n == "minecraft:lava" || n == "minecraft:flowing_lava" || n == "minecraft:fire" ||
+        n == "minecraft:campfire" || n == "minecraft:lit_campfire") return 15;
+    if (n == "minecraft:crying_obsidian" || n == "minecraft:soul_fire" ||
+        n == "minecraft:soul_campfire" || n == "minecraft:lit_soul_campfire") return 10;
+    if (n == "minecraft:lit_furnace" || n == "minecraft:lit_smoker" || n == "minecraft:lit_blast_furnace") return 13;
+    if (n == "minecraft:lit_redstone_ore" || n == "minecraft:lit_deepslate_redstone_ore") return 9;
+    if (n == "minecraft:redstone_torch" || n == "minecraft:redstone_wall_torch") return 7;
+    if (n == "minecraft:magma" || n == "minecraft:magma_block") return 3;
     if (n == "minecraft:sea_lantern" || n == "minecraft:glowstone" || n == "minecraft:shroomlight" ||
         n == "minecraft:lantern" || n == "minecraft:beacon" || n == "minecraft:lit_pumpkin" ||
         n == "minecraft:jack_o_lantern" || n.ends_with("_froglight") || n == "minecraft:lit_redstone_lamp") return 15;
     if (n == "minecraft:end_rod" || n == "minecraft:torch" || n == "minecraft:wall_torch") return 14;
-    if (n == "minecraft:portal") return 11;
-    if (n == "minecraft:soul_lantern" || n == "minecraft:soul_torch") return 10;
+    if (n == "minecraft:portal" || n == "minecraft:nether_portal") return 11;
+    if (n == "minecraft:soul_lantern" || n == "minecraft:soul_torch" || n == "minecraft:soul_wall_torch") return 10;
     return 0;
 }
 
