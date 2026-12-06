@@ -368,6 +368,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
     std::map<std::string, ImageSource> sources;
     waterColors_.clear();
     grassColors_.clear();
+    lilyPadTint_ = 0x208030;
     wheatFaces_.fill(0);
     for (const auto& layer : layers) {
         const auto terrain = jsonFile(layer / "textures" / "terrain_texture.json");
@@ -393,6 +394,17 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
                         auto& stages = variantPaths[id];
                         for (std::size_t i=0;i<std::min(variants.size(),wheatFaces_.size());++i)
                             stages.push_back(textureKey(textureName(variants[i])));
+                    }
+                    if (id == "waterlily") {
+                        const auto& variant = variants.is_array() ? variants.front() : variants;
+                        if (variant.is_object() && variant.contains("tint_color") && variant["tint_color"].is_string()) {
+                            const auto& hex = variant["tint_color"].get_ref<const std::string&>();
+                            if (hex.size() == 7 && hex.front() == '#') {
+                                std::uint32_t rgb{};
+                                const auto [end,error] = std::from_chars(hex.data()+1,hex.data()+7,rgb,16);
+                                if (error == std::errc{} && end == hex.data()+7) lilyPadTint_ = rgb;
+                            }
+                        }
                     }
                     paths[id] = std::move(resolved);
                     if (id == "chorus_flower" && item["textures"].is_array() && item["textures"].size()>1)
@@ -605,8 +617,8 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
                 if (transparentLeaves) texture |= kFaceCutout;
                 if (id.find("azalea") == std::string::npos && id != "minecraft:cherry_leaves" && id != "minecraft:pale_oak_leaves") texture |= kFaceTint;
             }
-            if (isGrassPlant(id) || isReeds(id)) texture |= kFaceTint | kFaceCutout;
-            if (id == "minecraft:iron_bars" || isTrapdoor(id) || isChain(id) || isSingleFlower(id) || id == "minecraft:kelp" ||
+            if (isGrassPlant(id) || isReeds(id) || id == "minecraft:waterlily") texture |= kFaceTint | kFaceCutout;
+            if (id == "minecraft:ladder" || id == "minecraft:iron_bars" || isTrapdoor(id) || isChain(id) || isSingleFlower(id) || id == "minecraft:kelp" ||
                 id == "minecraft:kelp_plant" || id == "minecraft:seagrass" || id == "minecraft:tall_seagrass")
                 texture |= kFaceCutout;
             if (id == "minecraft:bamboo" && face != 0 && face != 4) texture |= kFaceCutout;

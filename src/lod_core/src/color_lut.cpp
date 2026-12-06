@@ -168,9 +168,9 @@ ColorLut::ColorLut()
         "oxeye_daisy", "cornflower", "lily_of_the_valley", "sunflower", "lilac",
         "rose_bush", "peony", "brown_mushroom", "red_mushroom", "sweet_berry_bush",
         "glow_lichen", "vine", "hanging_roots", "sculk_vein", "cocoa", "web",
-        "torch", "wall_torch", "soul_torch", "redstone_torch", "rail", "golden_rail",
-        "detector_rail", "activator_rail", "ladder", "wooden_button", "stone_button",
-        "lever", "moss_carpet", "waterlily", "small_amethyst_bud", "medium_amethyst_bud",
+        "torch", "wall_torch", "soul_torch", "rail", "golden_rail",
+        "detector_rail", "activator_rail", "wooden_button", "stone_button",
+        "lever", "moss_carpet", "small_amethyst_bud", "medium_amethyst_bud",
         "large_amethyst_bud", "amethyst_cluster", "pointed_dripstone"
     }) {
         add(name, 0, 0, SpanFlags::None, 0.0F);
@@ -181,6 +181,11 @@ ColorLut::ColorLut()
     add("chorus_flower",0x976f99,0x805983);
     add("reeds",0x91ba58,0x91ba58);
     add("sugar_cane",0x91ba58,0x91ba58);
+    add("waterlily",0x208030,0x208030);
+    add("ladder",0xa78450,0xa78450);
+    add("campfire",0xc97732,0x674a33);
+    add("soul_campfire",0x52bfc1,0x674a33);
+    add("trapped_chest",0xaa7a38,0x996c30);
     add("end_rod", 0xeee7db, 0xeae4da);
     add("portal", 0x7123b7, 0x7123b7, SpanFlags::Translucent, 0.83F);
     add("bubble_column", 0x4380cf, 0x366bb6, SpanFlags::Water, 0.65F);
@@ -238,12 +243,13 @@ ColorLut::ColorLut()
     for (const auto& item : furniture) add(item.name,item.top,item.side);
     add("wheat",0xc3a649,0xb3953c);
     for (const auto name : {"chain","lantern","candle","flower_pot","skull","anvil","bell",
-        "beetroot","big_dripleaf","brewing_stand","campfire","carrots","fire",
+        "beetroot","big_dripleaf","brewing_stand","carrots","fire",
         "frame","glow_frame","nether_wart","piston_arm_collision","pumpkin_stem","redstone_wire",
         "scaffolding","sea_pickle","torchflower","trip_wire","tripwire_hook","turtle_egg","wall_sign"}) add(name,0,0,SpanFlags::None,0.0F);
 }
 
-std::uint8_t ColorLut::emission(std::string_view material) const noexcept {
+std::uint8_t ColorLut::emission(std::string_view material, std::uint8_t shape) const noexcept {
+    if (shape == kExtinguishedCampfireShape) return 0;
     if (const auto it = emissions_.find(material); it != emissions_.end()) return it->second;
     return detail::vanillaEmission(material);
 }
@@ -253,6 +259,8 @@ MaterialStyle ColorLut::lookup(std::string_view material) const {
         return it->second;
     }
     if (isAnvil(material)) return style(0x525253,0x484849);
+    if (material == "minecraft:redstone_torch") return style(0xff4433,0x966327);
+    if (material == "minecraft:unlit_redstone_torch") return style(0x762820,0x715133);
     if (isTorch(material)) return style(0xffc868,0x966327);
     if (isChain(material)) return style(0x626575, 0x484b56);
     if (material == "minecraft:lantern") return style(0xefaa54, 0xe99a40);
@@ -298,6 +306,10 @@ MaterialStyle ColorLut::lookup(std::string_view material) const {
 
 MaterialStyle ColorLut::tinted(std::string_view material, std::string_view biome) const {
     auto result = lookup(material);
+    if (material == "minecraft:waterlily") {
+        result.textureTint = linearRgb(lilyPadTint_);
+        return result;
+    }
     const bool grass = material == "minecraft:grass" || material == "minecraft:grass_block";
     const bool leaves = (material == "minecraft:leaves" || material == "minecraft:leaves2" || material.ends_with("_leaves")) &&
         !material.ends_with("cherry_leaves") && !material.ends_with("pale_oak_leaves") && !material.ends_with("azalea_leaves");
@@ -387,7 +399,8 @@ std::uint64_t ColorLut::meshFingerprint() const {
     };
 
     // Mesh generation revision. Rebuild derived pages while retaining recorded voxels.
-    add(std::uint32_t{12});
+    add(std::uint32_t{13});
+    add(lilyPadTint_);
     size(emissions_);
     for (const auto& [id, level] : emissions_) { text(id); add(level); }
     table(defaults_);

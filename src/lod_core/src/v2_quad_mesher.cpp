@@ -1,5 +1,6 @@
 #include "horizon/lod_core/v2_quad_mesher.hpp"
 #include "stair_geometry.hpp"
+#include "decorative_geometry.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -47,7 +48,7 @@ bool isCutoutMaterial(std::string_view name, const MaterialStyle& style) noexcep
     for (const auto faceTex : style.faces) {
         if ((faceTex & kFaceCutout) != 0U) return true;
     }
-    return isLeafBlock(name) ||
+    return name == "minecraft:ladder" || name == "minecraft:waterlily" || isLeafBlock(name) ||
            isGrassPlant(name) || isSingleFlower(name) || name == "minecraft:bamboo" ||
            isReeds(name) || name == "minecraft:seagrass" || name == "minecraft:tall_seagrass" ||
            name == "minecraft:kelp" || name == "minecraft:kelp_plant" ||
@@ -91,12 +92,16 @@ std::uint8_t defaultShape(std::string_view name) noexcept {
 }
 
 bool compoundBoxShape(std::uint8_t shape) noexcept {
-    return shape == kLanternShape || shape == kHangingLanternShape || (shape & 0xfe) == kAnvilShape;
+    return isGateShape(shape) || shape == kLanternShape || shape == kHangingLanternShape || (shape & 0xfe) == kAnvilShape;
 }
 
 template<class Emit>
 void forEachCompoundBox(std::uint8_t shape, Emit emit) {
-    if ((shape & 0xfe) == kAnvilShape) {
+    if (isGateShape(shape)) {
+        detail::forEachGateBox(shape,[&](int x0,int y0,int z0,int x1,int y1,int z1) {
+            emit(packBoxSixteenths(x0,y0,z0,x1,y1,z1));
+        });
+    } else if ((shape & 0xfe) == kAnvilShape) {
         const auto box = [&](int x0,int y0,int z0,int x1,int y1,int z1) {
             if (!(shape & 1)) { std::swap(x0,z0); std::swap(x1,z1); }
             emit(packBoxSixteenths(x0,y0,z0,x1,y1,z1));
@@ -177,11 +182,12 @@ std::uint32_t boxForShape(std::string_view name, std::uint8_t shape, bool& nonFu
         nonFull = true;
         return packBoxSixteenths(0, 0, 0, 8, 8, 8);
     }
+    if (isDecorBoxShape(shape)) {
+        nonFull = true;
+        const auto b = detail::decorBox(shape);
+        return packBoxSixteenths(b.x0,b.y0,b.z0,b.x1,b.y1,b.z1);
+    }
     if (shape == 0 || isFullBlockShape(shape)) {
-        if (name == "minecraft:ender_chest") {
-            nonFull = true;
-            return packBoxSixteenths(1,0,1,15,14,15);
-        }
         if (name == "minecraft:farmland" || name == "minecraft:grass_path" || name == "minecraft:dirt_path") {
             nonFull = true;
             return packBoxSixteenths(0,0,0,16,15,16);
@@ -200,12 +206,12 @@ std::uint32_t boxForShape(std::string_view name, std::uint8_t shape, bool& nonFu
     }
     if (isFenceShape(shape)) {
         nonFull = true;
-        return shape == 0x94 ? packBoxSixteenths(4, 0, 4, 12, 16, 12)
+        return shape == kWallShape ? packBoxSixteenths(4, 0, 4, 12, 16, 12)
                              : packBoxSixteenths(6, 0, 6, 10, 16, 10);
     }
     if (isGateShape(shape)) {
         nonFull = true;
-        return packBoxSixteenths(2, 0, 6, 14, 15, 10);
+        return packBoxSixteenths(0, 0, 0, 16, 16, 16); // compound parts supply the actual bounds
     }
     if (isPaneShape(shape)) {
         nonFull = true;
@@ -300,8 +306,9 @@ SampledVoxel classifyVoxel(const VoxelNodeView& node, const Cell& cell, const Co
     out.mainBiomeId = cell.biomeId;
     if (cell.materialId != kAirMaterialId && cell.materialId < node.materialPalette.size()) {
         const auto& name = node.materialPalette[cell.materialId];
-        out.emission = colors.emission(name);
-        const auto style = colors.lookup(name);
+        out.emission = colors.emission(name,cell.shape);
+        auto style = colors.lookup(name);
+        if (cell.shape == kExtinguishedCampfireShape) detail::useUnlitLogs(style);
         if (style.surface != SpanFlags::None) {
             out.boundary = BoundaryState::Occupied;
             out.hasMain = true;
@@ -495,8 +502,10 @@ void emitConnections(const VoxelNodeView& node, const MeshSamples& center, const
             const auto& name = adj.owner->materialPalette[adj.mainMaterialId];
             join |= adj.mainShape == cur.mainShape || name.ends_with("glass") || name.ends_with("ice");
         } else if (!pane) {
-            join |= (isGateShape(adj.mainShape) && ((adj.mainShape & 1u) ? d >= 2 : d < 2)) || (isFenceShape(adj.mainShape) && adj.mainShape != 0x94 &&
-                    (cur.mainShape == 0x91) == (adj.mainShape == 0x91));
+            if (isGateShape(adj.mainShape)) join |= (adj.mainShape & 1u) ? d >= 2 : d < 2;
+            else if (cur.mainShape == kWallShape) join |= adj.mainShape == kWallShape;
+            else join |= isFenceShape(adj.mainShape) && adj.mainShape != kWallShape &&
+                         (cur.mainShape == 0x91) == (adj.mainShape == 0x91);
             if (hasFenceConnections(cur.mainShape)) join = (fenceConnections(cur.mainShape) & (1u << d)) != 0;
         }
         if (join) connects |= 1u << sideFaces[d];
@@ -514,6 +523,31 @@ void emitConnections(const VoxelNodeView& node, const MeshSamples& center, const
             quads.push_back(packQuad(q));
         }
     };
+    if (cur.mainShape == kWallShape) {
+        const auto& above = neighbors[3];
+        const auto coversCenter = [&](unsigned shift) {
+            return ((above.mainBox >> shift) & 15u) < 9u && ((above.mainBox >> (shift+12)) & 15u) >= 7u;
+        };
+        const bool capped = above.hasMain && !above.mainWater && !above.mainPlant && !isGateShape(above.mainShape) &&
+                            touchesBoundary(above.mainBox,2) && coversCenter(0) && coversCenter(8);
+        constexpr unsigned alongX = 3u, alongZ = 3u << 4;
+        unsigned endCaps{};
+        for (auto f : sideFaces) if (neighbors[f].mainShape == kWallShape) endCaps |= 1u << f;
+        if (!capped && connects == alongX) box({0,0,5},{16,14,11},endCaps);
+        else if (!capped && connects == alongZ) box({5,0,0},{11,14,16},endCaps);
+        else {
+            box({4,0,4},{12,16,12},0);
+            for (auto f : sideFaces) {
+                if (!(connects & (1u << f))) continue;
+                const int axis = kFaceAxis[f];
+                std::array<int,3> lo{5,0,5}, hi{11,14,11};
+                lo[axis] = kFacePositive[f] ? 12 : 0;
+                hi[axis] = kFacePositive[f] ? 16 : 4;
+                box(lo,hi,(endCaps & (1u << f)) | (1u << (f^1u)));
+            }
+        }
+        return;
+    }
     const int edge = pane ? 7 : 6;
     unsigned hidden = pane ? connects : 0u;
     for (const unsigned f : {2u,3u}) if (neighbors[f].mainShape == cur.mainShape) hidden |= 1u << f;
@@ -659,16 +693,18 @@ std::uint32_t QuadStyleTable::internResident(const GpuQuadStyle& style) {
 
 std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view biome,
                                      std::uint8_t shape, const ColorLut& colors) {
+    if (!shape) shape = defaultShape(material);
     StyleKey key{std::string{material}, std::string{biome}, shape};
     if (const auto it = lookup_.find(key); it != lookup_.end()) {
         return it->second;
     }
-    const auto tinted = colors.tinted(material, biome);
+    auto tinted = colors.tinted(material, biome);
+    if (shape == kExtinguishedCampfireShape) detail::useUnlitLogs(tinted);
     const auto channel = classifyChannel(material, tinted);
     bool nonFull = false;
     const auto box = boxForShape(material, shape, nonFull);
 
-    std::uint32_t flags = channel == MaterialChannel::Water ? 0u : emissionFlags(colors.emission(material));
+    std::uint32_t flags = channel == MaterialChannel::Water ? 0u : emissionFlags(colors.emission(material,shape));
     if (channel == MaterialChannel::Opaque && !nonFull && !(flags & kStyleFlagEmissive) && naturalTerrain(material))
         flags |= kStyleFlagNaturalTerrain;
     if (channel == MaterialChannel::Water) flags |= kStyleFlagWater;
@@ -678,6 +714,7 @@ std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view
     if (channel == MaterialChannel::Translucent) flags |= kStyleFlagTranslucent;
     if (stairModel(material, shape)) flags |= kStyleFlagStair;
     if (nonFull || compoundBoxShape(shape)) flags |= kStyleFlagNonFullBox;
+    if (shape >= kTorchShape && shape <= kTorchShape+4) flags |= kStyleFlagTorchUv;
 
     GpuQuadStyle gpu{};
     gpu.faceTextures = tinted.faces;
@@ -941,7 +978,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
 
     MeshSamples center(node, colors);
     center.restoreLight();
-    std::unordered_map<const BlockModel*,CompiledModel> modelDraws;
+    std::map<std::pair<const BlockModel*,std::uint8_t>,CompiledModel> modelDraws;
     std::unordered_map<unsigned,unsigned> stairMasks;
     auto stairMask = [&](int x, int y, int z, unsigned shape) {
         if (hasStairCorner(shape) && colors.nativeModels) {
@@ -1086,8 +1123,8 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
 
                     const bool plant = cur.mainPlant && !cur.model;
                     if (cur.model && f == 0) {
-                        auto [it, inserted] = modelDraws.try_emplace(cur.model);
-                        if (inserted) it->second = compileModel(*cur.model,styles,colors.emission(node.materialPalette[cur.mainMaterialId]));
+                        auto [it, inserted] = modelDraws.try_emplace(std::pair{cur.model,cur.emission});
+                        if (inserted) it->second = compileModel(*cur.model,styles,cur.emission);
                         UnpackedQuad q{};
                         q.x=x; q.y=y; q.z=z; q.skyLight=cur.skyLight; q.blockLight=cur.blockLight;
                         const auto& compiled = it->second;
@@ -1134,7 +1171,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                     const auto adj = sampleAt(node, x + n[0], y + n[1], z + n[2], center);
                     const bool adjUnobserved = (adj.boundary == BoundaryState::Unsampled ||
                                                 adj.boundary == BoundaryState::NotResident);
-                    const bool connected = isPaneShape(cur.mainShape) || (isFenceShape(cur.mainShape) && cur.mainShape != 0x94);
+                    const bool connected = isPaneShape(cur.mainShape) || isFenceShape(cur.mainShape);
                     if ((adjUnobserved || cur.partial || adj.partial) && node.key.lod != 0) {
                         const unsigned oct = (x >= 16) | ((y >= 16) << 1) | ((z >= 16) << 2);
                         mesh.uncertainOctants |= static_cast<std::uint8_t>(1u << oct);

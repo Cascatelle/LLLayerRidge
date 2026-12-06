@@ -240,6 +240,43 @@ void testTileCache(const fs::path& root) {
     check(TileDatabase(asyncPath, DatabaseMode::ReadOnly).stats().tileCount == 1, "Async writer lost queued tile");
 }
 
+void testDecorationStates() {
+    const auto verify = [](std::string_view name, auto writeStates, std::uint8_t shape, unsigned light) {
+        Bytes data{9,1,0,0}; // v9, one uniform storage, section Y=0
+        nbtTag(data,10,"");
+        nbtTag(data,8,"name"); nbtString(data,name);
+        nbtTag(data,10,"states");
+        writeStates(data);
+        data.push_back(0); data.push_back(0);
+        auto decoded = decodeSubChunk({{0,0,0,0},0,data});
+        check(decoded.has_value(),"Decoration subchunk must decode");
+        auto& snapshot = decoded->snapshot;
+        check(snapshot.materialShapes.at(snapshot.mainLayer[0]) == shape,"Bedrock palette lost a decoration state");
+        applyOfflineSky(std::span{&snapshot,1},0,ColorLut{});
+        check(snapshot.blockLight[0] == light,"Offline light must respect the decoration state");
+        check(snapshot.skyLight[0] == 15,"A partial decoration must not close the offline sky column");
+    };
+    const auto noState = [](Bytes&){};
+    const auto extinguished = [](Bytes& b){ nbtTag(b,1,"extinguished"); b.push_back(1); };
+    for (const auto name : {"minecraft:campfire","minecraft:soul_campfire"}) {
+        verify(name,noState,kCampfireShape,name==std::string_view{"minecraft:campfire"} ? 15 : 10);
+        verify(name,extinguished,kExtinguishedCampfireShape,0);
+    }
+    for (int i=2; i<=5; ++i) {
+        verify("minecraft:ladder",[&](Bytes& b){nbtTag(b,3,"facing_direction"); little(b,i);},kLadderShape+i-2,0);
+    }
+    verify("minecraft:ladder",[](Bytes& b){nbtTag(b,8,"minecraft:cardinal_direction"); nbtString(b,"east");},kLadderShape+3,0);
+    verify("minecraft:ladder",noState,kLadderShape,0);
+    const auto wallTorch = [](Bytes& b){nbtTag(b,8,"torch_facing_direction"); nbtString(b,"north");};
+    verify("minecraft:redstone_torch",wallTorch,kTorchShape+3,7);
+    verify("minecraft:unlit_redstone_torch",wallTorch,kTorchShape+3,0);
+    verify("minecraft:oak_fence_gate",[](Bytes& b) {
+        nbtTag(b,8,"minecraft:cardinal_direction"); nbtString(b,"west");
+        nbtTag(b,1,"in_wall_bit"); b.push_back(1);
+        nbtTag(b,1,"open_bit"); b.push_back(1);
+    },gateShape("west",0,true,true),0);
+}
+
 void testReader(const fs::path& world) {
     const BedrockLevelDb reader(world / "db");
     std::size_t seen = 0;
@@ -755,6 +792,7 @@ int main(int argc,char** argv) {
         const auto world = scratch.path / "bedrock";
         writeWorld(world);
         testReader(world);
+        testDecorationStates();
         std::cout << "PASS Bedrock SSTable compression, fragmented WAL and tombstones\n";
         testImport(world, scratch.path / "import.sqlite");
         testVoxelWorld(world, scratch.path / "v2" / "world.mdb");

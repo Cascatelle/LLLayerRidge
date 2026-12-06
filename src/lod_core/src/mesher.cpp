@@ -2,6 +2,7 @@
 
 #include "tile_util.hpp"
 #include "stair_geometry.hpp"
+#include "decorative_geometry.hpp"
 #include "block_light.hpp"
 
 #include <bit>
@@ -125,7 +126,7 @@ std::vector<Column> visibleColumns(const LodTile& tile, const ColorLut& colors,
                 if (!tile.key.lod) column.chorus.push_back(span);
                 continue;
             }
-            if ((span.shape & 0xfe) == kAnvilShape || isBambooShape(span.shape) || span.shape == kBeaconShape ||
+            if (isDecorBoxShape(span.shape) || (span.shape & 0xfe) == kAnvilShape || isBambooShape(span.shape) || span.shape == kBeaconShape ||
                 (span.shape >= kChainShape && span.shape <= kHangingLanternShape)) {
                 if (!tile.key.lod) column.narrow.push_back(span);
                 continue;
@@ -593,31 +594,17 @@ void emitFence(TileMesh& mesh, const HeightSpan& span, const MaterialStyle& mate
         emitBox(mesh, span, material, x, y, z, x0, y0, z0, x1, y1, z1, axis);
     };
     if (isGateShape(span.shape)) {
-        const int direction = span.shape & 3;
-        const int offset = (span.shape & 8) ? -3 : 0;
-        const auto part = [&](int x0,int y0,int z0,int x1,int y1,int z1) {
-            if (direction == 1 || direction == 2) { const int old = z0; z0=16-z1; z1=16-old; }
-            if (direction & 1) { std::swap(x0,z0); std::swap(x1,z1); }
-            box(x0,y0+offset,z0,x1,y1+offset,z1,-1);
-        };
-        for (int post : {0,14}) part(post,5,7,post+2,16,9);
-        if (span.shape & 4) {
-            for (int post : {0,14}) {
-                part(post,6,13,post+2,15,15);
-                for (int h : {6,12}) part(post,h,9,post+2,h+3,13);
-            }
-        } else {
-            for (int h : {6,12}) part(2,h,7,14,h+3,9);
-            part(6,9,7,10,12,9);
-        }
+        detail::forEachGateBox(span.shape,[&](int x0,int y0,int z0,int x1,int y1,int z1) {
+            box(x0,y0,z0,x1,y1,z1,-1);
+        });
         return;
     }
-    if (span.shape == 0x94) {
+    if (span.shape == kWallShape) {
         const int arm = stackedWall ? 16 : 14;
         // Low wall arms meet at the central column. Straight low walls omit the raised post.
         const bool straight = (connects[0] && connects[1] && !connects[2] && !connects[3]) ||
                               (connects[2] && connects[3] && !connects[0] && !connects[1]);
-        if (straight) {
+        if (straight && !stackedWall) {
             if (connects[0]) box(0,0,5,16,arm,11,0);
             else box(5,0,0,11,arm,16,2);
         } else {
@@ -771,7 +758,12 @@ TileMesh buildTileMesh(const LodTile& tile, const ColorLut& colors, const TileNe
                     continue;
                 }
                 for (int y = span.y0; y < span.y1; ++y) {
-                    if ((span.shape & 0xfe) == kAnvilShape) {
+                    if (isDecorBoxShape(span.shape)) {
+                        const auto b = detail::decorBox(span.shape);
+                        auto boxMaterial = material;
+                        if (span.shape == kExtinguishedCampfireShape) detail::useUnlitLogs(boxMaterial);
+                        emitBox(mesh,span,boxMaterial,x,y,z,b.x0,b.y0,b.z0,b.x1,b.y1,b.z1);
+                    } else if ((span.shape & 0xfe) == kAnvilShape) {
                         const auto box = [&](int x0,int y0,int z0,int x1,int y1,int z1) {
                             auto rotated = material;
                             if (!(span.shape & 1)) {
@@ -813,7 +805,7 @@ TileMesh buildTileMesh(const LodTile& tile, const ColorLut& colors, const TileNe
                         wood.topLinear = wood.sideLinear = {0.32F,0.17F,0.065F};
                         emitBox(mesh,span,wood,x,y,z,7+sx,h,7+sz,9+sx,h+8,9+sz);
                         wood.topLinear = wood.sideLinear = name=="minecraft:soul_torch" ?
-                            std::array{0.13F,0.89F,1.0F} : std::array{1.0F,0.76F,0.24F};
+                            std::array{0.13F,0.89F,1.0F} : name.ends_with("redstone_torch") ? material.topLinear : std::array{1.0F,0.76F,0.24F};
                         emitBox(mesh,span,wood,x,y,z,7+sx,h+8,7+sz,9+sx,h+10,9+sz);
                     } else if (span.shape == kLanternShape || span.shape == kHangingLanternShape) {
                         span.blockLight = name == "minecraft:soul_lantern" ? 10 : 15;
@@ -961,9 +953,10 @@ TileMesh buildTileMesh(const LodTile& tile, const ColorLut& colors, const TileNe
                                   return (fenceType(other.shape) == fenceType(fence.shape) || gateConnects) && other.y0 <= y && y < other.y1;
                             });
                     };
-                    const bool stackedWall = fence.shape == 0x94 && std::ranges::any_of(column.fences,[&](const auto& above) {
-                        return above.shape == 0x94 && above.y0 <= y+1 && y+1 < above.y1;
-                    });
+                    const bool stackedWall = fence.shape == kWallShape && (covers(column.solid,8*(y+1)) ||
+                        std::ranges::any_of(column.fences,[&](const auto& above) {
+                            return above.shape == kWallShape && above.y0 <= y+1 && y+1 < above.y1;
+                        }));
                     const auto stored = fenceConnections(fence.shape);
                     const std::array connected = hasFenceConnections(fence.shape) ?
                         std::array{bool(stored&1),bool(stored&2),bool(stored&4),bool(stored&8)} :

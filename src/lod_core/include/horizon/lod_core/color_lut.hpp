@@ -68,7 +68,7 @@ public:
 
     ColorLut();
     [[nodiscard]] MaterialStyle lookup(std::string_view material) const;
-    [[nodiscard]] std::uint8_t emission(std::string_view material) const noexcept;
+    [[nodiscard]] std::uint8_t emission(std::string_view material, std::uint8_t shape = 0) const noexcept;
     [[nodiscard]] MaterialStyle tinted(std::string_view material, std::string_view biome) const;
     [[nodiscard]] std::uint64_t meshFingerprint() const;
     // Returns the number of block definitions with usable texture samples.
@@ -94,6 +94,7 @@ private:
     std::map<std::string, std::uint32_t, std::less<>> waterColors_;
     // Fallback biome grass color -> sampled color at that biome's climate coordinates.
     std::map<std::uint32_t, std::uint32_t> grassColors_;
+    std::uint32_t lilyPadTint_{0x208030}; // Vanilla terrain atlas tint for waterlily.
     std::array<std::uint32_t,8> wheatFaces_{};
     Table defaults_;
     Table overrides_;

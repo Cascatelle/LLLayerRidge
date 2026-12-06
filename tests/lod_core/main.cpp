@@ -14,6 +14,7 @@
 #include <fstream>
 #include <iostream>
 #include <numbers>
+#include <set>
 #include <source_location>
 #include <string_view>
 #include <thread>
@@ -310,10 +311,14 @@ void testPackBlockModels() {
     check(toward==11 && away==0, "Saved emitters must light across page boundaries and respect opaque walls");
 
     // A plant can reuse the same cutout pixels as a leaf without changing at distance.
-    std::ofstream(rp/"blocks.json") << R"({"oak_leaves":{"textures":"leaf"},"fern":{"textures":"plain"}})";
+    std::ofstream(rp/"blocks.json") << R"({"oak_leaves":{"textures":"leaf"},"fern":{"textures":"plain"},
+        "waterlily":{"textures":"waterlily"},"ladder":{"textures":"plain"},
+        "campfire":{"textures":{"down":"log","side":"plain","up":"plain"}},
+        "chest":{"textures":{"side":"log","south":"plain"}},"trapped_chest":{"textures":{"side":"log","south":"log"}}})";
     std::ofstream(rp/"textures"/"terrain_texture.json") << R"({"texture_data":{
         "leaf":{"textures":["textures/blocks/cut","textures/blocks/dense"]},
-        "plain":{"textures":"textures/blocks/cut"}}})";
+        "plain":{"textures":"textures/blocks/cut"},"log":{"textures":"textures/blocks/dense"},
+        "waterlily":{"textures":[{"path":"textures/blocks/cut","tint_color":"#00ff00"}]}}})";
     auto cut = image;
     cut[25] = 0;
     auto dense = image;
@@ -324,6 +329,23 @@ void testPackBlockModels() {
     writeImage(rp/"textures"/"blocks"/"cut.tga",cut);
     writeImage(rp/"textures"/"blocks"/"dense.tga",dense);
     colors.loadResourcePack(rp);
+    const auto lily = colors.tinted("minecraft:waterlily","minecraft:plains");
+    check((lily.faces[3] & (kFaceCutout | kFaceTint)) == (kFaceCutout | kFaceTint) &&
+          lily.textureTint == std::array{0.0F,1.0F,0.0F}, "Preserve lily pad alpha and resource-pack tint");
+    check(colors.lookup("minecraft:ladder").faces[0] & kFaceCutout,"Ladder uses the cutout texture");
+    const auto chest = colors.lookup("minecraft:chest"), trapped = colors.lookup("minecraft:trapped_chest");
+    check(chest.faces[0] && chest.faces[0] == trapped.faces[0] && chest.faces[5] != trapped.faces[5],
+          "Chest types keep their own front and shared side texture");
+    QuadStyleTable fireStyles;
+    const auto litId = fireStyles.intern("minecraft:campfire","minecraft:plains",kCampfireShape,colors);
+    const auto darkId = fireStyles.intern("minecraft:campfire","minecraft:plains",kExtinguishedCampfireShape,colors);
+    const auto& lit = fireStyles.entries()[litId];
+    const auto& dark = fireStyles.entries()[darkId];
+    check(lit.faceTextures[3] != lit.faceTextures[2] && lit.faceTextures[2] &&
+          std::ranges::all_of(dark.faceTextures,[&](auto f){return f == lit.faceTextures[2];}) &&
+          (dark.channelAndFlags & 255u) == unsigned(MaterialChannel::Opaque) &&
+          !(dark.channelAndFlags & (kStyleFlagEmissive << 8)),
+          "Extinguished campfire uses unlit log faces and no longer uses the flame's cutout channel");
     const auto leaf = colors.lookup("minecraft:oak_leaves").faces[0] & 65535u;
     const auto fern = colors.lookup("minecraft:fern").faces[0] & 65535u;
     const auto& canopy = *colors.atlas();
@@ -1093,6 +1115,149 @@ void testStreamedPartialShapes() {
     }
 }
 
+using BoxSet = std::set<std::uint32_t>;
+
+BoxSet boxesAt(const v2::NodeQuadMesh& mesh, const v2::QuadStyleTable& styles, int x, int y, int z,
+               v2::MaterialChannel channel = v2::MaterialChannel::Opaque) {
+    BoxSet boxes;
+    for (auto quad : mesh.channels[static_cast<unsigned>(channel)]) {
+        const auto q = v2::unpackQuad(quad);
+        if (q.x == x && q.y == y && q.z == z) boxes.insert(styles.entries()[q.styleId].boxMinMax);
+    }
+    return boxes;
+}
+
+void testDecorativeBoxes() {
+    using namespace horizon::lod::v2;
+    const auto opaque = MaterialChannel::Opaque, cutout = MaterialChannel::Cutout;
+    const auto chest = packBoxSixteenths(1,0,1,15,14,15), bed = packBoxSixteenths(0,3,0,16,9,16);
+    const auto fire = packBoxSixteenths(0,0,0,16,7,16), torch = packBoxSixteenths(7,0,7,9,10,9);
+    struct Sample { const char* name; std::uint8_t shape; std::uint32_t box; MaterialChannel channel; unsigned light; };
+    const Sample samples[]{
+        {"minecraft:chest",0,chest,opaque,0}, {"minecraft:trapped_chest",0,chest,opaque,0},
+        {"minecraft:bed",0,bed,opaque,0}, {"minecraft:red_bed",0,bed,opaque,0},
+        {"minecraft:campfire",0,fire,opaque,15}, {"minecraft:soul_campfire",kCampfireShape,fire,opaque,10},
+        {"minecraft:campfire",kExtinguishedCampfireShape,fire,opaque,0},
+        {"minecraft:soul_campfire",kExtinguishedCampfireShape,fire,opaque,0},
+        {"minecraft:waterlily",0,packBoxSixteenths(1,0,1,15,1,15),cutout,0},
+        {"minecraft:redstone_torch",0,torch,opaque,7},
+        {"minecraft:unlit_redstone_torch",torchShape("east"),packBoxSixteenths(12,3,7,14,13,9),opaque,0},
+        {"minecraft:ladder",0,packBoxSixteenths(0,0,14,16,16,16),cutout,0},
+        {"minecraft:ladder",ladderShape("south",2),packBoxSixteenths(0,0,0,16,16,2),cutout,0},
+        {"minecraft:ladder",ladderShape("",4),packBoxSixteenths(14,0,0,16,16,16),cutout,0},
+        {"minecraft:ladder",ladderShape("east",4),packBoxSixteenths(0,0,0,2,16,16),cutout,0}
+    };
+    OwnedVoxelNode page;
+    page.voxels.resize(kNodeVoxelCount);
+    page.materialPalette.emplace_back("minecraft:stone");
+    for (unsigned i=0; i<std::size(samples); ++i) {
+        const unsigned x=2+4*(i%7), z=2+4*(i/7);
+        page.materialPalette.emplace_back(samples[i].name);
+        page.voxels[voxelIndex(x,2,z)] = {.materialId=static_cast<std::uint16_t>(i+2), .shape=samples[i].shape};
+        page.voxels[voxelIndex(x-1,2,z)].materialId = 1;
+    }
+    const ColorLut colors;
+    QuadStyleTable styles;
+    const auto mesh = buildNodeQuadMesh(page.view(),colors,styles);
+    for (unsigned i=0; i<std::size(samples); ++i) {
+        const auto& s = samples[i];
+        const unsigned x=2+4*(i%7), z=2+4*(i/7);
+        check(boxesAt(mesh,styles,x,2,z,s.channel) == BoxSet{s.box}, s.name);
+        check(std::ranges::any_of(mesh.channels[static_cast<unsigned>(opaque)],[&](auto quad) {
+            const auto q = unpackQuad(quad);
+            return q.x == x-1 && q.y == 2 && q.z == z && q.face == FaceDir::PosX;
+        }), "A partial decoration cannot cull the neighboring stone face");
+        const auto shape = s.shape ? s.shape : staticModelShape(s.name);
+        const auto styleId = styles.intern(s.name,"minecraft:plains",shape,colors);
+        const auto& style = styles.entries()[styleId];
+        if (isTorch(s.name)) check(style.channelAndFlags & (kStyleFlagTorchUv << 8),"Wall torch needs sprite-local UVs");
+        check(((style.channelAndFlags >> 20) & 15) == s.light && !isFullBlockShape(shape),
+              "Decoration must retain its own emission level and non-full coverage");
+    }
+    // Coarsening a sparse attachment must preserve both the substrate and the shape
+    // of a freestanding representative (including a state not derivable from its ID).
+    auto section = airSection(0,0);
+    section.materialPalette.insert(section.materialPalette.end(),{"minecraft:waterlily","minecraft:ladder"});
+    section.materialShapes = {0,0,0,kLilyPadShape,ladderShape("east",0)};
+    for (unsigned x=0; x<2; ++x) for (unsigned z=0; z<2; ++z)
+        section.mainLayer[SubChunkSnapshot::blockIndex(x,0,z)] = 2;
+    section.mainLayer[SubChunkSnapshot::blockIndex(0,1,0)] = 3;
+    section.mainLayer[SubChunkSnapshot::blockIndex(2,1,0)] = 4;
+    const auto leaf = ingestSections(leafKey(7,0,section),std::array<const SubChunkSnapshot*,1>{&section},1);
+    const auto coarse = downsample(parentKey(leaf.key),std::array<const VoxelNode*,8>{&leaf},2);
+    check(coarse.materialPalette[coarse.at(0,0,0).materialId] == "minecraft:water" &&
+          coarse.at(1,0,0).shape == ladderShape("east",0),"Coarse water and freestanding ladder lost their silhouettes");
+    const auto lily = colors.tinted("minecraft:waterlily","minecraft:plains");
+    check(lily.textureTint[1] > lily.textureTint[0] && lily.textureTint[1] > lily.textureTint[2],
+          "Vanilla lily pad texture needs its green tint");
+}
+
+void testWallConnections() {
+    using namespace horizon::lod::v2;
+    OwnedVoxelNode page, east;
+    page.materialPalette = {"minecraft:air","minecraft:cobblestone_wall","minecraft:stone","minecraft:oak_fence_gate"};
+    east.materialPalette = page.materialPalette;
+    page.voxels.resize(kNodeVoxelCount);
+    east.voxels.resize(kNodeVoxelCount);
+    const auto put = [&](unsigned x,unsigned y,unsigned z,std::uint16_t id,std::uint8_t shape=0) {
+        page.voxels[voxelIndex(x,y,z)] = {.materialId=id,.shape=shape};
+    };
+    put(29,4,3,1); put(30,4,3,1); put(31,4,3,1);
+    east.voxels[voxelIndex(0,4,3)].materialId=1;
+    put(4,4,5,1); put(4,4,6,1); put(4,4,7,1); put(5,4,7,2);
+    put(12,4,5,1); put(13,4,5,1); put(14,4,5,1); put(13,5,5,2);
+    put(20,4,5,1); put(21,4,5,3,gateShape("south",0,false,true));
+    put(20,4,10,1); put(21,4,10,3,gateShape("west",0,true,false));
+    put(8,4,12,1); put(7,4,12,1); put(9,4,12,1); put(8,4,11,1); put(8,4,13,1);
+    const auto next = east.view();
+    std::array<const VoxelNodeView*,6> neighbors{};
+    neighbors[1] = &next;
+    page.neighborState[1] = BoundaryState::Occupied;
+    QuadStyleTable styles;
+    const auto mesh = buildNodeQuadMesh(page.view(neighbors),ColorLut{},styles);
+    const auto post = packBoxSixteenths(4,0,4,12,16,12);
+    const auto west = packBoxSixteenths(0,0,5,4,14,11), right = packBoxSixteenths(12,0,5,16,14,11);
+    const auto north = packBoxSixteenths(5,0,0,11,14,4), south = packBoxSixteenths(5,0,12,11,14,16);
+    const auto parts = [&](int x,int z){return boxesAt(mesh,styles,x,4,z);};
+    const BoxSet straightX{packBoxSixteenths(0,0,5,16,14,11)};
+    check(parts(30,3)==straightX && parts(31,3)==straightX,"Wall must connect straight across a node seam");
+    check(parts(4,6)==BoxSet{packBoxSixteenths(5,0,0,11,14,16)},"Straight north/south wall omits post");
+    check(parts(29,3)==BoxSet{post,right} && parts(4,7)==BoxSet{post,north,right},"Wall ends and corners keep posts");
+    check(parts(13,5)==BoxSet{post,west,right},"A cap restores the central post on a straight wall");
+    check(parts(20,5)==BoxSet{post,right} && parts(20,10)==BoxSet{post},"Only the joining axis connects to a gate");
+    check(parts(8,12)==BoxSet{post,west,right,north,south},"Four-way wall junction keeps post and four arms");
+}
+
+void testGateStates() {
+    using namespace horizon::lod::v2;
+    OwnedVoxelNode page;
+    page.materialPalette.emplace_back("minecraft:oak_fence_gate");
+    page.voxels.resize(kNodeVoxelCount);
+    for (unsigned bits=0; bits<16; ++bits) {
+        page.voxels[voxelIndex(2+4*(bits&3),4,2+4*(bits>>2))] = {
+            .materialId=1, .shape=gateShape("",bits&3,bits&4,bits&8)};
+    }
+    QuadStyleTable styles;
+    const auto mesh = buildNodeQuadMesh(page.view(),ColorLut{},styles);
+    for (unsigned bits=0; bits<16; ++bits) {
+        const auto parts = boxesAt(mesh,styles,2+4*(bits&3),4,2+4*(bits>>2));
+        const unsigned dir=bits&3, drop=(bits&8)?3:0;
+        const auto hinge = dir&1 ? packBoxSixteenths(7,5-drop,0,9,16-drop,2) :
+                                   packBoxSixteenths(0,5-drop,7,2,16-drop,9);
+        check(parts.contains(hinge),"Gate hinge orientation and in-wall height");
+        if (bits&4) {
+            const std::uint32_t openStiles[]{packBoxSixteenths(0,6-drop,13,2,15-drop,15),
+                packBoxSixteenths(1,6-drop,0,3,15-drop,2),packBoxSixteenths(0,6-drop,1,2,15-drop,3),
+                packBoxSixteenths(13,6-drop,0,15,15-drop,2)};
+            check(parts.size()==8 && parts.contains(openStiles[dir]),"Open leaves swing to the selected side");
+        } else {
+            const auto rail = dir&1 ? packBoxSixteenths(7,6-drop,2,9,9-drop,14) :
+                                      packBoxSixteenths(2,6-drop,7,14,9-drop,9);
+            check(parts.size()==5 && parts.contains(rail),"Closed gate has two hinges, two rails and a center stile");
+        }
+    }
+}
+
 void testEnclosedSolidCoverage() {
     using namespace horizon::lod::v2;
     VoxelNode stone;
@@ -1273,9 +1438,13 @@ int main() {
         std::cout << "PASS exposed grass, sand, snow and canopy during voxel downsampling\n";
         testWaterHeightAcrossLods();
         testStreamedPartialShapes();
+        testDecorativeBoxes();
+        testWallConnections();
+        testGateStates();
+        std::cout << "PASS decorative geometry, neighboring solid faces, wall connections and all 16 gate states\n";
         testEnclosedSolidCoverage();
         testCoarseContactFacesRestored();
-        std::cout << "lod_core_tests: 11 suites passed\n";
+        std::cout << "lod_core_tests: all suites passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

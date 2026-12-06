@@ -69,8 +69,9 @@ inline std::uint8_t stairCornerShape(unsigned facing, std::string_view corner) n
 inline bool hasFenceConnections(unsigned shape) noexcept { return (shape & 0xf8) == 0xc8 || (shape & 0xf8) == 0xd8; }
 inline std::uint8_t connectedFenceShape(unsigned mask) noexcept { return ((mask & 8) ? 0xd8 : 0xc8) | (mask & 7); }
 inline unsigned fenceConnections(unsigned shape) noexcept { return ((shape & 0x10) >> 1) | (shape & 7); }
+constexpr std::uint8_t kWallShape = 0x94;
 inline bool isFenceShape(std::uint8_t shape) noexcept {
-    return (shape & 0xfe) == 0x90 || shape == 0x94 || hasFenceConnections(shape);
+    return (shape & 0xfe) == 0x90 || shape == kWallShape || hasFenceConnections(shape);
 }
 
 inline bool isPortalShape(std::uint8_t shape) noexcept { return (shape & 0xfe) == 0x92; }
@@ -161,7 +162,8 @@ inline bool isAnvil(std::string_view n) noexcept {
     return n == "minecraft:anvil" || n == "minecraft:chipped_anvil" || n == "minecraft:damaged_anvil";
 }
 inline bool isTorch(std::string_view n) noexcept {
-    return n == "minecraft:torch" || n == "minecraft:wall_torch" || n == "minecraft:soul_torch";
+    return n == "minecraft:torch" || n == "minecraft:wall_torch" || n == "minecraft:soul_torch" ||
+           n == "minecraft:redstone_torch" || n == "minecraft:unlit_redstone_torch";
 }
 inline std::uint8_t torchShape(std::string_view facing) noexcept {
     return kTorchShape + (facing == "west" ? 1 : facing == "east" ? 2 : facing == "north" ? 3 : facing == "south" ? 4 : 0);
@@ -176,7 +178,34 @@ inline std::uint8_t gateShape(std::string_view facing, int legacy, bool open, bo
                     facing == "east" ? 3 : (legacy & 3);
     return static_cast<std::uint8_t>(kGateShape | dir | (open ? 4 : 0) | (inWall ? 8 : 0));
 }
+// Persistent shape bytes. A zero in an older node uses the material's default shape.
+constexpr std::uint8_t kLadderShape = 0x8c; // north, south, west, east (outward facing)
+constexpr std::uint8_t kChestShape = 0x95, kBedShape = 0x96, kLilyPadShape = 0x97;
+constexpr std::uint8_t kCampfireShape = 0x9e, kExtinguishedCampfireShape = 0x9f;
+
+inline bool isLadderShape(std::uint8_t shape) noexcept { return (shape & 0xfc) == kLadderShape; }
+inline bool isDecorBoxShape(std::uint8_t shape) noexcept {
+    return isLadderShape(shape) || (shape >= kChestShape && shape <= kLilyPadShape) ||
+           shape == kCampfireShape || shape == kExtinguishedCampfireShape;
+}
+inline std::uint8_t ladderShape(std::string_view cardinal, int facing) noexcept {
+    if (cardinal == "north") return kLadderShape;
+    if (cardinal == "south") return kLadderShape + 1;
+    if (cardinal == "west") return kLadderShape + 2;
+    if (cardinal == "east") return kLadderShape + 3;
+    return facing >= 2 && facing <= 5 ? kLadderShape + facing - 2 : kLadderShape;
+}
+inline std::uint8_t decorBoxShape(std::string_view name) noexcept {
+    if (name == "minecraft:chest" || name == "minecraft:trapped_chest" || name == "minecraft:ender_chest") return kChestShape;
+    if (name == "minecraft:bed" || name.ends_with("_bed")) return kBedShape;
+    if (name == "minecraft:waterlily") return kLilyPadShape;
+    if (name == "minecraft:ladder") return kLadderShape;
+    if (name == "minecraft:campfire" || name == "minecraft:soul_campfire") return kCampfireShape;
+    return 0;
+}
 inline std::uint8_t staticModelShape(std::string_view name) noexcept {
+    if (const auto shape = decorBoxShape(name)) return shape;
+    if (name.ends_with("_wall")) return kWallShape;
     if (isFenceGate(name)) return kGateShape;
     if (name == "minecraft:wheat") return kWheatShape;
     if (name == "minecraft:bamboo") return kBambooShape;
@@ -217,7 +246,7 @@ inline std::uint8_t trapdoorShape(bool open, bool upper, int direction) noexcept
 }
 
 inline std::uint8_t fenceShape(std::string_view name) noexcept {
-    if (name.ends_with("_wall")) return 0x94;
+    if (name.ends_with("_wall")) return kWallShape;
     if (name == "minecraft:fence" || name.ends_with("_fence"))
         return name == "minecraft:nether_brick_fence" ? 0x91 : 0x90;
     return 0;

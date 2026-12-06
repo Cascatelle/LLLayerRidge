@@ -184,7 +184,7 @@ bool LodTile::hasSurfaceDetail(const ColorLut* resources) const {
     std::vector<bool> registeredModel;
     for (const auto& n : materialPalette) {
         registeredModel.push_back(resources && !n.starts_with("minecraft:") && resources->model(n));
-        feature.push_back(n == "minecraft:wheat" || n == "minecraft:oak_stairs" || isAnvil(n) || isTorch(n) || isChain(n) || fenceShape(n) || isFenceGate(n) || isChorus(n) ||
+        feature.push_back(decorBoxShape(n) || n == "minecraft:wheat" || n == "minecraft:oak_stairs" || isAnvil(n) || isTorch(n) || isChain(n) || fenceShape(n) || isFenceGate(n) || isChorus(n) ||
             n == "minecraft:bamboo" || n == "minecraft:beacon" || n == "minecraft:portal" ||
             n == "minecraft:end_rod" || n == "minecraft:iron_bars" || n == "minecraft:glass_pane" ||
             n.ends_with("_glass_pane") || n == "minecraft:lantern" || n == "minecraft:soul_lantern" ||
@@ -269,7 +269,7 @@ LodTile downsampleTile(TileKey parentKey, const std::array<const LodTile*, 4>& c
                     for (auto span : child->columnSpans(source)) {
                         // A narrow railing must never turn into a solid two-block-wide voxel.
                         if (!span.shape) span.shape = palettes[childIndex].defaultShapes.at(span.materialId);
-                        if (span.shape == kAddonModelShape || (span.shape & 0xfe) == kAnvilShape || isBambooShape(span.shape) || span.shape == kBeaconShape ||
+                        if (isDecorBoxShape(span.shape) || span.shape == kAddonModelShape || (span.shape & 0xfe) == kAnvilShape || isBambooShape(span.shape) || span.shape == kBeaconShape ||
                             (span.shape >= kChainShape && span.shape <= kHangingLanternShape)) continue;
                         if (isGateShape(span.shape) || isFenceShape(span.shape) || isThinBoxShape(span.shape) || isPlantShape(span.shape) ||
                             isPaneShape(span.shape) || span.shape == 0xd2) continue;

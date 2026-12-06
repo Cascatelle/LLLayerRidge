@@ -42,7 +42,7 @@ struct BlockEntry {
     std::string_view stairCorner;
     std::uint8_t chorusMask{};
     int stairDirection{-1};
-    bool portalAlongZ{}, open{}, upperPlant{}, inWall{};
+    bool portalAlongZ{}, open{}, upperPlant{}, inWall{}, extinguished{};
     int facing{};
     bool thickBamboo{}, hanging{};
     std::string_view bambooLeaves, torchFacing, cardinal;
@@ -83,6 +83,8 @@ void readCompound(Cursor& input, unsigned depth, BlockEntry* block = nullptr, bo
             block->hanging = input.le<std::uint8_t>() != 0;
         } else if (states && name == "in_wall_bit" && type == 1) {
             block->inWall = input.le<std::uint8_t>() != 0;
+        } else if (states && name == "extinguished" && type == 1) {
+            block->extinguished = input.le<std::uint8_t>() != 0;
         } else if (states && name == "open_bit" && type == 1) {
             block->open = input.le<std::uint8_t>() != 0;
         } else if (states && (name == "direction" || name == "facing_direction") && type == 3) {
@@ -192,6 +194,12 @@ bool readLayer(Cursor& input, std::uint8_t version, Layer* layer, SubChunkSnapsh
             if (name == "minecraft:oak_stairs" && isStairShape(shape)) shape = stairCornerShape(shape,entry.stairCorner);
             if (name == "minecraft:oak_fence" && (entry.chorusMask&0x40))
                 shape = connectedFenceShape((entry.chorusMask&3) | ((entry.chorusMask>>2)&12));
+            if (const auto decor = decorBoxShape(name)) {
+                shape = decor;
+                if (decor == kLadderShape) shape = ladderShape(entry.cardinal,entry.facing);
+                if (decor == kCampfireShape && entry.extinguished) shape = kExtinguishedCampfireShape;
+            }
+            if (name.ends_with("_wall")) shape = kWallShape;
             if (name == "minecraft:wheat") shape = wheatShape(entry.growth);
             if (name=="minecraft:chorus_plant") shape=entry.chorusMask;
             if (name=="minecraft:chorus_flower") shape=entry.age>=5?kDeadChorusFlower:kChorusFlower;

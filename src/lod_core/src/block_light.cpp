@@ -8,8 +8,8 @@
 namespace horizon::lod::detail {
 
 std::uint8_t vanillaEmission(std::string_view n) noexcept {
-    if (n == "minecraft:lava" || n == "minecraft:flowing_lava" || n == "minecraft:fire") return 15;
-    if (n == "minecraft:crying_obsidian" || n == "minecraft:soul_fire") return 10;
+    if (n == "minecraft:lava" || n == "minecraft:flowing_lava" || n == "minecraft:fire" || n == "minecraft:campfire") return 15;
+    if (n == "minecraft:crying_obsidian" || n == "minecraft:soul_fire" || n == "minecraft:soul_campfire") return 10;
     if (n == "minecraft:redstone_torch") return 7;
     if (n == "minecraft:magma") return 3;
     if (n == "minecraft:sea_lantern" || n == "minecraft:glowstone" || n == "minecraft:shroomlight" ||
@@ -46,7 +46,7 @@ LodTile withBlockLight(const LodTile& tile, const TileNeighbors& neighbors) {
         for (const auto& name : region.tile->materialPalette) levels.push_back(vanillaEmission(name));
         if (std::ranges::none_of(levels, [](int v){return v>0;})) continue;
         visit(region,[&](int x,int z,auto spans) {
-            for (const auto& s : spans) if (const int level = levels[s.materialId])
+            for (const auto& s : spans) if (const int level = levels[s.materialId]; level && s.shape != kExtinguishedCampfireShape)
                 for (int y=s.y0; y<s.y1; ++y) lamps.push_back({{x,y,z},level});
         });
     }

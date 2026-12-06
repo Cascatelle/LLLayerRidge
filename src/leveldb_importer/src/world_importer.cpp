@@ -96,7 +96,8 @@ void applyOfflineSky(std::span<SubChunkSnapshot> snapshots, std::int32_t dimensi
     // the first client visit. Store it before coarser nodes take their light maximum.
     for (auto& section : snapshots) {
         std::vector<std::uint8_t> levels;
-        for (const auto& name : section.materialPalette) levels.push_back(colors.emission(name));
+        for (std::size_t i = 0; i < section.materialPalette.size(); ++i)
+            levels.push_back(colors.emission(section.materialPalette[i], i < section.materialShapes.size() ? section.materialShapes[i] : 0));
         if (std::ranges::none_of(levels, [](auto n) { return n != 0; })) continue;
         for (std::size_t i = 0; i < section.mainLayer.size(); ++i) {
             const auto id = section.mainLayer[i];
@@ -122,7 +123,8 @@ void applyOfflineSky(std::span<SubChunkSnapshot> snapshots, std::int32_t dimensi
         std::vector<bool> opaque;
         opaque.reserve(snapshot.materialPalette.size());
         for (const auto& material : snapshot.materialPalette) {
-            opaque.push_back(material != "minecraft:wheat" && colors.lookup(material).surface == SpanFlags::Opaque && !colors.model(material));
+            opaque.push_back(!decorBoxShape(material) && !isTorch(material) && !isFenceGate(material) &&
+                !material.ends_with("_wall") && material != "minecraft:wheat" && colors.lookup(material).surface == SpanFlags::Opaque && !colors.model(material));
         }
         for (std::size_t x = 0; x < kSectionSize; ++x) {
             for (std::size_t z = 0; z < kSectionSize; ++z) {
