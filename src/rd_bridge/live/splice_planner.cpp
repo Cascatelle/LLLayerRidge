@@ -121,8 +121,8 @@ ArkeMatch arkePlan(const SubmissionSummary& sub, UINT w, UINT h, bool allowCompo
         const bool paired = trans && trans->name == AttachmentName::Colortex18Main &&
             fullSize(*trans, w, h) && trans->shaderReadable && trans->samples == 1 &&
             trans->format == DXGI_FORMAT_R32G32B32A32_FLOAT && trans->viewFormat == trans->format;
-        if (const auto& input = list->shaderpackInput; input && final &&
-            (isShaderpackTerrainInput(input->name) ||
+        if (const auto& input = list->shaderpackInput; input &&
+            ((final && isShaderpackTerrainInput(input->name)) ||
              (input->name == AttachmentName::Colortex17Main && w >= 5 && paired && trans->identity != input->identity)) &&
             fullSize(*input, w, h) &&
             input->format == DXGI_FORMAT_R32G32B32A32_FLOAT && input->viewFormat == input->format &&

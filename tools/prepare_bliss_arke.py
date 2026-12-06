@@ -1,6 +1,5 @@
-"""Create a local 3LR terrain composite for the exact Bliss + Clrwl archive."""
-import argparse
-import hashlib
+"""Build a pinned Bliss shaderpack for Arke; retain the original Clrwl adapter."""
+from arke_dual_common import archive_digest
 from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 
@@ -65,12 +64,11 @@ def once(source, old, new):
     return source.replace(old, new, 1)
 
 
-def build(original: Path, output: Path):
+def build_legacy(original: Path, output: Path):
     if original.resolve() == output.resolve() or output.exists():
         raise FileExistsError(output)
-    with original.open('rb') as f:
-        if hashlib.file_digest(f, 'sha256').hexdigest() != EXPECTED:
-            raise ValueError('Expected the original Bliss v2.1.2 + Clrwl 1.0.5 archive')
+    if archive_digest(original) != EXPECTED:
+        raise ValueError('Expected the original Bliss v2.1.2 + Clrwl 1.0.5 archive')
     with ZipFile(original) as source:
         if source.testzip() is not None:
             raise ValueError('Invalid source ZIP')
@@ -101,7 +99,11 @@ def build(original: Path, output: Path):
     print(output)
 
 
-if __name__ == '__main__':
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('original', type=Path); ap.add_argument('output', type=Path)
-    a = ap.parse_args(); build(a.original, a.output)
+def build(source, output, mode=None):
+    from prepare_arke_shader import build as build_pinned
+    return build_pinned(source, output, pack="bliss", mode=mode)
+
+
+if __name__ == "__main__":
+    from prepare_arke_shader import main
+    main("bliss")

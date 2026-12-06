@@ -8,16 +8,7 @@ vec3 hbAxis(int column) {
     return row.xyz * vec3((s&1u)!=0u ? -1:1, (s&2u)!=0u ? -1:1, (s&4u)!=0u ? -1:1);
 }
 
-// NDC in the active viewport. Photon applies jitter after scaling for TAAU.
-vec2 hbJitter() {
-#if defined TAA && defined TAAU
-    return taa_offset / taau_render_scale;
-#elif defined TAA
-    return 0.66 * taa_offset;
-#else
-    return vec2(0.0);
-#endif
-}
+@HB_JITTER@
 bool hbValidPixel(ivec2 p, ivec2 extent, int headerWidth) {
     return all(greaterThanEqual(p,ivec2(0))) && all(lessThan(p,extent)) && !(p.y==0 && p.x<headerWidth);
 }
@@ -43,7 +34,7 @@ bool hbLayers(ivec2 pixel, out vec4 bed, out vec4 front) {
     // roll and the jitter actually rasterized; a stale clock cannot unlock direct fetch.
     vec3 expectedX = toWorld * vec3(gbufferProjection[0][0],gbufferProjection[1][0],gbufferProjection[2][0]-jitter.x);
     vec3 expectedY = toWorld * vec3(gbufferProjection[0][1],gbufferProjection[1][1],gbufferProjection[2][1]-jitter.y);
-    bool direct = extended && abs(raster.x - taau_render_scale) < 1e-6 &&
+    bool direct = extended && abs(raster.x - @HB_SCALE@) < 1e-6 &&
         length(eyeDelta) < 0.0001 && length(x-expectedX)*extent.x < 0.01 &&
         length(y-expectedY)*extent.y < 0.01 && length(w+toWorld[2])*max(extent.x,extent.y) < 0.01;
     if (direct) {
@@ -52,7 +43,7 @@ bool hbLayers(ivec2 pixel, out vec4 bed, out vec4 front) {
         bed = texelFetch(colortex17,p,0);
         front = texelFetch(colortex18,p,0);
     } else {
-        vec2 ndc = 2.0*(vec2(pixel)+0.5)/(vec2(extent)*taau_render_scale)-1.0-jitter;
+        vec2 ndc = 2.0*(vec2(pixel)+0.5)/(vec2(extent)*@HB_SCALE@)-1.0-jitter;
         vec3 viewRay = (gbufferProjectionInverse * vec4(ndc,0,1)).xyz;
         vec3 ray = toWorld * (viewRay / -viewRay.z);
         float axial = dot(ray,w);

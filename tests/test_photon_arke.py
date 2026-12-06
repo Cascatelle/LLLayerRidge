@@ -8,6 +8,7 @@ import unittest
 from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import arke_dual_common as dual_common
 import prepare_photon_arke as photon
 import import_photon_materials as materials
 
@@ -92,6 +93,14 @@ class PhotonPackTests(unittest.TestCase):
         self.assertIn("voxy_emitFragment(p)", trans)
         self.assertIn("bed.w : hbRadius())-front.w", trans)
         self.assertNotIn("horizonContactShadow", self.shader(self.dual,"program/d4_deferred_shading.fsh"))
+
+    def test_shared_abi_retains_photon_feedback(self):
+        self.assertEqual(self.shader(self.dual, "include/horizon/format.glsl"),
+                         dual_common.asset("format.glsl"))
+        feedback = self.shader(self.dual, "include/horizon/timing.glsl")
+        self.assertIn("mode = -taau_render_scale;", feedback)
+        self.assertIn("mode = 1.0;", feedback)
+        self.assertNotIn("taau_render_scale", dual_common.feedback_shader())
 
     def test_same_frame_raster_contract(self):
         properties = self.shader(self.dual, "shaders.properties")

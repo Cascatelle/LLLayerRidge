@@ -13,10 +13,7 @@ layout(location=0) out vec4 gbuffer;
 layout(location=1) out float opaqueDepth;
 layout(location=2) out float translucentDepth;
 
-float hbDepth(float z, float radius) {
-    // Near = 1 for the virtual camera. Only the native depth consumers need this conversion.
-    return min(0.99999994, radius/(radius-1.0)*(1.0-1.0/max(z,1.0)));
-}
+@HB_DEPTH@
 void main() {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     gbuffer = texelFetch(colortex1,pixel,0);

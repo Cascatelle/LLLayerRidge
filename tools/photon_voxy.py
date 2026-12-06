@@ -1,28 +1,10 @@
 """Adapt the pinned Photon 1.4 native Voxy pipeline to Arke's fullscreen passes."""
-import re
+from arke_dual_common import (FEEDBACK_SIZE, FORMATS, VERTEX, asset, feedback_shader,
+                              sample_shader, shift_programs, shift_properties)
 from pathlib import Path
 
 ASSETS = Path(__file__).with_name("photon_voxy")
 WORLDS = {"world0": "WORLD_OVERWORLD", "world-1": "WORLD_NETHER", "world1": "WORLD_END"}
-VERTEX = """#version 400 compatibility
-void main() { gl_Position = vec4(gl_Vertex.xy * 2.0 - 1.0, 0.0, 1.0); }
-"""
-FORMATS = """
-const int colortex21Format = RGBA32F;
-const bool colortex21Clear = false;
-const int colortex17Format = RGBA32F;
-const int colortex18Format = RGBA32F;
-const int colortex19Format = R32F;
-const int colortex20Format = R32F;
-const bool colortex17Clear = true;
-const bool colortex18Clear = true;
-const bool colortex19Clear = true;
-const bool colortex20Clear = true;
-const vec4 colortex19ClearColor = vec4(1.0, 1.0, 1.0, 1.0);
-const vec4 colortex20ClearColor = vec4(1.0, 1.0, 1.0, 1.0);
-const vec4 colortex17ClearColor = vec4(0.125, 0.25, 0.5, 0.0);
-const vec4 colortex18ClearColor = vec4(0.125, 0.25, 0.75, 0.0);
-"""
 VOXY_UNIFORMS = """
 #include "/include/horizon/format.glsl"
 uniform sampler2D colortex19;
@@ -161,31 +143,32 @@ def virtual_sources(native):
     edit("program/gbuffers_all_translucent.fsh", "if (normal.y > 0.99)", "if (hbActive() && normal.y > 0.99)")
     edit("program/final.fsh", "            dhProjectionInverse,", "            lod_projection_matrix_inverse,")
     changes["program/horizon_translucent.glsl"] = translucent_shader(native["program/voxy_translucent.glsl"])
-    for name in ("format","sample","unpack","timing"):
-        changes["include/horizon/"+name+".glsl"] = (ASSETS/(name+".glsl")).read_text()
-    # Arke automatically flips post-pass outputs. Shift program-specific settings with their programs.
-    def shift(m):
-        return m[1]+str(int(m[2] or "0")+1)
-    changes["shaders.properties"] = re.sub(
-        r"(?:(?<=/)|(?<=flip\.)|(?<=scale\.)|(?<=blend\.))(deferred|composite)(\d*)(?=[_.])",
-        shift, native["shaders.properties"])
-    changes["shaders.properties"] += "\nsize.buffer.colortex21 = 1 1\n"
+    local = lambda filename: (ASSETS / filename).read_text(encoding="utf-8")
+    for name, source in {
+        "format": asset("format.glsl"),
+        "sample": sample_shader(local("jitter.glsl").rstrip(), "taau_render_scale"),
+        "unpack": local("unpack.glsl").replace("@HB_DEPTH@", asset("depth.glsl").rstrip()),
+        "timing": feedback_shader('#include "/include/global.glsl"\n', local("feedback_mode.glsl").rstrip()),
+    }.items():
+        changes["include/horizon/" + name + ".glsl"] = source
+
+    offsets = {"deferred": 1, "composite": 1}
+    changes["shaders.properties"] = shift_properties(native["shaders.properties"], offsets) + FEEDBACK_SIZE
+
+    def enable_voxy(name, group, index, source):
+        enabled = (group == "deferred" and index in ("1", "2", "3", "4") or
+                   group == "composite" and index in ("", "1", "2", "4"))
+        if enabled and name.endswith(".fsh"):
+            return replace(source, "#version 400 compatibility", "#version 400 compatibility\n#define VOXY")
+        return source
+
+    moves, removed = shift_programs(native, offsets, enable_voxy)
+    changes.update(moves)
     for world, define in WORLDS.items():
-        for name,source in native.items():
-            match = re.fullmatch(world+r"/(deferred|composite)(\d*)(_.*)?\.(fsh|vsh|csh)",name)
-            if not match:
-                if name in (f"{world}/final.fsh", f"{world}/gbuffers_water.fsh"):
-                    changes[name] = replace(source, "#version 400 compatibility", "#version 400 compatibility\n#define VOXY")
-                continue
-            group, index, suffix, stage = match.groups()
-            dest = f"{world}/{group}{int(index or 0)+1}{suffix or ''}.{stage}"
-            enabled = (group == "deferred" and index in ("1","2","3","4") or
-                       group == "composite" and index in ("","1","2","4"))
-            if enabled and stage == "fsh":
-                source = replace(source,"#version 400 compatibility","#version 400 compatibility\n#define VOXY")
-            changes[dest] = source
+        for name in (f"{world}/final.fsh", f"{world}/gbuffers_water.fsh"):
+            changes[name] = replace(native[name], "#version 400 compatibility", "#version 400 compatibility\n#define VOXY")
         for stage,inc in (("deferred","include/horizon/unpack.glsl"),("composite","program/horizon_translucent.glsl"),
                           ("deferred6","include/horizon/timing.glsl")):
             changes[f"{world}/{stage}.vsh"] = VERTEX
             changes[f"{world}/{stage}.fsh"] = f'#version 400 compatibility\n#define {define}\n#define fsh\n#define VOXY\n#include "/{inc}"\n'
-    return changes
+    return changes, removed - changes.keys()

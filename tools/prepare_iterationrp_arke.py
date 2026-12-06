@@ -1,8 +1,7 @@
-"""Build a local iterationRP Alpha 0.8.15 opaque 3LR/Arke compatibility variant."""
+"""Build a pinned iterationRP shaderpack for Arke; retain the original 0.8.15 adapter."""
 
-import argparse
 from copy import copy
-import hashlib
+from arke_dual_common import archive_digest
 import os
 from pathlib import Path
 import tempfile
@@ -81,7 +80,8 @@ vec3 horizonOpaque(vec3 background, ivec2 p){
     vec3 normal = horizonNormal(nl);
     float sky = float((nl >> 16u) & 15u) / 15.0;
     float block = float((nl >> 20u) & 15u) / 15.0;
-    float ao = float((mask >> 16u) & 255u) / 255.0;
+    float occ = float((mask >> 16u) & 255u) / 255.0;
+    float ao = 1.0 - 0.58 * occ;
     // 在原版色调映射之后补远景：以下是近似光照，不写 G-buffer/深度。
     float day = smoothstep(-0.12, 0.18, sin(sunAngle * 6.2831853));
     float ambient = mix(0.16, 1.0, day) * sky;
@@ -114,15 +114,10 @@ def patch(name, data):
     return source.replace("\n", newline).encode("utf-8")
 
 
-def digest(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def build(source, output):
+def build_legacy(source, output):
     if source.resolve() == output.resolve() or (output.exists() and output.samefile(source)):
         raise ValueError("Source and output must be different files")
-    if digest(source) != SOURCE_SHA256:
+    if archive_digest(source) != SOURCE_SHA256:
         raise ValueError("Input does not match the audited iterationRP Alpha 0.8.15 archive SHA-256")
     if output.exists():
         raise FileExistsError(f"Refusing to overwrite {output}")
@@ -147,15 +142,14 @@ def build(source, output):
         os.link(temp, output)
     finally:
         temp.unlink(missing_ok=True)
-    print(f"{output} sha256={digest(output)}")
+    print(f"{output} sha256={archive_digest(output)}")
+
+
+def build(source, output, mode=None):
+    from prepare_arke_shader import build as build_pinned
+    return build_pinned(source, output, pack="iterationrp", mode=mode)
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("source", type=Path)
-    parser.add_argument("output", type=Path)
-    args = parser.parse_args()
-    try:
-        build(args.source, args.output)
-    except (OSError, ValueError, zipfile.BadZipFile) as exc:
-        parser.exit(1, f"{exc}\n")
+    from prepare_arke_shader import main
+    main("iterationrp")

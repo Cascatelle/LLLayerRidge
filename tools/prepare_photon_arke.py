@@ -630,9 +630,9 @@ def build_variant(original, output, *, mode="voxy", legacy_materials=False):
             native = {p[len(prefix):]: source.read(p).decode("utf-8-sig").replace("\r\n","\n")
                       for p in source.namelist() if p.startswith(prefix) and
                       p.endswith((".fsh",".vsh",".csh",".glsl","shaders.properties"))}
-            changes = {prefix+p: text.encode() for p,text in virtual_sources(native).items()}
-            # The compute companion moves with d4. Do not execute it at its former slot as well.
-            removed = {prefix+p for p in native if "/deferred4_" in p and p.endswith(".csh")}
+            additions, obsolete = virtual_sources(native)
+            changes = {prefix+p: text.encode() for p,text in additions.items()}
+            removed = {prefix+p for p in obsolete}
         else:
             raise ValueError("Unknown Photon adapter mode: " + mode)
         with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as temp:

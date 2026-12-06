@@ -69,11 +69,15 @@ LLLayerRidge（3LR）在 Minecraft 基岩版的原版视距之外绘制地形和
 | Arke 0.1.0 + 其他光影包 | 提供可读场景深度和最终颜色的包可以自动使用末端合成。远景使用模组着色和光影包的天空采样。 |
 | 原版光追（DXR） | 在光追场景完成调色后、绘制界面前合成远景，原版近景通过主视角深度遮挡远景。远景使用模组着色；光追反射、阴影和间接照明仍由原版场景几何决定。 |
 
-**使用 Photon 1.4。** 在 Arke 中选择 `Photon-v1.4-LLLayerRidge.zip`。从自己的 Photon 原包生成这个文件时，在仓库根目录运行下面的命令，选用新的输出文件名，生成后把 ZIP 放进实例的 `mods/arke/shaderpacks/`。生成器保留原包。
+**生成 Arke 光影适配包。** 在仓库根目录运行下列命令，输入自己持有的原始 ZIP。生成器按 SHA-256 识别版本并校验 ZIP 完整性。把输出 ZIP 放入实例的 `mods/arke/shaderpacks/`，在 Arke 中选择对应文件。
 
 ```powershell
-py -3 tools/prepare_photon_arke.py photon_v1.4.zip Photon-v1.4-LLLayerRidge.zip
+py -3 tools/prepare_arke_shader.py photon_v1.4.zip Photon-v1.4-LLLayerRidge-Voxy.zip
+py -3 tools/prepare_arke_shader.py "Bliss_v2.1.2_(Chocapic13_Shaders_edit).zip" Bliss-v2.1.2-3LR.zip
+py -3 tools/prepare_arke_shader.py "iterationRP Alpha 0.8.31.zip" iterationRP-0.8.31-3LR.zip
 ```
+
+Bliss 2.1.2（Chocapic13 edit）读取虚拟 Distant Horizons 深度。iterationRP Alpha 0.8.31 读取虚拟 Voxy 地形与水体，原包的超分辨率、曝光缓冲随适配包迁至 24–29。两者的 1×1 反馈模式为 0。可用 `--pack photon|bliss|iterationrp` 核对包系列。Photon 支持 `--mode legacy`，旧版 Bliss + Clrwl 1.0.5 和 iterationRP Alpha 0.8.15 保留各自原有的单纹理适配。三个专用制包脚本仍可使用。
 
 默认生成适用于 Arke 0.1.9 的双纹理 Voxy 包。Photon 保留 `colortex15` 合并深度和 `colortex16` 水体材质。3LR 分别向 `colortex17`、`18` 导出不透明地形和透明表面，保留水底、水面各自的线性深度。Photon 使用原生 Voxy 材质、云、AO、水反射和 TAA。`colortex19`、`20` 分别保存重投影后的不透明深度与最前表面深度。按 F9 关闭时，解包阶段逐通道复制原版 G-Buffer，并将这两张深度图置为 1。
 
@@ -101,7 +105,7 @@ py -3 tools/prepare_photon_arke.py photon_v1.4.zip Photon-v1.4-LLLayerRidge.zip
 - 主世界远景分别计算天空光与方块光，夜里仍保留灯火的暖色。降雨会改变远景的天光和雾色，天空以及近景的雨幕由宿主游戏绘制。在相近深度的不透明地形上恢复细小明暗变化，避开天空边缘、水面和深度断层。
 - 进入存档时，调度器可先显示已完整覆盖目标区域的粗瓦片，再替换为细瓦片。未观察区域继续保留空缺。
 
-各宿主保留原生天空、天气粒子和近景光照。需要运行时执行 Molang、由方块状态切换几何的排列，以及多边形网格，仍缺少通用远景烘焙。Voxy 的模型烘焙实现可供对照。[Voxy 模型烘焙](https://github.com/MCRcortex/voxy/blob/59b62bee821518e06612e1d5c2c58c487bda761d/src/main/java/me/cortex/voxy/client/core/model/bakery/SoftwareModelTextureBakery.java)
+各宿主保留原生天空、天气粒子和近景光照。多边形网格、高面数模型和含视觉排列的自定义方块支持六面软件烘焙。视觉排列采用默认态，动态 Molang 状态仍无法在远景实时求值。Voxy 的模型烘焙实现可供对照。[Voxy 模型烘焙](https://github.com/MCRcortex/voxy/blob/59b62bee821518e06612e1d5c2c58c487bda761d/src/main/java/me/cortex/voxy/client/core/model/bakery/SoftwareModelTextureBakery.java)
 
 ### 远景画质对照
 

@@ -180,6 +180,14 @@ void testSplicePlannerAllModes() {
         const auto pair = planned();
         require(pair && pair->mode == RenderMode::ArkeShaderpack && pair->insertBeforeIndex == 1 &&
                 pair->colorTarget.name == AttachmentName::Colortex17Main, "Both marked Voxy inputs bind before Arke");
+        clArke.passes = {pTerrain, pBlit}; // iterationRP presents directly to the swap chain.
+        const auto direct = planned();
+        require(direct && direct->mode == RenderMode::ArkeShaderpack && direct->insertBeforeIndex == 1,
+                "Paired Voxy targets identify direct presentation without an intermediate final");
+        clArke.shaderpackInput->name = AttachmentName::Colortex15Main;
+        require(!planned(), "A legacy marker alone cannot identify a direct presentation producer");
+        clArke.shaderpackInput->name = AttachmentName::Colortex17Main;
+        clArke.passes = {pTerrain, pFinal, pBlit};
         clArke.shaderpackTranslucent->identity = input.identity;
         require(!planned(), "Opaque and transparent Voxy inputs must be distinct");
         clArke.shaderpackTranslucent->identity = front.identity;
