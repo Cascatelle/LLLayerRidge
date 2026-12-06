@@ -163,13 +163,18 @@ float horizonContactShadow(vec3 origin, vec3 worldNormal, vec3 rayDir) {
     return 1.0 - shade;
 }
 
-// Follow the initial translucent leaf layer separately from the next blocker,
-// as Photon does for native foliage. Distances here are in view-space blocks.
-float horizonLeafShadow(vec3 origin, vec3 lightRay, out float sssDepth) {
+// A fully blocked plant uses Photon's negative-depth sentinel; partial coverage
+// has a short optical path (in the same units as Photon's SSRT approximation).
+float horizonPlantSssDepth(float visibility) {
+    return visibility < 0.45 ? -1.0 : 0.30 * (1.0 - visibility);
+}
+
+// Follow the initial leaf layer separately from the next blocker, in view-space blocks.
+float horizonLeafShadow(vec3 origin, vec3 lightRay, vec3 worldNormal, out float sssDepth) {
     float pixel = max(0.10, -origin.z * 2.0 * view_pixel_size.y / abs(gbufferProjection[1][1]));
     float reach = max(0.25, pixel);
     bool leftSurface = false;
-    float transmissionPath = 0.0;
+    float transmissionPath = 0.0, previousReach = 0.0;
     float occlusion = 0.0;
     for (int i = 0; i < 9; ++i) {
         vec2 uv; float gap; bool dry;
@@ -181,12 +186,15 @@ float horizonLeafShadow(vec3 origin, vec3 lightRay, out float sssDepth) {
             return 1.0 - occlusion;
         }
         if (!leftSurface) {
-            transmissionPath = reach;
+            transmissionPath += (reach - previousReach) * inside;
             leftSurface = inside < 0.5;
         }
+        previousReach = reach;
         reach = reach * 1.65 + 0.25;
     }
-    sssDepth = transmissionPath * 0.2;
+    // A backlit outer leaf still has some thickness even when the next ray tap is sky.
+    float backlight = clamp(-dot(mat3(gbufferModelView) * worldNormal, lightRay), 0.0, 1.0);
+    sssDepth = 0.06 + 0.12 * backlight + 0.2 * transmissionPath;
     return 1.0 - occlusion;
 }
 """
@@ -284,6 +292,23 @@ def replace_one(source, before, after):
 
 
 def patch_shader(name, source):
+    if name == "include/lighting/diffuse_lighting.glsl":
+        # Only d4 opts into the extra argument. Every other program keeps Photon's signature.
+        source = replace_one(source, "    float ambient_sss,\n    float sss_depth,", """    float ambient_sss,
+    float sss_depth,
+#ifdef HORIZON_DEFERRED_SSS
+    bool horizonVegetation,
+#endif""")
+        source = replace_one(source, "                   mix(sss_depth, 0.0, shadow_distance_fade),", """#ifdef HORIZON_DEFERRED_SSS
+                   horizonVegetation ? sss_depth :
+#endif
+                   mix(sss_depth, 0.0, shadow_distance_fade),""")
+        # In VPS Photon adds SSS outside the shadow product. Fade its direct-light
+        # contribution continuously to zero at the same contact-shadow cutoff.
+        return replace_one(source, "    lighting += diffuse * shadows + bounced + sss;", """#ifdef HORIZON_DEFERRED_SSS
+    if (horizonVegetation) sss *= smoothstep(0.45, 1.0, shadows.x);
+#endif
+    lighting += diffuse * shadows + bounced + sss;""")
     if name == "include/buffers.glsl":
         source = replace_one(source, "colortex15Format = R32F;", "colortex15Format = RGBA32F;")
         return replace_one(source, "colortex15Clear = false;", """colortex15Clear = true;
@@ -335,8 +360,6 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
     anchor = "void main() {"
     if name == "program/c4_taa_exposure.fsh":
         anchor = "vec3 get_closest_fragment("
-    elif name == "program/d4_deferred_shading.fsh":
-        anchor = '#include "/include/lighting/shadows/ssrt.glsl"'
     elif name == "program/c1_blend_layers.fsh":
         anchor = '#ifdef LOD_MOD_ACTIVE\n#include "/include/misc/distant_water.glsl"'
     post_translucent = name != "program/d4_deferred_shading.fsh"
@@ -475,37 +498,47 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
     if (exportedFog && hb.frontZ > 0.0)
         skylight = hb.water ? horizonWaterLight(surface).y : float((uint(surface.y) >> 16) & 15u) / 15.0;""")
     if name == "program/d4_deferred_shading.fsh":
+        diffuse_include = '#include "/include/lighting/diffuse_lighting.glsl"'
+        source = replace_one(source, diffuse_include, "#define HORIZON_DEFERRED_SSS\n" + diffuse_include)
+        source = replace_one(source, "            ambient_sss,\n            sss_depth,",
+                             "            ambient_sss,\n            sss_depth,\n            hbVegetation,")
         source = replace_one(source, "            // Calculate distant shadows",
                              "#ifdef SHADOW_SSRT\n            if (hbVisible) shadow_distance_fade = 1.0;\n#endif\n            // Calculate distant shadows")
         source = replace_one(source, "                shadow_distant = get_screen_space_shadows(", """                if (hbLeaf) {
-                    shadow_distant = horizonLeafShadow(position_view, view_light_dir, sss_depth_distant)
+                    shadow_distant = horizonLeafShadow(position_view, view_light_dir, flat_normal, sss_depth_distant)
                         * get_lightmap_light_leak_prevention(light_levels.y);
                 } else if (hbVisible) {
                     shadow_distant = horizonContactShadow(position_view, flat_normal, view_light_dir)
                         * get_lightmap_light_leak_prevention(light_levels.y);
+                    if (hbVegetation) sss_depth_distant = horizonPlantSssDepth(shadow_distant);
                 } else shadow_distant = get_screen_space_shadows(""")
+        lightmap_shadow = "                shadow_distant = get_lightmap_shadows(light_levels.y);"
+        source = replace_one(source, lightmap_shadow, lightmap_shadow + """
+                if (hbVegetation) sss_depth_distant = horizonPlantSssDepth(shadow_distant);""")
         source = replace_one(source, "    // Check for LoD terrain", """    float hbScale;
     vec2 hbTexel;
     vec4 hb = vec4(0.0);
     if (depth >= 1.0) hb = horizonSurface(texel, hbScale, hbTexel);
     bool hbVisible = depth >= 1.0 && hb.w > 0.0;
-    bool hbLeaf = hbVisible && (uint(max(hb.z, 0.0)) & 255u) == 4u;
+    uint hbKind = uint(max(hb.z, 0.0)) & 255u;
+    bool hbLeaf = hbVisible && hbKind == 4u;
+    bool hbVegetation = hbVisible && (hbKind == 1u || hbKind == 4u);
     if (hbVisible) depth = max(hand_depth, horizonDepth(depth, hb.w));
 
     // Check for LoD terrain""")
         source = replace_one(source, "    vec3 position_scene = view_to_scene_space(position_view);", """    if (hbVisible) position_view = horizonAtZ(screen_to_view_space(vec3(uv, 0.5), true), hb.w);
     vec3 position_scene = view_to_scene_space(position_view);""")
         source = replace_one(source, "        uint overlay_id =", """        if (hbVisible) {
-            uint nl = uint(hb.y), kind = uint(max(hb.z, 0.0)) & 255u;
+            uint nl = uint(hb.y);
             albedo = horizonAlbedo(hb, hbTexel, hbScale);
             flat_normal = decode_unit_vector(vec2(nl & 255u, (nl >> 8) & 255u) / 255.0);
             light_levels = vec2((nl >> 20) & 15u, (nl >> 16) & 15u) / 15.0;
-            material_mask = (kind == 1u || hbLeaf) ? 5u : kind == 3u ? 36u : 0u;
+            material_mask = hbLeaf ? 5u : hbKind == 1u ? 2u : hbKind == 3u ? 36u : 0u;
             overlays = vec4(0.0);
         }
         uint overlay_id =""")
         source = replace_one(source, "        bool parallax_shadow = false;", "        bool parallax_shadow = false;\n        if (!hbVisible) {")
-        source = replace_one(source, "        // Rain puddles", """        } else if ((uint(max(hb.z, 0.0)) & 255u) == 3u) {
+        source = replace_one(source, "        // Rain puddles", """        } else if (hbKind == 3u) {
             material.emission = max(material.emission, material.albedo * light_levels.x * light_levels.x);
         }
 
@@ -565,7 +598,7 @@ const vec4 colortex15ClearColor = vec4(0.125, 0.25, 0.5, 0.0);""")
     raise ValueError("Unsupported shader " + name)
 
 
-FILES = {"include/misc/distant_water.glsl", "include/lighting/specular_lighting.glsl", "program/gbuffers_all_translucent.fsh", "include/buffers.glsl", "program/d4_deferred_shading.fsh", "program/c0_vl.fsh",
+FILES = {"include/lighting/diffuse_lighting.glsl", "include/misc/distant_water.glsl", "include/lighting/specular_lighting.glsl", "program/gbuffers_all_translucent.fsh", "include/buffers.glsl", "program/d4_deferred_shading.fsh", "program/c0_vl.fsh",
          "program/c1_blend_layers.fsh", "program/c2_dof.fsh", "program/c4_taa_exposure.fsh"}
 
 

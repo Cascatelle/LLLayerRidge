@@ -1884,13 +1884,16 @@ void testResourceColors(const fs::path& root) {
         << R"({/* fixture */"biomes":{"minecraft:ocean":{"water_surface_color":"#0000ff"}}})";
     ColorLut colors;
     check(colors.loadResourcePack(root) == 1, "Pack texture lookup failed");
-    // A 1-bit climate map: the dry savanna corner is white, the temperate region is black.
+    // Single-pixel climate swatches distinguish each biome's temperature/rainfall coordinates.
     constexpr unsigned char climatePng[] = {
-        137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,0,0,1,0,
-        0,0,1,0,1,0,0,0,0,116,9,149,203,0,0,0,35,73,68,65,
-        84,120,218,237,201,161,1,0,0,12,2,32,79,247,116,79,88,93,128,74,
-        2,0,0,0,0,0,0,0,240,91,143,31,49,0,0,129,250,194,195,145,
-        0,0,0,0,73,69,78,68,174,66,96,130
+        137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 1, 0,
+        0, 0, 1, 0, 8, 0, 0, 0, 0, 121, 25, 247, 186, 0, 0, 0, 98, 73, 68, 65,
+        84, 120, 218, 237, 208, 65, 17, 0, 0, 4, 0, 65, 37, 149, 84, 146, 175, 81, 193, 110,
+        131, 187, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        128, 39, 202, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 216, 210, 2, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 142, 126, 222, 63, 112, 3, 1, 255, 107,
+        241, 85, 68, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
     };
     const auto climate = root / "climate-overlay";
     fs::create_directories(climate / "textures/colormap");
@@ -1901,6 +1904,20 @@ void testResourceColors(const fs::path& root) {
     check(climateColors.tinted("minecraft:grass_block","minecraft:savanna").textureTint[0] == 1.0F &&
           climateColors.tinted("minecraft:grass_block","minecraft:forest").textureTint[0] == 0.0F &&
           climateColors.meshFingerprint() != colors.meshFingerprint(), "Climate texture must recolor grass and invalidate derived meshes");
+    auto grassRgb = [&](std::string_view biome) {
+        const auto tint = climateColors.tinted("minecraft:short_grass", biome).textureTint;
+        unsigned rgb = 0;
+        for (const float c : tint) {
+            const float srgb = c <= 0.0031308F ? 12.92F * c : 1.055F * std::pow(c, 1.0F / 2.4F) - 0.055F;
+            rgb = (rgb << 8U) | static_cast<unsigned>(std::lround(srgb * 255.0F));
+        }
+        return rgb;
+    };
+    check(grassRgb("meadow") == 0xaaaaaa && grassRgb("taiga") == 0x555555 && grassRgb("snowy_plains") == 0x555555,
+          "Meadow and taiga/snow grass must sample their own climate texels");
+    check(grassRgb("dark_forest") == 0x141a05 && grassRgb("roofed_forest") == 0x141a05,
+          "Dark forest grass must use the shaded forest climate texel");
+    check(grassRgb("cherry_grove") == 0xb6db61, "A grass colormap must preserve the fixed cherry grove tint");
     const auto foliage = root / "leaf-variants";
     const auto textures = foliage / "textures" / "blocks";
     fs::create_directories(textures);

@@ -207,6 +207,7 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
     output.faceTexture = style.faceTextures[model ? 5u : face];
     output.styleFlags = styleFlags;
     output.ao = (styleFlags & 1u) != 0u ? float((hi >> 20u) & 255u) : float(cornerAo) / 3.0;
+    if (plant) output.ao = aux == 0u && !head ? 0.4 * (1.0 - cv) : 0.0;
     output.viewDepth = abs(output.position.w);
     output.color = float4((face == 3u) ? style.topColor.rgb : style.sideColor, style.topColor.a);
     if ((output.faceTexture & 65535u) != 0u) {
@@ -345,9 +346,9 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent) {
             albedo.rgb = fromSrgb(toSrgb(tex.rgb) * tint);
         }
         if (isCutout) {
-            // 草叶缩成少量像素时，mip 平均透明度会吞掉整株；近处保持原阈值。
+            // Ease the grass cutoff with mip size while leaving gaps between distant blades.
             const bool grass = (input.styleFlags & 256u) != 0u;
-            const float alphaRef = grass ? lerp(0.35, 0.10, saturate((mip - 1.0) / 3.0)) : 0.35;
+            const float alphaRef = grass ? lerp(0.45, 0.25, saturate((mip - 1.0) / 3.0)) : 0.35;
             // The paired leaf atlas marks transparent foliage. Preserve its filtered
             // coverage at a distance even when a whole sprite occupies one pixel.
             // Offset consecutive leaf planes so gaps don't line up through the whole canopy.

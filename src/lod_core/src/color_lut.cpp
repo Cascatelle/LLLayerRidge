@@ -399,7 +399,7 @@ std::uint64_t ColorLut::meshFingerprint() const {
     };
 
     // Mesh generation revision. Rebuild derived pages while retaining recorded voxels.
-    add(std::uint32_t{13});
+    add(std::uint32_t{14});
     add(lilyPadTint_);
     size(emissions_);
     for (const auto& [id, level] : emissions_) { text(id); add(level); }

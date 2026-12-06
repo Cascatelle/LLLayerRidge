@@ -906,6 +906,8 @@ std::array<ExpandedQuadVertex, 6> expandQuadVerticesCpu(
                                       : std::array<float,3>{rising ? -0.70710678F : 0.70710678F,0,0.70710678F};
         }
         corners[ci].ao = isWater ? 0.0F : static_cast<float>(uq.cornerAo[ci]) / 3.0F;
+        if ((style.channelAndFlags >> 8U) & kStyleFlagCrossedPlant)
+            corners[ci].ao = uq.aux == 0 && uq.face != FaceDir::PosX ? 0.4F * (1.0F - cv) : 0.0F;
         corners[ci].skyLight = static_cast<float>(uq.skyLight) / 15.0F;
         corners[ci].blockLight = static_cast<float>(uq.blockLight) / 15.0F;
     }
@@ -1156,6 +1158,8 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                         q.skyLight = cur.skyLight;
                         q.blockLight = cur.blockLight;
                         q.styleId = styles.intern(material, biome, shape, colors);
+                        // Upper sprites share their lower half's bright tip at the join.
+                        q.aux = (shape == 0xc1 || shape == kUpperSeagrassShape) ? 1 : 0;
                         auto& blades = mesh.channels[static_cast<std::size_t>(MaterialChannel::Cutout)];
                         for (auto face : {FaceDir::NegZ, FaceDir::PosZ}) {
                             q.face = face;

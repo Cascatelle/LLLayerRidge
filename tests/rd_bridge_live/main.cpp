@@ -1342,6 +1342,8 @@ void testV2B1B2B3() {
                 const auto x = vertex.localPos[0] - q.x;
                 const auto z = vertex.localPos[2] - q.z;
                 require(z == (q.face == FaceDir::PosZ ? x : 1.0F-x), "Blade cuts diagonally through the cell");
+                const float expectedAo = vertex.localPos[1] == 1.0F ? 0.4F : 0.0F;
+                require(std::abs(vertex.ao - expectedAo) < 1e-5F, "Plant AO darkens roots only, without a band at the upper sprite");
             }
         }
         unsigned tops = 0;
@@ -2722,10 +2724,29 @@ void testV2B1B2B3() {
             auto glassColors = colors;
             auto glassMaterial = glassColors.lookup("minecraft:blue_stained_glass");
             glassMaterial.faces.fill(1u | kFaceGlass);
-            glassColors.replaceOverrides({{"minecraft:blue_stained_glass",glassMaterial}});
-            const auto glassFixture = makeJointV2FixtureScene(glassColors,0x1234ULL);
+            auto grassMaterial = glassColors.lookup("minecraft:short_grass");
+            auto fernMaterial = glassColors.lookup("minecraft:fern");
+            grassMaterial.faces.fill(2u | kFaceCutout);
+            fernMaterial.faces.fill(3u | kFaceCutout);
+            glassColors.replaceOverrides({{"minecraft:blue_stained_glass", glassMaterial},
+                                         {"minecraft:short_grass", grassMaterial}, {"minecraft:fern", fernMaterial}});
+            auto glassFixture = makeJointV2FixtureScene(glassColors,0x1234ULL);
+            auto& surfaceNode = glassFixture.nodes[1];
+            const auto grassId = static_cast<std::uint16_t>(surfaceNode.materialPalette.size());
+            surfaceNode.materialPalette.emplace_back("minecraft:short_grass");
+            surfaceNode.materialPalette.emplace_back("minecraft:fern");
+            for (int x = 10; x < 22; ++x)
+                surfaceNode.voxels[voxelIndex(x, 5, 1)].materialId = grassId + (x & 1);
+            const auto below = glassFixture.nodes[0].view();
+            const auto east = glassFixture.nodes[2].view();
+            std::array<const VoxelNodeView*, 6> neighbours{};
+            neighbours[static_cast<unsigned>(FaceDir::NegY)] = &below;
+            neighbours[static_cast<unsigned>(FaceDir::PosX)] = &east;
+            glassFixture.meshes[1] = buildNodeQuadMesh(surfaceNode.view(neighbours), glassColors, glassFixture.styles);
             auto atlas = std::make_shared<FaceTextureAtlas>();
             atlas->faces.emplace_back().fill(0x66ff0000u); // Blue with the stock texture's 102/255 interior alpha.
+            atlas->faces.emplace_back().fill(0xff00ff00u); // Green grass with opaque blades.
+            atlas->faces.emplace_back().fill(0x380000ffu); // Red fern fringe, below even the coarse mip cutoff.
             spRenderer.setTextureAtlas(atlas);
             spRenderer.setStyleTable(glassFixture.styles);
 
@@ -2831,6 +2852,11 @@ void testV2B1B2B3() {
                 }
             }
             std::size_t opaquePx = 0, cutoutPx = 0, waterOverBedPx = 0;
+            unsigned leastGrassAo = 255, mostGrassAo = 0;
+            const auto redFringe = [](const std::array<float,4>& p) {
+                return p[3] > 0 && p[2] >= 0 && (static_cast<unsigned>(p[2]) & 255u) == 1u &&
+                       p[0] > 0 && static_cast<unsigned>(p[0]) <= 255u;
+            };
             for (std::size_t i = 1; i < px.size(); ++i) {
                 const auto [r, g, b, a] = px[i];
                 if (b < 0.0F) {
@@ -2853,6 +2879,10 @@ void testV2B1B2B3() {
                     const std::uint32_t mat = matPack & 0xFFU;
                     require(rgb24 <= 0xFFFFFFU && normLight <= 0xFFFFFFU && a > 1.0F && a < 256.0F,
                             "ArkeShaderpack surface pixel must pack valid 24-bit R/G and positive viewDepth A");
+                    if (mat == 1u && rgb24 && (rgb24 & 0xff00ffu) == 0) {
+                        leastGrassAo = std::min(leastGrassAo, matPack >> 16u);
+                        mostGrassAo = std::max(mostGrassAo, matPack >> 16u);
+                    }
                     if (mat == 0U) ++opaquePx;
                     else if (mat == 4U) ++cutoutPx; // The cutout geometry in this scene is an oak canopy.
                 }
@@ -2862,6 +2892,9 @@ void testV2B1B2B3() {
                     "ArkeShaderpack counts low: opaquePx={} cutoutPx={} waterOverBedPx={} header=({},{},{},{})",
                     opaquePx, cutoutPx, waterOverBedPx, px[0][0], px[0][1], px[0][2], px[0][3]));
             }
+            require(leastGrassAo < 25 && mostGrassAo > 75 && mostGrassAo <= 102,
+                    "Arke grass tips and roots must carry the interpolated 0 to 0.4 AO gradient");
+            require(std::ranges::none_of(px, redFringe), "Plant cutout must reject transparent fringes");
             // At 40% alpha, six samples per 4x4 tile can carry the glass surface.
             // Remaining samples must keep the previous surface (or sky) and its depth.
             unsigned interiorGlassTiles{}, glassOverTerrain{};
@@ -2903,6 +2936,7 @@ void testV2B1B2B3() {
             vSp.cameraPosDouble = {16, 100, -325};
             const auto plain = farSurface(false);
             const auto detailed = farSurface(true);
+            require(std::ranges::none_of(plain, redFringe), "Coarse plant mips must also reject transparent fringes");
             unsigned changedAlbedos = 0;
             for (unsigned i = 0; i < plain.size(); ++i) {
                 if (plain[i] == detailed[i]) continue;

@@ -491,6 +491,12 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
                 sample(0x79b453, 0.7F, 0.8F);   // forest
                 sample(0x88bb67, 0.6F, 0.6F);   // birch forest
                 sample(0x59c93c, 0.95F, 0.9F);  // jungle
+                sample(0x82b772, 0.5F, 0.8F);   // meadow
+                sample(0x80a58b, 0.25F, 0.8F);  // taiga / snow
+                // Roofed forest uses the forest climate texel with shaded grass.
+                const unsigned forest = grassColors_.at(0x79b453);
+                grassColors_[0x527a40] = ((forest & 0xfefefeU) + 0x28340aU) >> 1;
+                // Cherry grove supplies a fixed grass tint (#b6db61), independent of grass.png.
             }
         }
         const auto archivePath = layer / "__brarchive" / "textures" / "blocks.brarchive";
