@@ -24,6 +24,7 @@ namespace {
 using Json = nlohmann::json;
 namespace probe = rd::probe;
 
+constexpr std::array shadowNames{"off", "low", "high"};
 constexpr std::array vramNames{"low", "auto", "high"};
 constexpr std::array uploadNames{"smooth", "balanced", "fast"};
 constexpr std::array leavesNames{"follow", "transparent", "opaque"};
@@ -119,6 +120,7 @@ nlohmann::json panelValues(const ui::PanelSettings& s) {
             {"panelLanguage", s.english ? "en-US" : "zh-CN"}, {"leavesMode", leavesNames[unsigned(s.leavesMode)]},
             {"aoStrength", q.aoStrength}, {"twoTapTerrainFilter", q.twoTapTerrainFilter},
             {"detailSharpen", q.detailSharpen}, {"fancyWater", q.fancyWater},
+            {"lodSunShadows", shadowNames[unsigned(q.sunShadows)]},
             {"vramBudgetMode", vramNames[unsigned(q.vramBudgetMode)]},
             {"uploadBudgetMode", uploadNames[unsigned(q.uploadBudgetMode)]}};
 }
@@ -179,6 +181,7 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
     q.twoTapTerrainFilter = json.value("twoTapTerrainFilter", q.twoTapTerrainFilter);
     q.detailSharpen = json.value("detailSharpen", q.detailSharpen);
     q.fancyWater = json.value("fancyWater", q.fancyWater);
+    q.sunShadows = readMode(json, "lodSunShadows", q.sunShadows, shadowNames);
     q.vramBudgetMode = readMode(json, "vramBudgetMode", q.vramBudgetMode, vramNames);
     q.uploadBudgetMode = readMode(json, "uploadBudgetMode", q.uploadBudgetMode, uploadNames);
     config.leavesMode = readMode(json, "leavesMode", config.leavesMode, leavesNames);
@@ -239,6 +242,7 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
     json["twoTapTerrainFilter"] = q.twoTapTerrainFilter;
     json["detailSharpen"] = q.detailSharpen;
     json["fancyWater"] = q.fancyWater;
+    json["lodSunShadows"] = shadowNames[unsigned(q.sunShadows)];
     json["vramBudgetMode"] = vramNames[unsigned(q.vramBudgetMode)];
     json["uploadBudgetMode"] = uploadNames[unsigned(q.uploadBudgetMode)];
     json["leavesMode"] = leavesNames[unsigned(config.leavesMode)];

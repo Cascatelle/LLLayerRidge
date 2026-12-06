@@ -2301,7 +2301,8 @@ void testV2B1B2B3() {
     {
         const auto fixture = makeJointV2FixtureScene(colors, 0x1234ULL);
         const auto runMode = [&](RenderMode mode, DXGI_FORMAT rtvFmt, UINT samples, bool hasSrvDepth,
-                                 bool hwDsv, bool flipY, bool srgbOut, float radScale, const char* label) {
+                                 bool hwDsv, bool flipY, bool srgbOut, float radScale, const char* label,
+                                 SunShadowQuality shadows = SunShadowQuality::Low) {
             V2GpuRenderer renderer(gpu.device.Get(), mode, 4ULL * 1024ULL * 1024ULL);
             renderer.setWorldEpoch(1);
             renderer.setStyleTable(fixture.styles);
@@ -2416,7 +2417,9 @@ void testV2B1B2B3() {
             if (hwDsv) { att.hostDsv = dsvHandle; att.hostDsvFormat = DXGI_FORMAT_D24_UNORM_S8_UINT; }
             if (hostColTex) att.hostColorSrv = hostColSrvHandle;
 
-            renderer.recordPass(gpu.list.Get(), v, att, V2PassOptions{}, gpu.queue.Get());
+            V2PassOptions pass{};
+            pass.quality.sunShadows = shadows;
+            renderer.recordPass(gpu.list.Get(), v, att, pass, gpu.queue.Get());
             if (samples > 1) {
                 D3D12_RESOURCE_BARRIER b{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {}};
                 b.Transition = {colorTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -2441,12 +2444,16 @@ void testV2B1B2B3() {
             require(st.drawnNodes == 3 && nonClear > 2000, "Mode failed to draw visible v2 terrain");
             std::cout << "PASS B3 " << label << " (drawnNodes=" << st.drawnNodes
                       << ", drawnPx=" << nonClear << ", restore=ok)\n";
+            return bytes;
         };
 
         runMode(RenderMode::VanillaClassicDx12, DXGI_FORMAT_R8G8B8A8_UNORM, 1, true, false, false, true, 1.0F,
                 "Classic 1x SRV Standard-Z");
-        runMode(RenderMode::VanillaClassicDx12, DXGI_FORMAT_R8G8B8A8_UNORM, 2, false, true, false, true, 1.0F,
-                "Classic 2x MSAA HW-DSV");
+        const auto classicLow = runMode(RenderMode::VanillaClassicDx12, DXGI_FORMAT_R8G8B8A8_UNORM, 2, false, true,
+                                        false, true, 1.0F, "Classic 2x MSAA HW-DSV");
+        const auto classicOff = runMode(RenderMode::VanillaClassicDx12, DXGI_FORMAT_R8G8B8A8_UNORM, 2, false, true,
+                                        false, true, 1.0F, "Classic 2x MSAA shadows off", SunShadowQuality::Off);
+        require(classicLow != classicOff, "HW depth composite must apply the sun shadow");
         runMode(RenderMode::VanillaClassicDx12, DXGI_FORMAT_R8G8B8A8_UNORM, 4, false, true, false, true, 1.0F,
                 "Classic 4x MSAA HW-DSV (live attachment sample count)");
 
@@ -2684,8 +2691,13 @@ void testV2B1B2B3() {
         }
         runMode(RenderMode::VanillaClassicDx12, DXGI_FORMAT_R8G8B8A8_UNORM, 1, false, false, false, true, 1.0F,
                 "Classic No-Depth Fallback");
-        runMode(RenderMode::VanillaDeferredHdr, DXGI_FORMAT_R11G11B10_FLOAT, 1, true, false, false, false, 0.24F,
-                "Vibrant Visuals Deferred HDR (R11G11B10F)");
+        const auto hdrLow = runMode(RenderMode::VanillaDeferredHdr, DXGI_FORMAT_R11G11B10_FLOAT, 1, true, false,
+                                    false, false, 0.24F, "Vibrant Visuals Deferred HDR (R11G11B10F)");
+        const auto hdrOff = runMode(RenderMode::VanillaDeferredHdr, DXGI_FORMAT_R11G11B10_FLOAT, 1, true, false,
+                                    false, false, 0.24F, "Vibrant Visuals shadows off", SunShadowQuality::Off);
+        require(hdrLow != hdrOff, "HDR SRV composite must apply the sun shadow");
+        runMode(RenderMode::VanillaRayTracedComposite, DXGI_FORMAT_R8G8B8A8_UNORM, 1, false, true,
+                false, true, 1.0F, "Vanilla DXR composite", SunShadowQuality::High);
         runMode(RenderMode::ArkeL1Composite, DXGI_FORMAT_R8G8B8A8_UNORM, 1, true, false, true, true, 1.0F,
                 "Arke L1 Composite (FlipY + HostSky)");
 
@@ -2767,6 +2779,7 @@ void testV2B1B2B3() {
             attSp.submissionFence = gpu.nextFence + 1;
             oSp.quality.aoStrength = 0;
             oSp.quality.fancyWater = false;
+            oSp.quality.sunShadows = SunShadowQuality::High;
             oSp.quality.detailSharpen = false;
             spRenderer.recordPass(gpu.list.Get(), vSp, attSp, oSp, gpu.queue.Get());
             gpu.runAndWait();
@@ -2929,6 +2942,15 @@ void testPanelQualitySettings() {
     std::ofstream(path) << R"({"privateOption":73,"lodSubdividePxSq":7.25,"lodCoarsenPxSq":3.5,"lodFogStart":321,"lodFogEnd":4321})";
     const auto old = loadConfig(path);
     const auto initial = panelSettings(old);
+    require(old.quality.sunShadows == SunShadowQuality::Low, "Old configs must use six-tap sun shadows");
+    auto shadowsOnly = initial;
+    shadowsOnly.quality.sunShadows = SunShadowQuality::High;
+    const auto shadowDelta = panelChanges(initial, shadowsOnly);
+    require(shadowDelta.size() == 1 && shadowDelta.at("lodSunShadows") == "high", "Sun-only draft must merge independently");
+    saveLodSettings(path, shadowDelta);
+    require(passSettings(loadConfig(path, true), {}).quality.sunShadows == SunShadowQuality::High,
+            "Hot reload must reach the live pass");
+    saveLodSettings(path, panelChanges(shadowsOnly, initial));
     saveLodSettings(path, {{"aoStrength", 0.45F}});
     require(loadConfig(path, true).quality.aoStrength == 0.45F,
             "An explicit pre-calibration AO value must survive reload");
@@ -2982,10 +3004,10 @@ void testPanelQualitySettings() {
                 bridgeSettings(parsed).uploadBudgetMode == draft.quality.uploadBudgetMode, "Render option propagation");
         if (preset == QualityPreset::Low)
             require(draft.radius == 64 && draft.subdividePxSq == 16 && draft.coarsenPxSq == 9 &&
-                    draft.leavesMode == LeavesMode::Opaque && draft.quality == QualityOptions{0,false,false,false,VramBudgetMode::Low,UploadBudgetMode::Smooth}, "Low preset");
+                    draft.leavesMode == LeavesMode::Opaque && draft.quality == QualityOptions{0,false,false,false,VramBudgetMode::Low,UploadBudgetMode::Smooth,SunShadowQuality::Off}, "Low preset");
         if (preset == QualityPreset::High)
             require(draft.radius == 256 && draft.subdividePxSq == 2 && draft.coarsenPxSq == 1.25F &&
-                    draft.leavesMode == LeavesMode::Transparent && draft.quality == QualityOptions{0.78F,true,true,true,VramBudgetMode::High,UploadBudgetMode::Fast}, "High preset");
+                    draft.leavesMode == LeavesMode::Transparent && draft.quality == QualityOptions{0.78F,true,true,true,VramBudgetMode::High,UploadBudgetMode::Fast,SunShadowQuality::High}, "High preset");
         draft.quality.fancyWater = !draft.quality.fancyWater;
         require(qualityPreset(draft) == QualityPreset::Custom, "Manual changes must detach the preset");
     }

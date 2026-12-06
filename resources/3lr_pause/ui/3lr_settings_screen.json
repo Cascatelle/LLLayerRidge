@@ -177,6 +177,7 @@
       {"path@three_lr.debug_label": {"size": ["100%", 20], "$text_binding": "#3lr_render_path"}},
       {"fog@three_lr.debug_button": {"$button_text": "#3lr_fog", "$pressed_button_name": "button.3lr_fog"}},
       {"ao@three_lr.debug_button": {"$button_text": "#3lr_ao", "$pressed_button_name": "button.3lr_ao"}},
+      {"sun_shadows@three_lr.debug_button": {"$button_text": "#3lr_sun_shadows", "$pressed_button_name": "button.3lr_sun_shadows"}},
       {"leaves@three_lr.debug_button": {"$button_text": "#3lr_leaves", "$pressed_button_name": "button.3lr_leaves"}},
       {"filter@three_lr.debug_button": {"$button_text": "#3lr_filter", "$pressed_button_name": "button.3lr_filter"}},
       {"sharpen@three_lr.debug_button": {"$button_text": "#3lr_sharpen", "$pressed_button_name": "button.3lr_sharpen"}},

@@ -50,6 +50,8 @@ struct FrameViewContext {
     // Linear RGB; alpha indicates a valid sky sample or the host sunrise blend.
     std::array<float, 4> skyLightColor{}, sunriseColor{};
     bool deferredLighting{};
+    // The live bridge can switch pipelines while retaining the same GPU renderer.
+    std::optional<RenderMode> activeRenderMode;
 };
 
 struct HostFrameAttachments {

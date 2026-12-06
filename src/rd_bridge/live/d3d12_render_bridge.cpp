@@ -1500,6 +1500,7 @@ struct D3d12RenderBridge::Impl {
                 view.outputSrgbEncode = plan->outputSrgbEncode && !plan->outputHdr10;
                 view.outputHdr10 = plan->outputHdr10;
                 view.outputRadianceScale = (plan->mode == RenderMode::VanillaDeferredHdr) ? cfg.hdrRadianceScale : 1.0F;
+                view.activeRenderMode = plan->mode;
                 view.sunDirection = cam.sunDirection;
                 view.skyLightScale = cam.skyLightScale;
                 view.ambientLight = cam.ambientLight;

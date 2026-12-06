@@ -536,12 +536,13 @@ int v2HeadlessSmoke(const std::optional<std::filesystem::path>& pngOut) {
     cam.yaw = 0.08F;
     cam.pitch = -0.26F;
 
-    auto renderOnce = [&](const Camera& c, bool enableHiZ) {
+    auto renderOnce = [&](const Camera& c, bool enableHiZ, SunShadowQuality shadows = SunShadowQuality::Low) {
         auto frame = frameView(c, width, height, false, 4096.0F);
         frame.outputSrgbEncode = true;
         frame.enableDepthCompare = false;
         V2PassOptions opts{};
         opts.enableHiZ = enableHiZ;
+        opts.quality.sunShadows = shadows;
         opts.enableLodSelection = true;
         commands.begin();
         list->ClearRenderTargetView(rtv, kSky.data(), 0, nullptr);
@@ -580,6 +581,19 @@ int v2HeadlessSmoke(const std::optional<std::filesystem::path>& pngOut) {
     require(drawnPixels > 5000 && clearPixels > 1000, "V2 smoke readback must show rich terrain and sky");
     require(maxDiff <= 1, "Hi-Z ON and Hi-Z OFF must match on visible joint fixture");
 
+    const auto unshadowed = renderOnce(cam, false, SunShadowQuality::Off);
+    const auto highShadows = renderOnce(cam, false, SunShadowQuality::High);
+    std::size_t lowChanged{}, highChanged{};
+    for (std::size_t i = 0; i < unshadowed.size(); ++i) {
+        require(unshadowed[i][3] == refPixels[i][3] && unshadowed[i][3] == highShadows[i][3],
+                "Sun shadows changed coverage");
+        if (unshadowed[i] == clear) require(refPixels[i] == clear && highShadows[i] == clear, "Sun shadows touched sky");
+        if (unshadowed[i] != refPixels[i]) ++lowChanged;
+        if (unshadowed[i] != highShadows[i]) ++highChanged;
+    }
+    require(lowChanged > 0 && highChanged > 0 && refPixels != highShadows,
+            "Both sun shadow presets must cast distinct visible shadows in the joint scene");
+    std::cout << "Sun shadow pixels vs Off: Low=" << lowChanged << ", High=" << highChanged << "\n";
     // Verify teleport + turn + near-plane straddle never drops visible geometry.
     Camera nearCam{};
     nearCam.position = {16.0, 6.0, 1.5}; // Straddling inside node (0,0,0)

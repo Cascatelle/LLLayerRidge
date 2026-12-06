@@ -331,7 +331,8 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent) {
     return albedo;
 }
 
-float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent) {
+float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent, out float sunMask) {
+    sunMask = 0.0;
     float4 albedo = sampleQuadAlbedo(input, isCutout, isTranslucent);
     float3 n = input.normal;
 
@@ -342,8 +343,9 @@ float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent
     float hemi = 0.5 + 0.5 * n.y;
     float3 sky = lerp(float3(0.48, 0.52, 0.60), float3(0.60, 0.64, 0.70), hemi);
     if ((input.styleFlags & 32u) != 0u) sky = float3(0.60,0.64,0.70);
+    float3 sunTintWeight = float3(0.33,0.30,0.25);
     float3 daylight = input.light.x * sunAndSkyLight.w *
-        (sky + float3(0.33,0.30,0.25) * sun * step(0.0, sunDir.y));
+        (sky + sunTintWeight * sun * step(0.0, sunDir.y));
     float rain = saturate(fogEndPadding.w);
     if ((renderFlags & 8u) != 0u && (skyLightColor.a > 0 || sunriseColor.a > 0)) {
         // Keep the engine's daylight intensity; use the measured sky for its chromaticity.
@@ -352,9 +354,10 @@ float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent
         float twilight = (1.0 - smoothstep(0.03, 0.48, abs(sunDir.y))) * (1.0 - rain);
         float3 warm = sunriseColor.rgb / max(max(sunriseColor.r, sunriseColor.g), max(sunriseColor.b, 0.001));
         float3 sunTint = lerp(1.0, lerp(float3(1.0,0.62,0.34), warm, sunriseColor.a), twilight * 0.8);
+        sunTintWeight = float3(0.38,0.35,0.30) * sunTint;
         sky *= lerp(0.88, 1.0, sun);
         daylight = input.light.x * sunAndSkyLight.w *
-            (sky + float3(0.38,0.35,0.30) * sunTint * sun * step(0.0, sunDir.y));
+            (sky + sunTintWeight * sun * step(0.0, sunDir.y));
     }
     daylight *= lerp(1.0, float3(0.48,0.51,0.70), rain);
     float night = 1.0 - smoothstep(0.05, 0.28, sunAndSkyLight.w);
@@ -438,21 +441,51 @@ float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent
                        1.0 - (1.0 - aerial) * exp2(-0.36 * fogRange));
     }
     float3 rgb = lerp(surface, fogColorStart.rgb, fog);
+#ifdef WRITE_SUN_MASK
+    if (!isWater && !isTranslucent) {
+        // Derive the direct share from this material's lighting before compositing.
+        // Preserve the hemisphere, block light, emission floor and fog radiance.
+        float3 sunPart = input.light.x * sunAndSkyLight.w * sunTintWeight * sun *
+            lerp(1.0, float3(0.48,0.51,0.70), rain) * (1.0 - 0.14 * classicDay) * moonTint * skyGain * irradiance;
+        float3 removable = min(sunPart, max(skyLight - blockLight, 0.0)) * albedo.rgb *
+            dirShade * (1.0 - aoStrength * input.ao) * (1.0 - classicNight) * (1.0 - fog);
+        float emission = (input.styleFlags & 16u) != 0u ? float((input.styleFlags >> 12u) & 15u) / 15.0 : 0.0;
+        float3 share = min(removable, max(rgb - albedo.rgb * emission, 0.0)) / max(rgb, 1e-5);
+        // A black albedo channel contributes no radiance to protect.
+        share = select(rgb > 1e-5, share, 1.0);
+        float fraction = saturate(min(share.r, min(share.g, share.b)));
+        // Code 1 still casts shadows even if this receiver has no direct sun.
+        sunMask = (1.0 + 254.0 * min(0.42, fraction)) / 255.0;
+    }
+#endif
     return float4(rgb * albedo.a, albedo.a);
 }
 
-float4 PSOpaque(VSOutput input) : SV_Target0 {
-    return shadeQuad(input, false, false, false);
+struct TerrainOutput {
+    float4 color : SV_Target0;
+#ifdef WRITE_SUN_MASK
+    float sunMask : SV_Target1;
+#endif
+};
+
+TerrainOutput terrainOutput(VSOutput input, bool cutout, bool water) {
+    TerrainOutput output;
+    float mask;
+    output.color = shadeQuad(input, cutout, water, false, mask);
+#ifdef WRITE_SUN_MASK
+    output.sunMask = mask;
+#endif
+    return output;
 }
 
-float4 PSCutout(VSOutput input, bool front : SV_IsFrontFace) : SV_Target0 {
+TerrainOutput PSOpaque(VSOutput input) { return terrainOutput(input, false, false); }
+
+TerrainOutput PSCutout(VSOutput input, bool front : SV_IsFrontFace) {
     if (!front && (input.styleFlags & 1024u) != 0u) discard;
-    return shadeQuad(input, true, false, false);
+    return terrainOutput(input, true, false);
 }
 
-float4 PSWater(VSOutput input) : SV_Target0 {
-    return shadeQuad(input, false, true, false);
-}
+TerrainOutput PSWater(VSOutput input) { return terrainOutput(input, false, true); }
 
 struct TranslucentOutput {
     float4 color : SV_Target0;
@@ -461,7 +494,8 @@ struct TranslucentOutput {
 
 TranslucentOutput PSTranslucent(VSOutput input) {
     TranslucentOutput o;
-    o.color = shadeQuad(input, false, false, true);
+    float unusedMask;
+    o.color = shadeQuad(input, false, false, true, unusedMask);
     o.depth = input.position.z;
     return o;
 }

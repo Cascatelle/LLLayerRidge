@@ -62,9 +62,10 @@ inline void applyPreset(PanelSettings& s, QualityPreset preset) {
     s.leavesMode = leaves[index];
     s.quality = {};
     if (preset == QualityPreset::Low) {
-        s.quality = {0.0F, false, false, false, VramBudgetMode::Low, UploadBudgetMode::Smooth};
+        s.quality = {0.0F, false, false, false, VramBudgetMode::Low, UploadBudgetMode::Smooth, SunShadowQuality::Off};
     } else if (preset == QualityPreset::High) {
         s.quality.aoStrength = aoLevels.back();
+        s.quality.sunShadows = SunShadowQuality::High;
         s.quality.vramBudgetMode = VramBudgetMode::High;
         s.quality.uploadBudgetMode = UploadBudgetMode::Fast;
     }

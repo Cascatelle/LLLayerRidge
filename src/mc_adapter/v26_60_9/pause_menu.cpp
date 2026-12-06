@@ -529,6 +529,10 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
             std::array{Choice{"关闭","Off"}, Choice{"柔和","Soft"}, Choice{"标准","Standard"}, Choice{"浓郁","Strong"}},
             [indexOf](auto& f) { return indexOf(aoLevels, f.draft.quality.aoStrength); },
             [](auto& f, auto i) { f.draft.quality.aoStrength = aoLevels[i]; }, true);
+        choice(quality, "sun_shadows", {"远景太阳阴影", "Distant sun shadows"},
+            std::array{Choice{"关闭","Off"}, Choice{"低","Low"}, Choice{"高","High"}},
+            [](auto& f) { return unsigned(f.draft.quality.sunShadows); },
+            [](auto& f, auto i) { f.draft.quality.sunShadows = render::v2::SunShadowQuality(i); }, true);
         choice(quality, "leaves", {"远景树叶", "Leaves"},
             std::array{Choice{"跟随游戏","Follow game"}, Choice{"透明镂空","Cutout"}, Choice{"不透明","Opaque"}},
             [](auto& f) { return unsigned(f.draft.leavesMode); },

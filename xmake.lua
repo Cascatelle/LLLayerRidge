@@ -80,6 +80,11 @@ rule("hlsl_dxc")
             {source = "lod_composite", stage = "vs", entry = "VSMain", name = "lod_composite_vs"},
             {source = "lod_composite", stage = "ps", entry = "PSMain", name = "lod_composite_ps"},
             {source = "lod_composite", stage = "ps", entry = "PSMainHwDepth", name = "lod_composite_hwdepth_ps"},
+            {source = "lod_composite", stage = "ps", entry = "PSMain", name = "v2_composite_ps", define = "V2_SUN_SHADOWS"},
+            {source = "lod_composite", stage = "ps", entry = "PSMainHwDepth", name = "v2_composite_hwdepth_ps", define = "V2_SUN_SHADOWS"},
+            {source = "v2_quad_render", stage = "ps", entry = "PSOpaque", name = "v2_sun_opaque_ps", define = "WRITE_SUN_MASK"},
+            {source = "v2_quad_render", stage = "ps", entry = "PSCutout", name = "v2_sun_cutout_ps", define = "WRITE_SUN_MASK"},
+            {source = "v2_quad_render", stage = "ps", entry = "PSWater", name = "v2_sun_water_ps", define = "WRITE_SUN_MASK"},
             {source = "v2_hiz", stage = "cs", entry = "CSHiZCopy", name = "v2_hiz_copy_cs"},
             {source = "v2_hiz", stage = "cs", entry = "CSHiZReduce", name = "v2_hiz_reduce_cs"},
             {source = "v2_select_cull", stage = "cs", entry = "CSSelectAndCull", name = "v2_select_cull_cs"},
@@ -101,9 +106,11 @@ rule("hlsl_dxc")
             end
             depend.on_changed(function ()
                 local dxil = path.join(output, item.name .. ".dxil")
-                os.vrunv(dxc, {"-T", item.stage .. "_6_0", "-E", item.entry, "-HV", "2021",
+                local args = {"-T", item.stage .. "_6_0", "-E", item.entry, "-HV", "2021",
                     "-Ges", "-WX", "-O3", "-Qstrip_debug", "-Qstrip_reflect",
-                    "-Fo", dxil, "-Fh", header, "-Vn", "horizon_" .. item.name, source})
+                    "-Fo", dxil, "-Fh", header, "-Vn", "horizon_" .. item.name, source}
+                if item.define then table.insert(args, 1, "-D" .. item.define .. "=1") end
+                os.vrunv(dxc, args)
             end, {
                 dependfile = target:dependfile(header),
                 files = inputs,
@@ -198,6 +205,7 @@ target("d3d12_probe_tests")
     set_kind("binary")
     add_deps("rd_bridge_probe")
     add_defines("WIN32_LEAN_AND_MEAN", "NOMINMAX")
+    add_includedirs("src/lod_render_d3d12/include")
     add_files("tests/d3d12_probe/main.cpp")
 target_end()
 

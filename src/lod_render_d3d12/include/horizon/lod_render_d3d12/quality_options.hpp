@@ -2,6 +2,7 @@
 
 namespace horizon::render::v2 {
 
+enum class SunShadowQuality { Off, Low, High };
 enum class VramBudgetMode { Low, Auto, High };
 enum class UploadBudgetMode { Smooth, Balanced, Fast };
 
@@ -14,6 +15,7 @@ struct QualityOptions {
     bool fancyWater{true};
     VramBudgetMode vramBudgetMode{VramBudgetMode::Auto};
     UploadBudgetMode uploadBudgetMode{UploadBudgetMode::Balanced};
+    SunShadowQuality sunShadows{SunShadowQuality::Low};
     bool operator==(const QualityOptions&) const = default;
 };
 

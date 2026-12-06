@@ -2,6 +2,7 @@
 #include "rd_bridge/probe/d3d12_topology_probe.hpp"
 #include "rd_bridge/probe/frame_probe.hpp"
 
+#include "lod_render_d3d12/src/composite_constants.hpp"
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -157,13 +158,47 @@ void testCaptureJson() {
         "replayed command lists reference their original pass summary");
 }
 
+void testCompositeSunConstants() {
+    using namespace horizon::render;
+    using namespace horizon::render::v2;
+    CompositeConstants c{};
+    FrameViewContext frame{};
+    frame.view = {0,0,-1,0, 0,1,0,0, 1,0,0,0, 347,933,-56,1};
+    frame.sunDirection = {1,1,0};
+    for (auto mode : {RenderMode::VanillaClassicDx12, RenderMode::VanillaDeferredHdr, RenderMode::VanillaRayTracedComposite}) {
+        setCompositeSun(c, frame, mode, SunShadowQuality::High);
+        check(c.shadowSteps == 12 && c.sunDirInView[3] == 1 &&
+              std::abs(c.sunDirInView[1] - 0.7071F) < 0.001F && std::abs(c.sunDirInView[2] + 0.7071F) < 0.001F,
+              "sun direction must rotate as a vector, independent of camera translation");
+        setCompositeSun(c, frame, mode, SunShadowQuality::Low);
+        check(c.shadowSteps == 6, "low quality uses six taps");
+        setCompositeSun(c, frame, mode, SunShadowQuality::Off);
+        check(!c.shadowSteps && c.sunDirInView[3] == 0, "off must disable ray marching");
+    }
+    for (auto mode : {RenderMode::ArkeShaderpack, RenderMode::ArkeL1Composite}) {
+        setCompositeSun(c, frame, mode, SunShadowQuality::High);
+        check(!c.shadowSteps, "native contact shadow must not enter Arke");
+    }
+    frame.rain = 0.5F;
+    setCompositeSun(c, frame, RenderMode::VanillaDeferredHdr, SunShadowQuality::Low);
+    check(c.sunDirInView[3] == 0.25F, "rain attenuates sun");
+    frame.rain = 1;
+    setCompositeSun(c, frame, RenderMode::VanillaDeferredHdr, SunShadowQuality::Low);
+    check(!c.shadowSteps, "full rain must disable tracing");
+    frame.rain = 0;
+    frame.sunDirection = {0,-1,0};
+    setCompositeSun(c, frame, RenderMode::VanillaDeferredHdr, SunShadowQuality::High);
+    check(!c.shadowSteps && c.sunDirInView[3] == 0, "no sun below the horizon or in Nether/End");
+}
+
 } // namespace
 
 int main() {
     try {
+        testCompositeSunConstants();
         testHeadlessDiscovery();
         testCaptureJson();
-        std::cout << "d3d12_probe_tests: 2 suites passed\n";
+        std::cout << "d3d12_probe_tests: 3 suites passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

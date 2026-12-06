@@ -1,7 +1,11 @@
 #include "horizon/lod_render_d3d12/v2_gpu_renderer.hpp"
 
-#include "lod_composite_hwdepth_ps.hpp"
-#include "lod_composite_ps.hpp"
+#include "composite_constants.hpp"
+#include "v2_composite_hwdepth_ps.hpp"
+#include "v2_sun_opaque_ps.hpp"
+#include "v2_sun_cutout_ps.hpp"
+#include "v2_sun_water_ps.hpp"
+#include "v2_composite_ps.hpp"
 #include "lod_composite_vs.hpp"
 #include "v2_hiz_copy_cs.hpp"
 #include "v2_hiz_reduce_cs.hpp"
@@ -294,24 +298,9 @@ constexpr std::size_t kPackHeaderOffset =
     (sizeof(CullConstants) + sizeof(DrawFrameConstants) + D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT - 1) &
     ~(std::size_t(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) - 1);
 
-struct CompositeConstants {
-    Matrix4 inverseSceneProjection{};
-    Matrix4 inverseLodProjection{};
-    std::array<float, 4> sceneDepthProjection{};
-    std::array<float, 4> worldUpInView{};
-    std::array<float, 4> viewport{};
-    float sceneClearValue{1.0F};
-    float viewEpsilon{0.05F};
-    std::uint32_t depthFlags{};
-    float fogEnd{512.0F};
-    std::array<float, 4> fogColorStart{};
-    float outputRadianceScale{1.0F};
-    float classicFogDistance{};
-    float skyLightScale{1.0F};
-    float terrainRadius{};
-    std::array<float, 4> worldXInView{};
-};
-static_assert(sizeof(CompositeConstants) == 60 * sizeof(std::uint32_t));
+constexpr std::size_t kCompositeOffset = kPackHeaderOffset + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+constexpr std::size_t kCompositeStride = (sizeof(CompositeConstants) + 255u) & ~std::size_t{255};
+static_assert(kCompositeOffset % D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT == 0);
 
 constexpr std::uint32_t kCompHasSceneDepth = 1;
 constexpr std::uint32_t kCompSceneReverseZ = 2;
@@ -395,6 +384,8 @@ struct Surfaces {
     ComPtr<ID3D12Resource> lodColor;
     ComPtr<ID3D12Resource> lodDepth;
     ComPtr<ID3D12Resource> translucentDepth;
+    ComPtr<ID3D12Resource> sunMask; // R8: zero for sky/water, positive for an opaque caster
+    D3D12_RESOURCE_STATES sunMaskState{D3D12_RESOURCE_STATE_RENDER_TARGET};
     ComPtr<ID3D12Resource> hiZ;
     D3D12_RESOURCE_STATES lodColorState{D3D12_RESOURCE_STATE_COMMON};
     D3D12_RESOURCE_STATES lodDepthState{D3D12_RESOURCE_STATE_COMMON};
@@ -425,7 +416,7 @@ struct V2GpuRenderer::Impl {
 
         srvHeap = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kTotalSrvHeapSize,
                            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
-        rtvHeap = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2);
+        rtvHeap = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3);
         dsvHeap = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
 
         createPipelines();
@@ -461,7 +452,7 @@ struct V2GpuRenderer::Impl {
                                                 sizeof(std::uint64_t) * kTimestampCount,
                                                 D3D12_RESOURCE_STATE_COPY_DEST);
             slot.cbUpload = makeBuffer(device, D3D12_HEAP_TYPE_UPLOAD,
-                                       kPackHeaderOffset + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
+                                       kCompositeOffset + 2 * kCompositeStride,
                                        D3D12_RESOURCE_STATE_GENERIC_READ);
             check(slot.cbUpload->Map(0, nullptr, reinterpret_cast<void**>(&slot.cbMapped)), "Map frame CB");
         }
@@ -562,7 +553,7 @@ struct V2GpuRenderer::Impl {
             check(device->CreateCommandSignature(&csDesc, drawRoot.Get(), IID_PPV_ARGS(commandSig.GetAddressOf())),
                   "CreateCommandSignature");
 
-            const auto makeChannelPso = [&](std::size_t ch, bool rightHanded) {
+            const auto makeChannelPso = [&](std::size_t ch, bool rightHanded, bool sunMask = false) {
                 D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
                 desc.pRootSignature = drawRoot.Get();
                 desc.VS = {horizon_v2_quad_vs, sizeof(horizon_v2_quad_vs)};
@@ -571,6 +562,13 @@ struct V2GpuRenderer::Impl {
                 else if (ch == 2) desc.PS = {horizon_v2_quad_water_ps, sizeof(horizon_v2_quad_water_ps)};
                 else desc.PS = {horizon_v2_quad_translucent_ps, sizeof(horizon_v2_quad_translucent_ps)};
 
+                if (sunMask) {
+                    const D3D12_SHADER_BYTECODE shaders[]{
+                        {horizon_v2_sun_opaque_ps, sizeof(horizon_v2_sun_opaque_ps)},
+                        {horizon_v2_sun_cutout_ps, sizeof(horizon_v2_sun_cutout_ps)},
+                        {horizon_v2_sun_water_ps, sizeof(horizon_v2_sun_water_ps)}};
+                    desc.PS = shaders[ch];
+                }
                 auto& rt0 = desc.BlendState.RenderTarget[0];
                 const bool blended = (ch == 2 || ch == 3);
                 rt0.BlendEnable = blended ? TRUE : FALSE;
@@ -610,6 +608,12 @@ struct V2GpuRenderer::Impl {
                     rt1.DestBlendAlpha = D3D12_BLEND_ONE;
                     rt1.BlendOpAlpha = D3D12_BLEND_OP_MAX;
                     rt1.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                } else if (sunMask) {
+                    desc.NumRenderTargets = 2;
+                    desc.RTVFormats[1] = DXGI_FORMAT_R8_UNORM;
+                    desc.BlendState.IndependentBlendEnable = TRUE;
+                    desc.BlendState.RenderTarget[1] = rt0;
+                    desc.BlendState.RenderTarget[1].BlendEnable = FALSE;
                 } else {
                     desc.NumRenderTargets = 1;
                 }
@@ -623,15 +627,19 @@ struct V2GpuRenderer::Impl {
             for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
                 channelPsoLh[ch] = makeChannelPso(ch, false);
                 channelPsoRh[ch] = makeChannelPso(ch, true);
+                if (ch < 3) {
+                    sunPsoLh[ch] = makeChannelPso(ch, false, true);
+                    sunPsoRh[ch] = makeChannelPso(ch, true, true);
+                }
             }
         }
 
         // 4. Composite Root Signature (matches lod_composite.hlsl)
         {
-            D3D12_DESCRIPTOR_RANGE srvRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 7, 0, 0, 0};
+            D3D12_DESCRIPTOR_RANGE srvRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 8, 0, 0, 0};
             std::array<D3D12_ROOT_PARAMETER, 2> params{};
-            params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-            params[0].Constants = {0, 0, static_cast<UINT>(sizeof(CompositeConstants) / sizeof(std::uint32_t))};
+            params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+            params[0].Descriptor = {0, 0};
             params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
             params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
             params[1].DescriptorTable = {1, &srvRange};
@@ -652,8 +660,8 @@ struct V2GpuRenderer::Impl {
         desc.pRootSignature = compositeRoot.Get();
         desc.VS = {horizon_lod_composite_vs, sizeof(horizon_lod_composite_vs)};
         desc.PS = hwDepth
-            ? D3D12_SHADER_BYTECODE{horizon_lod_composite_hwdepth_ps, sizeof(horizon_lod_composite_hwdepth_ps)}
-            : D3D12_SHADER_BYTECODE{horizon_lod_composite_ps, sizeof(horizon_lod_composite_ps)};
+            ? D3D12_SHADER_BYTECODE{horizon_v2_composite_hwdepth_ps, sizeof(horizon_v2_composite_hwdepth_ps)}
+            : D3D12_SHADER_BYTECODE{horizon_v2_composite_ps, sizeof(horizon_v2_composite_ps)};
 
         auto& rt0 = desc.BlendState.RenderTarget[0];
         rt0.BlendEnable = TRUE;
@@ -1096,11 +1104,25 @@ struct V2GpuRenderer::Impl {
         return info;
     }
 
+    D3D12_CPU_DESCRIPTOR_HANDLE ensureSunMask() {
+        auto rtv = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        rtv.ptr += 2 * rtvStride;
+        if (!surfaces.sunMask) {
+            D3D12_CLEAR_VALUE clear{};
+            clear.Format = DXGI_FORMAT_R8_UNORM;
+            surfaces.sunMask = makeTexture2D(device, surfaces.width, surfaces.height, clear.Format,
+                D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, &clear);
+            device->CreateRenderTargetView(surfaces.sunMask.Get(), nullptr, rtv);
+        }
+        return rtv;
+    }
+
     void ensureSurfaces(UINT width, UINT height, std::uint64_t fence) {
         if (surfaces.width == width && surfaces.height == height && surfaces.lodColor) return;
         if (surfaces.lodColor) deferredResources.push_back({std::move(surfaces.lodColor), fence});
         if (surfaces.lodDepth) deferredResources.push_back({std::move(surfaces.lodDepth), fence});
         if (surfaces.translucentDepth) deferredResources.push_back({std::move(surfaces.translucentDepth), fence});
+        if (surfaces.sunMask) deferredResources.push_back({std::move(surfaces.sunMask), fence});
         if (surfaces.hiZ) deferredResources.push_back({std::move(surfaces.hiZ), fence});
         surfaces = {};
         surfaces.width = width;
@@ -1946,6 +1968,11 @@ struct V2GpuRenderer::Impl {
                                sizeof(GpuPageMissRequest) * kMaxPageMissRequests);
 
         // 3. Per-Channel ExecuteIndirect Vertex Pulling Draw Pass!
+        CompositeConstants comp{};
+        if (!exportingShaderpack && options.compositeToHost && attachments.rtvFormat != DXGI_FORMAT_UNKNOWN)
+            setCompositeSun(comp, view, view.activeRenderMode.value_or(mode), options.quality.sunShadows);
+        const bool sunMask = comp.shadowSteps != 0;
+        const auto sunRtv = sunMask ? ensureSunMask() : D3D12_CPU_DESCRIPTOR_HANDLE{};
         const auto rtv0 = rtvHeap->GetCPUDescriptorHandleForHeapStart();
         auto rtv1 = rtv0;
         rtv1.ptr += rtvStride;
@@ -1956,6 +1983,14 @@ struct V2GpuRenderer::Impl {
         } else {
             list->ClearRenderTargetView(rtv0, kZero.data(), 0, nullptr);
             list->ClearRenderTargetView(rtv1, kZero.data(), 0, nullptr);
+            if (sunMask) {
+                if (surfaces.sunMaskState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+                    const auto barrier = transition(surfaces.sunMask.Get(), surfaces.sunMaskState, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    list->ResourceBarrier(1, &barrier);
+                    surfaces.sunMaskState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                }
+                list->ClearRenderTargetView(sunRtv, kZero.data(), 0, nullptr);
+            }
         }
         list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0F, 0, 0, nullptr);
 
@@ -2049,10 +2084,11 @@ struct V2GpuRenderer::Impl {
         }
 
         if (!resident.empty()) {
-            // Channels 0, 1, 2 (Opaque, Cutout, Water) -> single RTV (lodColor) + DSV (lodDepth)
-            list->OMSetRenderTargets(1, &rtv0, FALSE, &dsv);
+            const std::array terrainTargets{rtv0, sunRtv};
+            list->OMSetRenderTargets(sunMask ? 2 : 1, terrainTargets.data(), FALSE, &dsv);
+            const auto& sunPsos = rightHanded ? sunPsoRh : sunPsoLh;
             for (std::uint32_t ch = 0; ch < 3; ++ch) {
-                list->SetPipelineState(psos[ch].Get());
+                list->SetPipelineState(sunMask ? sunPsos[ch].Get() : psos[ch].Get());
                 drawChannel(ch);
             }
             // Channel 3 (Translucent) -> 2 RTVs (lodColor + translucentDepth) + read-only depth test
@@ -2091,7 +2127,12 @@ struct V2GpuRenderer::Impl {
             const bool hwDepth = attachments.hostDsv.has_value() && attachments.hostDsvFormat != DXGI_FORMAT_UNKNOWN;
             const bool hasSrvDepth = !hwDepth && attachments.sceneDepthSrv.has_value() &&
                                      (view.enableDepthCompare || view.clearDepthOnly);
-            const UINT compSrvIdx = allocDesc(7);
+            if (sunMask) {
+                const auto barrier = transition(surfaces.sunMask.Get(), surfaces.sunMaskState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                list->ResourceBarrier(1, &barrier);
+                surfaces.sunMaskState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            }
+            const UINT compSrvIdx = allocDesc(8);
             {
                 D3D12_SHADER_RESOURCE_VIEW_DESC cSrv{};
                 cSrv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
@@ -2128,9 +2169,11 @@ struct V2GpuRenderer::Impl {
                 device->CreateShaderResourceView(dummyRgbaTex.Get(), &rgbaSrv, cpuHandle(compSrvIdx + 4));
                 device->CreateShaderResourceView(dummyRgbaTex.Get(), &rgbaSrv, cpuHandle(compSrvIdx + 5));
                 device->CreateShaderResourceView(surfaces.translucentDepth.Get(), &dSrv, cpuHandle(compSrvIdx + 6));
+                dSrv.Format = DXGI_FORMAT_R8_UNORM;
+                device->CreateShaderResourceView(sunMask ? surfaces.sunMask.Get() : nullptr, &dSrv, cpuHandle(compSrvIdx + 7));
             }
 
-            CompositeConstants comp{};
+            comp.lodProjection = lodProjection;
             XMVECTOR det;
             comp.inverseLodProjection = storeMatrix(XMMatrixInverse(&det, lodProj));
             comp.inverseSceneProjection = view.invProj;
@@ -2174,15 +2217,18 @@ struct V2GpuRenderer::Impl {
             };
             list->RSSetScissorRects(1, &hostScissor);
             list->OMSetRenderTargets(1, &attachments.rtv, FALSE, hwDepth ? &*attachments.hostDsv : nullptr);
-            list->SetGraphicsRoot32BitConstants(0, static_cast<UINT>(sizeof(comp) / sizeof(std::uint32_t)), &comp, 0);
+            const auto bindComposite = [&](std::size_t offset) {
+                std::memcpy(frameSlot.cbMapped + offset, &comp, sizeof(comp));
+                list->SetGraphicsRootConstantBufferView(0, frameSlot.cbUpload->GetGPUVirtualAddress() + offset);
+            };
+            bindComposite(kCompositeOffset);
             list->SetGraphicsRootDescriptorTable(1, gpuHandle(compSrvIdx));
             list->DrawInstanced(3, 1, 0, 0);
             // Classic 2x MSAA HW-DSV two-pass composite: fill clear-sky remainder for samples
             // inside [0, 0.97 * classicFogDistance] where Pass 1 applied partial or zero coverage.
             if (hwDepth && view.clearDepthOnly && view.classicFogDistance > 0.0F) {
                 comp.depthFlags |= kCompClassicSkyRemainder;
-                list->SetGraphicsRoot32BitConstant(0, comp.depthFlags,
-                    static_cast<UINT>(offsetof(CompositeConstants, depthFlags) / sizeof(std::uint32_t)));
+                bindComposite(kCompositeOffset + kCompositeStride);
                 list->DrawInstanced(3, 1, 0, 0);
             }
         }
@@ -2406,6 +2452,7 @@ struct V2GpuRenderer::Impl {
     std::unordered_map<NodeKey, std::uint32_t, NodeKeyHash> keyToSlot;
     std::vector<std::uint32_t> freeNodeSlots;
 
+    std::array<ComPtr<ID3D12PipelineState>, 3> sunPsoLh, sunPsoRh;
     Surfaces surfaces;
     std::array<FrameReadbackSlot, kFrameRingCount> frames;
     UINT nextFrameIndex{};
