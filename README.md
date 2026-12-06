@@ -187,3 +187,21 @@ xmake run lod_viewer --open-db build/world.mdb --render-png build/world.png --re
 ```powershell
 xmake run lod_engine_tests "<实例>/data/resource_packs/vanilla" "<存档目录>" -5531 1202
 ```
+
+### Arke 能力探针（开发验收）
+
+在独立测试实例用原版 Photon 1.4 生成诊断包。它保留地形绘制程序，把全屏输出换成逐像素校验图。第一次进入有地面和天空的测试存档，截取原分辨率 SDR PNG，再按 F9，等画面稳定后截第二张。读图工具需要 Pillow。
+
+```powershell
+py -3 tools/prepare_arke_probe.py photon_v1.4.zip Phase0.zip --live-header --slots 16 17 18 19 31
+py -3 tools/read_arke_probe.py on.png --gate on --depth
+py -3 tools/read_arke_probe.py off.png --gate off
+```
+
+探针在 `deferred` 保存原版 `colortex1` 和 `depthtex1` 的天空遮罩，在 `deferred1` 仅对有效帧头下的天空写标记，其余像素逐通道拷回。Photon 原来的天空贴图程序原样移到 `deferred2`。后续 pass 比对每个像素，按行汇总错误数、原版地形数、已写天空数、保留天空数。四项总和必须等于视口像素数。省略 `--live-header` 可用交替条带单独测试条件分支。
+
+2026-12-06 在 Bedrock 1.26.60.05、Arke 0.1.9 与 RTX 4060 Laptop 上实测得到以下结果。
+
+- 实际可用的最高编号为 31。32 被 Arke 明确拒绝。D3D12 抓帧中 `colortex17 main`、`colortex18 main` 及两张对应的 `alt` 均为 RGBA32F，16、19、31 可读写 R32F。16–19 可在同一 MRT pass 中使用。
+- 原版 `colortex1` 使用 RGBA16 UNORM、`clear=false` 和默认自动翻页。用 F9 关闭远景后，五帧各检查 1,920 × 1,080 像素，通道差异均为零。开启时的一帧保留 787,158 个原版像素，另有 1,286,442 个天空像素收到标记。显式指定 `--flip true` 可作为负对照，后续读取可能落到旧的一面。
+- 正向投影取 near=1、far=8192。在 2048、4096、6000 格处，相隔 1/16 格的两个测试深度在 R32F 中合并。远处需要区分薄层时应保留线性轴向深度。探针只验证 G-buffer 读写，正式光影的云、AO、雾和 TAA 最终输出仍须单独对照。
