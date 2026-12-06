@@ -11,17 +11,27 @@ namespace horizon::rd::live {
 
 struct CameraState;
 
-enum class AttachmentName { Other, Depthtex0, ArkeFinal, Colortex15Main, Colortex16Main };
+enum class AttachmentName { Other, Depthtex0, ArkeFinal, Colortex15Main, Colortex16Main, Colortex17Main,
+                            Colortex18Main, Colortex19Main, Colortex20Main };
 constexpr bool isShaderpackTerrainInput(AttachmentName name) noexcept {
     return name == AttachmentName::Colortex15Main || name == AttachmentName::Colortex16Main;
 }
 
-enum class ShaderpackPayload { None, Legacy, MaterialIds };
+enum class ShaderpackPayload { None, Legacy, MaterialIds, VoxyOpaque, VoxyTranslucent };
 constexpr ShaderpackPayload shaderpackClearPayload(const float* rgba) noexcept {
     if (!rgba || rgba[0] != 0.125F || rgba[2] != 0.5F || rgba[3] != 0.0F)
         return ShaderpackPayload::None;
     if (rgba[1] == 0.25F) return ShaderpackPayload::Legacy;
     if (rgba[1] == 0.375F) return ShaderpackPayload::MaterialIds;
+    return ShaderpackPayload::None;
+}
+
+constexpr ShaderpackPayload shaderpackClearPayload(AttachmentName name, const float* rgba) noexcept {
+    if (isShaderpackTerrainInput(name)) return shaderpackClearPayload(rgba);
+    if (name == AttachmentName::Colortex17Main && shaderpackClearPayload(rgba) == ShaderpackPayload::Legacy)
+        return ShaderpackPayload::VoxyOpaque;
+    if (name == AttachmentName::Colortex18Main && rgba && rgba[0] == 0.125F && rgba[1] == 0.25F &&
+        rgba[2] == 0.75F && rgba[3] == 0) return ShaderpackPayload::VoxyTranslucent;
     return ShaderpackPayload::None;
 }
 
@@ -53,6 +63,7 @@ struct CommandListSummary {
     std::vector<PassSummary> passes;
     // A null value means a split barrier is pending or the whole-resource state is ambiguous.
     std::unordered_map<std::uint64_t, std::optional<D3D12_RESOURCE_STATES>> endStates;
+    std::optional<Attachment> shaderpackTranslucent;
     std::optional<Attachment> shaderpackInput; // Full-target clear with the Horizon protocol signature.
     UINT resolvedHdrWidth{}, resolvedHdrHeight{}; // FP16 ray output transitioned from UAV to shader input.
     bool complete{true};

@@ -580,7 +580,11 @@ float4 packShaderpackSurface(VSOutput input, bool isCutout) {
     clipShaderpackRadius(input.relativePosition.xz);
     bool isTranslucent = (input.styleFlags & 4u) != 0u;
     float4 albedo = sampleQuadAlbedo(input, isCutout, isTranslucent);
-    if (isTranslucent) clip(albedo.a - coverageThreshold(input.position.xy));
+    bool dual = (renderFlags & 512u) != 0u;
+    if (isTranslucent && !dual) clip(albedo.a - coverageThreshold(input.position.xy));
+    if (isTranslucent && dual) clip(albedo.a - 0.5 / 255.0);
+    bool water = (input.styleFlags & 1u) != 0u;
+    if (dual && water) albedo = input.color;
     uint3 rgb = uint3(round(saturate(toSrgb(albedo.rgb)) * 255.0));
     float3 n = normalize(input.normal);
     float2 oct = n.xy / max(dot(abs(n), 1.0.xxx), 1e-6);
@@ -596,10 +600,17 @@ float4 packShaderpackSurface(VSOutput input, bool isCutout) {
     uint coverage = uint(round(saturate(albedo.a) * 255.0));
     // Default strength exports the original AO byte. Only the blue word's high byte is scaled.
     uint occlusion = uint(round(saturate(input.ao * (aoStrength / 0.58)) * 255.0));
+    uint surface = material | (coverage << 8u) | (occlusion << 16u);
+    if (dual) {
+        // A: mask, AO, flags (bit 0 = cutout). B: mask, alpha, flags (bit 1 = water).
+        surface = water ? 1u | (coverage << 8u) | (2u << 16u) :
+                  isTranslucent ? material | (coverage << 8u) :
+                  material | (occlusion << 8u) | (uint(isCutout) << 16u);
+    }
     return float4(
         float(rgb.x | (rgb.y << 8u) | (rgb.z << 16u)),
         float(normalEnc.x | (normalEnc.y << 8u) | (lightEnc.x << 16u) | (lightEnc.y << 20u)),
-        float(material | (coverage << 8u) | (occlusion << 16u)),
+        float(surface),
         input.viewDepth);
 }
 

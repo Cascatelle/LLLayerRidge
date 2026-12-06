@@ -117,8 +117,14 @@ ArkeMatch arkePlan(const SubmissionSummary& sub, UINT w, UINT h, bool allowCompo
         auto plan = makePlan(sub, i + 1, RenderMode::ArkeShaderpack, backBuffer, *depth, false, kDepthWrite,
                              depthCamera == depthCameras.end() ? nullptr : depthCamera->second);
         if (!plan) continue;
+        const auto& trans = list->shaderpackTranslucent;
+        const bool paired = trans && trans->name == AttachmentName::Colortex18Main &&
+            fullSize(*trans, w, h) && trans->shaderReadable && trans->samples == 1 &&
+            trans->format == DXGI_FORMAT_R32G32B32A32_FLOAT && trans->viewFormat == trans->format;
         if (const auto& input = list->shaderpackInput; input && final &&
-            isShaderpackTerrainInput(input->name) && fullSize(*input, w, h) &&
+            (isShaderpackTerrainInput(input->name) ||
+             (input->name == AttachmentName::Colortex17Main && w >= 5 && paired && trans->identity != input->identity)) &&
+            fullSize(*input, w, h) &&
             input->format == DXGI_FORMAT_R32G32B32A32_FLOAT && input->viewFormat == input->format &&
             input->samples == 1 && input->shaderReadable && !list->resumesRenderPass &&
             (i == 0 || !sub.lists[i-1] || !sub.lists[i-1]->suspendsRenderPass)) {
@@ -129,7 +135,7 @@ ArkeMatch arkePlan(const SubmissionSummary& sub, UINT w, UINT h, bool allowCompo
         }
         if (allowComposite && final && final->identity != backBuffer.identity &&
             (stateAt(sub, i + 1, *final, kRenderTarget).value_or(kRenderTarget) & kPixelResource) &&
-            std::ranges::none_of(sub.lists, [](const auto* cl) { return cl && cl->shaderpackInput; })) {
+            std::ranges::none_of(sub.lists, [](const auto* cl) { return cl && (cl->shaderpackInput || cl->shaderpackTranslucent); })) {
             plan->mode = RenderMode::ArkeL1Composite;
             plan->hostSkyColor = *final;
             return {true, std::move(plan)};

@@ -329,6 +329,7 @@ constexpr std::uint32_t kAniso4x = 32;
 constexpr std::uint32_t kUltraWater = 64;
 constexpr std::uint32_t kMicroDetail = 128;
 constexpr std::uint32_t kShaderpackMaterialIds = 256;
+constexpr std::uint32_t kShaderpackDualLayers = 512;
 
 struct FreeSpan {
     std::uint32_t offsetQuads{};
@@ -743,12 +744,22 @@ struct V2GpuRenderer::Impl {
         return shaderpackPsos[idx].Get();
     }
 
+    std::uint32_t exportSerial{};
+    float previousExportRadius{};
+
     void writeShaderpackHeader(ID3D12GraphicsCommandList* list, ID3D12Resource* target,
-                               float radius, const Matrix4& projection, FrameReadbackSlot& slot, bool materialIds) {
+                               float radius, const Matrix4& projection, FrameReadbackSlot& slot,
+                               bool materialIds, ID3D12Resource* translucent) {
         std::array<std::array<float,4>,5> header{};
         header[0][0] = radius;
         header[4][0] = materialIds ? 1.0F : 0.0F;
         header[4][3] = -2048.0F; // Long-range water carries three bits of surface skylight.
+        if (translucent) {
+            exportSerial = (exportSerial % 0x00ffffffu) + 1;
+            header[4] = {2.0F, previousExportRadius > 0 ? previousExportRadius : radius,
+                         static_cast<float>(exportSerial), -4096.0F};
+            previousExportRadius = radius;
+        }
         // The reader transforms its current world ray into this recorded pass's clip X/Y/W.
         // Nonnegative RGB and negative A keep metadata invisible to older surface/water readers.
         for (unsigned row = 1; row <= 3; ++row) {
@@ -769,13 +780,16 @@ struct V2GpuRenderer::Impl {
         const UINT width = static_cast<UINT>(std::min<UINT64>(target->GetDesc().Width, header.size()));
         from.PlacedFootprint.Footprint = {
             DXGI_FORMAT_R32G32B32A32_FLOAT, width, 1, 1, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT};
-        to.pResource = target;
         to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        auto barrier = transition(target, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
-        list->ResourceBarrier(1, &barrier);
-        list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
-        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-        list->ResourceBarrier(1, &barrier);
+        for (auto* layer : {target, translucent}) {
+            if (!layer) continue;
+            to.pResource = layer;
+            auto barrier = transition(layer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST);
+            list->ResourceBarrier(1, &barrier);
+            list->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+            std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+            list->ResourceBarrier(1, &barrier);
+        }
     }
 
     void createStaticDummies() {
@@ -1674,7 +1688,8 @@ struct V2GpuRenderer::Impl {
         // Classic / MSAA / HW-DSV / ArkeShaderpack or frames without a valid compute-readable 1x SRV depth skip Hi-Z.
         const bool exportingShaderpack = (attachments.shaderpackTarget != nullptr);
         // Smaller targets cannot advertise the material format in header texel (4,0).
-        const bool exportMaterialIds = exportingShaderpack && attachments.shaderpackMaterialIds &&
+        const bool dualExport = exportingShaderpack && attachments.shaderpackTranslucentTarget && attachments.shaderpackTranslucentRtv.ptr;
+        const bool exportMaterialIds = exportingShaderpack && (dualExport || attachments.shaderpackMaterialIds) &&
                                        attachments.shaderpackTarget->GetDesc().Width >= 5;
         const bool allowHostHiZ = (mode != RenderMode::VanillaClassicDx12) && !exportingShaderpack;
         const bool allowPrevFrameHiZ = (mode == RenderMode::StandaloneViewer) && !exportingShaderpack;
@@ -1871,7 +1886,7 @@ struct V2GpuRenderer::Impl {
                              (options.quality.waterQuality == WaterQuality::Simple ? kSimpleWater : 0u) |
                              (options.quality.waterQuality == WaterQuality::Ultra ? kUltraWater : 0u) |
                              (options.quality.microDetail ? kMicroDetail : 0u) |
-                             (exportMaterialIds ? kShaderpackMaterialIds : 0u) |
+                             (exportMaterialIds ? kShaderpackMaterialIds : 0u) | (dualExport ? kShaderpackDualLayers : 0u) |
                              (view.useHostSkyFog && attachments.hostColorSrv ? kHostAerial : 0u) |
                              (view.deferredLighting ? kDeferredLighting : 0u) |
                              (view.terrainRadius > 0 ? kLiveFog : 0u);
@@ -2013,6 +2028,7 @@ struct V2GpuRenderer::Impl {
         constexpr std::array<float, 4> kZero{0, 0, 0, 0};
         if (exportingShaderpack) {
             list->ClearRenderTargetView(attachments.rtv, kZero.data(), 0, nullptr);
+            if (dualExport) list->ClearRenderTargetView(attachments.shaderpackTranslucentRtv, kZero.data(), 0, nullptr);
         } else {
             list->ClearRenderTargetView(rtv0, kZero.data(), 0, nullptr);
             list->ClearRenderTargetView(rtv1, kZero.data(), 0, nullptr);
@@ -2084,8 +2100,7 @@ struct V2GpuRenderer::Impl {
         };
 
         if (exportingShaderpack) {
-            // ArkeShaderpack RGBA32F export: Opaque + Cutout + non-water Translucent first,
-            // then Water writing BLUE only so submerged bed color/normal/light/depth survive.
+            // v1 overlays the water word on the bed. v2 switches RTVs after cutout and retains both layers.
             list->OMSetRenderTargets(1, &attachments.rtv, FALSE, &dsv);
             if (!resident.empty()) {
                 const std::array<std::pair<std::uint32_t, std::size_t>, 4> exportOrder{{
@@ -2095,12 +2110,16 @@ struct V2GpuRenderer::Impl {
                     {2U, 2U}, // Water (BLUE-only write mask)
                 }};
                 for (const auto [ch, psoKind] : exportOrder) {
-                    list->SetPipelineState(getShaderpackPso(psoKind, rightHanded));
+                    if (dualExport && ch == 3)
+                        list->OMSetRenderTargets(1, &attachments.shaderpackTranslucentRtv, FALSE, &dsv);
+                    // Both transparent channels depth-test against the bed and each other.
+                    list->SetPipelineState(getShaderpackPso(dualExport && ch == 2 ? 0 : psoKind, rightHanded));
                     drawChannel(ch);
                 }
             }
             const float headerRadius = view.terrainRadius > 0.0F ? view.terrainRadius : options.maxRadiusBlocks;
-            writeShaderpackHeader(list, attachments.shaderpackTarget, headerRadius, lodViewProj, frameSlot, exportMaterialIds);
+            writeShaderpackHeader(list, attachments.shaderpackTarget, headerRadius, lodViewProj, frameSlot, exportMaterialIds,
+                                  dualExport ? attachments.shaderpackTranslucentTarget : nullptr);
             if (frameSlot.hasTimestamps) {
                 list->EndQuery(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 3);
                 list->ResolveQueryData(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase,

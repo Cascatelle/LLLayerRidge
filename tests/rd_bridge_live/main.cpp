@@ -173,6 +173,19 @@ void testSplicePlannerAllModes() {
         require(alternate && alternate->mode == RenderMode::ArkeShaderpack && alternate->insertBeforeIndex == 1 &&
                     alternate->colorTarget.name == AttachmentName::Colortex16Main,
                 "Alternate marked attachment must preserve the early producer contract");
+        clArke.shaderpackInput->name = AttachmentName::Colortex17Main;
+        require(!planned(), "A lone Voxy opaque marker cannot claim the legacy producer");
+        auto front = fakeAtt(0x3030, 5, input.format, input.viewFormat, W, H, 1, AttachmentName::Colortex18Main);
+        clArke.shaderpackTranslucent = front;
+        const auto pair = planned();
+        require(pair && pair->mode == RenderMode::ArkeShaderpack && pair->insertBeforeIndex == 1 &&
+                pair->colorTarget.name == AttachmentName::Colortex17Main, "Both marked Voxy inputs bind before Arke");
+        clArke.shaderpackTranslucent->identity = input.identity;
+        require(!planned(), "Opaque and transparent Voxy inputs must be distinct");
+        clArke.shaderpackTranslucent->identity = front.identity;
+        clArke.shaderpackTranslucent->width /= 2;
+        require(!planned(), "Reject mismatched Voxy extents");
+        clArke.shaderpackTranslucent.reset();
         clArke.shaderpackInput->name = AttachmentName::Other;
         require(!planned(), "Unrecognized attachment must not be used for shaderpack terrain");
         clArke.shaderpackInput->name = AttachmentName::Colortex16Main;
@@ -2888,6 +2901,59 @@ void testV2B1B2B3() {
             for (const auto mask : {0,2,3,4,5,7,8,9,13,27,28,36,80,87})
                 if (!materialCounts[mask]) throw std::runtime_error(std::format("Missing Photon GPU material {}", mask));
             attSp.shaderpackMaterialIds = false;
+
+            constexpr float frontClear[]{0.125F,0.25F,0.75F,0};
+            static_assert(shaderpackClearPayload(AttachmentName::Colortex17Main, legacyClear) == ShaderpackPayload::VoxyOpaque);
+            static_assert(shaderpackClearPayload(AttachmentName::Colortex18Main, frontClear) == ShaderpackPayload::VoxyTranslucent);
+            static_assert(shaderpackClearPayload(AttachmentName::Colortex17Main, frontClear) == ShaderpackPayload::None);
+            static_assert(shaderpackClearPayload(AttachmentName::Colortex18Main, legacyClear) == ShaderpackPayload::None);
+            static_assert(shaderpackClearPayload(AttachmentName::Colortex15Main, frontClear) == ShaderpackPayload::None);
+            static_assert(shaderpackClearPayload(AttachmentName::Colortex19Main, legacyClear) == ShaderpackPayload::None);
+            auto frontTarget = makeTex(gpu.device.Get(), W, H, spClr.Format, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                       D3D12_RESOURCE_STATE_RENDER_TARGET, &spClr);
+            ComPtr<ID3D12DescriptorHeap> frontHeap;
+            check(gpu.device->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&frontHeap)), "Voxy transparent RTV heap");
+            attSp.shaderpackTranslucentTarget = frontTarget.Get();
+            attSp.shaderpackTranslucentRtv = frontHeap->GetCPUDescriptorHandleForHeapStart();
+            gpu.device->CreateRenderTargetView(frontTarget.Get(), nullptr, attSp.shaderpackTranslucentRtv);
+            check(gpu.alloc->Reset(), "Reset Voxy allocator");
+            check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset Voxy list");
+            attSp.submissionFence = gpu.nextFence + 1;
+            spRenderer.recordPass(gpu.list.Get(), vSp, attSp, oSp, gpu.queue.Get());
+            gpu.runAndWait();
+            spRenderer.collectCompleted(attSp.submissionFence);
+            const auto layer = [&](ID3D12Resource* resource) {
+                const auto bytes = readbackRgba(gpu, resource, W, H, D3D12_RESOURCE_STATE_RENDER_TARGET, 16);
+                std::vector<std::array<float,4>> pixels(W * H);
+                std::memcpy(pixels.data(), bytes.data(), bytes.size());
+                return pixels;
+            };
+            const auto bed = layer(spTarget.Get()), front = layer(frontTarget.Get());
+            require(std::equal(bed.begin(), bed.begin()+5, front.begin()) && bed[0][0] == vSp.terrainRadius &&
+                    bed[4][0] == 2 && bed[4][3] == -4096, "Both Voxy layers carry the same versioned camera header");
+            unsigned underWater{}, glassPixels{}, checkedAo{};
+            for (std::size_t i=5; i<bed.size(); ++i) {
+                require(bed[i][2] >= 0 && front[i][2] >= 0, "Voxy alpha and AO words are independent unsigned RGB24 values");
+                if (front[i][3] > 0) {
+                    const auto word = static_cast<unsigned>(front[i][2]);
+                    if (bed[i][3] > 0) require(front[i][3] <= bed[i][3], "Both depths must be linear with front nearest");
+                    if (word >> 16 == 2 && bed[i][3] > front[i][3]) {
+                        require((word & 255u) == 1u, "Water uses the Photon water material");
+                        ++underWater;
+                    }
+                    if ((word & 255u) == 87u && ((word >> 8) & 255u) == 102u) ++glassPixels;
+                } else if (bed[i][3] > 0 && materialPx[i][3] == bed[i][3] && materialPx[i][2] >= 0) {
+                    const auto old = static_cast<unsigned>(materialPx[i][2]);
+                    const auto word = static_cast<unsigned>(bed[i][2]);
+                    require((word & 255u) == (old & 255u) && ((word>>8)&255u) == (old>>16) &&
+                            bed[i][0] == materialPx[i][0] && bed[i][1] == materialPx[i][1],
+                            "Voxy dry opaque pixel preserves full RGB, oct-normal, lights, AO and material");
+                    if (old>>16) ++checkedAo;
+                }
+            }
+            require(underWater && glassPixels && checkedAo, "Dual readback must include submerged beds, glass alpha and terrain AO");
+            attSp.shaderpackTranslucentTarget = nullptr;
+            attSp.shaderpackTranslucentRtv = {};
 
             // 1) Header texel (0, 0) = (terrainRadius, 0, 0, 0)
             require(std::abs(px[0][0] - 2048.0F) < 1e-3F && px[0][1] == 0.0F && px[0][2] == 0.0F && px[0][3] == 0.0F,

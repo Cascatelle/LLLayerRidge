@@ -341,9 +341,11 @@ struct D3d12RenderBridge::Impl {
         ComPtr<ID3D12DescriptorHeap> rtv;
         std::atomic_bool initialized{};
     };
-    std::shared_ptr<ShaderpackInput> currentInput;
+    std::shared_ptr<ShaderpackInput> currentInput, currentTranslucent;
     struct Recording {
         std::shared_ptr<ShaderpackInput> shaderpack;
+        std::shared_ptr<ShaderpackInput> translucent;
+        bool consumesTranslucent{};
         bool consumesInput{};
         CommandListSummary summary{.complete=false};
         PassSummary bindings;
@@ -617,7 +619,11 @@ struct D3d12RenderBridge::Impl {
         auto kind = label == L"depthtex0" ? AttachmentName::Depthtex0 :
             label == L"arke final" ? AttachmentName::ArkeFinal :
             label == L"colortex15 main" ? AttachmentName::Colortex15Main :
-            label == L"colortex16 main" ? AttachmentName::Colortex16Main : AttachmentName::Other;
+            label == L"colortex16 main" ? AttachmentName::Colortex16Main :
+            label == L"colortex17 main" ? AttachmentName::Colortex17Main :
+            label == L"colortex18 main" ? AttachmentName::Colortex18Main :
+            label == L"colortex19 main" ? AttachmentName::Colortex19Main :
+            label == L"colortex20 main" ? AttachmentName::Colortex20Main : AttachmentName::Other;
         if (kind == AttachmentName::Other && !resources.contains(reinterpret_cast<ID3D12Resource*>(object))) return;
         ComPtr<ID3D12Resource> resource;
         if (SUCCEEDED(object->QueryInterface(IID_PPV_ARGS(&resource))) && isAttachment(resource->GetDesc())) {
@@ -708,6 +714,9 @@ struct D3d12RenderBridge::Impl {
     void reset(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator*, ID3D12PipelineState*) {
         auto& record = recording(list);
         if (&record == &untrackedList) return;
+        record.consumesTranslucent = false;
+        record.translucent.reset();
+        record.summary.shaderpackTranslucent.reset();
         record.consumesInput = false;
         record.shaderpack.reset();
         record.summary.shaderpackInput.reset();
@@ -803,20 +812,23 @@ struct D3d12RenderBridge::Impl {
     // Opt-in marker specified by the shader pack. No host pipeline bindings are changed.
     void clearColor(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE handle,
                     const FLOAT* color, UINT rectCount, const D3D12_RECT*) {
-        const auto payload = shaderpackClearPayload(color);
-        if (rectCount || payload == ShaderpackPayload::None) return;
+        if (rectCount || !color || color[0] != 0.125F) return;
         if (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
         const auto target = attachment(rtvs, handle);
-        if (!isShaderpackTerrainInput(target.name) || target.format != DXGI_FORMAT_R32G32B32A32_FLOAT ||
+        const auto payload = shaderpackClearPayload(target.name, color);
+        if (payload == ShaderpackPayload::None || target.format != DXGI_FORMAT_R32G32B32A32_FLOAT ||
             target.viewFormat != target.format || target.samples != 1 || !target.shaderReadable) return;
         auto& rec = recording(list);
-        if (!rec.summary.complete || rec.summary.shaderpackInput || !mainSwap) return;
+        const bool trans = payload == ShaderpackPayload::VoxyTranslucent;
+        auto& recordedTarget = trans ? rec.summary.shaderpackTranslucent : rec.summary.shaderpackInput;
+        auto& cached = trans ? currentTranslucent : currentInput;
+        if (!rec.summary.complete || recordedTarget || !mainSwap) return;
         const auto& swap = swaps.at(mainSwap);
         if (target.width != swap.width || target.height != swap.height) return;
         InternalScope scope;
         const auto desc = target.resource->GetDesc();
         if (desc.DepthOrArraySize != 1) return;
-        if (!currentInput || currentInput->identity != target.identity || currentInput->payload != payload) {
+        if (!cached || cached->identity != target.identity || cached->payload != payload) {
             ComPtr<ID3D12Device> device;
             if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return;
             auto input = std::make_shared<ShaderpackInput>();
@@ -840,17 +852,17 @@ struct D3d12RenderBridge::Impl {
             input->rtv = makeHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
             device->CreateRenderTargetView(input->texture.Get(), nullptr, input->rtv->GetCPUDescriptorHandleForHeapStart());
             input->identity = target.identity;
-            currentInput = std::move(input);
+            cached = std::move(input);
         }
         {
             std::lock_guard cameraLock(cameraMutex);
             rec.shaderpackCamera = camera;
         }
-        rec.shaderpack = currentInput;
-        rec.summary.shaderpackInput = target;
-        if (!currentInput->initialized.load()) return;
-        rec.consumesInput = true;
-        auto* source = currentInput->texture.Get();
+        (trans ? rec.translucent : rec.shaderpack) = cached;
+        recordedTarget = target;
+        if (!cached->initialized.load()) return;
+        (trans ? rec.consumesTranslucent : rec.consumesInput) = true;
+        auto* source = cached->texture.Get();
         std::array barriers{transition(source, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
             transition(target.resource, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)};
         barriers[1].Transition.Subresource = 0;
@@ -862,7 +874,14 @@ struct D3d12RenderBridge::Impl {
         list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
         list->ResourceBarrier(2, barriers.data());
-        // No trailing clear: the export pass clears this texture at the start of every frame it runs, and a frame
+        if (payload == ShaderpackPayload::VoxyOpaque || trans) {
+            constexpr float empty[4]{};
+            // A skipped producer must invalidate the copied frame. Readers reject the whole
+            // pair on header mismatch, so there is no need to clear two full-resolution images.
+            constexpr D3D12_RECT headerPixel{0, 0, 1, 1};
+            list->ClearRenderTargetView(cached->rtv->GetCPUDescriptorHandleForHeapStart(), empty, 1, &headerPixel);
+        }
+        // Legacy path has no trailing clear: the export pass clears this texture at the start of every frame it runs, and a frame
         // without a producer clears it in the empty-input branch, so a full-size clear here only costs bandwidth.
     }
 
@@ -1119,7 +1138,7 @@ struct D3d12RenderBridge::Impl {
         }
 
         std::optional<SplicePlan> plan;
-        std::shared_ptr<ShaderpackInput> packInput;
+        std::shared_ptr<ShaderpackInput> packInput, packTranslucent;
         bool consumePackInput{};
         CameraState cam{};
         std::int64_t depthCameraQpc{};
@@ -1212,11 +1231,13 @@ struct D3d12RenderBridge::Impl {
                 if (plan->mode == RenderMode::ArkeShaderpack) {
                     const auto& record = state->recordings.at(state->listKey(lists[plan->insertBeforeIndex]));
                     packInput = record.shaderpack;
-                    consumePackInput = record.consumesInput;
+                    if (packInput->payload == ShaderpackPayload::VoxyOpaque) packTranslucent = record.translucent;
+                    consumePackInput = record.consumesInput && (!packTranslucent || record.consumesTranslucent);
                     // 适配包必须使用自己的采样视图；不能借别的深度通道的相机。
                     recordedCamera = record.shaderpackCamera;
                 } else {
                     state->currentInput.reset();
+                    state->currentTranslucent.reset();
                 }
                 // 使用选中深度批次的矩阵，不从提交时正在录制的下一帧重新取样。
                 const bool pairedCamera = recordedCamera && recordedCamera->inLevel &&
@@ -1387,9 +1408,10 @@ struct D3d12RenderBridge::Impl {
             const auto tileCountNow = ctx.renderer->tileCount();
             const bool hasDrawableLod = useV2ThisFrame ? (v2ResidentNow > 0) : (tileCountNow > 0);
             const bool canDrawThisFrame = hasDrawableLod && cam.drawLod && state->drawPermitted && state->requestedEpoch == cam.worldEpoch;
-            if (packInput && (!consumePackInput || !canDrawThisFrame)) {
+            if (packInput && (!consumePackInput || !canDrawThisFrame || (packTranslucent && !useV2ThisFrame))) {
                 constexpr float empty[4]{};
                 cmd->ClearRenderTargetView(packInput->rtv->GetCPUDescriptorHandleForHeapStart(), empty, 0, nullptr);
+                if (packTranslucent) cmd->ClearRenderTargetView(packTranslucent->rtv->GetCPUDescriptorHandleForHeapStart(), empty, 0, nullptr);
                 terrainWork = TerrainWork::Clear;
             } else if (canDrawThisFrame) {
                 // Create non-owning host RTV view.
@@ -1467,6 +1489,10 @@ struct D3d12RenderBridge::Impl {
                 render::FrameViewContext view{};
                 if (packInput) {
                     att.shaderpackTarget = packInput->texture.Get();
+                    if (packTranslucent) {
+                        att.shaderpackTranslucentTarget = packTranslucent->texture.Get();
+                        att.shaderpackTranslucentRtv = packTranslucent->rtv->GetCPUDescriptorHandleForHeapStart();
+                    }
                     att.shaderpackMaterialIds = packInput->payload == ShaderpackPayload::MaterialIds;
                 }
                 view.view = cam.view;
@@ -1628,6 +1654,7 @@ struct D3d12RenderBridge::Impl {
             patched.insert(patched.end(), lists + split, lists + count);
             origin(queue, static_cast<UINT>(patched.size()), patched.data());
             if (packInput) packInput->initialized.store(true);
+            if (packTranslucent) packTranslucent->initialized.store(true);
             {
                 std::lock_guard lock(gate);
                 if (auto* state = observer) state->lastTerrainWork = terrainWork;
@@ -1815,6 +1842,7 @@ bool D3d12RenderBridge::stop() noexcept {
         state.dsvs.clear();
         state.recordings.clear();
         state.currentInput.reset();
+        state.currentTranslucent.reset();
         state.listAliases.clear();
         state.swaps.clear();
         state.swapAliases.clear();

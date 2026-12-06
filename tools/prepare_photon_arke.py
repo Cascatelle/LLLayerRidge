@@ -609,24 +609,41 @@ FILES = {"include/lighting/diffuse_lighting.glsl", "include/misc/distant_water.g
          "program/c1_blend_layers.fsh", "program/c2_dof.fsh", "program/c4_taa_exposure.fsh"}
 
 
-def build_variant(original, output, *, legacy_materials=False):
+def build_variant(original, output, *, mode="voxy", legacy_materials=False):
     if output.exists() or original.resolve() == output.resolve():
         raise ValueError("Choose an unused output filename. The input pack is preserved.")
     with zipfile.ZipFile(original) as source:
         changes = {}
-        for suffix in FILES:
-            paths = [p for p in source.namelist() if p.endswith("shaders/" + suffix)]
-            if len(paths) != 1:
-                raise ValueError("Expected Photon 1.4 file " + suffix)
-            path = paths[0]
-            changes[path] = patch_shader(suffix, source.read(path).decode("utf-8").replace("\r\n", "\n"),
-                                         legacy_materials=legacy_materials).encode()
+        removed = set()
+        if mode == "legacy" or legacy_materials:
+            for suffix in FILES:
+                paths = [p for p in source.namelist() if p.endswith("shaders/" + suffix)]
+                if len(paths) != 1:
+                    raise ValueError("Expected Photon 1.4 file " + suffix)
+                path = paths[0]
+                changes[path] = patch_shader(suffix, source.read(path).decode("utf-8").replace("\r\n", "\n"),
+                                             legacy_materials=legacy_materials).encode()
+        elif mode == "voxy":
+            from photon_voxy import virtual_sources
+            [properties] = [p for p in source.namelist() if p.endswith("shaders/shaders.properties")]
+            prefix = properties[:-len("shaders.properties")]
+            native = {p[len(prefix):]: source.read(p).decode("utf-8-sig").replace("\r\n","\n")
+                      for p in source.namelist() if p.startswith(prefix) and
+                      p.endswith((".fsh",".vsh",".csh",".glsl","shaders.properties"))}
+            changes = {prefix+p: text.encode() for p,text in virtual_sources(native).items()}
+            # The compute companion moves with d4. Do not execute it at its former slot as well.
+            removed = {prefix+p for p in native if "/deferred4_" in p and p.endswith(".csh")}
+        else:
+            raise ValueError("Unknown Photon adapter mode: " + mode)
         with tempfile.NamedTemporaryFile(dir=output.parent, delete=False) as temp:
             filename = temp.name
         try:
             with zipfile.ZipFile(filename, "w", compression=zipfile.ZIP_DEFLATED) as target:
                 for entry in source.infolist():
-                    target.writestr(entry, changes.get(entry.filename) if entry.filename in changes else source.read(entry))
+                    if entry.filename not in removed:
+                        target.writestr(entry, changes.pop(entry.filename) if entry.filename in changes else source.read(entry))
+                for name,data in changes.items():
+                    target.writestr(name,data)
             # On Windows rename will also refuse a racing output file.
             os.rename(filename, output)
         finally:
@@ -637,6 +654,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("original", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--mode", choices=("voxy", "legacy"), default="voxy")
     parser.add_argument("--legacy-materials", action="store_true", help="Use the legacy clear signature for older 3LR releases")
     args = parser.parse_args()
-    build_variant(args.original, args.output, legacy_materials=args.legacy_materials)
+    build_variant(args.original, args.output, mode=args.mode, legacy_materials=args.legacy_materials)

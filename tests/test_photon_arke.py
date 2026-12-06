@@ -45,7 +45,11 @@ class PhotonPackTests(unittest.TestCase):
         cls.addClassCleanup(temp.cleanup)
         output = Path(temp.name) / "adapted.zip"
         original = Path(os.environ["PHOTON_14_ZIP"])
-        photon.build_variant(original, output)
+        photon.build_variant(original, output, mode="legacy")
+        dual = Path(temp.name) / "voxy.zip"
+        photon.build_variant(original, dual)
+        cls.dual = ZipFile(dual)
+        cls.addClassCleanup(cls.dual.close)
         cls.native = ZipFile(original)
         cls.addClassCleanup(cls.native.close)
         cls.adapted = ZipFile(output)
@@ -65,6 +69,45 @@ class PhotonPackTests(unittest.TestCase):
             shader = self.shader(self.adapted, "program/" + stage + ".fsh")
             self.assertIn(photon.BORDER_FOG_GLSL, shader)
             self.assertEqual(shader.count(f"horizonBorderFog({position}, direction_world)"), 1)
+
+    def test_virtual_voxy_passes_and_formats(self):
+        self.assertIsNone(self.dual.testzip())
+        buffers = self.shader(self.dual, "include/buffers.glsl")
+        for slot, fmt in ((15,"R32F"),(16,"RGBA16"),(17,"RGBA32F"),(18,"RGBA32F"),(19,"R32F"),(20,"R32F")):
+            self.assertIn(f"colortex{slot}Format = {fmt};", buffers)
+        self.assertIn("vec4(0.125, 0.25, 0.5, 0.0)", buffers)
+        self.assertIn("vec4(0.125, 0.25, 0.75, 0.0)", buffers)
+        self.assertNotRegex(self.shader(self.dual,"shaders.properties"), r"flip\.deferred\d*\.colortex1\s*=")
+        for world in ("world0","world-1","world1"):
+            for name, include in (("deferred","horizon/unpack"),("deferred1","d0_sky_map"),
+                                  ("deferred4","d3_ao"),("deferred5","d4_deferred_shading"),
+                                  ("composite","horizon_translucent"),("composite2","c1_blend_layers")):
+                self.assertIn(include, self.shader(self.dual,f"{world}/{name}.fsh"))
+        unpack = self.shader(self.dual,"include/horizon/unpack.glsl")
+        self.assertLess(unpack.index("gbuffer = texelFetch(colortex1"), unpack.index("if (!hbLayers"))
+        self.assertLess(unpack.index("opaqueDepth = translucentDepth = 1.0;"), unpack.index("if (!hbLayers"))
+        self.assertEqual(self.shader(self.dual,"include/lighting/diffuse_lighting.glsl"),
+                         self.shader(self.native,"include/lighting/diffuse_lighting.glsl"))
+        trans = self.shader(self.dual,"program/horizon_translucent.glsl")
+        self.assertIn("voxy_emitFragment(p)", trans)
+        self.assertIn("bed.w : hbRadius())-front.w", trans)
+        self.assertNotIn("horizonContactShadow", self.shader(self.dual,"program/d4_deferred_shading.fsh"))
+
+    def test_virtual_voxy_native_pass_order(self):
+        for world in ("world0", "world-1", "world1"):
+            wrappers = re.compile(re.escape(self.prefix + world) + r"/(deferred|composite)(\d*)(_\w+)?\.(fsh|vsh|csh)$")
+            expected = {self.prefix + world + "/" + group + "." + stage
+                        for group in ("deferred","composite") for stage in ("fsh","vsh")}
+            for filename in self.native.namelist():
+                match = wrappers.fullmatch(filename)
+                if match:
+                    group, index, suffix, stage = match.groups()
+                    dest = f"{self.prefix}{world}/{group}{int(index or 0)+1}{suffix or ''}.{stage}"
+                    expected.add(dest)
+                    source = self.dual.read(dest).decode().replace("\r\n","\n")
+                    source = source.replace("#version 400 compatibility\n#define VOXY", "#version 400 compatibility")
+                    self.assertEqual(source, self.native.read(filename).decode().replace("\r\n","\n"), filename)
+            self.assertEqual(expected, {n for n in self.dual.namelist() if wrappers.fullmatch(n)})
 
     def test_photon_material_table_and_opt_in(self):
         raw = self.shader(self.native, "block.properties")

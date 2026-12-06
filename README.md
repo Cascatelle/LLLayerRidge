@@ -75,7 +75,11 @@ LLLayerRidge（3LR）在 Minecraft 基岩版的原版视距之外绘制地形和
 py -3 tools/prepare_photon_arke.py photon_v1.4.zip Photon-v1.4-LLLayerRidge.zip
 ```
 
-新版生成器默认启用单纹理完整材质 ID。新包用 `(0.125, 0.375, 0.5, 0)` 请求数据，帧头第 5 个像素为 `(1, 0, 0, -2048)` 时，`colortex15.z` 非负表面的低 8 位直接对应 Photon 的 `material_mask`。高草下半与上半分别为 3、4，树叶为 5，点亮的光源统一为 36，铁、金和下界合金装饰块为 13。水面沿用负值编码。旧包的清屏色 `(0.125, 0.25, 0.5, 0)` 仍请求旧分类。给旧版 3LR 制包时，在生成命令末尾加 `--legacy-materials`。
+默认生成适用于 Arke 0.1.9 的双纹理 Voxy 包。Photon 保留 `colortex15` 合并深度和 `colortex16` 水体材质。3LR 分别向 `colortex17`、`18` 导出不透明地形和透明表面，保留水底、水面各自的线性深度。Photon 使用原生 Voxy 材质、云、AO、水反射和 TAA。`colortex19`、`20` 分别保存重投影后的不透明深度与最前表面深度。按 F9 关闭时，解包阶段逐通道复制原版 G-Buffer，并将这两张深度图置为 1。
+
+双纹理协议只在 `colortex17 main` 和 `colortex18 main` 分别以 `(0.125, 0.25, 0.5, 0)`、`(0.125, 0.25, 0.75, 0)` 清屏时启用。两张 RGBA32F 的 R 通道保存 RGB24，G 通道从低到高保存八面体法线的两个字节、4 位天光和 4 位方块光。B 通道从低到高保存材质 ID、AO（透明层为 alpha）和标志字节。A 通道保存以格为单位的线性轴向深度。第 0 行前五个像素是两张图共用的帧头，依次保存半径、裁剪空间 X/Y/W 三个轴以及 `(2, 上一帧半径, 帧序号, -4096)`。解包使用 Arke 默认的附件翻页。
+
+已有单纹理包继续按原清屏色识别。要生成上一版完整材质 ID 的单纹理包，使用 `--mode legacy`。为仅识别最早单魔数的 3LR 版本制包，使用 `--legacy-materials`。
 
 内置表从 Photon 1.4 的现代 `block.properties` 生成，记录具体方块名和可用的上下半、轴向、点亮状态。开发者可用 `py -3 tools/import_photon_materials.py photon_v1.4.zip src/lod_core/src/photon_materials.inc` 重新生成后编译。基岩版名称别名和上述类别约定在 `photon_material.cpp` 中处理。升级后，网格页会从已有体素记录按需重建。
 
