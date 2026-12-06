@@ -323,6 +323,10 @@ void VoxelStream::changed(std::span<const Key> keys, const Camera* generatedNear
                 refresh(parent);
         }
         for (unsigned face = 0; face < 6; ++face) refresh(neighbor(key, face));
+        if (key.lod <= 1) {
+            for (unsigned xFace : {0u,1u}) for (unsigned zFace : {4u,5u})
+                refresh(neighbor(neighbor(key,xFace),zFace));
+        }
     }
 }
 

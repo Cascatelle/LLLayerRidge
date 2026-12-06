@@ -86,14 +86,15 @@ public:
         const auto it = nativeModels->models.find(key);
         return it == nativeModels->models.end() ? nullptr : &it->second;
     }
+    [[nodiscard]] std::uint32_t snowyGrassFace() const noexcept { return snowyGrassFace_; }
     void replaceOverrides(Table overrides);
     [[nodiscard]] const auto& atlas() const noexcept { return atlas_; }
 
 private:
     std::shared_ptr<const FaceTextureAtlas> atlas_;
     std::map<std::string, std::uint32_t, std::less<>> waterColors_;
-    // Fallback biome grass color -> sampled color at that biome's climate coordinates.
-    std::map<std::uint32_t, std::uint32_t> grassColors_;
+    std::vector<std::array<std::uint32_t,3>> biomeColors_;
+    std::uint32_t snowyGrassFace_{};
     std::uint32_t lilyPadTint_{0x208030}; // Vanilla terrain atlas tint for waterlily.
     std::array<std::uint32_t,8> wheatFaces_{};
     Table defaults_;

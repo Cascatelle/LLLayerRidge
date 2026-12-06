@@ -1,3 +1,4 @@
+#include "biome_climate.hpp"
 #include "horizon/lod_core/color_lut.hpp"
 #include "block_models.hpp"
 #include <nlohmann/json.hpp>
@@ -367,7 +368,9 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
     struct ImageSource { fs::path path; std::string entry; std::size_t layer; };
     std::map<std::string, ImageSource> sources;
     waterColors_.clear();
-    grassColors_.clear();
+    biomeColors_.clear();
+    for (const auto& climate : detail::biomeClimates) biomeColors_.push_back(climate.fallback);
+    snowyGrassFace_ = 0;
     lilyPadTint_ = 0x208030;
     wheatFaces_.fill(0);
     for (const auto& layer : layers) {
@@ -379,6 +382,8 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
                     auto resolved = textureKey(textureName(variants));
                     if (resolved.empty()) continue;
                     opaquePaths.erase(id);
+                    if (id == "grass_side" && variants.is_array() && variants.size() >= 17)
+                        paths["horizon:snowed_side"] = textureKey(textureName(variants.back()));
                     if (variants.is_array()) {
                         // Legacy atlases group species. Match the opaque image to this species' texture.
                         for (const auto& variant : variants) {
@@ -468,35 +473,31 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
     for (std::size_t layerIndex = 0; layerIndex < layers.size(); ++layerIndex) {
         const auto& layer = layers[layerIndex];
         const Archive colormaps(layer / "__brarchive" / "textures" / "colormap.brarchive");
-        auto looseGrass = read(layer / "textures" / "colormap" / "grass.png");
-        std::span<const unsigned char> grass = looseGrass;
-        if (grass.empty()) {
-            const auto entry = colormaps.entries.find("grass.png");
-            if (entry != colormaps.entries.end()) grass = entry->second;
-        }
-        int w{}, h{}, channels{};
-        if (!grass.empty() && stbi_info_from_memory(grass.data(), static_cast<int>(grass.size()), &w, &h, &channels)
-            && w == 256 && h == 256) {
+        for (const std::string_view file : {"grass.png", "foliage.png", "dry_foliage.png", "swamp_grass.png",
+                                            "swamp_foliage.png", "mangrove_swamp_foliage.png"}) {
+            const auto loose = read(layer / "textures" / "colormap" / file);
+            std::span<const unsigned char> data = loose;
+            if (data.empty()) {
+                const auto entry = colormaps.entries.find(file);
+                if (entry == colormaps.entries.end()) continue;
+                data = entry->second;
+            }
+            int w{}, h{}, channels{};
+            if (!stbi_info_from_memory(data.data(), static_cast<int>(data.size()), &w, &h, &channels)
+                || w != 256 || h != 256) continue;
             std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
-                stbi_load_from_memory(grass.data(), static_cast<int>(grass.size()), &w, &h, &channels, 3), stbi_image_free);
-            if (pixels) {
-                const auto sample = [&](unsigned fallback, float temperature, float rainfall) {
-                    const unsigned x = static_cast<unsigned>(255 * (1 - temperature));
-                    const unsigned y = static_cast<unsigned>(255 * (1 - rainfall * temperature));
-                    const auto* c = pixels.get() + 3 * (256 * y + x);
-                    grassColors_[fallback] = (unsigned(c[0]) << 16) | (unsigned(c[1]) << 8) | c[2];
-                };
-                sample(0x91bd59, 0.8F, 0.4F);   // plains
-                sample(0xbfb755, 1.0F, 0.0F);   // dry climate
-                sample(0x79b453, 0.7F, 0.8F);   // forest
-                sample(0x88bb67, 0.6F, 0.6F);   // birch forest
-                sample(0x59c93c, 0.95F, 0.9F);  // jungle
-                sample(0x82b772, 0.5F, 0.8F);   // meadow
-                sample(0x80a58b, 0.25F, 0.8F);  // taiga / snow
-                // Roofed forest uses the forest climate texel with shaded grass.
-                const unsigned forest = grassColors_.at(0x79b453);
-                grassColors_[0x527a40] = ((forest & 0xfefefeU) + 0x28340aU) >> 1;
-                // Cherry grove supplies a fixed grass tint (#b6db61), independent of grass.png.
+                stbi_load_from_memory(data.data(), static_cast<int>(data.size()), &w, &h, &channels, 3), stbi_image_free);
+            if (!pixels) continue;
+            for (std::size_t i = 0; i < biomeColors_.size(); ++i) {
+                const auto& climate = detail::biomeClimates[i];
+                const unsigned x = static_cast<unsigned>(255 * (1 - climate.temperature));
+                const unsigned y = static_cast<unsigned>(255 * (1 - climate.temperature * climate.downfall));
+                const auto* c = pixels.get() + 3 * (256 * y + x);
+                const unsigned rgb = (unsigned(c[0]) << 16) | (unsigned(c[1]) << 8) | c[2];
+                for (unsigned channel = 0; channel < 3; ++channel)
+                    if (climate.maps[channel] == file)
+                        biomeColors_[i][channel] = channel == 0 && climate.shadedGrass
+                            ? ((rgb & 0xfefefeU) + 0x28340aU) >> 1 : rgb;
             }
         }
         const auto archivePath = layer / "__brarchive" / "textures" / "blocks.brarchive";
@@ -537,6 +538,19 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
     Table table;
     auto atlas = std::make_shared<FaceTextureAtlas>();
     std::map<std::tuple<std::string, std::string, std::optional<std::string>>, std::uint32_t> indices;
+    for (const auto& [id, texture] : {std::pair{"pink_petals", "pink_petals"}, {"wildflowers", "wildflowers"},
+                                          {"leaf_litter", "leaf_litter"}, {"pale_moss_carpet", "pale_moss_block"},
+                                          {"moss_carpet", "moss_block"}}) {
+        auto [it, fresh] = faces.try_emplace("minecraft:" + std::string(id));
+        if (fresh) it->second.fill(texture);
+    }
+    const auto snowPath = paths.contains("grass_side_snowed") ? paths.at("grass_side_snowed")
+        : paths.contains("horizon:snowed_side") ? paths.at("horizon:snowed_side") : "textures/blocks/grass_side_snowed";
+    if (const auto snow = samples.find(snowPath);
+        snow != samples.end()) {
+        atlas->faces.push_back(snow->second.front().mips);
+        snowyGrassFace_ = static_cast<std::uint32_t>(atlas->faces.size());
+    }
     if (faces.contains("minecraft:grass")) faces.try_emplace("minecraft:grass_block", faces.at("minecraft:grass"));
     if (faces.contains("minecraft:short_grass")) faces.try_emplace("minecraft:tallgrass", faces.at("minecraft:short_grass"));
     if (auto flower=faces.find("minecraft:chorus_flower"); flower!=faces.end() && paths.contains("horizon:dead_chorus"))
@@ -624,6 +638,8 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
                 if (id.find("azalea") == std::string::npos && id != "minecraft:cherry_leaves" && id != "minecraft:pale_oak_leaves") texture |= kFaceTint;
             }
             if (isGrassPlant(id) || isReeds(id) || id == "minecraft:waterlily") texture |= kFaceTint | kFaceCutout;
+            if (isGroundCover(id)) texture |= kFaceCutout;
+            if (id == "minecraft:leaf_litter") texture |= kFaceTint;
             if (id == "minecraft:ladder" || id == "minecraft:iron_bars" || isTrapdoor(id) || isChain(id) || isSingleFlower(id) || id == "minecraft:kelp" ||
                 id == "minecraft:kelp_plant" || id == "minecraft:seagrass" || id == "minecraft:tall_seagrass")
                 texture |= kFaceCutout;

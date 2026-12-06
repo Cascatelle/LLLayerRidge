@@ -81,6 +81,14 @@ inline bool isLeafBlock(std::string_view name) noexcept {
            name == "minecraft:leaves" || name == "minecraft:leaves2";
 }
 
+inline bool isGroundCover(std::string_view name) noexcept {
+    return name == "minecraft:pink_petals" || name == "minecraft:wildflowers" || name == "minecraft:leaf_litter" ||
+           name == "minecraft:moss_carpet" || name == "minecraft:pale_moss_carpet";
+}
+inline bool biomeTintedLeaves(std::string_view name) noexcept {
+    return isLeafBlock(name) && name.find("azalea") == name.npos && name != "minecraft:pale_oak_leaves" &&
+           name != "minecraft:cherry_leaves" && name != "minecraft:spruce_leaves" && name != "minecraft:birch_leaves";
+}
 inline bool isGrassPlant(std::string_view name) noexcept {
     return name == "minecraft:short_grass" || name == "minecraft:tallgrass" || name == "minecraft:fern" ||
            name == "minecraft:tall_grass" || name == "minecraft:large_fern";
@@ -221,7 +229,7 @@ inline std::uint8_t staticModelShape(std::string_view name) noexcept {
     if (name == "minecraft:seagrass" || name == "minecraft:tall_seagrass") return kSeagrassShape;
     if (name == "minecraft:glass_pane" || name == "minecraft:stained_glass_pane" || name.ends_with("_stained_glass_pane")) return 0xd0;
     if (name == "minecraft:iron_bars") return 0xd1;
-    if (name == "minecraft:carpet" || name.ends_with("_carpet")) return 0xd2;
+    if (isGroundCover(name) || name == "minecraft:carpet" || name.ends_with("_carpet")) return 0xd2;
     if (isSingleFlower(name)) return 0xc0;
     return 0;
 }

@@ -1064,6 +1064,198 @@ void testFrameProbe() {
           dropped.at("evictedRecords") == 0, "actual recording drops mark a capture incomplete");
 }
 
+void testBiomeAppearance() {
+    namespace fs = std::filesystem;
+    using namespace horizon::lod::v2;
+    const auto root = fs::temp_directory_path() / ("3lr-biomes-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct Cleanup { fs::path dir; ~Cleanup() { std::error_code ec; fs::remove_all(dir,ec); } } cleanup{root};
+    const auto maps = root/"textures/colormap";
+    fs::create_directories(maps);
+    const auto png = fs::path(__FILE__).parent_path().parent_path()/"fixtures/biome-coordinates.png";
+    fs::copy_file(png, maps/"grass.png");
+    ColorLut colors;
+    colors.loadResourcePack(root);
+    const auto grassOnly = colors.meshFingerprint();
+    // One archive entry, same coordinate-labelled PNG. Foliage must be read independently of grass.
+    const auto archives = root/"__brarchive/textures";
+    fs::create_directories(archives);
+    {
+        std::array<unsigned char,272> header{};
+        const auto put = [&](int at, std::uint32_t n) {
+            for (int b=0; b<4; ++b) header[at+b] = static_cast<unsigned char>(n >> (8*b));
+        };
+        put(0,0xb125277d); put(4,0x267052a0); put(8,1); put(12,1);
+        const std::string name = "foliage.png";
+        header[16] = static_cast<unsigned char>(name.size());
+        std::copy(name.begin(),name.end(),header.begin()+17);
+        put(268,static_cast<unsigned>(fs::file_size(png)));
+        std::ofstream archive(archives/"colormap.brarchive",std::ios::binary);
+        archive.write(reinterpret_cast<const char*>(header.data()),header.size());
+        archive << std::ifstream(png,std::ios::binary).rdbuf();
+    }
+    colors.loadResourcePack(root);
+    check(colors.meshFingerprint() != grassOnly, "Archive-only foliage palette participates in the mesh fingerprint");
+    const auto rgb = [&](std::string_view material, std::string_view biome) {
+        unsigned value = 0;
+        for (float c : colors.tinted(material,biome).textureTint) {
+            const float s = c <= 0.0031308F ? 12.92F*c : 1.055F*std::pow(c,1/2.4F)-0.055F;
+            value = (value<<8) | static_cast<unsigned>(std::lround(255*s));
+        }
+        return value;
+    };
+    for (auto mat : {"minecraft:grass_block","minecraft:oak_leaves"}) {
+        for (auto name : {"windswept_forest","windswept_hills","extreme_hills","stony_shore"})
+            check(rgb(mat,name)==0xccef40,"Windy forest must sample the hills texel");
+        check(rgb(mat,"forest")==0x4c7040 && rgb(mat,"grove")==0xffff40 && rgb(mat,"stony_peaks")==0x00b240,
+              "Forest, grove and stony peaks climate coordinates");
+        check(rgb(mat,"cherry_grove")==0xb6db61,"Fixed cherry grove tint");
+    }
+    check(rgb("minecraft:grass_block","badlands")==0x90814d && rgb("minecraft:oak_leaves","mesa")==0xaea42a,
+          "Badlands uses its own fixed palette");
+    check(rgb("minecraft:short_grass","mangrove_swamp")==rgb("minecraft:short_grass","swamp") &&
+          rgb("minecraft:oak_leaves","mangrove_swamp")!=rgb("minecraft:oak_leaves","swamp"),"Swamp map selection");
+    for (auto species : {"spruce_leaves","birch_leaves","cherry_leaves","pale_oak_leaves","azalea_leaves"})
+        check(rgb("minecraft:"+std::string(species),"grove")==rgb("minecraft:"+std::string(species),"forest"),
+              "Fixed species cannot pick up biome tint");
+
+    const auto blocks = root/"textures/blocks";
+    fs::create_directories(blocks);
+    const std::array<unsigned char,22> white{0,0,2,0,0,0,0,0,0,0,0,0,1,0,1,0,32,40,255,255,255,255};
+    std::ofstream(blocks/"grass_side_snowed.tga",std::ios::binary)
+        .write(reinterpret_cast<const char*>(white.data()),white.size());
+    colors.loadResourcePack(root);
+    check(colors.snowyGrassFace()!=0,"Snowed grass texture must resolve without a blocks.json entry");
+    auto grass = colors.lookup("minecraft:grass_block");
+    grass.faces.fill(31 | kFaceTint | kFaceTintMask);
+    grass.faces[3] = 32 | kFaceTint;
+    colors.replaceOverrides({{"minecraft:grass_block",grass}});
+
+    OwnedVoxelNode west;
+    west.materialPalette.push_back("minecraft:grass_block");
+    west.voxels.resize(kNodeVoxelCount);
+    for (unsigned x=0;x<32;++x) for (unsigned z=0;z<32;++z) west.voxels[voxelIndex(x,4,z)].materialId=1;
+    for (unsigned lod : {0u,1u}) {
+        west.key.lod=static_cast<std::uint8_t>(lod);
+        QuadStyleTable styles;
+        const auto uniform=buildNodeQuadMesh(west.view(),colors,styles);
+        unsigned tops=0;
+        for (auto packed : uniform.channels[0]) {
+            const auto q=unpackQuad(packed);
+            if (q.face!=FaceDir::PosY) continue;
+            ++tops;
+            check(q.width==(lod ? 16 : 32) && q.height==q.width,"Uniform grass merges to its octant boundary");
+        }
+        check(tops==(lod ? 4u : 1u) && styles.entries().size()==2,"Uniform grass has no derived styles");
+        auto east=west;
+        east.biomePalette={"minecraft:grove"};
+        const auto seam=[&](OwnedVoxelNode& a,const OwnedVoxelNode& b,unsigned face,unsigned edge) {
+            auto view=a.view(), next=b.view();
+            view.neighbors[face]=&next; view.neighborState[face]=BoundaryState::Occupied;
+            const auto mesh=buildNodeQuadMesh(view,colors,styles);
+            for (auto packed : mesh.channels[0]) {
+                const auto q=unpackQuad(packed);
+                if (q.face!=FaceDir::PosY || q.x!=edge || q.z!=12) continue;
+                const auto& style=styles.entries()[q.styleId];
+                check(q.width==1 && q.height==1 && style.faceTextures[3]==grass.faces[3] &&
+                      style.channelAndFlags==(kStyleFlagNaturalTerrain|kStyleFlagWaterCorners)<<8,
+                      "Only boundary grass splits, retaining the grass top and opaque pass");
+                return style.faceTextures[edge==31 ? 2 : 0];
+            }
+            throw std::runtime_error("Missing grass boundary top");
+        };
+        check(seam(west,east,1,31)==seam(east,west,0,0),"Adjacent nodes share the same corner samples");
+        const auto base=styles.intern("minecraft:oak_leaves","minecraft:plains",0,colors);
+        const auto corner=styles.topCornerStyle(base,{1,2,3,4}), averaged=styles.tintedStyle(base,0xabcdef);
+        check(styles.entries()[corner].shaderpackMaterialId()==5 && styles.entries()[averaged].shaderpackMaterialId()==5 &&
+              averaged==styles.tintedStyle(base,0xffabcdef) &&
+              averaged==styles.topCornerStyle(base,{0xffabcdef,0xe0abcdef,0x04abcdef,0xabcdef}),"Both tint paths preserve nonzero Photon material ID and deduplicate");
+    }
+    for (auto mat : {"minecraft:grass_block","minecraft:oak_leaves","minecraft:fern","minecraft:reeds"}) {
+        OwnedVoxelNode page;
+        page.materialPalette.push_back(mat);
+        page.biomePalette.push_back("minecraft:grove");
+        page.voxels.resize(kNodeVoxelCount);
+        for (unsigned x=14;x<=16;++x) for (unsigned z=7;z<=9;++z)
+            page.voxels[voxelIndex(x,4,z)].biomeId=x==16;
+        page.voxels[voxelIndex(15,4,8)].materialId=1;
+        QuadStyleTable styles;
+        const auto base=styles.intern(mat,"minecraft:plains",0,colors);
+        const auto original=styles.entries()[base];
+        const auto mesh=buildNodeQuadMesh(page.view(),colors,styles);
+        const bool isGrass=std::string_view{mat}=="minecraft:grass_block";
+        const auto& quads=mesh.channels[unsigned(isGrass ? MaterialChannel::Opaque : MaterialChannel::Cutout)];
+        bool blended=false;
+        for (auto packed : quads) {
+            const auto q=unpackQuad(packed);
+            if (q.face==FaceDir::PosY || q.face==FaceDir::NegY) continue;
+            const auto& style=styles.entries()[q.styleId];
+            check(style.shaderpackMaterialId()==original.shaderpackMaterialId(),"Averaged foliage retains Photon ID");
+            blended |= (style.textureTintRgb & 0xffffff)!=(original.textureTintRgb & 0xffffff);
+        }
+        check(blended,"Biome boundary should blend the grass fringe, leaves and crossed plant sprites");
+    }
+    for (auto cap : {"minecraft:snow_layer","minecraft:snow","minecraft:snow_block","minecraft:powder_snow"}) {
+        for (unsigned y : {8u,31u}) {
+            OwnedVoxelNode page, above;
+            page.materialPalette={"minecraft:air","minecraft:grass_block",cap};
+            above.materialPalette=page.materialPalette;
+            page.voxels.resize(kNodeVoxelCount); above.voxels.resize(kNodeVoxelCount);
+            for (unsigned x : {7u,8u}) {
+                page.voxels[voxelIndex(x,y,8)].materialId=1;
+                (y==31 ? above : page).voxels[voxelIndex(x,(y+1)%32,8)].materialId=2;
+            }
+            auto view=page.view(), next=above.view();
+            view.neighbors[3]=&next; view.neighborState[3]=BoundaryState::Occupied;
+            QuadStyleTable styles;
+            const auto mesh=buildNodeQuadMesh(view,colors,styles);
+            unsigned walls=0;
+            for (auto packed : mesh.channels[0]) {
+                const auto q=unpackQuad(packed);
+                if (q.y!=y || q.face==FaceDir::NegY || q.face==FaceDir::PosY) continue;
+                const auto& style=styles.entries()[q.styleId];
+                check(style.faceTextures[unsigned(q.face)]==colors.snowyGrassFace() && style.faceTextures[3]==grass.faces[3],
+                      "Snow switches only the lateral texture; no grass tint mask");
+                ++walls;
+            }
+            check(walls==4,"Adjacent snowy sides still merge");
+        }
+    }
+}
+
+void testGroundCover() {
+    using namespace horizon::lod::v2;
+    for (auto name : {"pink_petals","wildflowers","leaf_litter","moss_carpet","pale_moss_carpet"}) {
+        OwnedVoxelNode page;
+        const std::string id="minecraft:"+std::string(name);
+        page.materialPalette={"minecraft:air","minecraft:grass_block",id};
+        page.voxels.resize(kNodeVoxelCount);
+        page.voxels[voxelIndex(4,2,4)].materialId=1;
+        page.voxels[voxelIndex(4,3,4)].materialId=2; // Old recording without a shape byte.
+        QuadStyleTable styles;
+        const auto mesh=buildNodeQuadMesh(page.view(),ColorLut{},styles);
+        check(std::ranges::any_of(mesh.channels[0],[](auto q){return unpackQuad(q).face==FaceDir::PosY;}),
+              "Cutout cover must preserve the grass beneath its transparent texels");
+        const auto& quads=mesh.channels[unsigned(MaterialChannel::Cutout)];
+        check(!quads.empty(),"Missing cutout ground cover");
+        for (auto q : quads) {
+            const auto& style=styles.entries()[unpackQuad(q).styleId];
+            check(style.boxMinMax==packBoxSixteenths(0,0,0,16,1,16),"Ground cover must be one sixteenth tall");
+            if (!id.ends_with("carpet")) check(style.shaderpackMaterialId()==15,"Photon ground cover material");
+        }
+        VoxelNode leaf;
+        leaf.materialPalette=page.materialPalette;
+        leaf.palette={{.materialId=1},{.materialId=2}};
+        leaf.bits=1; leaf.words.assign(kNodeVoxelCount/64,0);
+        const auto pos=voxelIndex(0,1,0);
+        leaf.words[pos/64]|=std::uint64_t{1} << (pos%64);
+        for (int lod=1;lod<=2;++lod) {
+            leaf=downsample(parentKey(leaf.key),std::array<const VoxelNode*,8>{&leaf},1);
+            check(leaf.materialPalette.at(leaf.at(0,0,0).materialId)=="minecraft:grass_block","Sparse cover cannot replace grass");
+        }
+    }
+}
+
 void testExposedCoarseSurfaces() {
     using namespace horizon::lod::v2;
     VoxelNode leaf;
@@ -1489,6 +1681,9 @@ int main() {
         testScheduler();
         testFrameProbe();
         horizon::tests::testVoxelRay();
+        testBiomeAppearance();
+        testGroundCover();
+        std::cout << "PASS biome colormaps, shared tints, snowy grass and cutout ground cover\n";
         testExposedCoarseSurfaces();
         std::cout << "PASS exposed grass, sand, snow and canopy during voxel downsampling\n";
         testWaterHeightAcrossLods();

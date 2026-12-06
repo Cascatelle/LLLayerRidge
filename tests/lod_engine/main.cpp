@@ -1887,13 +1887,13 @@ void testResourceColors(const fs::path& root) {
     // Single-pixel climate swatches distinguish each biome's temperature/rainfall coordinates.
     constexpr unsigned char climatePng[] = {
         137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 1, 0,
-        0, 0, 1, 0, 8, 0, 0, 0, 0, 121, 25, 247, 186, 0, 0, 0, 98, 73, 68, 65,
-        84, 120, 218, 237, 208, 65, 17, 0, 0, 4, 0, 65, 37, 149, 84, 146, 175, 81, 193, 110,
-        131, 187, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 1, 0, 8, 0, 0, 0, 0, 121, 25, 247, 186, 0, 0, 0, 100, 73, 68, 65,
+        84, 120, 218, 237, 208, 65, 1, 0, 48, 8, 196, 176, 51, 137, 133, 137, 195, 36, 252, 103,
+        129, 196, 65, 155, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        128, 39, 202, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 216, 210, 2, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 142, 126, 222, 63, 112, 3, 1, 255, 107,
-        241, 85, 68, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 220, 211, 22, 0, 0, 64, 202, 2,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 62, 115, 59, 255, 45, 162, 102, 2,
+        101, 209, 44, 252, 8, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
     };
     const auto climate = root / "climate-overlay";
     fs::create_directories(climate / "textures/colormap");
@@ -1913,7 +1913,7 @@ void testResourceColors(const fs::path& root) {
         }
         return rgb;
     };
-    check(grassRgb("meadow") == 0xaaaaaa && grassRgb("taiga") == 0x555555 && grassRgb("snowy_plains") == 0x555555,
+    check(grassRgb("meadow") == 0xaaaaaa && grassRgb("taiga") == 0x555555 && grassRgb("snowy_plains") == 0x666666,
           "Meadow and taiga/snow grass must sample their own climate texels");
     check(grassRgb("dark_forest") == 0x141a05 && grassRgb("roofed_forest") == 0x141a05,
           "Dark forest grass must use the shaded forest climate texel");

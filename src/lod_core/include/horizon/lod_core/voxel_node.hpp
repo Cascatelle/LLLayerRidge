@@ -62,6 +62,7 @@ struct VoxelNode {
 struct NodeNeighbors {
     std::array<const VoxelNode*, 6> faces{};
     std::uint8_t presentMask{};
+    std::array<const VoxelNode*,4> biomeDiagonals{};
 };
 
 struct VoxelRead {

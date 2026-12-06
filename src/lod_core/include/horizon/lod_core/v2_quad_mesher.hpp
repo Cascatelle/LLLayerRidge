@@ -113,6 +113,7 @@ struct VoxelNodeView {
         BoundaryState::KnownAir, BoundaryState::KnownAir, BoundaryState::KnownAir};
     std::array<const VoxelNodeView*, 6> neighbors{};
     const VoxelNode* packed{}; // Optional palette-compressed source, valid for this mesh build.
+    std::array<const VoxelNode*,4> biomeDiagonals{}; // XZ --, +-, -+, ++; only used at LOD 0/1.
 };
 
 // 8-byte compact quad shared bit-for-bit with v2_quad_render.hlsl.
@@ -202,7 +203,8 @@ inline constexpr std::uint32_t kStyleFlagWater = 1U << 0U;
 inline constexpr std::uint32_t kStyleFlagCutout = 1U << 1U;
 inline constexpr std::uint32_t kStyleFlagTranslucent = 1U << 2U;
 inline constexpr std::uint32_t kStyleFlagEmissive = 1U << 4U; // Bits 20..23 in channelAndFlags hold the level.
-inline constexpr std::uint32_t kStyleFlagWaterCorners = 1U << 6U;
+inline constexpr std::uint32_t kStyleFlagTopCornerTints = 1U << 6U;
+inline constexpr std::uint32_t kStyleFlagWaterCorners = kStyleFlagTopCornerTints;
 inline constexpr std::uint32_t kStyleFlagGrass = 1U << 8U;
 // Authored face: slots 0..3 store XYZ in signed-offset ten-bit sixteenths,
 // slot 4 the normal, slot 5 the texture. boxMinMax / textureTintRgb store four UV pairs.
@@ -219,7 +221,7 @@ inline constexpr std::uint32_t kStyleFlagNonFullBox = 1U << 3U;
 //   minX[0..3], minY[4..7], minZ[8..11], maxX_m1[12..15], maxY_m1[16..19], maxZ_m1[20..23]
 //   where maxCoord = (max_m1 + 1) / 16.0 (full block = min 0, max_m1 15 -> 0x00FFF000).
 struct GpuQuadStyle {
-    std::array<std::uint32_t, 6> faceTextures{}; // -X,+X,-Y,+Y,-Z,+Z. WaterCorners stores RGB in slots 0,1,2,4.
+    std::array<std::uint32_t, 6> faceTextures{}; // -X,+X,-Y,+Y,-Z,+Z. TopCornerTints stores RGB in slots 0,1,2,4.
     std::uint32_t channelAndFlags{};             // low 2 bits = MaterialChannel, bits 8 and above = kStyleFlag*
     std::uint32_t boxMinMax{0x00FFF000U};
     std::array<float, 4> topColor{1, 1, 1, 1};   // Linear RGB + straight alpha
@@ -272,7 +274,11 @@ public:
     std::uint32_t internResident(const GpuQuadStyle& style);
 
     std::uint16_t boxStyle(std::uint16_t base, std::uint32_t box);
-    std::uint16_t waterTopStyle(std::uint16_t base, const std::array<std::uint32_t,4>& cornerTints);
+    std::uint16_t tintedStyle(std::uint16_t base, std::uint32_t tint);
+    std::uint16_t topCornerStyle(std::uint16_t base, const std::array<std::uint32_t,4>& cornerTints);
+    std::uint16_t waterTopStyle(std::uint16_t base, const std::array<std::uint32_t,4>& cornerTints) {
+        return topCornerStyle(base,cornerTints);
+    }
     [[nodiscard]] std::span<const GpuQuadStyle> entries() const noexcept { return entries_; }
     [[nodiscard]] std::uint64_t version() const noexcept { return version_; }
 
@@ -297,7 +303,7 @@ private:
     std::uint16_t append(const GpuQuadStyle& style);
 
     std::map<std::pair<std::uint16_t,std::uint32_t>,std::uint16_t> boxStyles_;
-    std::map<std::array<std::uint32_t,5>,std::uint16_t> waterStyles_;
+
     std::vector<GpuQuadStyle> entries_;
     std::unordered_map<StyleKey, std::uint16_t, StyleKeyHash> lookup_;
     std::unordered_map<GpuQuadStyle, std::uint32_t, RawStyleHash, RawStyleEqual> rawIndex_;

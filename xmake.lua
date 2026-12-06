@@ -196,6 +196,7 @@ target("rd_bridge_probe")
 target_end()
 
 target("lod_core_tests")
+    set_rundir(os.projectdir())
     set_kind("binary")
     add_deps("lod_core", "rd_bridge_probe")
     add_files("tests/lod_core/main.cpp")

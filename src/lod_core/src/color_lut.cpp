@@ -1,3 +1,4 @@
+#include "biome_climate.hpp"
 #include "horizon/lod_core/color_lut.hpp"
 #include "block_light.hpp"
 #include "photon_material.hpp"
@@ -163,7 +164,7 @@ ColorLut::ColorLut()
         add(name, 0x79a753, 0x79a753);
     for (const auto name : {
         "double_plant",
-        "leaf_litter", "bush", "firefly_bush", "wildflowers", "pink_petals",
+        "bush", "firefly_bush",
         "poppy", "dandelion", "yellow_flower", "red_flower", "blue_orchid", "allium",
         "azure_bluet", "red_tulip", "orange_tulip", "white_tulip", "pink_tulip",
         "oxeye_daisy", "cornflower", "lily_of_the_valley", "sunflower", "lilac",
@@ -171,12 +172,16 @@ ColorLut::ColorLut()
         "glow_lichen", "vine", "hanging_roots", "sculk_vein", "cocoa", "web",
         "torch", "wall_torch", "soul_torch", "rail", "golden_rail",
         "detector_rail", "activator_rail", "wooden_button", "stone_button",
-        "lever", "moss_carpet", "small_amethyst_bud", "medium_amethyst_bud",
+        "lever", "small_amethyst_bud", "medium_amethyst_bud",
         "large_amethyst_bud", "amethyst_cluster", "pointed_dripstone"
     }) {
         add(name, 0, 0, SpanFlags::None, 0.0F);
     }
     add("glass_pane", 0xb4dae5, 0x98c1c9, SpanFlags::Translucent, 0.32F);
+    add("pink_petals", 0xeaa1bc, 0xd890a9);
+    add("wildflowers", 0xe8c54c, 0xcfad42);
+    add("leaf_litter", 0xa37546, 0x896039);
+    add("pale_moss_carpet", 0x77806c, 0x707965);
     add("carpet", 0xe9ecec, 0xe9ecec);
     add("chorus_plant",0x604260,0x513650);
     add("chorus_flower",0x976f99,0x805983);
@@ -312,23 +317,17 @@ MaterialStyle ColorLut::tinted(std::string_view material, std::string_view biome
         return result;
     }
     const bool grass = material == "minecraft:grass" || material == "minecraft:grass_block";
-    const bool leaves = (material == "minecraft:leaves" || material == "minecraft:leaves2" || material.ends_with("_leaves")) &&
-        !material.ends_with("cherry_leaves") && !material.ends_with("pale_oak_leaves") && !material.ends_with("azalea_leaves");
-    if (!grass && !leaves && !isGrassPlant(material) && !isReeds(material) && result.surface != SpanFlags::Water) return result;
+    const bool leaves = biomeTintedLeaves(material) || material == "minecraft:spruce_leaves" ||
+                        material == "minecraft:birch_leaves";
+    if (!grass && !leaves && !isGrassPlant(material) && !isReeds(material) && material != "minecraft:leaf_litter" && result.surface != SpanFlags::Water) return result;
     if (biome.starts_with("minecraft:")) biome.remove_prefix(10);
-    // Grass and foliage sample different climate palettes even in the same biome.
-    const auto vegetationColor = [leaves](unsigned grassColor, unsigned foliageColor) { return leaves ? foliageColor : grassColor; };
-    unsigned vegetation = vegetationColor(0x91bd59,0x77ab2f), water = 0x448bca;
+    const auto index = detail::biomeClimateIndex(biome);
+    const auto& palette = biomeColors_.empty() ? detail::biomeClimates[index].fallback : biomeColors_[index];
+    unsigned vegetation = palette[leaves ? 1 : material == "minecraft:leaf_litter" ? 2 : 0];
+    unsigned water = 0x448bca;
     const auto has = [&](std::string_view part) { return biome.find(part) != biome.npos; };
-    if (has("swamp")) { vegetation = 0x6a7039; water = 0x617b64; }
-    else if (has("jungle")) vegetation = vegetationColor(0x59c93c,0x30bb0b);
-    else if (has("savanna") || has("desert") || has("mesa") || has("badlands")) vegetation = vegetationColor(0xbfb755,0xaea42a);
-    else if (has("ice_plains") || has("taiga") || has("snow") || has("frozen")) { vegetation = vegetationColor(0x80a58b,0x68a464); water = 0x435eaf; }
-    else if (has("dark_forest") || has("roofed")) vegetation = vegetationColor(0x527a40,0x59ae30);
-    else if (has("forest")) vegetation = has("birch") ? vegetationColor(0x88bb67,0x6ba941) : vegetationColor(0x79b453,0x59ae30);
-    else if (has("cherry")) vegetation = vegetationColor(0xb6db61,0x77ab2f);
-    else if (has("meadow")) vegetation = vegetationColor(0x82b772,0x77ab2f);
-    else if (has("pale_garden")) vegetation = vegetationColor(0x92978c,0x878d76);
+    if (has("swamp")) water = 0x617b64;
+    else if (has("ice_plains") || has("taiga") || has("snow") || has("frozen")) water = 0x435eaf;
     else if (has("warm_ocean")) water = has("lukewarm") ? 0x45a4bd : 0x43c5bc;
     else if (has("cold_ocean")) water = 0x405ead;
     if (result.surface == SpanFlags::Water) {
@@ -340,10 +339,6 @@ MaterialStyle ColorLut::tinted(std::string_view material, std::string_view biome
     } else {
         if (material == "minecraft:spruce_leaves") vegetation = 0x619961;
         if (material == "minecraft:birch_leaves") vegetation = 0x80a755;
-        if (!leaves) {
-            const auto it = grassColors_.find(vegetation);
-            if (it != grassColors_.end()) vegetation = it->second;
-        }
         const auto tint = linearRgb(vegetation);
         result.textureTint = tint;
         const auto plains = linearRgb(0x91bd59);
@@ -400,7 +395,7 @@ std::uint64_t ColorLut::meshFingerprint() const {
     };
 
     // Mesh generation revision. Rebuild derived pages while retaining recorded voxels.
-    add(std::uint32_t{16});
+    add(std::uint32_t{17});
     add(v2::photonMaterialFingerprint());
     add(lilyPadTint_);
     size(emissions_);
@@ -408,8 +403,9 @@ std::uint64_t ColorLut::meshFingerprint() const {
     table(defaults_);
     table(overrides_);
     material(fallback_);
-    size(grassColors_);
-    for (const auto& [biomeColor, rgb] : grassColors_) { add(biomeColor); add(rgb); }
+    add(snowyGrassFace_);
+    size(biomeColors_);
+    for (const auto& palette : biomeColors_) for (auto rgb : palette) add(rgb);
     size(waterColors_);
     for (const auto& [biome, rgb] : waterColors_) {
         text(biome);

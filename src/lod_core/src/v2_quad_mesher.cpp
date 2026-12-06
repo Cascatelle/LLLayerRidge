@@ -50,7 +50,7 @@ bool isCutoutMaterial(std::string_view name, const MaterialStyle& style) noexcep
     for (const auto faceTex : style.faces) {
         if ((faceTex & kFaceCutout) != 0U) return true;
     }
-    return name == "minecraft:ladder" || name == "minecraft:waterlily" || isLeafBlock(name) ||
+    return isGroundCover(name) || name == "minecraft:ladder" || name == "minecraft:waterlily" || isLeafBlock(name) ||
            isGrassPlant(name) || isSingleFlower(name) || name == "minecraft:bamboo" ||
            isReeds(name) || name == "minecraft:seagrass" || name == "minecraft:tall_seagrass" ||
            name == "minecraft:kelp" || name == "minecraft:kelp_plant" ||
@@ -185,6 +185,10 @@ std::uint32_t boxForShape(std::string_view name, std::uint8_t shape, bool& nonFu
     if (stairModel(name, shape)) {
         nonFull = true;
         return packBoxSixteenths(0, 0, 0, 8, 8, 8);
+    }
+    if (isGroundCover(name)) {
+        nonFull = true;
+        return packBoxSixteenths(0,0,0,16,1,16);
     }
     if (isDecorBoxShape(shape)) {
         nonFull = true;
@@ -765,17 +769,33 @@ std::uint16_t QuadStyleTable::boxStyle(std::uint16_t base, std::uint32_t box) {
     return id;
 }
 
-std::uint16_t QuadStyleTable::waterTopStyle(std::uint16_t base, const std::array<std::uint32_t,4>& tints) {
-    if (std::ranges::all_of(tints, [&](auto tint) { return tint == entries_[base].textureTintRgb; })) return base;
-    const std::array<std::uint32_t,5> key{base,tints[0],tints[1],tints[2],tints[3]};
-    if (const auto it = waterStyles_.find(key); it != waterStyles_.end()) return it->second;
+std::uint16_t QuadStyleTable::tintedStyle(std::uint16_t base, std::uint32_t tint) {
+    tint &= 0xffffffu;
+    if ((entries_[base].textureTintRgb & 0xffffffu) == tint) return base;
     auto style = entries_[base];
-    style.channelAndFlags |= kStyleFlagWaterCorners << 8U;
-    // Top-only styles retain the top texture in slot 3. Four unused side slots carry vertex tints.
-    for (unsigned i=0; i<4; ++i) style.faceTextures[i == 3 ? 4 : i] = tints[i];
-    const auto id = append(style);
-    waterStyles_.emplace(key, id);
-    return id;
+    if ((style.channelAndFlags >> 8U) & kStyleFlagWater) {
+        for (unsigned c=0; c<3; ++c) style.topColor[c] = float((tint >> (8*c)) & 255u) / 255.0F;
+    } else {
+        for (unsigned c=0; c<3; ++c) {
+            const float original = float((style.textureTintRgb >> (8*c)) & 255u);
+            if (!original) continue;
+            const float gain = float((tint >> (8*c)) & 255u) / original;
+            style.topColor[c] = std::min(1.0F, style.topColor[c]*gain);
+            style.sideColor[c] = std::min(1.0F, style.sideColor[c]*gain);
+        }
+    }
+    style.textureTintRgb = (style.textureTintRgb & 0xff000000u) | tint;
+    return internRaw(style);
+}
+
+std::uint16_t QuadStyleTable::topCornerStyle(std::uint16_t base, const std::array<std::uint32_t,4>& tints) {
+    if (std::ranges::all_of(tints, [&](auto rgb) { return (rgb & 0xffffffu) == (tints.front() & 0xffffffu); }))
+        return tintedStyle(base, tints.front());
+    auto style = entries_[base];
+    style.channelAndFlags |= kStyleFlagTopCornerTints << 8U;
+    // Top-only: slot 3 stays the face texture (including tint mask), and textureTintRgb retains the Photon ID.
+    for (unsigned i=0; i<4; ++i) style.faceTextures[i == 3 ? 4 : i] = tints[i] & 0xffffffu;
+    return internRaw(style);
 }
 
 namespace {
@@ -948,6 +968,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNode& node, const NodeNeighbors& neigh
         return view;
     };
     auto center = viewOf(node);
+    center.biomeDiagonals = neighbors.biomeDiagonals;
     std::array<VoxelNodeView, 6> views{};
     for (std::size_t face = 0; face < views.size(); ++face) {
         if (const auto* neighbor = neighbors.faces[face]) {
@@ -1032,36 +1053,72 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
         }
     }
     // Adjacent top faces evaluate their shared world-space corners with the same footprint.
-    std::map<std::string_view,std::array<float,3>> biomeTints;
-    std::map<std::array<int,3>,std::uint32_t> cornerTints;
-    const auto waterCorner = [&](int x, int y, int z, std::uint32_t fallback) {
-        const std::array<int,3> key{x,y,z};
-        if (auto it = cornerTints.find(key); it != cornerTints.end()) return it->second;
+    enum TintSource { Water, Grass, Foliage };
+    constexpr std::array tintMaterials{"minecraft:water", "minecraft:short_grass", "minecraft:oak_leaves"};
+    std::array<std::map<std::string_view,std::array<float,3>>,3> biomeTints;
+    // Corner and 3x3 cell footprints have different origins, and therefore separate cache keys.
+    std::map<std::array<int,5>,std::uint32_t> sampledTints;
+    const auto averageTint = [&](TintSource source, bool corner, int x, int y, int z, std::uint32_t fallback) {
+        const std::array<int,5> key{source,corner,x,y,z};
+        if (auto it = sampledTints.find(key); it != sampledTints.end()) return it->second;
         std::array<float,3> sum{};
         unsigned count = 0;
-        const int radius = node.key.lod == 0 ? 2 : 1;
-        for (int dz = -radius; dz < radius; ++dz) for (int dx = -radius; dx < radius; ++dx) {
-            const auto cell = sampleAt(node,x+dx,y,z+dz,center);
-            if (!cell.owner || cell.boundary == BoundaryState::Unsampled || cell.mainBiomeId >= cell.owner->biomePalette.size()) continue;
-            const auto& name = cell.owner->biomePalette[cell.mainBiomeId];
-            auto [it, fresh] = biomeTints.try_emplace(name);
-            if (fresh) it->second = colors.tinted("minecraft:water",name).textureTint;
+        const int radius = corner && source == Water && node.key.lod == 0 ? 2 : 1;
+        const int end = corner ? radius : 2;
+        for (int dz = -radius; dz < end; ++dz) for (int dx = -radius; dx < end; ++dx) {
+            const int sx = x+dx, sz = z+dz;
+            std::string_view biome;
+            if ((unsigned(sx) >= kNodeSize && unsigned(sz) >= kNodeSize) && source != Water) {
+                const auto* diagonal = node.biomeDiagonals[(sx >= int(kNodeSize)) + 2*(sz >= int(kNodeSize))];
+                if (!diagonal) continue;
+                const auto voxel = diagonal->at(sx & 31,y,sz & 31);
+                if (voxel.coverage() == Coverage::Unsampled || voxel.biomeId >= diagonal->biomePalette.size()) continue;
+                biome = diagonal->biomePalette[voxel.biomeId];
+            } else {
+                const auto cell = sampleAt(node,sx,y,sz,center);
+                if (!cell.owner || cell.boundary == BoundaryState::Unsampled ||
+                    cell.mainBiomeId >= cell.owner->biomePalette.size()) continue;
+                biome = cell.owner->biomePalette[cell.mainBiomeId];
+            }
+            auto [it, fresh] = biomeTints[source].try_emplace(biome);
+            if (fresh) it->second = colors.tinted(tintMaterials[source],biome).textureTint;
             for (unsigned ch=0; ch<3; ++ch) sum[ch] += it->second[ch];
             ++count;
         }
         if (!count) return fallback;
         std::uint32_t tint=0;
         for (unsigned ch=0; ch<3; ++ch) tint |= static_cast<std::uint32_t>(std::lround(sum[ch]*255.0F/count)) << (8*ch);
-        cornerTints.emplace(key,tint);
+        sampledTints.emplace(key,tint);
         return tint;
     };
-    const auto tintSurface = [&](MaskEntry& entry, int x, int y, int z) {
-        const auto base = styles.entries()[entry.styleId].textureTintRgb;
+    const auto tintSurface = [&](MaskEntry& entry, TintSource source, int x, int y, int z) {
+        const auto base = styles.entries()[entry.styleId].textureTintRgb & 0xffffffu;
+        const auto corner = [&](int cx,int cz) { return averageTint(source,true,cx,y,cz,base); };
         // +Y quad U points along Z, V along X.
-        const std::array<std::uint32_t,4> tints{waterCorner(x,y,z,base),waterCorner(x,y,z+1,base),
-            waterCorner(x+1,y,z,base),waterCorner(x+1,y,z+1,base)};
-        entry.styleId = styles.waterTopStyle(entry.styleId,tints);
+        const std::array tints{corner(x,z),corner(x,z+1),corner(x+1,z),corner(x+1,z+1)};
+        entry.styleId = styles.topCornerStyle(entry.styleId,tints);
         if (!std::ranges::all_of(tints,[&](auto value){return value == tints[0];})) entry.mergeable = false;
+    };
+    const auto tintCell = [&](std::uint16_t base,TintSource source,int x,int y,int z) {
+        return styles.tintedStyle(base,averageTint(source,false,x,y,z,styles.entries()[base].textureTintRgb & 0xffffffu));
+    };
+    const auto otherBiomes = [&](const auto* view) {
+        return view && !std::ranges::equal(node.biomePalette,view->biomePalette);
+    };
+    const bool blendBiomes = node.key.lod <= 1 && (node.biomePalette.size() > 1 ||
+        std::ranges::any_of(node.neighbors,otherBiomes) || std::ranges::any_of(node.biomeDiagonals,otherBiomes));
+    std::map<std::uint16_t,std::uint16_t> snowySides;
+    const auto snowySide = [&](std::uint16_t base) {
+        auto [it,fresh] = snowySides.try_emplace(base);
+        if (fresh) {
+            auto style = styles.entries()[base];
+            for (unsigned face : {0u,1u,4u,5u}) style.faceTextures[face] = colors.snowyGrassFace();
+            // Flat-color fallback mixes snow with the exposed dirt at the foot of the block.
+            const auto snow = colors.lookup("minecraft:snow").sideLinear;
+            for (unsigned c=0; c<3; ++c) style.sideColor[c] = 0.65F*snow[c] + 0.35F*style.sideColor[c];
+            it->second = styles.internRaw(style);
+        }
+        return it->second;
     };
     // Follow the centre column into the actual finer samples. Only known air above
     // observed water may lower its surface. Three levels bound the lookups per mesh.
@@ -1167,6 +1224,8 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                         q.skyLight = cur.skyLight;
                         q.blockLight = cur.blockLight;
                         q.styleId = styles.intern(material, biome, shape, colors);
+                        if (blendBiomes && (isGrassPlant(material) || isReeds(material)))
+                            q.styleId = tintCell(q.styleId,Grass,x,y,z);
                         // Upper sprites share their lower half's bright tip at the join.
                         q.aux = (shape == 0xc1 || shape == kUpperSeagrassShape) ? 1 : 0;
                         auto& blades = mesh.channels[static_cast<std::size_t>(MaterialChannel::Cutout)];
@@ -1291,9 +1350,24 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                             entry.cornerAo = (ch == MaterialChannel::Water)
                                 ? std::array<std::uint8_t, 4>{0, 0, 0, 0}
                                 : computeFaceAo(node, x, y, z, f, center, cur.foliage);
+                            if (matName == "minecraft:grass" || matName == "minecraft:grass_block") {
+                                if (f == 3 && blendBiomes) tintSurface(entry,Grass,x,y,z);
+                                if (f != 2 && f != 3) {
+                                    const auto above = sampleAt(node,x,y+1,z,center);
+                                    const auto cap = above.hasMain ? std::string_view{above.owner->materialPalette[above.mainMaterialId]}
+                                                                   : std::string_view{};
+                                    if (cap == "minecraft:snow_layer" || cap == "minecraft:snow" ||
+                                        cap == "minecraft:snow_block" || cap == "minecraft:powder_snow")
+                                        entry.styleId = snowySide(styleId);
+                                    else if (blendBiomes && (styles.entries()[styleId].faceTextures[f] & kFaceTintMask))
+                                        entry.styleId = tintCell(styleId,Grass,x,y,z);
+                                }
+                            } else if (blendBiomes && biomeTintedLeaves(matName)) {
+                                entry.styleId = tintCell(styleId,Foliage,x,y,z);
+                            }
                             if (ch == MaterialChannel::Water && f == static_cast<std::size_t>(FaceDir::PosY)) {
                                 entry.cornerAo = waterColumn(x, y, z);
-                                tintSurface(entry,x,y,z);
+                                tintSurface(entry,Water,x,y,z);
                                 // Standard Bedrock water top sits ~2/16 below full block top.
                                 entry.aux = ((cur.mainShape & 0xF0U) == 0xF0U)
                                     ? static_cast<std::uint8_t>(std::min<unsigned>(14U, 2U + 2U * (cur.mainShape & 7U)))
@@ -1322,7 +1396,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                             entry.blockLight = faceBlock;
                             if (f == static_cast<std::size_t>(FaceDir::PosY)) {
                                 entry.cornerAo = waterColumn(x, y, z);
-                                tintSurface(entry,x,y,z);
+                                tintSurface(entry,Water,x,y,z);
                             }
                             entry.aux = (f == static_cast<std::size_t>(FaceDir::PosY)) ? std::uint8_t{2} : std::uint8_t{0};
                             if (f != static_cast<std::size_t>(FaceDir::NegY))

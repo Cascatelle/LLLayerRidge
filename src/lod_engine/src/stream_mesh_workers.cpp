@@ -7,14 +7,18 @@ namespace horizon::lod_engine {
 namespace {
 using namespace lod::v2;
 
-std::array<NodeKey, 7> meshKeys(NodeKey center) {
-    auto keys = std::array{center, center, center, center, center, center, center};
+std::vector<NodeKey> meshKeys(NodeKey center) {
+    std::vector<NodeKey> keys(center.lod <= 1 ? 11 : 7, center);
     --keys[1].x;
     ++keys[2].x;
     --keys[3].y;
     ++keys[4].y;
     --keys[5].z;
     ++keys[6].z;
+    for (unsigned i = 7; i < keys.size(); ++i) {
+        keys[i].x += ((i-7) & 1) ? 1 : -1;
+        keys[i].z += ((i-7) & 2) ? 1 : -1;
+    }
     return keys;
 }
 
@@ -140,6 +144,7 @@ void VoxelStream::MeshWorkers::run(std::stop_token stop) {
                             halo.faces[i] = batch.decode(keys[i + 1]);
                             if (halo.faces[i]) halo.presentMask |= static_cast<std::uint8_t>(1u << i);
                         }
+                        for (unsigned i = 7; i < keys.size(); ++i) halo.biomeDiagonals[i-7] = batch.decode(keys[i]);
                     }
                     QuadStyleTable styles;
                     std::map<Key, lod_storage::NodeStore::ReadBatch> finer;
