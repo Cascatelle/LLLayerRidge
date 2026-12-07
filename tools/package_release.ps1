@@ -28,7 +28,7 @@ try {
                 $files["resource_packs/3lr_pause/$relative"] = $asset.FullName
             }
             foreach ($name in $files.Keys) {
-                $entry = $zip.CreateEntry("LLLayerRidge/$name", 'Optimal')
+                $entry = $zip.CreateEntry($name, 'Optimal')
                 $entry.LastWriteTime = [DateTimeOffset]::new(2000, 1, 1, 0, 0, 0, [TimeSpan]::Zero)
                 $source = [IO.File]::OpenRead($files[$name])
                 try {

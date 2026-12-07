@@ -243,7 +243,7 @@ target("rd_bridge_live_tests")
 target_end()
 
 target("lllayerridge")
-    local mod_version = "2.0.9"
+    local mod_version = "0.1.0"
     set_kind("shared")
     set_symbols("debug")
     set_enabled(has_config("with_bedrock"))
