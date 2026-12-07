@@ -29,12 +29,14 @@ struct alignas(16) CompositeConstants {
     Matrix4 lodProjection{};
     std::uint32_t shadowSteps{};
     std::uint32_t shadowFlags{};
+    alignas(16) std::array<float,4> sunDirClip{};
 };
 static_assert(offsetof(CompositeConstants, sunDirInView) == 240);
 static_assert(offsetof(CompositeConstants, lodProjection) == 256);
 static_assert(offsetof(CompositeConstants, shadowSteps) == 320);
 static_assert(offsetof(CompositeConstants, shadowFlags) == 324);
-static_assert(sizeof(CompositeConstants) == 336);
+static_assert(offsetof(CompositeConstants, sunDirClip) == 336);
+static_assert(sizeof(CompositeConstants) == 352);
 
 inline void setCompositeSun(CompositeConstants& c, const FrameViewContext& frame, RenderMode mode,
                             SunShadowQuality quality) {

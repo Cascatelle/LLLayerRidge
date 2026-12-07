@@ -130,15 +130,17 @@ void ClearDepthSample::prepareLodDepth(ID3D12Device* device) {
 
 void ClearDepthSample::recordLodDepth(ID3D12GraphicsCommandList* list, ID3D12Resource* opaque,
                                       ID3D12Resource* transparent) noexcept {
-    if (!lodReadback_ || !opaque || !transparent) return;
+    if (!lodReadback_ || !opaque) return;
     const std::array sources{opaque, transparent};
     for (std::size_t i = 0; i < sources.size(); ++i) {
+        if (!sources[i]) continue;
         const auto d = sources[i]->GetDesc();
         if (d.Width != width_ || d.Height != height_ || d.SampleDesc.Count != 1 ||
             d.Format != lodLayouts_[i].Footprint.Format) return;
     }
     for (std::size_t i = 0; i < sources.size(); ++i) {
         lodSources_[i] = sources[i];
+        if (!sources[i]) continue;
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition = {sources[i], D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -153,12 +155,14 @@ void ClearDepthSample::recordLodDepth(ID3D12GraphicsCommandList* list, ID3D12Res
 }
 
 std::vector<float> ClearDepthSample::readLodDepth() const {
-    if (!lodSources_[1]) return {};
+    if (!lodSources_[0]) return {};
     std::vector<float> depth(static_cast<std::size_t>(width_) * height_);
     void* ptr{};
     const D3D12_RANGE range{0, static_cast<SIZE_T>(2 * lodStride_)};
     check(lodReadback_->Map(0, &range, &ptr), "Map LOD depth");
-    for (const auto& layout : lodLayouts_) {
+    for (unsigned i=0; i<lodLayouts_.size(); ++i) {
+        if (!lodSources_[i]) continue;
+        const auto& layout = lodLayouts_[i];
         const auto* base = static_cast<const std::uint8_t*>(ptr) + layout.Offset;
         for (UINT y = 0; y < height_; ++y) for (UINT x = 0; x < width_; ++x) {
             float value;

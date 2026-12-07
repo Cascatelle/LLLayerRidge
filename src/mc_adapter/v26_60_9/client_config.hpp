@@ -42,8 +42,8 @@ struct Config {
     bool debugDisableDemandImport{};
     bool panelEnglish{};
     ui::LoadingHudPosition loadingHudPosition{ui::LoadingHudPosition::UpperLeft};
-    float lodSubdividePxSq = 4.0F;
-    float lodCoarsenPxSq = 2.25F;
+    float lodSubdividePxSq = ui::detailLevels[1].first;
+    float lodCoarsenPxSq = ui::detailLevels[1].second;
     unsigned lodRadiusChunks = 128;
     int reloadConfigHotkeyVk;
     int toggleLodHotkeyVk;

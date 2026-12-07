@@ -15,6 +15,7 @@ struct MegaBufferStats {
     std::uint64_t liveUsedBytes{};
     std::uint64_t pendingRecycleBytes{};
     std::uint64_t uploadedBytesTotal{};
+    std::uint64_t stagingAllocations{};
     std::uint64_t recycledBytesTotal{};
     std::uint32_t pageCount{};
     std::uint32_t residentNodes{};
@@ -43,6 +44,7 @@ struct GpuFrameStats {
     double gpuHiZMs{};
     double gpuSelectMs{};
     double gpuDrawMs{};
+    double gpuCompositeMs{};
     double gpuTotalMs{};
     std::uint64_t submissionFence{};
     std::int64_t worldEpoch{}, depthCameraQpc{}, latestCameraQpc{};

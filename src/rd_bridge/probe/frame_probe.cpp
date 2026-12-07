@@ -310,7 +310,7 @@ void writeCapture(Capture& capture) {
 struct FrameProbe::Impl {
     std::mutex mutex;
     std::condition_variable wake;
-    bool running{};
+    std::atomic_bool running{};
     bool processing{};
     std::thread worker;
     ErrorHandler onError;
@@ -330,6 +330,7 @@ struct FrameProbe::Impl {
 
     template <class T, std::size_t Capacity>
     void record(Ring<T, Capacity>& ring, T sample) noexcept {
+        if (!running.load(std::memory_order_relaxed)) return;
         std::unique_lock lock(mutex, std::try_to_lock);
         if (!lock) {
             ++droppedRecords;

@@ -2187,7 +2187,7 @@ std::string D3d12RenderBridge::diagnostics() const {
     }
     std::lock_guard cameraLock(state.cameraMutex);
     return std::format(
-        "active={} failed={} mode={} terrainWork={} splices={} uploaded={} pending={} swaps={} res={} rtv={} dsv={} hooks={} errs={} devRemoved=0x{:08X} rain={:.3f} target={:.3f} saved={:.3f} sky={:.3f} ambient={:.3f} regionQueries={} regionHidden={} samples={} v2Nodes={} v2Pending={} v2Miss={} v2LiveMB={:.1f} v2Drawn={} v2SelectedLods=[{}] v2HiZCulled={} v2GpuMs={:.3f} v2UploadFence={} v2UploadBytes={} v2UploadCpuUs={} v2UploadAccepted={} v2UploadRetried={} v2DrawFence={} v2DrawEpoch={} depthCameraQpc={} latestCameraQpc={} drawEye=({:.6f},{:.6f},{:.6f}) qpcFrequency={} depthContractFence={} depthFormat={} depthViewFormat={} depthShaderReadable={} hardwareDepth={}{}", 
+        "active={} failed={} mode={} terrainWork={} splices={} uploaded={} pending={} swaps={} res={} rtv={} dsv={} hooks={} errs={} devRemoved=0x{:08X} rain={:.3f} target={:.3f} saved={:.3f} sky={:.3f} ambient={:.3f} regionQueries={} regionHidden={} samples={} v2Nodes={} v2Pending={} v2Miss={} v2LiveMB={:.1f} v2Drawn={} v2SelectedLods=[{}] v2HiZCulled={} v2GpuMs={:.3f} hizMs={:.3f} cullMs={:.3f} geomMs={:.3f} compMs={:.3f} totalGpuMs={:.3f} drawnQuads=[{},{},{},{}] totalQuads={} v2UploadFence={} v2UploadBytes={} v2UploadCpuUs={} v2UploadAccepted={} v2UploadRetried={} v2DrawFence={} v2DrawEpoch={} depthCameraQpc={} latestCameraQpc={} drawEye=({:.6f},{:.6f},{:.6f}) qpcFrequency={} depthContractFence={} depthFormat={} depthViewFormat={} depthShaderReadable={} hardwareDepth={}{}",
         state.active, state.failed, modeName(state.lastMode),
         state.lastTerrainWork == Impl::TerrainWork::Draw ? "draw" :
             state.lastTerrainWork == Impl::TerrainWork::Clear ? "clear" : "none",
@@ -2199,6 +2199,9 @@ std::string D3d12RenderBridge::diagnostics() const {
         uploadedV2NodeCount(), state.v2Queue.pendingCount(), state.v2Queue.pendingFeedbackCount(),
         static_cast<double>(v2Mb.liveUsedBytes) / (1024.0 * 1024.0),
         v2Frame.drawnNodes, selectedLods, v2Frame.hiZCulled, v2Frame.gpuTotalMs,
+        v2Frame.gpuHiZMs, v2Frame.gpuSelectMs, v2Frame.gpuDrawMs, v2Frame.gpuCompositeMs, v2Frame.gpuTotalMs,
+        v2Frame.drawnQuads[0], v2Frame.drawnQuads[1], v2Frame.drawnQuads[2], v2Frame.drawnQuads[3],
+        std::uint64_t(v2Frame.drawnQuads[0]) + v2Frame.drawnQuads[1] + v2Frame.drawnQuads[2] + v2Frame.drawnQuads[3],
         uploads.submissionFence, uploads.recordedBytes, uploads.cpuMicros, uploads.acceptedNodes, uploads.retriedNodes,
         v2Frame.submissionFence, v2Frame.worldEpoch, v2Frame.depthCameraQpc, v2Frame.latestCameraQpc,
         v2Frame.cameraPosition[0], v2Frame.cameraPosition[1], v2Frame.cameraPosition[2], state.frequency,

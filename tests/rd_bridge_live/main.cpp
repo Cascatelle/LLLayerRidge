@@ -395,7 +395,12 @@ struct GpuHarness {
         check(queue->Signal(fence.Get(), v), "Signal");
         if (fence->GetCompletedValue() < v) {
             check(fence->SetEventOnCompletion(v, event), "SetEventOnCompletion");
-            require(WaitForSingleObject(event, 15000) == WAIT_OBJECT_0, "Fence timeout");
+            if (WaitForSingleObject(event, 15000) != WAIT_OBJECT_0) {
+                // A timed-out submission still owns its resources. Drain it before the
+                // test unwinds, so the debug layer reports the original timeout.
+                check(fence->SetEventOnCompletion(v, nullptr), "Drain timed-out submission");
+                throw std::runtime_error("Fence timeout");
+            }
         }
         check(device->GetDeviceRemovedReason(), "DeviceRemovedReason");
         return v;
@@ -1243,6 +1248,81 @@ void testPartialWallCoverage(GpuHarness& gpu, const FrameViewContext& view,
 }
 
 
+// A complete flat strip of octrees spanning 128 chunks, with the real client defaults.
+void testBalancedLodDistribution(GpuHarness& gpu, FrameViewContext view) {
+    using namespace horizon::lod::v2;
+    using namespace horizon::render::v2;
+    using namespace horizon::mc::v26_60_9;
+    V2GpuRenderer renderer(gpu.device.Get(), RenderMode::StandaloneViewer, 4u << 20);
+    renderer.setWorldEpoch(1);
+    auto options = passSettings(Config{}, {});
+    options.maxRadiusBlocks = 2048;
+    constexpr unsigned width = 1920, height = 1080;
+    const float fov = XMConvertToRadians(70.0F);
+    const float aspect = float(width) / height;
+    const auto projection = XMMatrixPerspectiveFovLH(fov, aspect, 0.1F, 4096.0F);
+    view.proj = storeMatrix(projection);
+    view.invProj = storeMatrix(XMMatrixInverse(nullptr, projection));
+    view.lodProjReverseZ = storeMatrix(XMMatrixPerspectiveFovLH(fov, aspect, 4096.0F, 0.1F));
+    view.viewport = {0, 0, float(width), float(height), 0, 1};
+    view.terrainRadius = 2048;
+    D3D12_CLEAR_VALUE clear{DXGI_FORMAT_R8G8B8A8_UNORM, {}};
+    auto target = makeTex(gpu.device.Get(),width,height,clear.Format,1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                          D3D12_RESOURCE_STATE_RENDER_TARGET,&clear);
+    D3D12_DESCRIPTOR_HEAP_DESC desc{};
+    desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    desc.NumDescriptors = 1;
+    ComPtr<ID3D12DescriptorHeap> heap;
+    check(gpu.device->CreateDescriptorHeap(&desc,IID_PPV_ARGS(&heap)),"Create benchmark RTV heap");
+    HostFrameAttachments att{};
+    att.rtvFormat = clear.Format;
+    att.rtv = heap->GetCPUDescriptorHandleForHeapStart();
+    gpu.device->CreateRenderTargetView(target.Get(),nullptr,att.rtv);
+    const bool benchmark = GetEnvironmentVariableW(L"LLLAYER_PERF_SAMPLES", nullptr, 0) != 0;
+    std::uint64_t warmAllocations{};
+    for (unsigned frame=0; frame<(benchmark ? 20u : 5u); ++frame) {
+        check(gpu.alloc->Reset(),"Reset benchmark allocator");
+        check(gpu.list->Reset(gpu.alloc.Get(),nullptr),"Reset benchmark list");
+        att.submissionFence = gpu.nextFence+1;
+        if (!frame) {
+            for (int lod = 0; lod <= 3; ++lod) {
+                for (int z = 0; z < (64 >> lod); ++z) {
+                    for (int x = 0; x < (8 >> lod); ++x) {
+                        NodeQuadMesh mesh{};
+                        mesh.key = {42,0,static_cast<std::uint8_t>(lod),x,0,z};
+                        mesh.revision = 1;
+                        mesh.minCell = {0,0,0}; mesh.maxCell = {32,1,32};
+                        mesh.childMask = lod ? 0x33 : 0;
+                        mesh.faceOctants = 0x33;
+                        mesh.channels[0].push_back(packQuad(UnpackedQuad{.width=32,.height=32,.face=FaceDir::PosY}));
+                        require(renderer.upsertNode(gpu.list.Get(),1,mesh,att.submissionFence),"Upload benchmark strip");
+                    }
+                }
+            }
+        }
+        gpu.list->ClearRenderTargetView(att.rtv,clear.Color,0,nullptr);
+        renderer.recordPass(gpu.list.Get(),view,att,options,gpu.queue.Get());
+        gpu.runAndWait();
+        renderer.collectCompleted(att.submissionFence);
+        const auto stats = renderer.lastFrameStats();
+        if (frame == 2) warmAllocations = renderer.megaBufferStats().stagingAllocations;
+        if (frame >= 4) {
+            require(stats.selectedNodesByLod[0] && stats.selectedNodesByLod[1] && stats.selectedNodesByLod[2],
+                    "Balanced at 128 chunks must select fine, intermediate and coarse terrain together");
+            require(renderer.megaBufferStats().stagingAllocations == warmAllocations, "Steady frames must reuse upload storage");
+            require(std::abs(stats.gpuTotalMs-stats.gpuHiZMs-stats.gpuSelectMs-stats.gpuDrawMs-stats.gpuCompositeMs) < 1e-6,
+                    "GPU total must include the composite pass");
+        }
+        if (benchmark && frame >= 4) {
+            std::cout << "P0_SAMPLE " << nlohmann::json{
+                {"lod",stats.selectedNodesByLod},{"quads",stats.drawnQuads},
+                {"uploadAllocations",renderer.megaBufferStats().stagingAllocations},{"frame",frame},
+                {"hiz",stats.gpuHiZMs},{"cull",stats.gpuSelectMs},{"geom",stats.gpuDrawMs},
+                {"comp",stats.gpuCompositeMs},{"total",stats.gpuTotalMs}}.dump() << "\n";
+        }
+    }
+}
+
 void testV2B1B2B3() {
     using namespace horizon::lod;
     using namespace horizon::lod::v2;
@@ -1666,6 +1746,7 @@ void testV2B1B2B3() {
         gpu.runAndWait();
         renderer.collectCompleted(fLod1);
 
+        testBalancedLodDistribution(gpu, makeV2Cam(128,40,-1));
         testPartialWallCoverage(gpu, makeV2Cam(32, 24, -65), att, clr.Color, colorTex.Get(), colors);
 
         const auto stPartial = renderer.lastFrameStats();
@@ -3288,6 +3369,24 @@ void testPanelQualitySettings() {
     using namespace horizon::render::v2;
     const auto path = std::filesystem::temp_directory_path() /
         std::format("3lr-panel-test-{}-{}.json", GetCurrentProcessId(), GetTickCount64());
+    for (auto preset : {QualityPreset::Low, QualityPreset::Balanced, QualityPreset::High, QualityPreset::Ultra}) {
+        constexpr std::array<ThresholdPair, 4> oldLevels{{{16,9}, {4,2.25F}, {2,1.25F}, {0.5F,0.32F}}};
+        PanelSettings expected;
+        applyPreset(expected, preset);
+        auto saved = panelChanges(PanelSettings{}, expected);
+        const auto oldLevel = oldLevels[static_cast<unsigned>(preset)];
+        saved["lodSubdividePxSq"] = oldLevel.first;
+        saved["lodCoarsenPxSq"] = oldLevel.second;
+        saved["lodRadiusChunks"] = expected.radius;
+        if (preset == QualityPreset::Low) saved.erase("lodMicroDetail");
+        std::ofstream(path) << saved.dump();
+        require(panelSettings(loadConfig(path, true)) == expected && panelSettings(loadConfig(path)) == expected,
+                "A serialized stock preset must keep its label and adopt calibrated thresholds");
+        saveLodSettings(path, {{"lodSubdividePxSq",oldLevel.first}, {"lodCoarsenPxSq",oldLevel.second}});
+        require(loadConfig(path).lodSubdividePxSq == oldLevel.first, "Later explicit edits must not migrate again");
+    }
+    std::ofstream(path) << R"({"lodRadiusChunks":128,"lodSubdividePxSq":4,"lodCoarsenPxSq":2.25,"lodSunShadows":"off"})";
+    require(loadConfig(path).lodSubdividePxSq == 4, "A customized legacy profile retains its precision");
     std::ofstream(path) << R"({"privateOption":73,"lodSubdividePxSq":7.25,"lodCoarsenPxSq":3.5,"lodFogStart":321,"lodFogEnd":4321})";
     for (bool value : {false, true}) {
         saveLodSettings(path, {{"twoTapTerrainFilter",value},{"fancyWater",value}});
@@ -3361,8 +3460,11 @@ void testPanelQualitySettings() {
         require(route.quality == draft.quality && route.subdividePxSq == draft.subdividePxSq &&
                 route.coarsenPxSq == draft.coarsenPxSq && route.maxRadiusBlocks == 876 &&
                 bridgeSettings(parsed).uploadBudgetMode == draft.quality.uploadBudgetMode, "Render option propagation");
+        const auto nearReach = preset == QualityPreset::Low ? 0.F : preset == QualityPreset::Balanced ? 256.F
+                             : preset == QualityPreset::High ? 384.F : 512.F;
+        require(route.blockDetailDistance == nearReach, "Each detail preset has its own near-field protection");
         if (preset == QualityPreset::Low)
-            require(draft.radius == 64 && draft.subdividePxSq == 16 && draft.coarsenPxSq == 9 &&
+            require(draft.radius == 64 && draft.subdividePxSq == 64 && draft.coarsenPxSq == 36 &&
                     draft.leavesMode == LeavesMode::Opaque && draft.quality == QualityOptions{0,TerrainFilterMode::Fast,false,WaterQuality::Simple,VramBudgetMode::Low,UploadBudgetMode::Smooth,SunShadowQuality::Off,false}, "Low preset");
         if (preset == QualityPreset::Low) {
             auto legacy = nlohmann::json::parse(std::ifstream(path));
@@ -3373,10 +3475,10 @@ void testPanelQualitySettings() {
                     "A saved legacy Low preset keeps its label and disables micro-detail");
         }
         if (preset == QualityPreset::High)
-            require(draft.radius == 256 && draft.subdividePxSq == 2 && draft.coarsenPxSq == 1.25F &&
+            require(draft.radius == 256 && draft.subdividePxSq == 10 && draft.coarsenPxSq == 5.6F &&
                     draft.leavesMode == LeavesMode::Transparent && draft.quality == QualityOptions{0.78F,TerrainFilterMode::Standard,true,WaterQuality::Standard,VramBudgetMode::High,UploadBudgetMode::Fast,SunShadowQuality::High}, "High preset");
         if (preset == QualityPreset::Ultra)
-            require(draft.radius == 384 && draft.subdividePxSq == 0.5F && draft.coarsenPxSq == 0.32F &&
+            require(draft.radius == 384 && draft.subdividePxSq == 1.5F && draft.coarsenPxSq == 0.85F &&
                     draft.leavesMode == LeavesMode::Transparent && draft.quality == QualityOptions{
                         0.78F,TerrainFilterMode::Aniso4x,true,WaterQuality::Ultra,VramBudgetMode::Ultra,
                         UploadBudgetMode::Fast,SunShadowQuality::Ultra,true}, "Ultra preset");

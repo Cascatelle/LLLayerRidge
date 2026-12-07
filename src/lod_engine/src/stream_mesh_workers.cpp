@@ -1,3 +1,4 @@
+#include "horizon/lod_core/thread_priority.hpp"
 #include "stream_mesh_workers.hpp"
 
 #include <algorithm>
@@ -111,6 +112,7 @@ void VoxelStream::MeshWorkers::collect() {
 }
 
 void VoxelStream::MeshWorkers::run(std::stop_token stop) {
+    horizon::setCurrentThreadBelowNormal();
     while (!stop.stop_requested()) {
         Job job;
         {
@@ -197,6 +199,7 @@ void VoxelStream::MeshWorkers::run(std::stop_token stop) {
 }
 
 void VoxelStream::MeshWorkers::writeCache(std::stop_token stop) {
+    horizon::setCurrentThreadBelowNormal();
     for (;;) {
         CacheWrite write;
         {

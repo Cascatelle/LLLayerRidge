@@ -295,7 +295,7 @@ float terrainNoise(float2 uv, uint period) {
                 lerp(terrainHash(cell + int2(0,1), period), terrainHash(cell + 1, period), t.x), t.y);
 }
 
-float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent) {
+float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent, bool alphaClip) {
     float4 albedo = input.color;
     float3 n = input.normal;
     float3 p = input.voxelPosition;
@@ -381,13 +381,13 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent) {
             albedo.rgb *= 1.0 + fade * (0.034 * a + 0.020 * b);
         }
     }
-    clip(albedo.a - 0.5 / 255.0);
+    if (alphaClip) clip(albedo.a - 0.5 / 255.0);
     return albedo;
 }
 
 float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent, out float sunMask) {
     sunMask = 0.0;
-    float4 albedo = sampleQuadAlbedo(input, isCutout, isTranslucent);
+    float4 albedo = sampleQuadAlbedo(input, isCutout, isTranslucent, isCutout || isWater || isTranslucent);
     float3 n = input.normal;
 
     float3 sunDir = normalize(sunAndSkyLight.xyz);
@@ -577,10 +577,9 @@ void clipShaderpackRadius(float2 relativeXZ) {
     if (shaderpackRadius > 0.0) clip(shaderpackRadius * shaderpackRadius - dot(relativeXZ, relativeXZ));
 }
 
-float4 packShaderpackSurface(VSOutput input, bool isCutout) {
-    clipShaderpackRadius(input.relativePosition.xz);
-    bool isTranslucent = (input.styleFlags & 4u) != 0u;
-    float4 albedo = sampleQuadAlbedo(input, isCutout, isTranslucent);
+float4 packShaderpackSurface(VSOutput input, bool isCutout, bool alphaPass) {
+    bool isTranslucent = alphaPass && (input.styleFlags & 4u) != 0u;
+    float4 albedo = sampleQuadAlbedo(input, isCutout, isTranslucent, alphaPass);
     bool dual = (renderFlags & 512u) != 0u;
     if (isTranslucent && !dual) clip(albedo.a - coverageThreshold(input.position.xy));
     if (isTranslucent && dual) clip(albedo.a - 0.5 / 255.0);
@@ -616,12 +615,18 @@ float4 packShaderpackSurface(VSOutput input, bool isCutout) {
 }
 
 float4 PSShaderpackOpaque(VSOutput input) : SV_Target0 {
-    return packShaderpackSurface(input, false);
+    return packShaderpackSurface(input, false, false);
+}
+
+float4 PSShaderpackEdge(VSOutput input) : SV_Target0 {
+    clipShaderpackRadius(input.relativePosition.xz);
+    return packShaderpackSurface(input, false, true);
 }
 
 float4 PSShaderpackCutout(VSOutput input, bool front : SV_IsFrontFace) : SV_Target0 {
     if (!front && (input.styleFlags & 1024u) != 0u) discard;
-    return packShaderpackSurface(input, true);
+    clipShaderpackRadius(input.relativePosition.xz);
+    return packShaderpackSurface(input, true, true);
 }
 
 // Only blue is written (D3D12_COLOR_WRITE_ENABLE_BLUE) so the submerged bed's R/G/A survive.

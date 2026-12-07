@@ -94,6 +94,7 @@ rule("hlsl_dxc")
             {source = "v2_quad_render", stage = "ps", entry = "PSWater", name = "v2_quad_water_ps"},
             {source = "v2_quad_render", stage = "ps", entry = "PSTranslucent", name = "v2_quad_translucent_ps"},
             {source = "v2_quad_render", stage = "ps", entry = "PSShaderpackOpaque", name = "v2_quad_shaderpack_opaque_ps"},
+            {source = "v2_quad_render", stage = "ps", entry = "PSShaderpackEdge", name = "v2_quad_shaderpack_edge_ps"},
             {source = "v2_quad_render", stage = "ps", entry = "PSShaderpackCutout", name = "v2_quad_shaderpack_cutout_ps"},
             {source = "v2_quad_render", stage = "ps", entry = "PSShaderpackWater", name = "v2_quad_shaderpack_water_ps"},
         }

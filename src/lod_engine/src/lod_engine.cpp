@@ -1,3 +1,4 @@
+#include "horizon/lod_core/thread_priority.hpp"
 #include "horizon/lod_engine/lod_engine.hpp"
 
 #include "horizon/leveldb_importer/world_importer.hpp"
@@ -1383,6 +1384,7 @@ struct LodEngine::Impl {
     }
 
     void run(std::stop_token stop) {
+        horizon::setCurrentThreadBelowNormal();
         std::unique_ptr<Session> session;
         bool streamReady = false;
         do {

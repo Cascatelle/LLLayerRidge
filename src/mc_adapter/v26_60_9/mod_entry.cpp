@@ -1,3 +1,4 @@
+#include "horizon/lod_core/thread_priority.hpp"
 #include "rd_bridge/probe/hook_activity.hpp"
 #include "ll/api/thread/GlobalThreadPauser.h"
 #include <Windows.h>
@@ -334,6 +335,10 @@ private:
     ll::io::Logger* workerLogger_{}; // 启用时取得；由加载器持有，工作线程在禁用回调返回前退出。
     HookRegistrations* hooks_{};
     Config config_;
+    bool captureEnabled() const noexcept {
+        return config_.enableM0CaptureHotkey || config_.enableSubChunkProbe ||
+               config_.enableD3d12TopologyProbe || config_.autoCaptureOnceAfterFrames != 0;
+    }
     std::filesystem::path configPath_;
     std::atomic_bool reloadRequested_{}, liveEnabled_{}, panelEnglish_{};
     std::atomic_uint radiusChunks_{128};
@@ -599,13 +604,14 @@ struct HookRegistrations {
         if (Hook::hook(true) != 0) throw std::runtime_error("Could not register game hook");
         installed.push_back(&Hook::unhook);
     }
-    void install(bool sample, bool live, bool traceTerrain) {
+    void install(bool capture, bool sample, bool live, bool traceTerrain) {
         installed.reserve(9);
         if (traceTerrain) {
             terrainBuildTraceCount.store(0, std::memory_order_relaxed);
             add<NativeTerrainBuildTrace>();
         }
-        add<RenderLevelHook>(); add<SetupCameraHook>(); add<SetupFogHook>(); add<DimensionHook>();
+        add<RenderLevelHook>(); add<SetupFogHook>(); add<DimensionHook>();
+        if (capture) add<SetupCameraHook>();
         if (sample) add<AreaChangedHook>();
         if (live) { add<SubChunkLoadedHook>(); add<LeaveGameHook>(); add<ServerTickHook>(); }
     }
@@ -721,16 +727,18 @@ bool HorizonMod::enable() noexcept {
         subscriptions_[3] = registry.executeOnModUnload(listener(ModEvent::Unload), mod);
 
         const auto sampleLimit = config_.maxSampledSubChunksPerCapture;
-        probe_->start(triggerFile_, sampleLimit, [&logger](std::string_view message) {
-            logger.error("LLLayerRidge capture: {}", message);
-        });
+        if (captureEnabled()) {
+            probe_->start(triggerFile_, sampleLimit, [&logger](std::string_view message) {
+                logger.error("LLLayerRidge capture: {}", message);
+            });
+        }
         if (renderBridge_ && config_.pocMode == "off") {
             renderBridge_->setV2Enabled(true);
             engine_ = new lod_engine::LodEngine(
                 [bridge = renderBridge_](auto epochValue, auto changes) {
                     return bridge->enqueueTileUpdates(epochValue, std::move(changes));
                 }, [&logger](std::string_view error) { logger.error("LLLayerRidge: {}", error); },
-                [] { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL); });
+                horizon::setCurrentThreadBelowNormal);
         }
         if (engine_ && renderBridge_) {
             pauseMenuInstalled_ = ui::installPauseMenu({
@@ -785,19 +793,17 @@ bool HorizonMod::enable() noexcept {
         }
         if (engine_ || d3d12Probe_ || renderBridge_) {
             statusThread_ = std::jthread([this, &logger](std::stop_token stop) {
+                horizon::setCurrentThreadBelowNormal();
                 std::mutex mutex;
                 std::condition_variable_any timer;
                 std::unique_lock lock(mutex);
                 bool shown = true;
                 unsigned ticks = 0;
-                auto nextStatus = std::chrono::steady_clock::now();
                 while (!stop.stop_requested()) {
-                    timer.wait_for(lock, stop, std::chrono::milliseconds(12), [] { return false; });
+                    timer.wait_for(lock, stop, std::chrono::milliseconds(250), [] { return false; });
                     if (stop.stop_requested()) break;
     
                     const auto now = std::chrono::steady_clock::now();
-                    if (now < nextStatus) continue;
-                    nextStatus = now + std::chrono::milliseconds(250);
                     std::optional<PauseRequest> action;
                     std::optional<ui::PauseMenuDebugOptions> debug;
                     {
@@ -1002,7 +1008,7 @@ bool HorizonMod::enable() noexcept {
         {
             std::unique_lock lock(callbackMutex_);
             if (!hooks_) hooks_ = new HookRegistrations;
-            hooks_->install(sampleLimit != 0 || engine_, engine_ != nullptr, config_.traceNativeTerrainBuild);
+            hooks_->install(captureEnabled(), (captureEnabled() && sampleLimit != 0) || engine_, engine_ != nullptr, config_.traceNativeTerrainBuild);
             enabled_ = true;
         }
 
@@ -1114,7 +1120,7 @@ void HorizonMod::refreshEnvironment(std::string_view name, ModEvent event) {
 
 std::optional<probe::SampleStamp> HorizonMod::setupCameraStamp() noexcept {
     std::shared_lock lock(callbackMutex_, std::try_to_lock);
-    if (!lock || !enabled_) {
+    if (!lock || !enabled_ || !captureEnabled()) {
         return std::nullopt;
     }
     return probe::stamp(probe_->worldEpoch());
@@ -1138,25 +1144,30 @@ float HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRender
         probe::CameraFrameSample sample;
         sample.stamp = probe::stamp(probe_->worldEpoch());
         const auto frameSeq = ++frameSeq_;
-        sample.frameSeq = frameSeq;
-        probe_->recordEvent({.stamp = sample.stamp, .event = probe::HookEvent::RenderLevel, .frameSeq = frameSeq});
-        sample.clearBufferColor = copyColor(*renderer.mClearBufferColor);
+        const bool capturing = captureEnabled();
+        if (capturing) {
+            sample.frameSeq = frameSeq;
+            probe_->recordEvent({.stamp = sample.stamp, .event = probe::HookEvent::RenderLevel, .frameSeq = frameSeq});
+            sample.clearBufferColor = copyColor(*renderer.mClearBufferColor);
+        }
         if (const auto& player = renderer.mLevelRendererPlayer) {
             sample.camera = copyCamera(*player);
         }
         const auto& views = *frame.mViews;
-        sample.views.reserve(views.size());
+        std::optional<probe::ViewSample> main;
+        if (capturing) sample.views.reserve(views.size());
         for (const auto& view : views) {
-            auto copy = copyView(view);
-            if (!sample.mainViewIndex && !copy.isShadowPass) {
+            if (!capturing && (*view.mViewData).mIsShadowPass) continue;
+            const auto copy = copyView(view);
+            if (!main && !copy.isShadowPass) {
+                main = copy;
+                if (!capturing) break;
                 sample.mainViewIndex = sample.views.size();
             }
-            sample.views.push_back(copy);
+            if (capturing) sample.views.push_back(copy);
         }
-        const auto camera = sample.mainViewIndex
-            ? std::optional(sample.views[*sample.mainViewIndex].cameraPos) : std::nullopt;
-        if (renderBridge_ && sample.camera && sample.mainViewIndex) {
-            const auto& mainView = sample.views[*sample.mainViewIndex];
+        if (renderBridge_ && sample.camera && main) {
+            const auto& mainView = *main;
             const auto& player = *renderer.mLevelRendererPlayer;
             const auto& rendering = *player.mRenderingParameters;
             rd::live::CameraState cs{};
@@ -1216,8 +1227,10 @@ float HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRender
         } else if (renderBridge_) {
             renderBridge_->publishCamera({.worldEpoch = sample.stamp.worldEpoch, .drawLod = false});
         }
-        probe_->recordFrame(std::move(sample));
-        pollCapture(frameSeq, renderer, camera);
+        if (capturing) {
+            probe_->recordFrame(std::move(sample));
+            pollCapture(frameSeq, renderer, main ? std::optional(main->cameraPos) : std::nullopt);
+        }
     });
     return airFogOffset;
 }
@@ -1231,8 +1244,10 @@ void HorizonMod::onSetupCamera(probe::SampleStamp stamp, const LevelRendererPlay
 
 void HorizonMod::onSetupFog(LevelRendererPlayer& player, float intensity) noexcept {
     observe([&] {
-        probe_->recordEvent({.stamp = probe::stamp(probe_->worldEpoch()), .event = probe::HookEvent::SetupFog,
-                            .skyIntensityOverride = intensity, .underwaterVisionClarity = player.mUnderwaterVisionClarity});
+        if (captureEnabled()) {
+            probe_->recordEvent({.stamp = probe::stamp(probe_->worldEpoch()), .event = probe::HookEvent::SetupFog,
+                                 .skyIntensityOverride = intensity, .underwaterVisionClarity = player.mUnderwaterVisionClarity});
+        }
         if (hasSpecialFog(player)) {
             if (renderBridge_) renderBridge_->suspendDrawing();
             return;

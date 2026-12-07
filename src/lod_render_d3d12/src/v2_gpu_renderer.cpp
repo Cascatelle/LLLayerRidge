@@ -13,6 +13,7 @@
 #include "v2_quad_opaque_ps.hpp"
 #include "v2_quad_shaderpack_cutout_ps.hpp"
 #include "v2_quad_shaderpack_opaque_ps.hpp"
+#include "v2_quad_shaderpack_edge_ps.hpp"
 #include "v2_quad_shaderpack_water_ps.hpp"
 #include "v2_quad_translucent_ps.hpp"
 #include "v2_quad_vs.hpp"
@@ -27,6 +28,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <chrono>
 #include <cstring>
 #include <deque>
 #include <format>
@@ -54,7 +56,7 @@ constexpr UINT kMaxDescriptorsPerFrame = 128;
 constexpr UINT kTotalSrvHeapSize = kFrameRingCount * kMaxDescriptorsPerFrame;
 constexpr UINT kMaxIndirectPerChannel = 65536;
 constexpr UINT kMaxPageMissRequests = 512;
-constexpr UINT kTimestampCount = 4; // 0=start, 1=afterHiZ, 2=afterSelect, 3=afterDraw
+constexpr UINT kTimestampCount = 5; // start, after Hi-Z/uploads, cull, geometry and composite
 
 void check(HRESULT hr, std::string_view op) {
     if (FAILED(hr)) {
@@ -379,6 +381,8 @@ constexpr std::uint32_t kCompScaledSceneDepth = 1024;
 constexpr std::uint32_t kCompShadedFogBand = 2048;
 constexpr std::uint32_t kCompDisableDetailSharpen = 4096;
 constexpr std::uint32_t kCompDisableWaterReflection = 8192;
+constexpr std::uint32_t kCompNoWaterLayers = 16384;
+constexpr std::uint32_t kCompNoTransparentDepth = 32768;
 constexpr std::uint32_t kDisableTwoTap = 1;
 constexpr std::uint32_t kSimpleWater = 2;
 constexpr std::uint32_t kHostAerial = 4;
@@ -437,6 +441,10 @@ struct FrameReadbackSlot {
     ComPtr<ID3D12Resource> timestampReadback;
     ComPtr<ID3D12Resource> cbUpload;
     std::uint8_t* cbMapped{};
+    void* statsMapped{};
+    void* requestsMapped{};
+    void* timestampsMapped{};
+    void* timingMapped{};
     std::uint64_t fence{};
     std::int64_t epoch{}, depthCameraQpc{}, latestCameraQpc{};
     std::array<double, 3> cameraPosition{};
@@ -521,12 +529,18 @@ struct V2GpuRenderer::Impl {
             slot.timestampReadback = makeBuffer(device, D3D12_HEAP_TYPE_READBACK,
                                                 sizeof(std::uint64_t) * kTimestampCount,
                                                 D3D12_RESOURCE_STATE_COPY_DEST);
+            check(slot.statsReadback->Map(0, nullptr, &slot.statsMapped), "Map cull stats");
+            check(slot.requestsReadback->Map(0, nullptr, &slot.requestsMapped), "Map page requests");
+            check(slot.timestampReadback->Map(0, nullptr, &slot.timestampsMapped), "Map timestamps");
             slot.cbUpload = makeBuffer(device, D3D12_HEAP_TYPE_UPLOAD,
                                        kCompositeOffset + 2 * kCompositeStride,
                                        D3D12_RESOURCE_STATE_GENERIC_READ);
             check(slot.cbUpload->Map(0, nullptr, reinterpret_cast<void**>(&slot.cbMapped)), "Map frame CB");
         }
 
+        ComPtr<IDXGIFactory4> factory;
+        if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory))))
+            factory->EnumAdapterByLuid(device->GetAdapterLuid(), IID_PPV_ARGS(&budgetAdapter));
         refreshBudget(nullptr);
     }
 
@@ -773,6 +787,8 @@ struct V2GpuRenderer::Impl {
         desc.VS = {horizon_v2_quad_vs, sizeof(horizon_v2_quad_vs)};
         if (kind == 0) {
             desc.PS = {horizon_v2_quad_shaderpack_opaque_ps, sizeof(horizon_v2_quad_shaderpack_opaque_ps)};
+        } else if (kind == 3) {
+            desc.PS = {horizon_v2_quad_shaderpack_edge_ps, sizeof(horizon_v2_quad_shaderpack_edge_ps)};
         } else if (kind == 1) {
             desc.PS = {horizon_v2_quad_shaderpack_cutout_ps, sizeof(horizon_v2_quad_shaderpack_cutout_ps)};
         } else {
@@ -834,9 +850,11 @@ struct V2GpuRenderer::Impl {
         const auto desc = att.shaderpackTiming->GetDesc();
         if ((desc.Width != 1 && desc.Width != 2) || desc.Height != 1 ||
             desc.Format != DXGI_FORMAT_R32G32B32A32_FLOAT) return;
-        if (!slot.timingReadback)
+        if (!slot.timingMapped) {
             slot.timingReadback = makeBuffer(device, D3D12_HEAP_TYPE_READBACK, D3D12_TEXTURE_DATA_PITCH_ALIGNMENT,
                                              D3D12_RESOURCE_STATE_COPY_DEST);
+            check(slot.timingReadback->Map(0, nullptr, &slot.timingMapped), "Map camera feedback");
+        }
         slot.timingSource = att.shaderpackTiming;
         slot.timingIdentity = att.shaderpackIdentity;
         D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
@@ -932,7 +950,7 @@ struct V2GpuRenderer::Impl {
     void initGpuBuffers() {
         for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
             argBuffers[ch] = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
-                                        sizeof(GpuIndirectDrawArgs) * kMaxIndirectPerChannel,
+                                        sizeof(GpuIndirectDrawArgs) * kMaxIndirectPerChannel * (ch == 0 ? 2 : 1),
                                         D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             argStates[ch] = D3D12_RESOURCE_STATE_COMMON;
         }
@@ -1070,12 +1088,10 @@ struct V2GpuRenderer::Impl {
             // Upload packed quads via staging buffer; rollback the fresh span if staging fails
             // so an existing active node remains completely untouched.
             const std::uint64_t uploadBytes = static_cast<std::uint64_t>(slots) * kQuadBytes;
-            ComPtr<ID3D12Resource> staging;
+            UploadSlice staging;
             try {
-                staging = makeBuffer(device, D3D12_HEAP_TYPE_UPLOAD, uploadBytes, D3D12_RESOURCE_STATE_GENERIC_READ);
-                void* mapped = nullptr;
-                check(staging->Map(0, nullptr, &mapped), "Map quad staging");
-                auto* dst = static_cast<CompactQuad*>(mapped);
+                staging = stage(uploadBytes, submissionFence);
+                auto* dst = reinterpret_cast<CompactQuad*>(staging.data);
                 std::uint32_t cursor = 0;
                 for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
                     const auto& quads = mesh.channels[ch];
@@ -1089,7 +1105,6 @@ struct V2GpuRenderer::Impl {
                     std::memcpy(dst + totalQuads, mesh.residentStyleIds.data(),
                                 mesh.residentStyleIds.size() * sizeof(std::uint32_t));
                 }
-                staging->Unmap(0, nullptr);
             } catch (...) {
                 freeList.push_back({offset, slots});
                 coalesceFreeList();
@@ -1107,8 +1122,7 @@ struct V2GpuRenderer::Impl {
                 megaBufferState = D3D12_RESOURCE_STATE_COPY_DEST;
             }
             list->CopyBufferRegion(megaBuffer.Get(), static_cast<std::uint64_t>(offset) * kQuadBytes,
-                                   staging.Get(), 0, uploadBytes);
-            deferredResources.push_back({std::move(staging), submissionFence});
+                                   staging.resource, staging.offset, uploadBytes);
             megaStats.liveUsedBytes += uploadBytes;
             megaStats.uploadedBytesTotal += uploadBytes;
             megaStats.residentQuads += totalQuads;
@@ -1192,21 +1206,15 @@ struct V2GpuRenderer::Impl {
             info.localBudgetBytes = *simulatedBudgetBytes;
             info.localUsageBytes = megaStats.liveUsedBytes + megaStats.pendingRecycleBytes;
         } else {
-            const LUID luid = device->GetAdapterLuid();
-            ComPtr<IDXGIFactory4> factory;
-            if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())))) {
-                ComPtr<IDXGIAdapter1> adapter1;
-                if (SUCCEEDED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(adapter1.GetAddressOf())))) {
-                    ComPtr<IDXGIAdapter3> adapter3;
-                    if (SUCCEEDED(adapter1.As(&adapter3))) {
-                        DXGI_QUERY_VIDEO_MEMORY_INFO vmi{};
-                        if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &vmi))) {
-                            info.localBudgetBytes = vmi.Budget;
-                            info.localUsageBytes = vmi.CurrentUsage;
-                        }
-                    }
-                }
+            const auto now = std::chrono::steady_clock::now();
+            if (budgetAdapter && now >= nextBudgetQuery) {
+                DXGI_QUERY_VIDEO_MEMORY_INFO sample{};
+                if (SUCCEEDED(budgetAdapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &sample)))
+                    memorySample = sample;
+                nextBudgetQuery = now + std::chrono::seconds(1);
             }
+            info.localBudgetBytes = memorySample.Budget;
+            info.localUsageBytes = memorySample.CurrentUsage;
             if (info.localBudgetBytes == 0) {
                 info.localBudgetBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
             }
@@ -1320,6 +1328,66 @@ struct V2GpuRenderer::Impl {
         hasPrevFrameDepth = false;
     }
 
+    struct UploadSlice {
+        ID3D12Resource* resource{};
+        std::uint64_t offset{};
+        std::byte* data{};
+    };
+    struct UploadRange { std::uint64_t fence, end; };
+    ComPtr<ID3D12Resource> uploadRing;
+    std::byte* uploadMapped{};
+    std::uint64_t uploadCapacity{}, uploadHead{}, uploadTail{};
+    std::deque<UploadRange> uploadRanges;
+
+    // Monotonic byte cursors distinguish a full ring from an empty one. Never wrap
+    // a single CopyBufferRegion across the end of the physical allocation.
+    UploadSlice stage(std::uint64_t bytes, std::uint64_t fence, std::uint64_t alignment = 16) {
+        const auto align = [alignment](std::uint64_t value) { return (value + alignment - 1) & ~(alignment - 1); };
+        auto begin = align(uploadHead);
+        if (uploadCapacity && begin % uploadCapacity + bytes > uploadCapacity)
+            begin += uploadCapacity - begin % uploadCapacity;
+        if (!uploadRing || begin + bytes - uploadTail > uploadCapacity) {
+            const auto capacity = std::max({std::uint64_t{1} << 20, uploadCapacity * 2, (bytes + 255) & ~std::uint64_t{255}});
+            auto next = makeBuffer(device, D3D12_HEAP_TYPE_UPLOAD, capacity, D3D12_RESOURCE_STATE_GENERIC_READ);
+            void* data{};
+            const D3D12_RANGE noRead{0, 0};
+            check(next->Map(0, &noRead, &data), "Map upload ring");
+            if (!uploadRanges.empty()) deferredResources.push_back({uploadRing, uploadRanges.back().fence});
+            uploadRing = std::move(next);
+            uploadMapped = static_cast<std::byte*>(data);
+            uploadCapacity = capacity;
+            uploadRanges.clear();
+            begin = uploadTail = 0;
+            ++megaStats.stagingAllocations;
+        }
+        const auto end = begin + bytes;
+        if (!uploadRanges.empty() && fence <= uploadRanges.back().fence) uploadRanges.back().end = end;
+        else uploadRanges.push_back({fence, end});
+        uploadHead = end;
+        const auto offset = begin % uploadCapacity;
+        return {uploadRing.Get(), offset, uploadMapped + offset};
+    }
+
+    void uploadTable(ID3D12GraphicsCommandList* list, std::uint64_t fence,
+                     ComPtr<ID3D12Resource>& buffer, std::uint64_t& capacity,
+                     const void* data, std::uint64_t bytes, D3D12_RESOURCE_STATES readState) {
+        const auto staging = stage(bytes, fence);
+        std::memcpy(staging.data, data, bytes);
+        if (!buffer || capacity < bytes) {
+            const auto grown = std::max({bytes, capacity * 2, std::uint64_t{4096}});
+            auto next = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT, grown, D3D12_RESOURCE_STATE_COPY_DEST);
+            if (buffer) deferredResources.push_back({buffer, fence});
+            buffer = std::move(next);
+            capacity = grown;
+        } else {
+            const auto toCopy = transition(buffer.Get(), readState, D3D12_RESOURCE_STATE_COPY_DEST);
+            list->ResourceBarrier(1, &toCopy);
+        }
+        list->CopyBufferRegion(buffer.Get(), 0, staging.resource, staging.offset, bytes);
+        const auto ready = transition(buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, readState);
+        list->ResourceBarrier(1, &ready);
+    }
+
     void uploadStylesAndAtlasIfNeeded(ID3D12GraphicsCommandList* list, std::uint64_t fence) {
         if (!dummiesInitialized) {
             D3D12_TEXTURE_COPY_LOCATION srcFloat{}, dstFloat{}, srcRgba{}, dstRgba{};
@@ -1347,30 +1415,11 @@ struct V2GpuRenderer::Impl {
             dummiesInitialized = true;
         }
         if (styleDirty) {
-            const std::uint64_t bytes = std::max<std::size_t>(1, styleCpu.size()) * sizeof(GpuQuadStyle);
-            auto staging = makeBuffer(device, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
-            void* mapped = nullptr;
-            check(staging->Map(0, nullptr, &mapped), "Map style staging");
-            std::memcpy(mapped, styleCpu.data(), styleCpu.size() * sizeof(GpuQuadStyle));
-            staging->Unmap(0, nullptr);
-
-            if (!styleBuffer || styleBufferCapacity < bytes) {
-                if (styleBuffer) deferredResources.push_back({std::move(styleBuffer), fence});
-                styleBufferCapacity = std::max<std::uint64_t>(bytes, 4096);
-                styleBuffer = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT, styleBufferCapacity,
-                                         D3D12_RESOURCE_STATE_COPY_DEST);
-                styleBufferState = D3D12_RESOURCE_STATE_COPY_DEST;
-            } else if (styleBufferState != D3D12_RESOURCE_STATE_COPY_DEST) {
-                const auto b = transition(styleBuffer.Get(), styleBufferState, D3D12_RESOURCE_STATE_COPY_DEST);
-                list->ResourceBarrier(1, &b);
-                styleBufferState = D3D12_RESOURCE_STATE_COPY_DEST;
-            }
-            list->CopyBufferRegion(styleBuffer.Get(), 0, staging.Get(), 0, bytes);
-            const auto toRead = transition(styleBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
-                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            list->ResourceBarrier(1, &toRead);
-            styleBufferState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-            deferredResources.push_back({std::move(staging), fence});
+            const GpuQuadStyle fallback{};
+            uploadTable(list, fence, styleBuffer, styleBufferCapacity,
+                        styleCpu.empty() ? &fallback : styleCpu.data(),
+                        std::max<std::size_t>(1, styleCpu.size()) * sizeof(GpuQuadStyle),
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             styleDirty = false;
         }
 
@@ -1378,10 +1427,9 @@ struct V2GpuRenderer::Impl {
             constexpr std::size_t kFaceStride = 343;
             const std::size_t faceCount = pendingAtlas->faces.size();
             const std::uint64_t bytes = std::max<std::size_t>(1, faceCount) * kFaceStride * sizeof(std::uint32_t);
-            auto staging = makeBuffer(device, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
-            void* mapped = nullptr;
-            check(staging->Map(0, nullptr, &mapped), "Map atlas staging");
-            auto* dst = static_cast<std::uint32_t*>(mapped);
+            const auto staging = stage(bytes, fence);
+            auto* mapped = staging.data;
+            auto* dst = reinterpret_cast<std::uint32_t*>(mapped);
             std::memset(dst, 0, bytes);
             for (std::size_t i = 0; i < faceCount; ++i) {
                 const auto oneBased = static_cast<std::uint32_t>(i + 1);
@@ -1394,15 +1442,13 @@ struct V2GpuRenderer::Impl {
                 }
                 std::memcpy(out + 2, pendingAtlas->faces[i].data(), pendingAtlas->faces[i].size() * sizeof(std::uint32_t));
             }
-            staging->Unmap(0, nullptr);
 
             if (atlasBuffer) deferredResources.push_back({std::move(atlasBuffer), fence});
             atlasBuffer = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COPY_DEST);
-            list->CopyBufferRegion(atlasBuffer.Get(), 0, staging.Get(), 0, bytes);
+            list->CopyBufferRegion(atlasBuffer.Get(), 0, staging.resource, staging.offset, bytes);
             const auto toRead = transition(atlasBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
                                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             list->ResourceBarrier(1, &toRead);
-            deferredResources.push_back({std::move(staging), fence});
             atlasDirty = false;
         }
     }
@@ -1500,19 +1546,8 @@ struct V2GpuRenderer::Impl {
         }
         // Only clustered parents need ranges. Leaves and camera motion do not add table traffic.
         if (clusters.empty()) clusters.emplace_back();
-        const auto bytes = clusters.size() * sizeof(ClusterRanges);
-        auto staging = makeBuffer(device, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
-        auto gpu = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COPY_DEST);
-        void* mapped = nullptr;
-        check(staging->Map(0, nullptr, &mapped), "Map cluster ranges");
-        std::memcpy(mapped, clusters.data(), bytes);
-        staging->Unmap(0, nullptr);
-        list->CopyBufferRegion(gpu.Get(), 0, staging.Get(), 0, bytes);
-        const auto barrier = transition(gpu.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        list->ResourceBarrier(1, &barrier);
-        deferredResources.push_back({std::move(staging), fence});
-        if (clusterBuffer) deferredResources.push_back({std::move(clusterBuffer), fence});
-        clusterBuffer = std::move(gpu);
+        uploadTable(list, fence, clusterBuffer, clusterCapacity, clusters.data(),
+                    clusters.size() * sizeof(ClusterRanges), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         clusterRangeCount = static_cast<UINT>(clusters.size() * std::tuple_size_v<ClusterRanges>);
     }
 
@@ -1585,7 +1620,7 @@ struct V2GpuRenderer::Impl {
             // Pages containing water and land need finer sampling where coarse cells move the bank.
             if (options.blockDetailDistance > 0.0F && !options.debugLegacyProjectedError) {
                 const bool shoreline = node.channelCounts[2] && (node.channelCounts[0] || node.channelCounts[1]);
-                const float reach = options.blockDetailDistance * (shoreline ? 2.0F : 1.0F);
+                const float reach = options.blockDetailDistance * (shoreline && node.key.lod <= 2 ? 1.25F : 1.0F);
                 const float error = scale * reach;
                 radialErrPxSq = std::max(radialErrPxSq, error * error / std::max(1.0F, distanceSq));
             }
@@ -1680,29 +1715,8 @@ struct V2GpuRenderer::Impl {
             }
         }
 
-        const std::uint64_t bytes = records.size() * sizeof(GpuNodeRecord);
-        auto staging = makeBuffer(device, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
-        void* mapped = nullptr;
-        check(staging->Map(0, nullptr, &mapped), "Map node records staging");
-        std::memcpy(mapped, records.data(), bytes);
-        staging->Unmap(0, nullptr);
-
-        if (!nodeBuffer || nodeBufferCapacity < bytes) {
-            if (nodeBuffer) deferredResources.push_back({std::move(nodeBuffer), fence});
-            nodeBufferCapacity = std::max<std::uint64_t>(bytes * 2ULL, 4096ULL);
-            nodeBuffer = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT, nodeBufferCapacity, D3D12_RESOURCE_STATE_COPY_DEST);
-            nodeBufferState = D3D12_RESOURCE_STATE_COPY_DEST;
-        } else if (nodeBufferState != D3D12_RESOURCE_STATE_COPY_DEST) {
-            const auto b = transition(nodeBuffer.Get(), nodeBufferState, D3D12_RESOURCE_STATE_COPY_DEST);
-            list->ResourceBarrier(1, &b);
-            nodeBufferState = D3D12_RESOURCE_STATE_COPY_DEST;
-        }
-        list->CopyBufferRegion(nodeBuffer.Get(), 0, staging.Get(), 0, bytes);
-        const auto toRead = transition(nodeBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
-                                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        list->ResourceBarrier(1, &toRead);
-        nodeBufferState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        deferredResources.push_back({std::move(staging), fence});
+        uploadTable(list, fence, nodeBuffer, nodeBufferCapacity, records.data(),
+                    records.size() * sizeof(GpuNodeRecord), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
 
     D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle(UINT index) const noexcept {
@@ -1818,6 +1832,7 @@ struct V2GpuRenderer::Impl {
 
         // Determine Hi-Z depth source & detect camera teleport / fast turn for prev-frame LOD depth safety.
         // Classic / MSAA / HW-DSV / ArkeShaderpack or frames without a valid compute-readable 1x SRV depth skip Hi-Z.
+        const bool hasTranslucent = maxChannelDraws[3] != 0;
         const bool exportingShaderpack = (attachments.shaderpackTarget != nullptr);
         // Smaller targets cannot advertise the material format in header texel (4,0).
         const bool dualExport = exportingShaderpack && attachments.shaderpackTranslucentTarget && attachments.shaderpackTranslucentRtv.ptr;
@@ -1954,7 +1969,7 @@ struct V2GpuRenderer::Impl {
                 cullStatsState = D3D12_RESOURCE_STATE_COPY_DEST;
             }
             if (!bars.empty()) list->ResourceBarrier(static_cast<UINT>(bars.size()), bars.data());
-            list->CopyBufferRegion(drawCountsBuffer.Get(), 0, zeroStatsUpload.Get(), 0, 16);
+            list->CopyBufferRegion(drawCountsBuffer.Get(), 0, zeroStatsUpload.Get(), 0, 5 * sizeof(UINT));
             list->CopyBufferRegion(cullStatsBuffer.Get(), 0, zeroStatsUpload.Get(), 0, sizeof(GpuCullStats));
         }
 
@@ -1986,6 +2001,7 @@ struct V2GpuRenderer::Impl {
             options.subdividePxSq * budgetInfo.errorScale,
             options.coarsenPxSq * budgetInfo.errorScale,
             squareTerrainRadius ? view.terrainRadius : options.maxRadiusBlocks,
+            exportingShaderpack ? (view.terrainRadius > 0 ? view.terrainRadius : options.maxRadiusBlocks) : 0.0F,
         };
         cullCb.configFlags = {
             static_cast<std::uint32_t>(resident.size()),
@@ -2066,7 +2082,7 @@ struct V2GpuRenderer::Impl {
             D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
             u.Format = DXGI_FORMAT_UNKNOWN;
             u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-            u.Buffer.NumElements = kMaxIndirectPerChannel;
+            u.Buffer.NumElements = kMaxIndirectPerChannel * (ch == 0 ? 2 : 1);
             u.Buffer.StructureByteStride = sizeof(GpuIndirectDrawArgs);
             device->CreateUnorderedAccessView(argBuffers[ch].Get(), nullptr, &u, cpuHandle(selUavIdx + static_cast<UINT>(ch)));
         }
@@ -2074,7 +2090,7 @@ struct V2GpuRenderer::Impl {
             D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
             u.Format = DXGI_FORMAT_R32_TYPELESS;
             u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-            u.Buffer.NumElements = 4;
+            u.Buffer.NumElements = 5;
             u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
             device->CreateUnorderedAccessView(drawCountsBuffer.Get(), nullptr, &u, cpuHandle(selUavIdx + 4));
         }
@@ -2134,7 +2150,7 @@ struct V2GpuRenderer::Impl {
                 bars.push_back(transition(surfaces.lodDepth.Get(), surfaces.lodDepthState, D3D12_RESOURCE_STATE_DEPTH_WRITE));
                 surfaces.lodDepthState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
             }
-            if (surfaces.translucentDepthState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+            if (hasTranslucent && surfaces.translucentDepthState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
                 bars.push_back(transition(surfaces.translucentDepth.Get(), surfaces.translucentDepthState,
                                           D3D12_RESOURCE_STATE_RENDER_TARGET));
                 surfaces.translucentDepthState = D3D12_RESOURCE_STATE_RENDER_TARGET;
@@ -2163,7 +2179,7 @@ struct V2GpuRenderer::Impl {
             if (dualExport) list->ClearRenderTargetView(attachments.shaderpackTranslucentRtv, kZero.data(), 0, nullptr);
         } else {
             list->ClearRenderTargetView(rtv0, kZero.data(), 0, nullptr);
-            list->ClearRenderTargetView(rtv1, kZero.data(), 0, nullptr);
+            if (hasTranslucent) list->ClearRenderTargetView(rtv1, kZero.data(), 0, nullptr);
             if (sunMask) {
                 if (surfaces.sunMaskState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
                     const auto barrier = transition(surfaces.sunMask.Get(), surfaces.sunMaskState, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -2239,15 +2255,20 @@ struct V2GpuRenderer::Impl {
                 const std::array<std::pair<std::uint32_t, std::size_t>, 4> exportOrder{{
                     {0U, 0U}, // Opaque
                     {1U, 1U}, // Cutout (no backface cull)
-                    {3U, 0U}, // Non-water Translucent (nearest surface per ARKE_SHADERPACK.md)
+                    {3U, 3U}, // Non-water Translucent (nearest surface per ARKE_SHADERPACK.md)
                     {2U, 2U}, // Water (BLUE-only write mask)
                 }};
                 for (const auto [ch, psoKind] : exportOrder) {
                     if (dualExport && ch == 3)
                         list->OMSetRenderTargets(1, &attachments.shaderpackTranslucentRtv, FALSE, &dsv);
                     // Both transparent channels depth-test against the bed and each other.
-                    list->SetPipelineState(getShaderpackPso(dualExport && ch == 2 ? 0 : psoKind, rightHanded));
+                    list->SetPipelineState(getShaderpackPso(dualExport && ch == 2 ? 3 : psoKind, rightHanded));
                     drawChannel(ch);
+                    if (ch == 0 && maxChannelDraws[0] && cullCb.lodParams[3] > 0) {
+                        list->SetPipelineState(getShaderpackPso(3, rightHanded));
+                        list->ExecuteIndirect(commandSig.Get(), maxChannelDraws[0], argBuffers[0].Get(),
+                            sizeof(GpuIndirectDrawArgs) * kMaxIndirectPerChannel, drawCountsBuffer.Get(), 4 * sizeof(UINT));
+                    }
                 }
             }
             const float headerRadius = view.terrainRadius > 0.0F ? view.terrainRadius : options.maxRadiusBlocks;
@@ -2255,6 +2276,7 @@ struct V2GpuRenderer::Impl {
                                   dualExport ? attachments.shaderpackTranslucentTarget : nullptr, raster);
             if (frameSlot.hasTimestamps) {
                 list->EndQuery(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 3);
+                list->EndQuery(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 4);
                 list->ResolveQueryData(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase,
                                        kTimestampCount, frameSlot.timestampReadback.Get(), 0);
             }
@@ -2277,16 +2299,16 @@ struct V2GpuRenderer::Impl {
                 drawChannel(ch);
             }
             // Channel 3 (Translucent) -> 2 RTVs (lodColor + translucentDepth) + read-only depth test
-            const std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 2> rtvs{rtv0, rtv1};
-            list->OMSetRenderTargets(2, rtvs.data(), FALSE, &dsv);
-            list->SetPipelineState(psos[3].Get());
-            drawChannel(3U);
+            if (hasTranslucent) {
+                const std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 2> rtvs{rtv0, rtv1};
+                list->OMSetRenderTargets(2, rtvs.data(), FALSE, &dsv);
+                list->SetPipelineState(psos[3].Get());
+                drawChannel(3U);
+            }
         }
 
         if (frameSlot.hasTimestamps) {
             list->EndQuery(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 3);
-            list->ResolveQueryData(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase,
-                                   kTimestampCount, frameSlot.timestampReadback.Get(), 0);
         }
 
         // Save frame view for next-frame LOD Hi-Z reprojection when host depth is absent.
@@ -2304,10 +2326,10 @@ struct V2GpuRenderer::Impl {
                 transition(surfaces.translucentDepth.Get(), surfaces.translucentDepthState,
                            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
             };
-            list->ResourceBarrier(static_cast<UINT>(toSrv.size()), toSrv.data());
+            list->ResourceBarrier(hasTranslucent ? 3u : 2u, toSrv.data());
             surfaces.lodColorState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
             surfaces.lodDepthState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-            surfaces.translucentDepthState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            if (hasTranslucent) surfaces.translucentDepthState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
             const bool hwDepth = attachments.hostDsv.has_value() && attachments.hostDsvFormat != DXGI_FORMAT_UNKNOWN;
             const bool hasSrvDepth = !hwDepth && attachments.sceneDepthSrv.has_value() &&
@@ -2353,14 +2375,21 @@ struct V2GpuRenderer::Impl {
                 }
                 device->CreateShaderResourceView(dummyRgbaTex.Get(), &rgbaSrv, cpuHandle(compSrvIdx + 4));
                 device->CreateShaderResourceView(dummyRgbaTex.Get(), &rgbaSrv, cpuHandle(compSrvIdx + 5));
-                device->CreateShaderResourceView(surfaces.translucentDepth.Get(), &dSrv, cpuHandle(compSrvIdx + 6));
+                device->CreateShaderResourceView(hasTranslucent ? surfaces.translucentDepth.Get() : nullptr, &dSrv, cpuHandle(compSrvIdx + 6));
                 dSrv.Format = DXGI_FORMAT_R8_UNORM;
                 device->CreateShaderResourceView(sunMask ? surfaces.sunMask.Get() : nullptr, &dSrv, cpuHandle(compSrvIdx + 7));
             }
 
+            comp.depthFlags |= kCompNoWaterLayers;
+            if (!hasTranslucent) comp.depthFlags |= kCompNoTransparentDepth;
             comp.lodProjection = lodProjection;
+            const auto& dir = comp.sunDirInView;
+            for (unsigned i = 0; i < 4; ++i)
+                comp.sunDirClip[i] = dir[0] * lodProjection[i] + dir[1] * lodProjection[4+i] + dir[2] * lodProjection[8+i];
             XMVECTOR det;
             comp.inverseLodProjection = storeMatrix(XMMatrixInverse(&det, lodProj));
+            const auto& inv = comp.inverseLodProjection;
+            if (inv[2] || inv[3] || inv[6] || inv[7]) comp.shadowFlags |= 2u;
             comp.inverseSceneProjection = view.invProj;
             comp.sceneDepthProjection = {view.proj[10], view.proj[14], view.proj[11], view.proj[15]};
             comp.worldUpInView = {view.view[4], view.view[5], view.view[6], 0.0F};
@@ -2418,8 +2447,13 @@ struct V2GpuRenderer::Impl {
             }
         }
 
+        if (frameSlot.hasTimestamps) {
+            list->EndQuery(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 4);
+            list->ResolveQueryData(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase,
+                                   kTimestampCount, frameSlot.timestampReadback.Get(), 0);
+        }
         if (options.compositeToHost && attachments.rtvFormat != DXGI_FORMAT_UNKNOWN && attachments.inspectLodDepth) {
-            attachments.inspectLodDepth(list, surfaces.lodDepth.Get(), surfaces.translucentDepth.Get(),
+            attachments.inspectLodDepth(list, surfaces.lodDepth.Get(), hasTranslucent ? surfaces.translucentDepth.Get() : nullptr,
                                         attachments.inspectLodDepthContext);
         }
         if (attachments.restoreBindings) {
@@ -2457,21 +2491,22 @@ struct V2GpuRenderer::Impl {
         if (completedFence == std::numeric_limits<std::uint64_t>::max()) return;
         completed = std::max(completed, completedFence);
 
-        // 1. Recycle completed Mega-Buffer spans.
-        bool recycledAny = false;
-        for (auto it = retiredSpans.begin(); it != retiredSpans.end();) {
-            if (it->fence <= completed) {
-                const auto bytes = static_cast<std::uint64_t>(it->countQuads) * kQuadBytes;
-                freeList.push_back({it->offsetQuads, it->countQuads});
-                megaStats.pendingRecycleBytes -= bytes;
-                megaStats.recycledBytesTotal += bytes;
-                recycledAny = true;
-                it = retiredSpans.erase(it);
-            } else {
-                ++it;
-            }
+        while (!uploadRanges.empty() && uploadRanges.front().fence <= completed) {
+            uploadTail = uploadRanges.front().end;
+            uploadRanges.pop_front();
         }
-        if (recycledAny) coalesceFreeList();
+        if (uploadRanges.empty()) uploadHead = uploadTail = 0;
+
+        // 1. Recycle completed Mega-Buffer spans.
+        const auto recycled = std::erase_if(retiredSpans, [&](const RetiredSpan& span) {
+            if (span.fence > completed) return false;
+            const auto bytes = static_cast<std::uint64_t>(span.countQuads) * kQuadBytes;
+            freeList.push_back({span.offsetQuads, span.countQuads});
+            megaStats.pendingRecycleBytes -= bytes;
+            megaStats.recycledBytesTotal += bytes;
+            return true;
+        });
+        if (recycled) coalesceFreeList();
 
         // 2. Release deferred staging / resized buffers.
         std::erase_if(deferredResources, [&](const DeferredResource& r) { return r.fence <= completed; });
@@ -2483,30 +2518,17 @@ struct V2GpuRenderer::Impl {
             if (slot.timingSource) {
                 if (slot.epoch == worldEpoch && slot.fence > timingFence) {
                     const bool hasCamera = slot.timingSource->GetDesc().Width == 2;
-                    const D3D12_RANGE range{0, sizeof(timingPacket)*(hasCamera ? 2u : 1u)}, none{};
-                    void* ptr{};
-                    if (SUCCEEDED(slot.timingReadback->Map(0, &range, &ptr))) {
-                        std::memcpy(timingPacket.data(), ptr, sizeof(timingPacket));
-                        timingCamera = {};
-                        if (hasCamera) std::memcpy(timingCamera.data(),static_cast<float*>(ptr)+4,sizeof(timingCamera));
-                        slot.timingReadback->Unmap(0, &none);
-                        timingIdentity = slot.timingIdentity;
-                        timingFence = slot.fence;
-                    }
+                    std::memcpy(timingPacket.data(),slot.timingMapped,sizeof(timingPacket));
+                    timingCamera = {};
+                    if (hasCamera) std::memcpy(timingCamera.data(),static_cast<const float*>(slot.timingMapped)+4,sizeof(timingCamera));
+                    timingIdentity = slot.timingIdentity;
+                    timingFence = slot.fence;
                 }
                 slot.timingSource.Reset();
             }
 
             GpuCullStats gpuStats{};
-            {
-                void* mapped = nullptr;
-                const D3D12_RANGE r{0, sizeof(GpuCullStats)};
-                if (SUCCEEDED(slot.statsReadback->Map(0, &r, &mapped))) {
-                    std::memcpy(&gpuStats, mapped, sizeof(GpuCullStats));
-                    const D3D12_RANGE none{0, 0};
-                    slot.statsReadback->Unmap(0, &none);
-                }
-            }
+            std::memcpy(&gpuStats,slot.statsMapped,sizeof(gpuStats));
 
             GpuFrameStats parsed{};
             parsed.submissionFence = slot.fence;
@@ -2536,18 +2558,13 @@ struct V2GpuRenderer::Impl {
 
             if (slot.hasTimestamps && timestampFrequency > 0) {
                 std::array<std::uint64_t, kTimestampCount> ts{};
-                void* mapped = nullptr;
-                const D3D12_RANGE r{0, sizeof(ts)};
-                if (SUCCEEDED(slot.timestampReadback->Map(0, &r, &mapped))) {
-                    std::memcpy(ts.data(), mapped, sizeof(ts));
-                    const D3D12_RANGE none{0, 0};
-                    slot.timestampReadback->Unmap(0, &none);
-                    const double toMs = 1000.0 / static_cast<double>(timestampFrequency);
-                    if (ts[1] >= ts[0]) parsed.gpuHiZMs = static_cast<double>(ts[1] - ts[0]) * toMs;
-                    if (ts[2] >= ts[1]) parsed.gpuSelectMs = static_cast<double>(ts[2] - ts[1]) * toMs;
-                    if (ts[3] >= ts[2]) parsed.gpuDrawMs = static_cast<double>(ts[3] - ts[2]) * toMs;
-                    if (ts[3] >= ts[0]) parsed.gpuTotalMs = static_cast<double>(ts[3] - ts[0]) * toMs;
-                }
+                std::memcpy(ts.data(),slot.timestampsMapped,sizeof(ts));
+                const double toMs = 1000.0 / static_cast<double>(timestampFrequency);
+                if (ts[1] >= ts[0]) parsed.gpuHiZMs = static_cast<double>(ts[1] - ts[0]) * toMs;
+                if (ts[2] >= ts[1]) parsed.gpuSelectMs = static_cast<double>(ts[2] - ts[1]) * toMs;
+                if (ts[3] >= ts[2]) parsed.gpuDrawMs = static_cast<double>(ts[3] - ts[2]) * toMs;
+                if (ts[4] >= ts[3]) parsed.gpuCompositeMs = static_cast<double>(ts[4] - ts[3]) * toMs;
+                if (ts[4] >= ts[0]) parsed.gpuTotalMs = static_cast<double>(ts[4] - ts[0]) * toMs;
             }
             if (slot.retainCaptureStats && slot.epoch == worldEpoch) captureStats = parsed;
             if (slot.fence >= latestReadbackFence) {
@@ -2558,21 +2575,15 @@ struct V2GpuRenderer::Impl {
             // Only emit page-miss requests matching the current live worldEpoch (drop stale epochs).
             if (slot.epoch == worldEpoch && gpuStats.pageMissCount > 0) {
                 const auto reqCount = std::min<std::uint32_t>(gpuStats.pageMissCount, kMaxPageMissRequests);
-                void* mapped = nullptr;
-                const D3D12_RANGE r{0, reqCount * sizeof(GpuPageMissRequest)};
-                if (SUCCEEDED(slot.requestsReadback->Map(0, &r, &mapped))) {
-                    const auto* raw = static_cast<const GpuPageMissRequest*>(mapped);
-                    for (std::uint32_t i = 0; i < reqCount; ++i) {
-                        if (raw[i].nodeSlot < slot.slotKeysSnapshot.size()) {
-                            float prio{};
-                            std::memcpy(&prio, &raw[i].priorityBits, sizeof(float));
-                            appendPageMisses(slot.slotKeysSnapshot[raw[i].nodeSlot],
-                                            static_cast<std::uint8_t>(raw[i].missingChildMask & 0xFFU), prio,
-                                            (raw[i].missingChildMask & 256U) != 0);
-                        }
+                const auto* raw = static_cast<const GpuPageMissRequest*>(slot.requestsMapped);
+                for (std::uint32_t i = 0; i < reqCount; ++i) {
+                    if (raw[i].nodeSlot < slot.slotKeysSnapshot.size()) {
+                        float prio{};
+                        std::memcpy(&prio, &raw[i].priorityBits, sizeof(float));
+                        appendPageMisses(slot.slotKeysSnapshot[raw[i].nodeSlot],
+                                        static_cast<std::uint8_t>(raw[i].missingChildMask & 0xFFU), prio,
+                                        (raw[i].missingChildMask & 256U) != 0);
                     }
-                    const D3D12_RANGE none{0, 0};
-                    slot.requestsReadback->Unmap(0, &none);
                 }
             }
         }
@@ -2590,6 +2601,10 @@ struct V2GpuRenderer::Impl {
         freeNodeSlots.clear();
         retiredSpans.clear();
         deferredResources.clear();
+        uploadRanges.clear();
+        uploadRing.Reset();
+        uploadMapped = nullptr;
+        uploadHead = uploadTail = uploadCapacity = 0;
         pendingRequests.clear();
         freeList.clear();
         if (megaCapacityBytes > 0) {
@@ -2602,6 +2617,7 @@ struct V2GpuRenderer::Impl {
         surfaces = {};
         atlasBuffer.Reset();
         clusterBuffer.Reset();
+        clusterCapacity = 0;
         hasPrevFrameDepth = false;
         return true;
     }
@@ -2615,7 +2631,7 @@ struct V2GpuRenderer::Impl {
     ComPtr<ID3D12CommandSignature> commandSig;
     ComPtr<ID3D12PipelineState> hiZCopyPso, hiZReducePso, selectPso;
     std::array<ComPtr<ID3D12PipelineState>, kChannelCount> channelPsoLh, channelPsoRh;
-    std::array<ComPtr<ID3D12PipelineState>, 6> shaderpackPsos; // [kind: opaque/cutout/water][lh/rh]
+    std::array<ComPtr<ID3D12PipelineState>, 8> shaderpackPsos; // [opaque/cutout/legacy water/edge or alpha][lh/rh]
     std::map<CompositePsoKey, ComPtr<ID3D12PipelineState>> compositePsos;
 
     ComPtr<ID3D12Resource> dummyFloatTex, dummyRgbaTex, dummyAtlasBuffer, zeroStatsUpload;
@@ -2629,8 +2645,6 @@ struct V2GpuRenderer::Impl {
     MegaBufferStats megaStats{};
 
     ComPtr<ID3D12Resource> nodeBuffer, styleBuffer, atlasBuffer;
-    D3D12_RESOURCE_STATES nodeBufferState{D3D12_RESOURCE_STATE_COMMON};
-    D3D12_RESOURCE_STATES styleBufferState{D3D12_RESOURCE_STATE_COMMON};
     std::uint64_t nodeBufferCapacity{}, styleBufferCapacity{};
     std::vector<GpuQuadStyle> styleCpu;
     bool styleDirty{};
@@ -2647,6 +2661,7 @@ struct V2GpuRenderer::Impl {
     std::vector<ResidentNode> resident;
     std::vector<GpuNodeRecord> records;
     ComPtr<ID3D12Resource> clusterBuffer;
+    std::uint64_t clusterCapacity{};
     UINT clusterRangeCount{};
     std::array<UINT, kChannelCount> maxChannelDraws{};
     std::optional<std::pair<bool, bool>> cachedHierarchyOptions;
@@ -2671,6 +2686,9 @@ struct V2GpuRenderer::Impl {
     std::vector<V2GpuRenderer::CutEntry> tracedCut;
 
     std::optional<std::uint64_t> simulatedBudgetBytes;
+    ComPtr<IDXGIAdapter3> budgetAdapter;
+    DXGI_QUERY_VIDEO_MEMORY_INFO memorySample{};
+    std::chrono::steady_clock::time_point nextBudgetQuery{};
     BudgetFeedback budgetInfo{};
     VramBudgetMode budgetMode{VramBudgetMode::Auto};
 

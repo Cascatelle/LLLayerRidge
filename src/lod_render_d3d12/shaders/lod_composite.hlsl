@@ -34,6 +34,7 @@ cbuffer CompositeConstants : register(b0) {
     row_major float4x4 lodProjection;
     uint shadowSteps;
     uint shadowFlags;
+    float4 sunDirClip;
 #endif
 };
 
@@ -51,6 +52,19 @@ static const uint ScaledSceneDepth = 1024u;
 static const uint ShadedFogBand = 2048u;
 static const uint DisableDetailSharpen = 4096u;
 static const uint DisableWaterReflection = 8192u;
+
+static const uint NoWaterLayers = 16384u;
+static const uint NoTransparentDepth = 32768u;
+
+float4 waterAt(int3 at) {
+    [branch] if ((depthFlags & NoWaterLayers) != 0u) return 0;
+    return waterReflection.Load(at);
+}
+
+float frontDepth(int2 pixel) {
+    [branch] if ((depthFlags & NoTransparentDepth) != 0u) return 0;
+    return transparentDepth.Load(int3(pixel, 0));
+}
 
 float4 VSMain(uint index : SV_VertexID) : SV_Position {
     float2 uv = float2((index << 1u) & 2u, index & 2u);
@@ -80,7 +94,7 @@ float4 encodeOutput(float4 color) {
 
 float4 terrainColor(int2 pixel, float depth, out bool layered) {
     float4 center = lodColor.Load(int3(pixel, 0));
-    float4 mask = waterReflection.Load(int3(pixel, 0));
+    float4 mask = waterAt(int3(pixel, 0));
     layered = mask.a > 0;
     if (layered) {
         float4 layers = transparentAccumulation.Load(int3(pixel, 0));
@@ -105,7 +119,7 @@ float4 terrainColor(int2 pixel, float depth, out bool layered) {
         int3 at = int3(pixel + offsets[i], 0);
         float4 neighbor = lodColor.Load(at);
         float depthGap = abs(lodDepth.Load(at) - depth) / depth;
-        float weight = (neighbor.a >= 0.995 && waterReflection.Load(at).a == 0)
+        float weight = (neighbor.a >= 0.995 && waterAt(at).a == 0)
             ? 1.0 - smoothstep(0.025, 0.07, depthGap) : 0.0;
         difference += (value - dot(neighbor.rgb,luma)) * weight;
     }
@@ -123,7 +137,7 @@ float sunOcclusion(float3 receiver, int2 pixel) {
     float bias = clamp(0.75 * footprint, 0.09, 1.5);
     float3 origin = receiver - normalize(receiver) * bias;
     clip = mul(float4(origin, 1), lodProjection);
-    float4 direction = mul(float4(sunDirInView.xyz, 0), lodProjection);
+    float4 direction = sunDirClip;
     float reach = max(0.55, footprint);
     bool ultra = (shadowFlags & 1u) != 0u;
     if (ultra) {
@@ -142,8 +156,14 @@ float sunOcclusion(float3 receiver, int2 pixel) {
         int2 at = int2(uv * viewport.zw);
         float depth = lodDepth.Load(int3(at, 0));
         if (depth > ndc.z && any(at != pixel)) {
-            float2 sampleNdc = (float2(at) + 0.5) / viewport.zw * float2(2, -2) + float2(-1, 1);
-            float gap = abs(origin.z + reach * sunDirInView.z) - viewSpaceZ(sampleNdc, depth, inverseLodProjection);
+            // Standard and off-centre perspective both reconstruct axial Z independently of XY.
+            float axial = abs((depth * inverseLodProjection[2][2] + inverseLodProjection[3][2]) /
+                              (depth * inverseLodProjection[2][3] + inverseLodProjection[3][3]));
+            if ((shadowFlags & 2u) != 0u) {
+                float2 sampleNdc = (float2(at) + 0.5) / viewport.zw * float2(2, -2) + float2(-1, 1);
+                axial = viewSpaceZ(sampleNdc, depth, inverseLodProjection);
+            }
+            float gap = abs(origin.z + reach * sunDirInView.z) - axial;
             float width = max(0.4, footprint);
             float thickness = (ultra ? min(13.0, 1.0 + 0.22 * reach) : min(8.0, 1.0 + 0.27 * reach)) + bias;
             float hit = smoothstep(bias, bias + width, gap) * (1.0 - smoothstep(thickness, thickness + width, gap));
@@ -163,13 +183,11 @@ float sunOcclusion(float3 receiver, int2 pixel) {
     return lerp(strongest, supported, 0.35);
 }
 
-float4 shadowTerrain(float4 color, int2 pixel, float2 ndc, float depth, bool layered) {
+float4 shadowTerrain(float4 color, int2 pixel, float3 pos, bool layered) {
     [branch] if (shadowSteps == 0 || layered || color.a < 0.995) return color;
     // Water writes zero to sunMask even over an opaque seabed.
     float share = (255.0 * sunMask.Load(int3(pixel, 0)) - 1.0) / 254.0;
     [branch] if (share <= 0) return color;
-    float4 view = mul(float4(ndc, depth, 1.0), inverseLodProjection);
-    float3 pos = view.xyz / view.w;
     float fog = terrainFogRange(length(pos), fogColorStart.w, fogEnd, terrainRadius > 0.0);
     float weight = share * sunDirInView.w * (1.0 - smoothstep(0.35, 1.0, fog));
     [branch] if (weight > 0.001) color.rgb *= 1.0 - weight * sunOcclusion(pos, pixel);
@@ -194,7 +212,7 @@ float classicCoverage(float3 viewPosition) {
 float4 PSMain(float4 position : SV_Position) : SV_Target0 {
     float2 local = position.xy - viewport.xy;
     int2 pixel = int2(local);
-    float translucent = transparentDepth.Load(int3(pixel, 0));
+    float translucent = frontDepth(pixel);
     float lod = max(lodDepth.Load(int3(pixel, 0)), translucent);
     if (lod <= 0.0) {
         discard;
@@ -202,6 +220,9 @@ float4 PSMain(float4 position : SV_Position) : SV_Target0 {
     bool background = false;
     float coverage = 1.0;
     float2 ndc = local / viewport.zw * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    float4 view = mul(float4(ndc, lod, 1.0), inverseLodProjection);
+    float3 viewPosition = view.xyz / view.w;
+    if (!insideTerrainRadius(viewPosition)) discard;
     int2 hostPixel = int2(position.xy);
     if ((depthFlags & FlipHostTexturesY) != 0u) {
         hostPixel.y = int(viewport.y + viewport.w) - 1 - int(local.y);
@@ -223,7 +244,7 @@ float4 PSMain(float4 position : SV_Position) : SV_Target0 {
                 ? scene <= sceneClearValue + 1e-6 : scene >= sceneClearValue - 1e-6;
         }
         if (!background) {
-            float zLod = viewSpaceZ(ndc, lod, inverseLodProjection);
+            float zLod = abs(viewPosition.z);
             float zScene = viewSpaceZ(ndc, scene, inverseSceneProjection);
             if ((depthFlags & ClearDepthOnly) != 0u) {
                 // Deferred jitter can shift a sloped native surface within one pixel.
@@ -231,8 +252,7 @@ float4 PSMain(float4 position : SV_Position) : SV_Target0 {
                 float tolerance = (depthFlags & ShadedFogBand) != 0u
                     ? clamp(fwidth(zScene), 0.125, 0.5) : 0.125;
                 if (classicFogDistance <= 0.0 || zLod - min(tolerance,viewEpsilon) > zScene) discard;
-                float4 view = mul(float4(ndc,lod,1.0),inverseLodProjection);
-                coverage = classicCoverage(view.xyz / view.w);
+                coverage = classicCoverage(viewPosition);
                 if (coverage <= 0.0) discard;
             } else if (!(zLod < zScene - viewEpsilon)) discard;
         }
@@ -240,11 +260,10 @@ float4 PSMain(float4 position : SV_Position) : SV_Target0 {
     bool layered;
     float4 color = terrainColor(pixel, lod, layered);
 #ifdef V2_SUN_SHADOWS
-    color = shadowTerrain(color, pixel, ndc, lod, layered || translucent > 0);
+    color = shadowTerrain(color, pixel, viewPosition, layered || translucent > 0);
 #endif
     if (background && (depthFlags & UseHostSkyFog) != 0u) {
-        float4 view = mul(float4(ndc, lod, 1.0), inverseLodProjection);
-        float distance = length(view.xyz / view.w);
+        float distance = length(viewPosition);
         float fogRange = terrainFogRange(distance, fogColorStart.w, fogEnd, terrainRadius > 0.0);
         float fog = terrainFogOpacity(fogRange);
         float3 sky = hostColor.Load(int3(hostPixel, 0)).rgb;
@@ -254,15 +273,11 @@ float4 PSMain(float4 position : SV_Position) : SV_Target0 {
         }
         color.rgb = max(color.rgb + (sky - fogColorStart.rgb) * (fog * color.a), 0.0);
         float aerial = 0.10 * smoothstep(fogColorStart.w, max(fogEnd, fogColorStart.w + 0.001), distance);
-        if ((depthFlags & DisableWaterReflection) == 0u) {
+        if ((depthFlags & (DisableWaterReflection | NoWaterLayers)) == 0u) {
             float reflection = waterReflection.Load(int3(pixel, 0)).r;
             aerial += (1.0 - aerial) * reflection * lerp(0.34, 0.72, smoothstep(64.0, 480.0, distance));
         }
         color.rgb = lerp(color.rgb, sky * color.a, aerial);
-    }
-    if (terrainRadius > 0.0) {
-        float4 v = mul(float4(ndc,lod,1.0),inverseLodProjection);
-        if (!insideTerrainRadius(v.xyz / v.w)) discard;
     }
     return encodeOutput(color) * coverage;
 }
@@ -275,7 +290,7 @@ struct HwDepthOut {
 HwDepthOut PSMainHwDepth(float4 position : SV_Position) {
     float2 local = position.xy - viewport.xy;
     int2 pixel = int2(local);
-    float translucent = transparentDepth.Load(int3(pixel, 0));
+    float translucent = frontDepth(pixel);
     float lod = max(lodDepth.Load(int3(pixel, 0)), translucent);
     if (lod <= 0.0) {
         discard;
@@ -285,10 +300,16 @@ HwDepthOut PSMainHwDepth(float4 position : SV_Position) {
     float4 view = mul(float4(ndc, lod, 1.0), inverseLodProjection);
     float3 viewPosition = view.xyz / view.w;
     if (!insideTerrainRadius(viewPosition)) discard;
+    float coverage = 1.0;
+    bool remainder = (depthFlags & ClassicSkyRemainder) != 0u;
+    if ((depthFlags & ClearDepthOnly) != 0u && classicFogDistance > 0.0) {
+        coverage = classicCoverage(viewPosition);
+        if (remainder ? coverage >= 1.0 : coverage <= 0.0) discard;
+    }
     bool layered;
     float4 color = terrainColor(pixel, lod, layered);
 #ifdef V2_SUN_SHADOWS
-    color = shadowTerrain(color, pixel, ndc, lod, layered || translucent > 0);
+    color = shadowTerrain(color, pixel, viewPosition, layered || translucent > 0);
 #endif
     output.color = encodeOutput(color);
     if ((depthFlags & ClearDepthOnly) != 0u) {
@@ -296,16 +317,13 @@ HwDepthOut PSMainHwDepth(float4 position : SV_Position) {
             output.depth = asfloat(asuint(1.0f) - 1u);
             return output;
         }
-        float coverage = classicCoverage(viewPosition);
-        if ((depthFlags & ClassicSkyRemainder) != 0u) {
-            if (coverage >= 1.0) discard;
+        if (remainder) {
             // Over clear samples both passes must sum to the original premultiplied
             // LOD contribution, including partial water and glass coverage.
             output.color *= (1.0 - coverage) / (1.0 - output.color.a * coverage);
             output.depth = asfloat(asuint(1.0f) - 1u);
             return output;
         }
-        if (coverage <= 0.0) discard;
         output.color *= coverage;
     }
     float zLod = max(0.01, abs(viewPosition.z) +

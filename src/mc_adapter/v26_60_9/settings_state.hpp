@@ -13,7 +13,7 @@ inline constexpr unsigned kMinRadiusChunks = 16;
 inline constexpr unsigned kMaxRadiusChunks = 4096;
 inline constexpr unsigned kBlocksPerChunk = 16;
 inline constexpr float kMinSubdivide = 0.25F;
-inline constexpr float kMaxSubdivide = 64.0F;
+inline constexpr float kMaxSubdivide = 144.0F;
 inline constexpr float kMinCoarsen = 0.0625F;
 inline constexpr float kCoarsenRatio = 0.95F;
 
@@ -30,7 +30,7 @@ struct ThresholdPair {
     float first, second;
     bool operator==(const ThresholdPair&) const = default;
 };
-inline constexpr std::array<ThresholdPair, 5> detailLevels{{{16, 9}, {4, 2.25F}, {2, 1.25F}, {1, 0.65F}, {0.5F, 0.32F}}};
+inline constexpr std::array<ThresholdPair, 5> detailLevels{{{64, 36}, {24, 13.5F}, {10, 5.6F}, {4, 2.25F}, {1.5F, 0.85F}}};
 inline constexpr std::array<ThresholdPair, 4> fogLevels{{{180, 1200}, {280, 2400}, {420, 3800}, {640, 6000}}};
 inline constexpr std::array<float, 4> aoLevels{0, 0.30F, render::v2::kStandardAoStrength, 0.78F};
 
@@ -38,8 +38,8 @@ struct PanelSettings {
     bool enabled{true};
     unsigned radius{128};
     bool hiZ{true};
-    float subdividePxSq{4.0F};
-    float coarsenPxSq{2.25F};
+    float subdividePxSq{detailLevels[1].first};
+    float coarsenPxSq{detailLevels[1].second};
     bool english{};
     LoadingHudPosition loadingHudPosition{LoadingHudPosition::UpperLeft};
     render::v2::QualityOptions quality{};

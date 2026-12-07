@@ -104,7 +104,9 @@ rd::live::BridgeSettings bridgeSettings(const Config& c) {
 render::v2::V2PassOptions passSettings(const Config& config, render::v2::V2PassOptions pass) {
     pass.quality = config.quality;
     pass.enableHiZ = config.lodHiZ;
-    pass.blockDetailDistance = 128.0F * 16.0F;
+    const auto detail = config.lodSubdividePxSq;
+    pass.blockDetailDistance = detail >= 48.0F ? 0.0F : detail >= ui::detailLevels[1].first ? 256.0F :
+                               detail >= ui::detailLevels[2].first ? 384.0F : 512.0F;
     // 缺页仍优先加载；移动触发细化时不能在细页到齐前撤掉已有地表。
     pass.waitForFineCoverage = false;
     pass.debugLegacyProjectedError = config.debugLegacyProjectedError;
@@ -235,6 +237,28 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
         readUnsigned(json, "maxSampledSubChunksPerCapture", probe::kSubChunkCapacity), probe::kSubChunkCapacity));
     config.autoCaptureOnceAfterFrames = readUnsigned(json, "autoCaptureOnceAfterFrames", 0);
 
+    // Older releases wrote the resolved thresholds even when the player used a stock preset.
+    // Only migrate a complete matching preset. Explicit custom combinations keep their values.
+    if (!json.contains("lodDetailPresetVersion") && json.contains("lodRadiusChunks") &&
+        json.contains("lodSubdividePxSq") && json.contains("lodCoarsenPxSq")) {
+        constexpr std::array<ui::ThresholdPair, 4> oldThresholds{{{16, 9}, {4, 2.25F}, {2, 1.25F}, {0.5F, 0.32F}}};
+        const auto saved = panelSettings(config);
+        for (auto preset : {ui::QualityPreset::Low, ui::QualityPreset::Balanced, ui::QualityPreset::High, ui::QualityPreset::Ultra}) {
+            const auto old = oldThresholds[static_cast<unsigned>(preset)];
+            if (saved.subdividePxSq != old.first || saved.coarsenPxSq != old.second) continue;
+            auto expected = saved;
+            ui::applyPreset(expected, preset);
+            auto migrated = saved;
+            migrated.subdividePxSq = expected.subdividePxSq;
+            migrated.coarsenPxSq = expected.coarsenPxSq;
+            if (!json.contains("lodMicroDetail")) migrated.quality.microDetail = expected.quality.microDetail;
+            if (migrated == expected) {
+                config.lodSubdividePxSq = migrated.subdividePxSq;
+                config.lodCoarsenPxSq = migrated.coarsenPxSq;
+            }
+            break;
+        }
+    }
     if (!json.contains("lodMicroDetail")) {
         // Preserve a saved pre-Ultra Low preset; all other old configurations default to micro-detail on.
         auto legacy = panelSettings(config);
@@ -242,6 +266,7 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
         q.microDetail = ui::qualityPreset(legacy) != ui::QualityPreset::Low;
     }
     const auto original = json;
+    if (!json.contains("lodDetailPresetVersion")) json["lodDetailPresetVersion"] = 1;
     json["enableM0CaptureHotkey"] = config.enableM0CaptureHotkey;
     json["traceNativeTerrainBuild"] = config.traceNativeTerrainBuild;
     json["hotkeyVk"] = config.hotkeyVk;

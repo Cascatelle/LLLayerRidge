@@ -155,11 +155,19 @@ bool hiZOccluded(float3 bmin, float3 bmax) {
 void appendDraw(uint channel, uint nodeSlot, uint quadCount, uint startQuad) {
     if (quadCount == 0u) return;
     uint index = 0u;
-    drawCounts.InterlockedAdd(channel * 4u, 1u, index);
+    // Separate opaque disk-edge commands without changing material channel statistics.
+    bool edge = false;
+    if (channel == 0u && lodParams.w > 0) {
+        GpuNodeRecord node = nodes[nodeSlot];
+        float2 farthest = max(abs(node.boundsMinAndLod.xz),abs(node.boundsMaxAndErrorPxSq.xz));
+        edge = dot(farthest,farthest) >= lodParams.w * lodParams.w;
+    }
+    uint counter = edge ? 4u : channel;
+    drawCounts.InterlockedAdd(counter * 4u, 1u, index);
     if (index >= limits.x) {
         // Clamp drawCount back down if overflowed.
         uint dummy = 0u;
-        drawCounts.InterlockedMin(channel * 4u, limits.x, dummy);
+        drawCounts.InterlockedMin(counter * 4u, limits.x, dummy);
         return;
     }
     IndirectDrawArgs cmd;
@@ -169,7 +177,7 @@ void appendDraw(uint channel, uint nodeSlot, uint quadCount, uint startQuad) {
     cmd.instanceCount = 1u;
     cmd.startVertexLocation = 0u;
     cmd.startInstanceLocation = 0u;
-    if (channel == 0u) argsOpaque[index] = cmd;
+    if (channel == 0u) argsOpaque[index + (edge ? limits.x : 0u)] = cmd;
     else if (channel == 1u) argsCutout[index] = cmd;
     else if (channel == 2u) argsWater[index] = cmd;
     else argsTranslucent[index] = cmd;

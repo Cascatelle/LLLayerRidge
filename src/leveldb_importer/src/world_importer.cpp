@@ -1,3 +1,4 @@
+#include "horizon/lod_core/thread_priority.hpp"
 #include "horizon/leveldb_importer/world_importer.hpp"
 
 #include "horizon/leveldb_importer/bedrock_subchunk_decoder.hpp"
@@ -286,6 +287,7 @@ void ingestStagedSubChunks(sqlite3* raw, TileDatabase* tiles, const ImportOption
             }
             if (readers.size() < workers) {
                 readers.emplace_back([&, reader = std::make_unique<Reader>(stagingPath)](std::stop_token token) {
+                    horizon::setCurrentThreadBelowNormal();
                     while (!token.stop_requested()) {
                         Job work;
                         {
