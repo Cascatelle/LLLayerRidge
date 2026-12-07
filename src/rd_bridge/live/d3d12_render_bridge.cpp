@@ -1551,7 +1551,7 @@ struct D3d12RenderBridge::Impl {
                         att.sceneDepthSrv.has_value() && att.sceneDepthComputeReadable &&
                         plan->depthTarget.width == plan->colorTarget.width && plan->depthTarget.height == plan->colorTarget.height;
                     if (!canRunHostHiZ) {
-                        v2Opts.enableHiZ = false;
+                        v2Opts.useHostDepthForHiZ = false;
                     }
                 }
                 const float effectiveLodFar = (useV2ThisFrame && liveRadius > 0.0F)
@@ -1614,6 +1614,7 @@ struct D3d12RenderBridge::Impl {
                 view.outputSrgbEncode = plan->outputSrgbEncode && !plan->outputHdr10;
                 view.outputHdr10 = plan->outputHdr10;
                 view.outputRadianceScale = (plan->mode == RenderMode::VanillaDeferredHdr) ? cfg.hdrRadianceScale : 1.0F;
+                view.hostPresent = present;
                 view.activeRenderMode = plan->mode;
                 view.sunDirection = cam.sunDirection;
                 view.skyLightScale = cam.skyLightScale;

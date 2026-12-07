@@ -48,13 +48,18 @@ cbuffer FrameConstants : register(b1) {
 StructuredBuffer<GpuNodeRecord> nodes : register(t0);
 ByteAddressBuffer megaBuffer : register(t1);
 StructuredBuffer<GpuQuadStyle> styleTable : register(t2);
-ByteAddressBuffer faceAtlas : register(t3);
+StructuredBuffer<uint2> faceMeta : register(t3);
+Texture2DArray<float4> faceAtlasPages[32] : register(t4);
+SamplerState pointWrap : register(s0);
+SamplerState fastWrap : register(s1);
+SamplerState aniso4Wrap : register(s2);
+SamplerState aniso8Wrap : register(s3);
 
 struct VSOutput {
     float4 position : SV_Position;
     float3 relativePosition : TEXCOORD0;
-    float3 normal : TEXCOORD1;
-    float2 light : TEXCOORD2;
+    nointerpolation float3 normal : TEXCOORD1;
+    nointerpolation float2 light : TEXCOORD2;
     float3 voxelPosition : TEXCOORD3;
     nointerpolation uint faceTexture : TEXCOORD4;
     nointerpolation uint styleFlags : TEXCOORD5;
@@ -94,8 +99,7 @@ static const float3 kFaceV[6] = {
 static const uint kFaceAxis[6] = { 0u, 0u, 1u, 1u, 2u, 2u };
 static const uint kFacePos[6]  = { 0u, 1u, 0u, 1u, 0u, 1u };
 
-static const uint kNormalOrder[6] = { 0u, 1u, 2u, 2u, 1u, 3u };
-static const uint kFlipOrder[6]   = { 0u, 1u, 3u, 0u, 3u, 2u };
+static const uint kFlipOrder[4] = {1u, 3u, 0u, 2u};
 
 VSOutput VSMain(uint vertexId : SV_VertexID) {
     GpuNodeRecord node = nodes[nodeSlot];
@@ -103,7 +107,7 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
                     channelIndex == 1u ? node.channelOffsets.y :
                     channelIndex == 2u ? node.channelOffsets.z :
                                          node.channelOffsets.w;
-    uint quadIdx = baseQuad + firstQuad + (vertexId / 6u);
+    uint quadIdx = baseQuad + firstQuad + (vertexId / 4u);
     uint2 packed = megaBuffer.Load2(quadIdx * 8u);
     uint lo = packed.x;
     uint hi = packed.y;
@@ -127,7 +131,7 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
     uint styleFlags = style.channelAndFlags >> 8u;
 
     bool flip = (ao0 + ao3) < (ao1 + ao2);
-    uint cornerIdx = flip ? kFlipOrder[vertexId % 6u] : kNormalOrder[vertexId % 6u];
+    uint cornerIdx = flip ? kFlipOrder[vertexId & 3u] : (vertexId & 3u);
     float cu = (cornerIdx & 1u) != 0u ? 1.0 : 0.0;
     float cv = (cornerIdx & 2u) != 0u ? 1.0 : 0.0;
     uint cornerAo = cornerIdx == 0u ? ao0 : cornerIdx == 1u ? ao1 : cornerIdx == 2u ? ao2 : ao3;
@@ -196,6 +200,12 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
     output.position = mul(float4(output.relativePosition, 1.0), viewProjection);
     output.normal = model ? modelNormal : !plant ? kFaceNormal[face] : head ? float3(-1, 0, 0) :
         float3(face == 5u ? -0.70710678 : 0.70710678, 0, 0.70710678);
+    // Single-sided cube foliage is planar. All four vertices agree on the
+    // signed distance to its face, so reject the back before pixel shading.
+    // Authored models keep the rasterizer's exact, per-triangle winding test.
+    if (channelIndex == 1u && !model && (styleFlags & 1024u) && viewProjection[3][3] == 0.0 &&
+        dot(output.normal, output.relativePosition) > 0.0)
+        output.position = float4(0, 0, -1, 1);
     output.light = float2(float(skyLight), float(blockLight)) / 15.0;
     if ((styleFlags & 16u) != 0u) output.light.y = max(output.light.y, float((styleFlags >> 12u) & 15u) / 15.0);
     output.voxelPosition = model ? float3(modelUv,0) : plant ? float3(cu, 1.0 - cv, 0) : local;
@@ -226,8 +236,6 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
     return output;
 }
 
-static const uint kFaceStride = 343u;
-
 float3 fromSrgb(float3 v) {
     return select(v <= 0.04045, v / 12.92, pow((v + 0.055) / 1.055, 2.4));
 }
@@ -237,38 +245,18 @@ float3 toSrgb(float3 v) {
     return select(v <= 0.0031308, v * 12.92, 1.055 * pow(v, 1.0 / 2.4) - 0.055);
 }
 
-float4 sampleAtlasTexel(uint face, int2 pixel, uint level) {
-    uint width = 16u >> level;
-    uint offset = (1024u - 4u * width * width) / 3u;
-    uint2 p = uint2(pixel) & (width - 1u);
-    uint packed = faceAtlas.Load(4u * ((face - 1u) * kFaceStride + 2u + offset + p.y * width + p.x));
-    float4 texel = float4(packed & 255u, (packed >> 8u) & 255u, (packed >> 16u) & 255u, packed >> 24u) / 255.0;
-    texel.rgb = fromSrgb(texel.rgb);
-    return texel;
+float4 sampleFace(uint face, float2 uv, float2 dx, float2 dy, SamplerState filtering) {
+    uint index = face - 1u;
+    float3 coord = float3(uv, index & 2047u);
+    if (index < 2048u) return faceAtlasPages[0].SampleGrad(filtering, coord, dx, dy);
+    return faceAtlasPages[NonUniformResourceIndex(index >> 11u)].SampleGrad(filtering, coord, dx, dy);
 }
 
-float4 sampleAtlasLevel(uint face, float2 uv, uint level, float smoothness) {
-    float2 pos = frac(uv) * float(16u >> level);
-    if (smoothness <= 0.0 || level == 4u)
-        return sampleAtlasTexel(face, int2(pos), level);
-    int2 corner = int2(floor(pos - 0.5));
-    float2 f = frac(pos - 0.5);
-    // Preserve the pixel art under magnification and filter continuously as it recedes.
-    f = lerp(step(0.5, f), f, smoothness);
-    float4 top = lerp(sampleAtlasTexel(face, corner, level),
-                      sampleAtlasTexel(face, corner + int2(1, 0), level), f.x);
-    float4 bottom = lerp(sampleAtlasTexel(face, corner + int2(0, 1), level),
-                         sampleAtlasTexel(face, corner + int2(1, 1), level), f.x);
-    return lerp(top, bottom, f.y);
-}
-
-float4 sampleAtlasTrilinear(uint face, float2 uv, float mip) {
-    uint lo = uint(mip);
-    float4 base = sampleAtlasLevel(face, uv, lo, saturate(mip));
-    float blend = frac(mip);
-    if (blend > 0.0)
-        base = lerp(base, sampleAtlasLevel(face, uv, lo + 1u, 1.0), blend);
-    return base;
+float4 filteredFace(uint face, float2 uv, float2 dx, float2 dy, float footprint) {
+    if (footprint <= 1.0) return sampleFace(face, uv, dx, dy, pointWrap);
+    if ((renderFlags & 1u) != 0u) return sampleFace(face, uv, dx, dy, fastWrap);
+    if ((renderFlags & 32u) != 0u) return sampleFace(face, uv, dx, dy, aniso8Wrap);
+    return sampleFace(face, uv, dx, dy, aniso4Wrap);
 }
 
 // A packed Arke pixel holds one surface and one depth. Ordered coverage keeps
@@ -305,23 +293,18 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent, bool 
     if ((input.styleFlags & (32u | 512u)) != 0u) uv = p.xy;
     uint face = input.faceTexture & 65535u;
     if (face != 0u) {
-        float2 dx = ddx(uv) * 16.0;
-        float2 dy = ddy(uv) * 16.0;
-        float2 major = dot(dx, dx) > dot(dy, dy) ? dx : dy;
-        float footprint = max(1.0, length(major));
-        float minor = max(1.0, abs(dx.x * dy.y - dx.y * dy.x) / footprint);
+        float2 dx = ddx(uv), dy = ddy(uv);
+        float footprint = 16.0 * max(length(dx), length(dy));
+        float mip = clamp(log2(max(1.0, footprint)), 0.0, 4.0);
         bool terrain = !isCutout && !isTranslucent && (input.styleFlags & (1u | 32u)) == 0u;
-        bool oblique = terrain && (input.faceTexture & (1u << 28u)) == 0u && footprint > 2.0 * minor && minor < 16.0;
-        bool fourTaps = (renderFlags & 32u) != 0u && oblique;
-        bool twoTaps = (renderFlags & 1u) == 0u && oblique && footprint < 32.0;
-        float mip = log2(fourTaps ? max(minor, footprint * 0.25) : twoTaps ? max(minor, footprint * 0.5) : footprint);
-        if (terrain) mip -= 0.72 * smoothstep(1.3, 3.5, footprint);
-        mip = clamp(mip, 0.0, 4.0);
-        uint dense = isCutout ? faceAtlas.Load(((face - 1u) * kFaceStride + 1u) * 4u) : 0u;
+        float bias = terrain ? exp2(-0.72 * smoothstep(1.3, 3.5, footprint)) : 1.0;
+        dx *= bias;
+        dy *= bias;
+        uint dense = isCutout ? faceMeta[face - 1u].y : 0u;
         float blend = 0.0;
         uint next = face;
         if ((input.faceTexture & (1u << 28u)) != 0u) {
-            uint anim = faceAtlas.Load((face - 1u) * kFaceStride * 4u);
+            uint anim = faceMeta[face - 1u].x;
             uint count = max(1u, anim & 65535u);
             uint duration = max(1u, (anim >> 16u) & 32767u);
             uint frame = (animationTick / duration) % count;
@@ -329,19 +312,8 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent, bool 
             face += frame;
             if ((anim >> 31u) != 0u && ((renderFlags & 2u) == 0u || (input.styleFlags & 1u) == 0u)) blend = float(animationTick % duration) / float(duration);
         }
-        float4 tex;
-        if (fourTaps && mip < 4.0) {
-            float2 stepUV = major / 16.0;
-            tex = 0.25 * (sampleAtlasTrilinear(face, uv - 0.375 * stepUV, mip)
-                        + sampleAtlasTrilinear(face, uv - 0.125 * stepUV, mip)
-                        + sampleAtlasTrilinear(face, uv + 0.125 * stepUV, mip)
-                        + sampleAtlasTrilinear(face, uv + 0.375 * stepUV, mip));
-        } else {
-            float2 offset = twoTaps ? major / 64.0 : 0.0;
-            tex = sampleAtlasTrilinear(face, uv - offset, mip);
-            if (twoTaps) tex = 0.5 * (tex + sampleAtlasTrilinear(face, uv + offset, mip));
-        }
-        if (blend > 0.0) tex = lerp(tex, sampleAtlasTrilinear(next, uv, mip), blend);
+        float4 tex = filteredFace(face, uv, dx, dy, footprint);
+        if (blend > 0.0) tex = lerp(tex, filteredFace(next, uv, dx, dy, footprint), blend);
         bool maskedTint = (input.faceTexture & (1u << 17u)) != 0u;
         albedo.rgb = tex.rgb * lerp(1.0, input.color.rgb, maskedTint ? tex.a : 1.0);
         if ((input.faceTexture & (1u << 16u)) != 0u && (input.styleFlags & 1u) == 0u) {
@@ -390,7 +362,7 @@ float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent
     float4 albedo = sampleQuadAlbedo(input, isCutout, isTranslucent, isCutout || isWater || isTranslucent);
     float3 n = input.normal;
 
-    float3 sunDir = normalize(sunAndSkyLight.xyz);
+    float3 sunDir = sunAndSkyLight.xyz;
     float sun = saturate(dot(n, sunDir));
     float dirShade = dot(abs(n.xz), float2(0.42, 0.74)) + max(n.y, 0.0) + max(-n.y, 0.0) * 0.55;
     if ((input.styleFlags & 32u) != 0u) { dirShade = 1.0; sun = saturate(sunDir.y); }
@@ -421,7 +393,7 @@ float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent
     // Classic cutout foliage transmits skylight on shaded faces of the canopy.
     if ((input.styleFlags & 2048u) != 0u)
         dirShade = lerp(dirShade, 1.0, 0.45 * classicDay * input.light.x);
-    float lamp = pow(input.light.y, lerp(2.4,1.5,classicNight));
+    float lamp = input.light.y > 0.0 ? pow(input.light.y, lerp(2.4,1.5,classicNight)) : 0.0;
     float3 blockLight = lamp * lerp(float3(0.92,0.68,0.43),float3(1.02,0.87,0.66),classicNight);
     if (!isWater) blockLight *= 1.0 + 0.24 * classicNight * (1.0 - input.light.y * input.light.y);
     float3 moonTint = lerp(1.0, float3(0.82,0.92,1.38), night);

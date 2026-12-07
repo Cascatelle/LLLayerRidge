@@ -1,4 +1,5 @@
 #include "horizon/lod_core/color_lut.hpp"
+#include "lod_core/src/model_bakery.hpp"
 #include "horizon/lod_core/ingest.hpp"
 #include "horizon/lod_core/mesher.hpp"
 #include "horizon/lod_core/v2_quad_mesher.hpp"
@@ -8,6 +9,7 @@
 #include "rd_bridge/live/clear_depth_probe.hpp"
 #include "rd_bridge/live/metadata_budget.hpp"
 #include "rd_bridge/live/lod_projection.hpp"
+#include "lod_render_d3d12/src/history_projection.hpp"
 #include "rd_bridge/live/voxy_camera_history.hpp"
 #include "rd_bridge/probe/hook_activity.hpp"
 #include <thread>
@@ -31,7 +33,9 @@
 #include <format>
 #include <iostream>
 #include <optional>
+#include <numeric>
 #include <set>
+#include <source_location>
 #include <stdexcept>
 #include <vector>
 
@@ -387,7 +391,7 @@ struct GpuHarness {
     }
     ~GpuHarness() { if (event) CloseHandle(event); }
 
-    std::uint64_t runAndWait() {
+    std::uint64_t runAndWait(std::source_location caller = std::source_location::current()) {
         check(list->Close(), "Close");
         ID3D12CommandList* l[]{list.Get()};
         queue->ExecuteCommandLists(1, l);
@@ -399,7 +403,7 @@ struct GpuHarness {
                 // A timed-out submission still owns its resources. Drain it before the
                 // test unwinds, so the debug layer reports the original timeout.
                 check(fence->SetEventOnCompletion(v, nullptr), "Drain timed-out submission");
-                throw std::runtime_error("Fence timeout");
+                throw std::runtime_error(std::format("Fence {} timeout at {}:{}", v, caller.function_name(), caller.line()));
             }
         }
         check(device->GetDeviceRemovedReason(), "DeviceRemovedReason");
@@ -604,7 +608,9 @@ void testGpuRhWindingAndOcclusion(UINT& nextAdapter) {
         D3D12_CLEAR_VALUE clear{DXGI_FORMAT_R8G8B8A8_UNORM, {}};
         auto target = makeTex(gpu.device.Get(),W,H,clear.Format,1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
                               D3D12_RESOURCE_STATE_RENDER_TARGET,&clear);
-        D3D12_DESCRIPTOR_HEAP_DESC desc{D3D12_DESCRIPTOR_HEAP_TYPE_RTV,1};
+        D3D12_DESCRIPTOR_HEAP_DESC desc{};
+    desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    desc.NumDescriptors = 1;
         ComPtr<ID3D12DescriptorHeap> heap;
         check(gpu.device->CreateDescriptorHeap(&desc,IID_PPV_ARGS(&heap)),"region test RTV");
         HostFrameAttachments attachments{};
@@ -1323,6 +1329,231 @@ void testBalancedLodDistribution(GpuHarness& gpu, FrameViewContext view) {
     }
 }
 
+// Fixed seed, draw order and texture mip chains for comparing two renderer binaries.
+void testTexturedRidges(GpuHarness& gpu, bool benchmark) {
+    using namespace horizon::lod::v2;
+    using namespace horizon::render::v2;
+    constexpr unsigned w = 961, h = 541;
+    V2GpuRenderer renderer(gpu.device.Get(), RenderMode::StandaloneViewer, 8u << 20);
+    renderer.setWorldEpoch(1);
+    auto atlas = std::make_shared<FaceTextureAtlas>();
+    QuadStyleTable styles;
+    std::array<std::uint16_t, 5> ids{};
+    for (unsigned i = 0; i < ids.size(); ++i) {
+        auto& tex = atlas->faces.emplace_back();
+        unsigned offset = 0;
+        for (unsigned size = 16; size; size /= 2) {
+            for (unsigned y = 0; y < size; ++y) for (unsigned x = 0; x < size; ++x) {
+                unsigned alpha = i == 1 && ((x + y) % 3 == 0) ? 0 : 255;
+                if (i == 0) alpha = (x & 1) ? 192 : 64; // Coverage of the grass-side tint mask.
+                tex[offset++] = (alpha << 24) | ((48 + i * 16) << 16) |
+                                ((90 + ((x ^ y) & 7) * 8) << 8) | (60 + 24 * i);
+            }
+        }
+        GpuQuadStyle style{};
+        style.faceTextures.fill(i + 1);
+        if (i == 0) {
+            style.textureTintRgb = 0x00317821; // Linear, packed RGB like the CPU biome LUT.
+            style.faceTextures.fill(1u | kFaceTint | kFaceTintMask);
+            style.faceTextures[3] = 1u | kFaceTint;
+        }
+        if (i == 1) {
+            style.channelAndFlags = 1 | ((kStyleFlagCutout | kStyleFlagFoliage) << 8);
+            atlas->distantLeaves[2] = 2;
+        }
+        if (i == 2) style.faceTextures.fill((i + 1) | (1u << 28));
+        if (i == 4) {
+            // Bake a sloped roof from a two-color source swatch, including its five mip levels.
+            using namespace horizon::lod::detail;
+            const std::array<std::uint8_t,8> swatch{104,48,23,255, 191,91,52,255};
+            BakePolygon roof{};
+            roof.vertices = {{{{0,4,0},{0,0}},{{0,4,16},{0,1}},{{16,14,16},{1,1}},{{16,14,0},{1,0}}}};
+            roof.normal = {-0.53f,0.85f,0};
+            roof.image = {swatch,2,1};
+            const auto baked = bakeSixFaces(std::span{&roof,1});
+            require(!baked.faces[3].empty,"Roof must produce a baked top face");
+            for (unsigned i = 0; i < 256; ++i) std::memcpy(&tex[i], &baked.faces[3].rgba[i*4], 4);
+            unsigned source = 0, dest = 256;
+            for (unsigned size = 8; size; size /= 2) {
+                for (unsigned y = 0; y < size; ++y) for (unsigned x = 0; x < size; ++x) {
+                    const unsigned top = source + y * 4 * size + 2*x;
+                    unsigned pixel = 0;
+                    for (unsigned shift = 0; shift < 32; shift += 8) {
+                        unsigned sum = 0;
+                        for (unsigned offset : {0u,1u,2*size,2*size+1})
+                            sum += (tex[top+offset] >> shift) & 255;
+                        pixel |= ((sum+2)/4) << shift;
+                    }
+                    tex[dest + y*size + x] = pixel;
+                }
+                source = dest;
+                dest += size*size;
+            }
+            style.channelAndFlags = kStyleFlagBakedModel << 8;
+        }
+        ids[i] = styles.internRaw(style);
+    }
+    atlas->animations[3] = 0x80040002u;
+    renderer.setTextureAtlas(atlas);
+    renderer.setStyleTable(styles);
+    FrameViewContext view{};
+    view.cameraPosDouble = {128, 19, -32};
+    view.rightHanded = false;
+    view.view = storeMatrix(XMMatrixLookToLH(XMVectorZero(), XMVectorSet(0,-0.08f,1,0), XMVectorSet(0,1,0,0)));
+    const auto fov = XMConvertToRadians(68.f);
+    auto proj = XMMatrixPerspectiveFovLH(fov,float(w)/h,0.1f,4096.f);
+    view.proj = storeMatrix(proj);
+    view.invProj = storeMatrix(XMMatrixInverse(nullptr,proj));
+    view.lodProjReverseZ = storeMatrix(XMMatrixPerspectiveFovLH(fov,float(w)/h,4096.f,0.1f));
+    view.viewport = {0,0,float(w),float(h),0,1};
+    view.outputSrgbEncode = true;
+    D3D12_CLEAR_VALUE clear{DXGI_FORMAT_R8G8B8A8_UNORM, {}};
+    auto target = makeTex(gpu.device.Get(),w,h,clear.Format,1,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                          D3D12_RESOURCE_STATE_RENDER_TARGET,&clear);
+    D3D12_DESCRIPTOR_HEAP_DESC desc{};
+    desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    desc.NumDescriptors = 1;
+    ComPtr<ID3D12DescriptorHeap> heap;
+    check(gpu.device->CreateDescriptorHeap(&desc,IID_PPV_ARGS(&heap)),"Create ridge RTV");
+    HostFrameAttachments att{};
+    att.rtvFormat = clear.Format;
+    att.rtv = heap->GetCPUDescriptorHandleForHeapStart();
+    gpu.device->CreateRenderTargetView(target.Get(),nullptr,att.rtv);
+    V2PassOptions options{};
+    const DWORD length = GetEnvironmentVariableW(L"LLLAYER_P1_CAPTURE", nullptr, 0);
+    std::wstring capturePrefix(length, L'\0');
+    if (length) capturePrefix.resize(GetEnvironmentVariableW(L"LLLAYER_P1_CAPTURE", capturePrefix.data(), length));
+    const auto capture = [&](const std::wstring& suffix, const auto& pixels) {
+        std::ofstream file(std::filesystem::path(capturePrefix + suffix + L".rgba"), std::ios::binary);
+        file.write(reinterpret_cast<const char*>(pixels.data()), pixels.size());
+        require(file.good(), "Write ridge comparison capture");
+    };
+    std::optional<std::uint64_t> warmAllocations;
+    for (int quality = 0; quality < (benchmark ? 3 : 1); ++quality) {
+        options.quality.terrainFilter = static_cast<TerrainFilterMode>(quality);
+        for (unsigned frame = 0; frame < (benchmark ? 12u : 1u); ++frame) {
+            view.animationTick = frame;
+            check(gpu.alloc->Reset(),"Reset ridge allocator");
+            check(gpu.list->Reset(gpu.alloc.Get(),nullptr),"Reset ridge list");
+            att.submissionFence = gpu.nextFence + 1;
+            if (!quality && !frame) {
+                // Submit the back ridges first to expose overdraw in an unsorted renderer.
+                for (int z = 39; z >= 0; --z) for (int x = 0; x < 8; ++x) {
+                    NodeQuadMesh mesh{};
+                    mesh.key = {42,0,0,x,0,z};
+                    mesh.revision = 1;
+                    mesh.minCell = {0,0,0};
+                    mesh.maxCell = {32,32,32};
+                    for (unsigned row = 0; row < 32; row += 4) for (unsigned col = 0; col < 32; col += 2) {
+                        const auto crest = static_cast<uint8_t>(8 + ((row + z * 3 + col / 4) % 20));
+                        unsigned material = (row / 4 + col / 2 + z) % ids.size();
+                        UnpackedQuad q{};
+                        q.x = col; q.y = crest; q.z = row; q.skyLight = 15;
+                        q.width = 4; q.height = 2; q.styleId = ids[material]; // +Y uses U=Z, V=X.
+                        mesh.channels[material == 1].push_back(packQuad(q));
+                        q.face = FaceDir::NegZ; q.y = 0; q.width = crest; q.height = 2;
+                        mesh.channels[material == 1].push_back(packQuad(q));
+                    }
+                    require(renderer.upsertNode(gpu.list.Get(),1,mesh,att.submissionFence),"Upload ridge");
+                }
+            }
+            gpu.list->ClearRenderTargetView(att.rtv,clear.Color,0,nullptr);
+            renderer.recordPass(gpu.list.Get(),view,att,options,gpu.queue.Get());
+            gpu.runAndWait();
+            renderer.collectCompleted(att.submissionFence);
+            auto stats = renderer.lastFrameStats();
+            const auto allocations = renderer.megaBufferStats().stagingAllocations;
+            if (warmAllocations) require(*warmAllocations == allocations,"Steady ridge frames must reuse upload storage");
+            warmAllocations = allocations;
+            if (frame >= 4) std::cout << "P1_SAMPLE " << nlohmann::json{
+                {"quality",quality},{"frame",frame},{"hiz",stats.gpuHiZMs},{"cull",stats.gpuSelectMs},
+                {"geom",stats.gpuDrawMs},{"comp",stats.gpuCompositeMs},{"total",stats.gpuTotalMs},
+                {"occluded",stats.hiZCulled},{"quads",stats.drawnQuads},
+                {"allocations",renderer.megaBufferStats().stagingAllocations}}.dump() << "\n";
+            if (frame == 11 && !capturePrefix.empty())
+                capture(std::to_wstring(quality), readbackRgba(gpu,target.Get(),w,h,D3D12_RESOURCE_STATE_RENDER_TARGET));
+        }
+    }
+
+    if (benchmark) {
+        // Isolate VS reuse from Hi-Z and fullscreen composition on an identical draw set.
+        auto geometryOnly = options;
+        geometryOnly.enableHiZ = false;
+        geometryOnly.compositeToHost = false;
+        ComPtr<ID3D12QueryHeap> queries;
+        D3D12_QUERY_HEAP_DESC queryDesc{D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS, 1};
+        check(gpu.device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(&queries)), "Create pipeline statistics query");
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_READBACK, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+        D3D12_RESOURCE_DESC buf{D3D12_RESOURCE_DIMENSION_BUFFER, 0, sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS),
+            1, 1, 1, DXGI_FORMAT_UNKNOWN, {1,0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        ComPtr<ID3D12Resource> counters;
+        check(gpu.device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &buf, D3D12_RESOURCE_STATE_COPY_DEST,
+            nullptr, IID_PPV_ARGS(&counters)), "Create pipeline statistics readback");
+        check(gpu.alloc->Reset(), "Reset geometry counter allocator");
+        check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset geometry counter list");
+        att.submissionFence = gpu.nextFence + 1;
+        gpu.list->BeginQuery(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+        renderer.recordPass(gpu.list.Get(),view,att,geometryOnly,gpu.queue.Get());
+        gpu.list->EndQuery(queries.Get(), D3D12_QUERY_TYPE_PIPELINE_STATISTICS, 0);
+        gpu.list->ResolveQueryData(queries.Get(),D3D12_QUERY_TYPE_PIPELINE_STATISTICS,0,1,counters.Get(),0);
+        gpu.runAndWait();
+        renderer.collectCompleted(att.submissionFence);
+        void* mapped{};
+        check(counters->Map(0,nullptr,&mapped), "Map geometry counters");
+        const auto pipeline = *static_cast<D3D12_QUERY_DATA_PIPELINE_STATISTICS*>(mapped);
+        const D3D12_RANGE noWrites{0,0};
+        counters->Unmap(0,&noWrites);
+        const auto counts = renderer.lastFrameStats().drawnQuads;
+        const auto quads = std::accumulate(counts.begin(), counts.end(), std::uint64_t{});
+        require(quads > 0 && pipeline.IAPrimitives == 2 * quads, "Geometry query must cover exactly two triangles per quad");
+        std::cout << "P1_VERTEX " << nlohmann::json{{"quads",quads},{"vsInvocations",pipeline.VSInvocations}}.dump() << '\n';
+    }
+
+    // Replay each pose on the exact same mesh, first with temporal culling then
+    // without it. Compare the entire target, including newly uncovered pixels.
+    view.activeRenderMode = RenderMode::VanillaClassicDx12;
+    std::uint64_t present = 0;
+    auto replay = [&](bool enabled) {
+        view.hostPresent = ++present;
+        options.enableHiZ = enabled;
+        check(gpu.alloc->Reset(),"Reset history allocator");
+        check(gpu.list->Reset(gpu.alloc.Get(),nullptr),"Reset history list");
+        att.submissionFence = gpu.nextFence + 1;
+        gpu.list->ClearRenderTargetView(att.rtv,clear.Color,0,nullptr);
+        renderer.recordPass(gpu.list.Get(),view,att,options,gpu.queue.Get());
+        gpu.runAndWait();
+        renderer.collectCompleted(att.submissionFence);
+        return readbackRgba(gpu,target.Get(),w,h,D3D12_RESOURCE_STATE_RENDER_TARGET);
+    };
+    for (const float yaw : {0.f,0.04f,0.08f,-0.10f,0.7f}) {
+        replay(true);
+        if (yaw != 0.f) view.cameraPosDouble[0] += 0.25;
+        view.view = storeMatrix(XMMatrixLookToLH(XMVectorZero(), XMVectorSet(std::sin(yaw),-0.08f,std::cos(yaw),0),
+                                                 XMVectorSet(0,1,0,0)));
+        const auto culled = replay(true);
+        const auto rejected = renderer.lastFrameStats().hiZCulled;
+        const auto reference = replay(false);
+        const auto mismatch = std::inner_product(culled.begin(),culled.end(),reference.begin(),std::size_t{},
+                                                std::plus<>{},std::not_equal_to<>{});
+        if (mismatch && !capturePrefix.empty()) {
+            capture(L"culled", culled);
+            capture(L"unculled", reference);
+        }
+        std::cout << "P1_HISTORY " << nlohmann::json{{"yaw",yaw},{"culled",rejected},{"mismatchBytes",mismatch}}.dump() << '\n';
+        require(mismatch == 0,"Temporal Hi-Z must match the unculled moving-camera image");
+        if (yaw == 0.f) require(rejected > 0,"A steady ridge must occlude the distant slopes");
+        if (yaw == 0.7f) require(rejected == 0,"Fast turns must invalidate history");
+    }
+    replay(true);
+    ++present;
+    replay(true);
+    require(renderer.lastFrameStats().hiZCulled == 0,"First live pass after a hidden frame must reject history");
+    options.waitForFineCoverage = !options.waitForFineCoverage;
+    replay(true);
+    require(renderer.lastFrameStats().hiZCulled == 0,"A change of LOD fallback policy must reject history");
+    gpu.checkDebugClean();
+}
+
 void testV2B1B2B3() {
     using namespace horizon::lod;
     using namespace horizon::lod::v2;
@@ -1581,8 +1812,7 @@ void testV2B1B2B3() {
     }
 
     // --- B2 & B3: Run on primary hardware GPU AND forced WARP software fallback ---
-    for (UINT requestedAdapter : {0U, UINT_MAX}) {
-    UINT adapterIdx = requestedAdapter;
+    for (UINT adapterIdx = 0; ;) {
     GpuHarness gpu(adapterIdx);
     constexpr UINT W = 256, H = 256;
     {
@@ -1746,6 +1976,7 @@ void testV2B1B2B3() {
         gpu.runAndWait();
         renderer.collectCompleted(fLod1);
 
+        if (adapterIdx == 1) testTexturedRidges(gpu,false);
         testBalancedLodDistribution(gpu, makeV2Cam(128,40,-1));
         testPartialWallCoverage(gpu, makeV2Cam(32, 24, -65), att, clr.Color, colorTex.Get(), colors);
 
@@ -2856,7 +3087,7 @@ void testV2B1B2B3() {
             glassMaterial.faces.fill(1u | kFaceGlass);
             auto grassMaterial = glassColors.lookup("minecraft:short_grass");
             auto fernMaterial = glassColors.lookup("minecraft:fern");
-            grassMaterial.faces.fill(2u | kFaceCutout);
+            grassMaterial.faces.fill(2049u | kFaceCutout);
             fernMaterial.faces.fill(3u | kFaceCutout);
             glassColors.replaceOverrides({{"minecraft:blue_stained_glass", glassMaterial},
                                          {"minecraft:short_grass", grassMaterial}, {"minecraft:fern", fernMaterial},
@@ -2891,8 +3122,10 @@ void testV2B1B2B3() {
             glassFixture.meshes[1] = buildNodeQuadMesh(surfaceNode.view(neighbours), glassColors, glassFixture.styles);
             auto atlas = std::make_shared<FaceTextureAtlas>();
             atlas->faces.emplace_back().fill(0x66ff0000u); // Blue with the stock texture's 102/255 interior alpha.
-            atlas->faces.emplace_back().fill(0xff00ff00u); // Green grass with opaque blades.
+            atlas->faces.emplace_back();
             atlas->faces.emplace_back().fill(0x380000ffu); // Red fern fringe, below even the coarse mip cutoff.
+            atlas->faces.resize(2049);
+            atlas->faces.back().fill(0xff00ff00u); // Grass on page 1, slice 0.
             spRenderer.setTextureAtlas(atlas);
             spRenderer.setStyleTable(glassFixture.styles);
 
@@ -3344,6 +3577,7 @@ void testV2B1B2B3() {
     }
     gpu.checkDebugClean();
     std::cout << "PASS V2 B1/B2/B3 D3D12 Debug Layer clean (0 warnings/errors)\n";
+    if (adapterIdx == UINT_MAX) break;
     }
 }
 
@@ -3950,6 +4184,22 @@ void testV2BridgeQueueAndFeedback() {
 
 int main() {
     try {
+        if (GetEnvironmentVariableW(L"LLLAYER_P1_BENCH",nullptr,0)) {
+            UINT adapter = 0;
+            GpuHarness gpu(adapter);
+            testTexturedRidges(gpu,true);
+            return 0;
+        }
+        {
+            const auto matrix = storeMatrix(XMMatrixRotationY(0.43f) * XMMatrixPerspectiveFovLH(1.1f,1.6f,2048.f,0.1f));
+            const std::array<double,3> previous{1e10,300.,-1e10}, current{1e10+0.25,299.,-1e10+3.};
+            const auto actual = horizon::render::v2::historyProjection(matrix,current,previous);
+            XMFLOAT4X4 stored;
+            std::memcpy(&stored,matrix.data(),sizeof(stored));
+            const auto expected = storeMatrix(XMMatrixTranslation(.25f,-1.f,3.f)*XMLoadFloat4x4(&stored));
+            for (unsigned i = 0; i < 16; ++i)
+                require(std::abs(actual[i]-expected[i]) < 1e-5f,"Temporal reprojection uses current minus previous eye");
+        }
         testVoxyCameraHistory();
         testMaintenancePanel();
         testPanelQualitySettings();

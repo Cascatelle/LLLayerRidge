@@ -1,55 +1,71 @@
 cbuffer HiZConstants : register(b0) {
     uint2 srcSize;
-    uint2 dstSize;
+    uint2 baseSize;
     uint reverseZ;
     uint flipY;
-    uint2 padding;
+    uint mipCount;
+    float maxHistoryDepth;
 };
 
 Texture2D<float> srcDepth : register(t0);
-RWTexture2D<float> dstDepth : register(u0);
+RWTexture2D<float> pyramid[14] : register(u0);
+groupshared float tile[256];
 
-float combineDepth(float a, float b) {
-    // Keep the farthest depth conservatively: Standard-Z -> max, Reverse-Z -> min.
-    return reverseZ != 0u ? min(a, b) : max(a, b);
+float farthest(float a, float b) { return reverseZ ? min(a,b) : max(a,b); }
+
+float source(uint2 p) {
+    p = min(p, srcSize - 1u);
+    if (flipY) p.y = srcSize.y - 1u - p.y;
+    float d = srcDepth.Load(int3(p, 0));
+    return d > maxHistoryDepth ? 0.0 : d;
 }
 
-[numthreads(8, 8, 1)]
-void CSHiZCopy(uint3 tid : SV_DispatchThreadID) {
-    if (tid.x >= dstSize.x || tid.y >= dstSize.y) return;
-    uint2 samplePos = min(tid.xy, srcSize - 1u);
-    if (flipY != 0u) {
-        samplePos.y = (srcSize.y - 1u) - samplePos.y;
+// A group owns a 32x32 source footprint and all five of its first reductions.
+[numthreads(16,16,1)]
+void CSHiZTiles(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+    uint2 xy = group.xy * 16u + local.xy;
+    uint2 p = xy * 2u;
+    float value = farthest(farthest(source(p), source(p + uint2(1,0))),
+                           farthest(source(p + uint2(0,1)), source(p + 1u)));
+    if (all(xy < baseSize)) pyramid[0][xy] = value;
+    tile[lane] = value;
+    [unroll] for (uint m = 1u; m <= 4u; ++m) {
+        GroupMemoryBarrierWithGroupSync();
+        uint step = 1u << (m - 1u);
+        if (all((local.xy & (2u * step - 1u)) == 0u)) {
+            value = farthest(farthest(tile[lane], tile[lane + step]),
+                             farthest(tile[lane + 16u*step], tile[lane + 17u*step]));
+            tile[lane] = value;
+            uint2 dest = xy >> m;
+            if (m < mipCount && all(dest < max(1u, baseSize >> m))) pyramid[m][dest] = value;
+        }
     }
-    dstDepth[tid.xy] = srcDepth.Load(int3(samplePos, 0));
 }
 
-[numthreads(8, 8, 1)]
-void CSHiZReduce(uint3 tid : SV_DispatchThreadID) {
-    if (tid.x >= dstSize.x || tid.y >= dstSize.y) return;
-    uint2 base = tid.xy * 2u;
-    uint2 p00 = min(base, srcSize - 1u);
-    uint2 p10 = min(base + uint2(1u, 0u), srcSize - 1u);
-    uint2 p01 = min(base + uint2(0u, 1u), srcSize - 1u);
-    uint2 p11 = min(base + uint2(1u, 1u), srcSize - 1u);
-    float d = combineDepth(
-        combineDepth(srcDepth.Load(int3(p00, 0)), srcDepth.Load(int3(p10, 0))),
-        combineDepth(srcDepth.Load(int3(p01, 0)), srcDepth.Load(int3(p11, 0))));
-    // Conservative 3rd texel tap when source dimension is odd so no pixel is dropped.
-    bool extraX = ((srcSize.x & 1u) != 0u) && (tid.x + 1u == dstSize.x) && (base.x + 2u < srcSize.x);
-    bool extraY = ((srcSize.y & 1u) != 0u) && (tid.y + 1u == dstSize.y) && (base.y + 2u < srcSize.y);
-    if (extraX) {
-        uint2 p20 = uint2(base.x + 2u, p00.y);
-        uint2 p21 = uint2(base.x + 2u, p01.y);
-        d = combineDepth(d, combineDepth(srcDepth.Load(int3(p20, 0)), srcDepth.Load(int3(p21, 0))));
+// Each remaining texel independently reduces its footprint in mip 4. No inter-group
+// synchronization or reads from mips being produced in this dispatch.
+[numthreads(64,1,1)]
+void CSHiZTail(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+    uint index = group.x + 1024u * group.y;
+    uint mip = 5u;
+    for (; mip < mipCount; ++mip) {
+        uint2 dims = max(1u, baseSize >> mip);
+        uint count = dims.x * dims.y;
+        if (index < count) break;
+        index -= count;
     }
-    if (extraY) {
-        uint2 p02 = uint2(p00.x, base.y + 2u);
-        uint2 p12 = uint2(p10.x, base.y + 2u);
-        d = combineDepth(d, combineDepth(srcDepth.Load(int3(p02, 0)), srcDepth.Load(int3(p12, 0))));
+    if (mip == mipCount) return;
+    uint width = max(1u, baseSize.x >> mip);
+    uint2 dst = uint2(index % width, index / width);
+    uint size = 1u << (mip - 4u);
+    uint2 extent = min(size, max(1u, baseSize >> 4u));
+    float value = reverseZ ? 1.0 : 0.0;
+    for (uint i = lane; i < extent.x * extent.y; i += 64u)
+        value = farthest(value, pyramid[4][dst * size + uint2(i % extent.x, i / extent.x)]);
+    tile[lane] = value;
+    [unroll] for (uint stride = 32u; stride; stride >>= 1u) {
+        GroupMemoryBarrierWithGroupSync();
+        if (lane < stride) tile[lane] = farthest(tile[lane], tile[lane + stride]);
     }
-    if (extraX && extraY) {
-        d = combineDepth(d, srcDepth.Load(int3(base.x + 2u, base.y + 2u, 0)));
-    }
-    dstDepth[tid.xy] = d;
+    if (lane == 0) pyramid[mip][dst] = tile[0];
 }

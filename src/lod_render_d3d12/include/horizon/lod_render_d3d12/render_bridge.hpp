@@ -54,6 +54,7 @@ struct FrameViewContext {
     std::optional<RenderMode> activeRenderMode;
     std::optional<Matrix4> shaderpackReferenceView; // Newest host view, potentially ahead of the export.
     bool shaderpackUncertainView{};
+    std::optional<std::uint64_t> hostPresent; // Detect skipped live draws, including hiding the overlay.
 };
 
 struct HostFrameAttachments {
