@@ -1,4 +1,5 @@
 #include "rd_bridge/probe/hook_activity.hpp"
+#include "rd_bridge/probe/hook_filter.hpp"
 #include "d3d12_topology_probe.hpp"
 #include "d3d12_capture.hpp"
 
@@ -94,6 +95,7 @@ struct TrackedView {
 };
 
 struct TrackedSwapChain {
+    IDXGISwapChain3* chain3{};
     SwapChain info;
     std::vector<std::shared_ptr<TrackedResource>> buffers;
     Address creator{};
@@ -147,7 +149,7 @@ struct D3d12TopologyProbe::Impl {
 
     template <class Result, class Interface, class... Args>
     struct Signature<Result(STDMETHODCALLTYPE Interface::*)(Args...)> {
-        template <auto Callback, Timing When>
+        template <auto Method, auto Callback, Timing When>
         struct Hook {
             using Function = Result(STDMETHODCALLTYPE*)(Interface*, Args...);
             inline static std::array<OriginSlot, kMaxImplementations> origins{};
@@ -160,6 +162,7 @@ struct D3d12TopologyProbe::Impl {
                 if constexpr (When == Timing::HotBefore || When == Timing::HotAfter) {
                     if (phase.load(std::memory_order_acquire) == Idle) return origin(self, args...);
                 }
+                if (!horizon::rd::probe::observeHook<Method, false>(isAttachment, args...)) return origin(self, args...);
                 const auto caller = address(_ReturnAddress());
                 if constexpr (When == Timing::Present) {
                     const auto flags = std::get<1>(std::tie(args...));
@@ -220,7 +223,7 @@ struct D3d12TopologyProbe::Impl {
 
     template <auto Method, auto Callback, Timing When>
     void plan(HookPlan& entries, const char* name, const void* object, std::size_t slot) {
-        using Hook = Signature<decltype(Method)>::template Hook<Callback, When>;
+        using Hook = Signature<decltype(Method)>::template Hook<Method, Callback, When>;
         auto* target = methodAddress(object, slot);
         if (target && !attempted.contains(target)) pinImplementation(target);
         entries.push_back({name, target, &Hook::install});
@@ -444,7 +447,8 @@ struct D3d12TopologyProbe::Impl {
                           const UINT* srcSizes, D3D12_DESCRIPTOR_HEAP_TYPE type) {
         if (type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV) return;
         auto& views = type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV ? rtvs : dsvs;
-        const auto stride = device->GetDescriptorHandleIncrementSize(type);
+        const auto known = descriptorSteps.find(device);
+        const auto stride = known == descriptorSteps.end() ? device->GetDescriptorHandleIncrementSize(type) : known->second[type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV];
         UINT srcRange{}, dstRange{}, s{}, d{};
         std::size_t copied{};
         while (srcRange < srcCount && dstRange < dstCount && copied < kMaxTrackedViews) {
@@ -518,9 +522,14 @@ struct D3d12TopologyProbe::Impl {
         bindings.count = std::min(count, static_cast<UINT>(bindings.rtvs.size()));
         UINT stride{};
         if (contiguous && bindings.count > 1) {
-            ComPtr<ID3D12Device> device;
-            if (SUCCEEDED(self->GetDevice(IID_PPV_ARGS(&device)))) {
-                stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+            auto known = listStrides.find(self);
+            if (known != listStrides.end()) stride = known->second;
+            else {
+                ComPtr<ID3D12Device> device;
+                if (SUCCEEDED(self->GetDevice(IID_PPV_ARGS(&device)))) {
+                    stride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+                    if (listStrides.size() < 4096) listStrides[self] = stride;
+                }
             }
             if (!stride) ++active->unknownRangeBindings;
         }
@@ -748,7 +757,12 @@ struct D3d12TopologyProbe::Impl {
         frame.submissions.push_back(std::move(submission));
     }
 
+    std::unordered_map<ID3D12Device*, std::array<UINT, 2>> descriptorSteps;
+    std::unordered_map<ID3D12GraphicsCommandList*, UINT> listStrides;
+
     void deviceHooks(HookPlan& entries, ID3D12Device* device) {
+        if (device) descriptorSteps[device] = {device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
+                                               device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV)};
         plan<&ID3D12Device::CreateCommandQueue, &Impl::createdQueue, Timing::After>(entries, "CreateCommandQueue", device, 8);
         plan<&ID3D12Device::CreateCommandList, &Impl::createdList, Timing::After>(entries, "CreateCommandList", device, 12);
         plan<&ID3D12Device::CreateRenderTargetView, &Impl::rtv, Timing::Before>(entries, "CreateRenderTargetView", device, 20);
@@ -797,12 +811,14 @@ struct D3d12TopologyProbe::Impl {
         }
     }
 
-    void createdList(Address caller, ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*,
+    void createdList(Address caller, ID3D12Device* device, UINT, D3D12_COMMAND_LIST_TYPE, ID3D12CommandAllocator*,
                      ID3D12PipelineState*, REFIID, void** result) {
         if (!result || !*result) return;
         ComPtr<ID3D12GraphicsCommandList> list;
         if (SUCCEEDED(static_cast<IUnknown*>(*result)->QueryInterface(IID_PPV_ARGS(&list)))) {
             HookPlan entries;
+            if (listStrides.size() < 4096 || listStrides.contains(list.Get()))
+                listStrides[list.Get()] = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
             listHooks(entries, list.Get());
             install(entries, true);
             if (active) {
@@ -864,6 +880,7 @@ struct D3d12TopologyProbe::Impl {
         base.As(&swap1);
         ComPtr<IDXGISwapChain3> swap3;
         base.As(&swap3);
+        swap.chain3 = swap3.Get();
         swapAliases[address(chain)] = ptr;
         swapAliases[ptr] = ptr;
         if (swap1) swapAliases[address(swap1.Get())] = ptr;
@@ -961,9 +978,13 @@ struct D3d12TopologyProbe::Impl {
         if (!swap) return {};
         PresentSample sample{.swap = swap->info.ptr,
             .captureEligible = requested != nullptr || (active && swap->info.ptr == mainSwap)};
-        if (sample.captureEligible) {
-            ComPtr<IDXGISwapChain3> swap3;
-            if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&swap3)))) sample.bufferIndex = swap3->GetCurrentBackBufferIndex();
+        if (sample.captureEligible && swap->chain3) {
+            if (swap->chain3 == chain) sample.bufferIndex = swap->chain3->GetCurrentBackBufferIndex();
+            else {
+                // A wrapper can return a separate COM tear-off. Pin it for this call.
+                ComPtr<IDXGISwapChain3> current;
+                if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&current)))) sample.bufferIndex = current->GetCurrentBackBufferIndex();
+            }
         }
         return sample;
     }
@@ -1256,6 +1277,8 @@ bool D3d12TopologyProbe::stop() noexcept {
     state.pinnedModules.clear();
     state.attempted.clear();
     state.status.clear();
+    state.descriptorSteps.clear();
+    state.listStrides.clear();
     state.resources.clear();
     state.rtvs.clear();
     state.dsvs.clear();

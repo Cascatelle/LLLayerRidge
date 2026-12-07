@@ -1,4 +1,5 @@
 #include "rd_bridge/probe/hook_activity.hpp"
+#include "rd_bridge/probe/hook_filter.hpp"
 #include "rd_bridge/live/d3d12_render_bridge.hpp"
 #include "rd_bridge/live/v2_transfer_queue.hpp"
 #include "horizon/lod_render_d3d12/v2_gpu_renderer.hpp"
@@ -22,6 +23,8 @@
 #include <format>
 #include <limits>
 #include <mutex>
+#include <shared_mutex>
+#include <memory_resource>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
@@ -32,7 +35,7 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 using render::RenderMode;
-constexpr std::size_t kFrameSlots = 4;
+constexpr std::size_t kFrameSlots = horizon::render::v2::kFrameRingCount;
 constexpr std::size_t kPendingTiles = 1024;
 constexpr DWORD kWaitMs = 2000;
 constexpr std::size_t kHookImplementations = 4;
@@ -142,7 +145,7 @@ struct GpuContext {
         return *v2Renderer;
     }
 
-    void initialize(ID3D12CommandQueue* hostQueue, RenderMode mode) {
+    void initialize(ID3D12CommandQueue* hostQueue) {
         queue = hostQueue;
         check(queue->GetDevice(IID_PPV_ARGS(&device)), "Get swap-chain queue device");
         check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "Create LOD fence");
@@ -159,7 +162,7 @@ struct GpuContext {
         rtv = makeHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
         dsv = makeHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
         srv = makeHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2);
-        renderer = std::make_unique<render::LodRendererD3D12>(device.Get(), mode);
+
     }
 
     bool wait(std::uint64_t value, DWORD timeoutMs = kWaitMs) {
@@ -190,12 +193,14 @@ struct GpuContext {
     }
 };
 
-enum class Timing { Before, After, HotBefore, HotAfter, HotVoidAfter, Factory, Execute, Present, Resize };
+enum class Timing { RecordBefore, RecordAfter, Before, After, HotBefore, HotAfter, HotVoidAfter, Factory, Execute, Present, Resize };
 
 } // namespace
 
 struct D3d12RenderBridge::Impl {
-    inline static std::mutex gate;
+    // Declared first so the allocator outlives even retained planner/list snapshots.
+    std::pmr::synchronized_pool_resource cameraStorage;
+    inline static std::shared_mutex gate;
     // Serializes submission+signal against resize and unload. Never held by metadata detours.
     inline static std::mutex submissionGate;
     inline static Impl* observer{};
@@ -234,7 +239,7 @@ struct D3d12RenderBridge::Impl {
 
     template <class Result, class Interface, class... Args>
     struct Signature<Result(STDMETHODCALLTYPE Interface::*)(Args...)> {
-        template <auto Callback, Timing When>
+        template <auto Method, auto Callback, Timing When>
         struct Detours {
             using Fn = Result(STDMETHODCALLTYPE*)(Interface*, Args...);
             inline static std::array<Origin, kHookImplementations> origins{};
@@ -244,11 +249,18 @@ struct D3d12RenderBridge::Impl {
             static Result STDMETHODCALLTYPE call(Interface* self, Args... args) {
                 horizon::rd::probe::HookActivity activity;
                 const auto origin = reinterpret_cast<Fn>(origins[I].function);
+                if (!horizon::rd::probe::observeHook<Method, true>(isAttachment, args...)) return origin(self, args...);
                 if (internal) return origin(self, args...);
                 if constexpr (When == Timing::HotBefore || When == Timing::HotAfter || When == Timing::HotVoidAfter || When == Timing::Execute) {
                     if (!tracking.load(std::memory_order_relaxed)) return origin(self, args...);
                 }
-                if constexpr (When == Timing::Execute) {
+                if constexpr (When == Timing::RecordBefore || When == Timing::RecordAfter) {
+                    if (!tracking.load(std::memory_order_relaxed) || depth) return origin(self,args...);
+                    DepthScope scope(depth);
+                    auto record = [&] { observeRecording(self,[&](Impl& state){ (state.*Callback)(self,args...); }); };
+                    if constexpr (When == Timing::RecordBefore) { record(); return origin(self,args...); }
+                    else { const auto result = origin(self,args...); if (SUCCEEDED(result)) record(); return result; }
+                } else if constexpr (When == Timing::Execute) {
                     return Impl::execute(origin, self, args...);
                 } else if constexpr (When == Timing::Present) {
                     return Impl::present(origin, self, args...);
@@ -260,7 +272,9 @@ struct D3d12RenderBridge::Impl {
                     DepthScope scope(level);
                     if constexpr (When == Timing::HotVoidAfter) {
                         origin(self, args...);
-                        observe([&](Impl& state) { (state.*Callback)(self, args...); });
+                        MarkerCopy copy;
+                        observe([&](Impl& state) { copy = (state.*Callback)(self, args...); });
+                        recordMarkerCopy(self, copy);
                         return;
                     } else if constexpr (When == Timing::After || When == Timing::HotAfter || When == Timing::Factory) {
                         const auto result = origin(self, args...);
@@ -292,7 +306,7 @@ struct D3d12RenderBridge::Impl {
         if (!object) return;
         auto* target = (*reinterpret_cast<void* const* const*>(object))[slot];
         if (target && !attempted.contains(target)) {
-            Signature<decltype(Method)>::template Detours<Callback, When>::install(*this, name, target);
+            Signature<decltype(Method)>::template Detours<Method, Callback, When>::install(*this, name, target);
         }
     }
 
@@ -358,12 +372,14 @@ struct D3d12RenderBridge::Impl {
         CommandListSummary summary{.complete=false};
         PassSummary bindings;
         std::shared_ptr<const CameraState> shaderpackCamera;
+        UINT rtvStep{};
         bool batchOpen{};
         bool closed{};
         bool submitted{};
         std::uint64_t lastUse{};
     };
     struct Swap {
+        IDXGISwapChain3* chain3{}; // Non-owning alias, valid during calls on this swap.
         DXGI_COLOR_SPACE_TYPE colorSpace{DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709};
         ID3D12CommandQueue* queue{};
         UINT width{}, height{};
@@ -400,6 +416,11 @@ struct D3d12RenderBridge::Impl {
     std::shared_ptr<const CameraState> camera{std::make_shared<const CameraState>()};
     std::uint64_t metadataUse{};
     Recording untrackedList;
+    SplicePlannerScratch plannerScratch;
+    std::vector<lod::TileUpdate> legacyUploads;
+    std::vector<const CommandListSummary*> submissionSummaries;
+    std::vector<ID3D12CommandList*> patchedLists;
+    std::unordered_map<ID3D12Device*,std::array<UINT,2>> descriptorSteps;
     std::array<std::uint64_t, 3> lastTargets{};
     unsigned lastSamples{};
     DXGI_FORMAT lastDepthFormat{DXGI_FORMAT_UNKNOWN};
@@ -488,6 +509,8 @@ struct D3d12RenderBridge::Impl {
     }
 
     void deviceHooks(ID3D12Device* device) {
+        descriptorSteps[device] = {device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
+                                   device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV)};
         hook<&ID3D12Device::CreateCommandQueue, &Impl::createdQueue, Timing::After>("CreateCommandQueue", device, 8);
         hook<&ID3D12Device::CreateCommandList, &Impl::createdList, Timing::After>("CreateCommandList", device, 12);
         hook<&ID3D12Device::CreateRenderTargetView, &Impl::createRtv, Timing::Before>("CreateRenderTargetView", device, 20);
@@ -512,7 +535,7 @@ struct D3d12RenderBridge::Impl {
         if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&queue)))) queueHooks(queue.Get());
     }
 
-    void registerList(D3D12_COMMAND_LIST_TYPE type, void** out) {
+    void registerList(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type, void** out) {
         if (type != D3D12_COMMAND_LIST_TYPE_DIRECT || !out || !*out) return;
         ComPtr<ID3D12GraphicsCommandList> list;
         if (FAILED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&list)))) return;
@@ -524,30 +547,34 @@ struct D3d12RenderBridge::Impl {
         if (list4 && list4.Get() != list.Get()) listAliases[list4.Get()] = list.Get();
         listAliases.erase(list.Get());
         recordings.erase(list.Get());
+        auto& record = recording(list.Get());
+        const auto found = descriptorSteps.find(device);
+        record.rtvStep = found != descriptorSteps.end() ? found->second[0] :
+            device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         if (active) reset(list.Get(),nullptr,nullptr);
 
         using List = ID3D12GraphicsCommandList;
-        hook<&List::Close, &Impl::close, Timing::HotAfter>("Close", list.Get(), 9);
-        hook<&List::Reset, &Impl::reset, Timing::HotAfter>("Reset", list.Get(), 10);
-        hook<&List::DrawInstanced, &Impl::draw, Timing::HotBefore>("DrawInstanced", list.Get(), 12);
-        hook<&List::DrawIndexedInstanced, &Impl::drawIndexed, Timing::HotBefore>("DrawIndexedInstanced", list.Get(), 13);
-        hook<&List::ResourceBarrier, &Impl::barriers, Timing::HotBefore>("ResourceBarrier", list.Get(), 26);
-        hook<&List::OMSetRenderTargets, &Impl::bind, Timing::HotBefore>("OMSetRenderTargets", list.Get(), 46);
+        hook<&List::Close, &Impl::close, Timing::RecordAfter>("Close", list.Get(), 9);
+        hook<&List::Reset, &Impl::reset, Timing::RecordAfter>("Reset", list.Get(), 10);
+        hook<&List::DrawInstanced, &Impl::draw, Timing::RecordBefore>("DrawInstanced", list.Get(), 12);
+        hook<&List::DrawIndexedInstanced, &Impl::drawIndexed, Timing::RecordBefore>("DrawIndexedInstanced", list.Get(), 13);
+        hook<&List::ResourceBarrier, &Impl::barriers, Timing::RecordBefore>("ResourceBarrier", list.Get(), 26);
+        hook<&List::OMSetRenderTargets, &Impl::bind, Timing::RecordBefore>("OMSetRenderTargets", list.Get(), 46);
         hook<&List::ClearRenderTargetView, &Impl::clearColor, Timing::HotVoidAfter>("ClearRenderTargetView", list.Get(), 48);
-        hook<&List::ClearDepthStencilView, &Impl::clearDepth, Timing::HotBefore>("ClearDepthStencilView", list.Get(), 47);
-        hook<&ID3D12GraphicsCommandList4::BeginRenderPass, &Impl::beginPass, Timing::HotBefore>(
+        hook<&List::ClearDepthStencilView, &Impl::clearDepth, Timing::RecordBefore>("ClearDepthStencilView", list.Get(), 47);
+        hook<&ID3D12GraphicsCommandList4::BeginRenderPass, &Impl::beginPass, Timing::RecordBefore>(
             "BeginRenderPass", list4.Get(), 68);
-        hook<&ID3D12GraphicsCommandList4::EndRenderPass, &Impl::endPass, Timing::HotBefore>(
+        hook<&ID3D12GraphicsCommandList4::EndRenderPass, &Impl::endPass, Timing::RecordBefore>(
             "EndRenderPass", list4.Get(), 69);
     }
 
-    void createdList(ID3D12Device*, UINT, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator*,
+    void createdList(ID3D12Device* device, UINT, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator*,
                      ID3D12PipelineState*, REFIID, void** out) {
-        registerList(type, out);
+        registerList(device, type, out);
     }
 
-    void createdList1(ID3D12Device4*, UINT, D3D12_COMMAND_LIST_TYPE type, D3D12_COMMAND_LIST_FLAGS, REFIID, void** out) {
-        registerList(type, out);
+    void createdList1(ID3D12Device4* device, UINT, D3D12_COMMAND_LIST_TYPE type, D3D12_COMMAND_LIST_FLAGS, REFIID, void** out) {
+        registerList(device, type, out);
     }
 
     auto recordedAttachments() const {
@@ -675,7 +702,8 @@ struct D3d12RenderBridge::Impl {
                          D3D12_DESCRIPTOR_HEAP_TYPE type) {
         if (type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV && type != D3D12_DESCRIPTOR_HEAP_TYPE_DSV) return;
         auto& views = type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV ? rtvs : dsvs;
-        const auto step = device->GetDescriptorHandleIncrementSize(type);
+        const auto known = descriptorSteps.find(device);
+        const auto step = known == descriptorSteps.end() ? device->GetDescriptorHandleIncrementSize(type) : known->second[type == D3D12_DESCRIPTOR_HEAP_TYPE_DSV];
         UINT r{}, offset{};
         for (UINT d = 0; d < dstCount; ++d) {
             const auto n = dstSizes ? dstSizes[d] : 1U;
@@ -704,7 +732,29 @@ struct D3d12RenderBridge::Impl {
         return found == listAliases.end() ? list : found->second;
     }
 
+    // D3D12 serializes recording on each individual list. Shared access pins
+    // its map entry and aliases while unrelated lists can record in parallel.
+    inline static thread_local Recording* currentRecording{};
+    template<class Fn>
+    static void observeRecording(const void* list, Fn fn) noexcept {
+        try {
+            std::shared_lock lock(gate);
+            if (!observer) return;
+            const auto it = observer->recordings.find(observer->listKey(list));
+            if (it != observer->recordings.end()) {
+                struct Scope {
+                    Recording* previous;
+                    ~Scope() { currentRecording = previous; }
+                } scope{std::exchange(currentRecording,&it->second)};
+                fn(*observer);
+                return;
+            }
+        } catch (...) { observe([](Impl& state){ state.fail("Command recording observation failed"); }); return; }
+        observe(fn); // A list created before attachment needs exclusive registration.
+    }
+
     Recording& recording(const void* list) {
+        if (currentRecording) return *currentRecording;
         const auto key = listKey(list);
         auto found = recordings.find(key);
         if (found == recordings.end()) {
@@ -749,7 +799,14 @@ struct D3d12RenderBridge::Impl {
         if (view == views.end()) return {};
         const auto found = resources.find(view->second.resource);
         if (found == resources.end() || found->second.identity != view->second.identity) return {};
-        view->second.lastUse = found->second.lastUse = ++metadataUse;
+
+        // Recording readers share the registry. A creation/submit tick suffices
+        // for eviction recency; concurrently bound descriptors need no global increment.
+        for (auto* stamp : {&view->second.lastUse, &found->second.lastUse}) {
+            std::atomic_ref recent(*stamp);
+            if (recent.load(std::memory_order_relaxed) != metadataUse)
+                recent.store(metadataUse, std::memory_order_relaxed);
+        }
         const auto& [desc, id, name, swap, index, lastUse] = found->second;
         return {view->second.resource, id, desc.Format, view->second.format, static_cast<UINT>(desc.Width),
             desc.Height, desc.SampleDesc.Count, desc.SampleDesc.Quality,
@@ -770,8 +827,8 @@ struct D3d12RenderBridge::Impl {
         record.batchOpen = false;
         auto& pass = record.bindings = {};
         pass.colorCount = std::min<UINT>(count, static_cast<UINT>(pass.colors.size()));
-        UINT step{};
-        if (contiguous && count > 1) {
+        auto& step = record.rtvStep;
+        if (contiguous && count > 1 && !step) {
             ComPtr<ID3D12Device> device;
             if (SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&device)))) {
                 step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
@@ -821,28 +878,34 @@ struct D3d12RenderBridge::Impl {
         draw(list, count, instances, 0, 0);
     }
 
+    struct MarkerCopy {
+        std::shared_ptr<ShaderpackInput> input;
+        ComPtr<ID3D12Resource> target;
+        bool invalidateHeader{};
+    };
+
     // Opt-in marker specified by the shader pack. No host pipeline bindings are changed.
-    void clearColor(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE handle,
+    MarkerCopy clearColor(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE handle,
                     const FLOAT* color, UINT rectCount, const D3D12_RECT*) {
-        if (rectCount || !color || color[0] != 0.125F) return;
-        if (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return;
+        if (rectCount || !color || color[0] != 0.125F) return {};
+        if (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return {};
         const auto target = attachment(rtvs, handle);
         const auto payload = shaderpackClearPayload(target.name, color);
         if (payload == ShaderpackPayload::None || target.format != DXGI_FORMAT_R32G32B32A32_FLOAT ||
-            target.viewFormat != target.format || target.samples != 1 || !target.shaderReadable) return;
+            target.viewFormat != target.format || target.samples != 1 || !target.shaderReadable) return {};
         auto& rec = recording(list);
         const bool trans = payload == ShaderpackPayload::VoxyTranslucent;
         auto& recordedTarget = trans ? rec.summary.shaderpackTranslucent : rec.summary.shaderpackInput;
         auto& cached = trans ? currentTranslucent : currentInput;
-        if (!rec.summary.complete || recordedTarget || !mainSwap) return;
+        if (!rec.summary.complete || recordedTarget || !mainSwap) return {};
         const auto& swap = swaps.at(mainSwap);
-        if (target.width != swap.width || target.height != swap.height) return;
+        if (target.width != swap.width || target.height != swap.height) return {};
         InternalScope scope;
         const auto desc = target.resource->GetDesc();
-        if (desc.DepthOrArraySize != 1) return;
+        if (desc.DepthOrArraySize != 1) return {};
         if (!cached || cached->identity != target.identity || cached->payload != payload) {
             ComPtr<ID3D12Device> device;
-            if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return;
+            if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return {};
             auto input = std::make_shared<ShaderpackInput>();
             input->payload = payload;
             const auto& storage = payload == ShaderpackPayload::MaterialIds ? kMaterialIdStorage : kShaderpackStorage;
@@ -857,9 +920,9 @@ struct D3d12RenderBridge::Impl {
             UINT size = sizeof(ID3D12Resource*);
             if (FAILED(target.resource->GetPrivateData(storage, &size, input->texture.GetAddressOf()))) {
                 if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &single,
-                        D3D12_RESOURCE_STATE_RENDER_TARGET, &clear, IID_PPV_ARGS(&input->texture)))) return;
+                        D3D12_RESOURCE_STATE_RENDER_TARGET, &clear, IID_PPV_ARGS(&input->texture)))) return {};
                 // Retain the copy source for the same GPU lifetime as Arke's destination.
-                if (FAILED(target.resource->SetPrivateDataInterface(storage, input->texture.Get()))) return;
+                if (FAILED(target.resource->SetPrivateDataInterface(storage, input->texture.Get()))) return {};
             }
             input->rtv = makeHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
             device->CreateRenderTargetView(input->texture.Get(), nullptr, input->rtv->GetCPUDescriptorHandleForHeapStart());
@@ -872,32 +935,39 @@ struct D3d12RenderBridge::Impl {
         }
         (trans ? rec.translucent : rec.shaderpack) = cached;
         recordedTarget = target;
-        if (!cached->initialized.load()) return;
+        if (!cached->initialized.load()) return {};
         (trans ? rec.consumesTranslucent : rec.consumesInput) = true;
-        auto* source = cached->texture.Get();
+        return {cached, target.resource, trans || payload == ShaderpackPayload::VoxyOpaque};
+    }
+
+    static void recordMarkerCopy(ID3D12GraphicsCommandList* list, const MarkerCopy& copy) {
+        if (!copy.input) return;
+        InternalScope scope;
+        auto* source = copy.input->texture.Get();
         std::array barriers{transition(source, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
-            transition(target.resource, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)};
+            transition(copy.target.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_DEST)};
         barriers[1].Transition.Subresource = 0;
         list->ResourceBarrier(2, barriers.data());
         D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
-        dst.pResource = target.resource;
+        dst.pResource = copy.target.Get();
         src.pResource = source;
         dst.Type = src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         for (auto& barrier : barriers) std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
         list->ResourceBarrier(2, barriers.data());
-        if (payload == ShaderpackPayload::VoxyOpaque || trans) {
+        if (copy.invalidateHeader) {
             constexpr float empty[4]{};
             // A skipped producer must invalidate the copied frame. Readers reject the whole
             // pair on header mismatch, so there is no need to clear two full-resolution images.
             constexpr D3D12_RECT headerPixel{0, 0, 1, 1};
-            list->ClearRenderTargetView(cached->rtv->GetCPUDescriptorHandleForHeapStart(), empty, 1, &headerPixel);
+            list->ClearRenderTargetView(copy.input->rtv->GetCPUDescriptorHandleForHeapStart(), empty, 1, &headerPixel);
         }
         // Legacy path has no trailing clear: the export pass clears this texture at the start of every frame it runs, and a frame
         // without a producer clears it in the empty-input branch, so a full-size clear here only costs bandwidth.
     }
 
     void barriers(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers) {
+        auto& record = recording(list);
         for (UINT i = 0; i < count; ++i) {
             const auto& barrier = barriers[i];
             if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) continue;
@@ -908,7 +978,7 @@ struct D3d12RenderBridge::Impl {
                 const auto& desc = found->second.desc;
                 if ((desc.Width == 1 || desc.Width == 2) && desc.Height == 1 && desc.MipLevels == 1 && desc.SampleDesc.Count == 1 &&
                     desc.Format == DXGI_FORMAT_R32G32B32A32_FLOAT) {
-                    for (auto& slot : recording(list).timing) {
+                    for (auto& slot : record.timing) {
                         if (slot.resource.Get() == transition.pResource) break;
                         if (!slot.resource) {
                             slot.resource = transition.pResource;
@@ -922,7 +992,7 @@ struct D3d12RenderBridge::Impl {
             }
             if (!trackedState(found->second.desc.Format)) continue;
             const auto& desc = found->second.desc;
-            auto& summary = recording(list).summary;
+            auto& summary = record.summary;
             auto& state = summary.endStates[found->second.identity];
             const bool whole = transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES ||
                 (transition.Subresource == 0 && desc.MipLevels == 1 && desc.DepthOrArraySize == 1 &&
@@ -1020,6 +1090,7 @@ struct D3d12RenderBridge::Impl {
         ComPtr<IDXGISwapChain3> swap3;
         base.As(&swap1);
         base.As(&swap3);
+        swap.chain3 = swap3.Get();
         swapAliases[chain] = base.Get();
         swapAliases[base.Get()] = base.Get();
         if (swap1) swapAliases[swap1.Get()] = base.Get();
@@ -1066,8 +1137,11 @@ struct D3d12RenderBridge::Impl {
         if (key != mainSwap) return;
         ++mainPresentCount;
         InternalScope scope;
-        ComPtr<IDXGISwapChain3> current;
-        if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&current)))) swap.backBuffer = current->GetCurrentBackBufferIndex();
+        if (swap.chain3 == chain) swap.backBuffer = swap.chain3->GetCurrentBackBufferIndex();
+        else if (swap.chain3) {
+            ComPtr<IDXGISwapChain3> current;
+            if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&current)))) swap.backBuffer = current->GetCurrentBackBufferIndex();
+        }
     }
     template <class Fn, class Chain, class... Extra>
     static HRESULT present(Fn origin, Chain* chain, UINT interval, UINT flags, Extra... extra) {
@@ -1177,7 +1251,6 @@ struct D3d12RenderBridge::Impl {
         CameraState cam{};
         std::int64_t depthCameraQpc{};
         BridgeSettings cfg{};
-        std::vector<lod::TileUpdate> toUpload;
         std::uint64_t resGen{};
         std::uint64_t curTileGen{};
         std::uint64_t present{};
@@ -1203,7 +1276,7 @@ struct D3d12RenderBridge::Impl {
                         {
                             InternalScope scope;
                             const auto done = ctx.fence->GetCompletedValue();
-                            if (staleV1 && ctx.renderer->releaseWorldResources(done))
+                            if (staleV1 && (!ctx.renderer || ctx.renderer->releaseWorldResources(done)))
                                 ctx.tileGeneration = generation;
                             if (staleV2 && ctx.v2Renderer) {
                                 ctx.v2Renderer->clearNodes(done);
@@ -1252,14 +1325,15 @@ struct D3d12RenderBridge::Impl {
 
             swapW = swapIt->second.width;
             swapH = swapIt->second.height;
-            std::vector<const CommandListSummary*> summaries;
+            auto& summaries = state->submissionSummaries;
+            summaries.clear();
             summaries.reserve(count);
             for (UINT i = 0; i < count; ++i) {
                 const auto it = state->recordings.find(state->listKey(lists[i]));
                 summaries.push_back(it == state->recordings.end() ? nullptr : &it->second.summary);
             }
             const SubmissionSummary sub{summaries, state->mainSwap, swapIt->second.backBuffer};
-            plan = planSplice(sub, swapW, swapH, state->settings.allowLegacyComposite, state->settings.allowArkeComposite, cam.rayTraced);
+            plan = planSplice(sub, swapW, swapH, state->settings.allowLegacyComposite, state->settings.allowArkeComposite, cam.rayTraced,&state->plannerScratch);
             if (plan) {
                 auto recordedCamera = plan->depthCamera;
                 if (plan->mode == RenderMode::ArkeShaderpack) {
@@ -1378,13 +1452,15 @@ struct D3d12RenderBridge::Impl {
                 }
                 if (state->gpu && !state->gpu->drain()) { origin(queue,count,lists); return; }
                 auto replacement = std::make_unique<GpuContext>();
-                replacement->initialize(queue,plan->mode);
+                replacement->initialize(queue);
                 replacement->tileGeneration = curTileGen;
                 if (state->gpu) state->reuploadEpoch.store(cam.worldEpoch);
                 state->gpu = std::move(replacement);
                 needClearTiles = false;
             }
             auto& ctx = *state->gpu;
+            auto& toUpload = state->legacyUploads;
+            toUpload.clear();
             if (ctx.lastSignalled < ctx.lastExecuted) {
                 if (FAILED(queue->Signal(ctx.fence.Get(),ctx.lastExecuted))) {
                     check(ctx.device->GetDeviceRemovedReason(),"Device removed while signalling LOD fence");
@@ -1396,7 +1472,7 @@ struct D3d12RenderBridge::Impl {
             // The shaderpack consumer clears its input every submission. Skipping on a
             // briefly busy allocator would expose sky for the entire distant terrain.
             if (slot.fence > ctx.fence->GetCompletedValue() &&
-                (!useV2ThisFrame || !ctx.wait(slot.fence, packInput ? kWaitMs : 24))) {
+                (!packInput || !ctx.wait(slot.fence))) {
                 origin(queue, count, lists);
                 return;
             }
@@ -1426,7 +1502,10 @@ struct D3d12RenderBridge::Impl {
                 }
                 ctx.clearDepthSample.reset();
             }
-            ctx.renderer->collectCompleted(completed);
+            if (!useV2ThisFrame) {
+                if (!ctx.renderer) ctx.renderer = std::make_unique<render::LodRendererD3D12>(ctx.device.Get(),plan->mode);
+                ctx.renderer->collectCompleted(completed);
+            }
             if (!useV2ThisFrame && ctx.v2Renderer) {
                 ctx.v2Renderer->collectCompleted(completed);
                 state->v2Queue.publishFeedback(ctx.v2Renderer->worldEpoch(), ctx.v2Renderer->takePageRequests(),
@@ -1434,7 +1513,7 @@ struct D3d12RenderBridge::Impl {
                                                ctx.v2Renderer->budget());
             }
             if (needClearTiles) {
-                ctx.renderer->clearTiles();
+                if (ctx.renderer) ctx.renderer->clearTiles();
                 ctx.tileGeneration = curTileGen;
             }
 
@@ -1475,9 +1554,10 @@ struct D3d12RenderBridge::Impl {
                     if (item.mesh) ctx.renderer->uploadTile(cmd, item.key, *item.mesh, nextFenceValue);
                     else ctx.renderer->removeTile(item.key);
                 }
+                toUpload.clear();
             }
 
-            const auto tileCountNow = ctx.renderer->tileCount();
+            const auto tileCountNow = useV2ThisFrame ? (needClearTiles ? 0 : state->uploaded.load()) : ctx.renderer->tileCount();
             const bool hasDrawableLod = useV2ThisFrame ? (v2ResidentNow > 0) : (tileCountNow > 0);
             const bool canDrawThisFrame = hasDrawableLod && cam.drawLod && state->drawPermitted && state->requestedEpoch == cam.worldEpoch;
             if (packInput && (!consumePackInput || !canDrawThisFrame || (packTranslucent && !useV2ThisFrame))) {
@@ -1736,7 +1816,8 @@ struct D3d12RenderBridge::Impl {
         }
 
         if (recordedOk && injectedList) {
-            std::vector<ID3D12CommandList*> patched;
+            auto& patched = observer->patchedLists;
+            patched.clear();
             patched.reserve(static_cast<std::size_t>(count) + 1);
             const auto split = std::min<std::size_t>(plan->insertBeforeIndex, count);
             patched.insert(patched.end(), lists, lists + split);
@@ -1927,6 +2008,7 @@ bool D3d12RenderBridge::stop() noexcept {
         for (const auto mod : state.modules) FreeLibrary(mod);
         state.modules.clear();
         state.attempted.clear();
+        state.descriptorSteps.clear();
         state.resources.clear();
         state.rtvs.clear();
         state.dsvs.clear();
@@ -1961,7 +2043,13 @@ void D3d12RenderBridge::setActive(bool active) {
     std::lock_guard submission(Impl::submissionGate);
     {
         std::lock_guard lock(Impl::gate);
-        if (state.active != (active && !state.failed)) state.recordings.clear();
+        if (state.active != (active && !state.failed)) {
+            for (auto& [list, record] : state.recordings) {
+                const auto stride = record.rtvStep;
+                record = {};
+                record.rtvStep = stride;
+            }
+        }
         state.active = active && !state.failed;
         state.v2Queue.setActive(state.active);
         Impl::tracking.store(state.active, std::memory_order_release);
@@ -1992,7 +2080,8 @@ void D3d12RenderBridge::publishCamera(const CameraState& camera) {
     if (!camera.inLevel || !camera.drawLod) state.drawPermitted = false;
     std::lock_guard lock(state.cameraMutex);
     if (camera.worldEpoch == state.requestedEpoch) {
-        state.camera = std::make_shared<const CameraState>(camera);
+        state.camera = std::allocate_shared<const CameraState>(
+            std::pmr::polymorphic_allocator<CameraState>(&state.cameraStorage), camera);
         state.drawPermitted = camera.inLevel && camera.drawLod;
     }
 }
@@ -2072,24 +2161,42 @@ render::v2::V2PassOptions D3d12RenderBridge::v2PassOptions() const {
 }
 
 bool D3d12RenderBridge::deliverV2Mesh(std::int64_t epoch, lod::v2::NodeKey key,
-                                     const lod::v2::NodeQuadMesh* mesh,
+                                     std::shared_ptr<const lod::v2::NodeQuadMesh> mesh,
                                      std::span<const lod::v2::GpuQuadStyle> styles) {
     impl_->v2Queue.setEpoch(impl_->requestedEpoch.load());
     if (!impl_->v2Queue.canAccept(epoch)) return false;
     if (!mesh) return impl_->v2Queue.removeNode(epoch, key);
     if (mesh->key != key) return false;
 
-    auto output = *mesh;
+    V2NodeUpdate update{.key = key, .page = std::move(mesh)};
+    if (styles.size() > 65536) throw std::overflow_error("Local style palette exhausted");
+    constexpr auto unused = UINT32_MAX;
+    update.palette.resize(styles.size(), unused);
+    for (const auto& channel : update.page->channels) {
+        for (const auto quad : channel) {
+            const auto index = (quad.hi >> 4) & 0xffffu;
+            if (index >= styles.size()) throw std::out_of_range("Invalid local quad style ID");
+            update.palette[index] = 0;
+        }
+    }
+    while (!update.palette.empty() && update.palette.back() == unused) update.palette.pop_back();
     std::lock_guard lock{impl_->v2StyleMutex};
     const auto version = impl_->v2StyleTable.version();
     const auto unchanged = impl_->v2StyleSynced ? impl_->v2StyleTable.entries().size() : 0;
-    lod::v2::remapQuadStyles(output, styles, impl_->v2StyleTable);
+    bool identity = true;
+    for (std::size_t index = 0; index < update.palette.size(); ++index) {
+        auto& id = update.palette[index];
+        if (id == unused) continue;
+        id = impl_->v2StyleTable.internResident(styles[index]);
+        identity &= id == index;
+    }
+    if (identity) update.palette.clear();
     if (!impl_->v2StyleSynced || impl_->v2StyleTable.version() != version) {
         impl_->v2StyleSynced = false;
         impl_->v2Queue.setStyleTable(impl_->v2StyleTable, unchanged);
         impl_->v2StyleSynced = true;
     }
-    return impl_->v2Queue.tryEnqueueNode(epoch, std::move(output));
+    return impl_->v2Queue.tryEnqueueUpdate(epoch, std::move(update));
 }
 
 std::vector<lod::v2::NodeKey> D3d12RenderBridge::takeV2RequestedChildren(std::int64_t epoch) {

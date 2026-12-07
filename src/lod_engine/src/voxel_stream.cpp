@@ -60,7 +60,7 @@ VoxelStream::VoxelStream(std::shared_ptr<lod_storage::NodeStore> store, const Wo
 VoxelStream::~VoxelStream() = default;
 
 void VoxelStream::startMeshWorkers(const lod::ColorLut& colors, std::function<void()> wake) {
-    if (config_.meshOutput && !meshWorkers_) {
+    if (config_.hasMeshOutput() && !meshWorkers_) {
         meshWorkers_ = std::make_unique<MeshWorkers>(store_, config_, colors, std::move(wake));
     }
 }
@@ -335,7 +335,7 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
     if (clearingResidents_) {
         for (unsigned i = 0; i < 24 && !resident_.empty(); ++i) {
             const auto key = resident_.begin()->first;
-            const bool accepted = config_.meshOutput ? config_.meshOutput(config_.worldEpoch, key, nullptr, {}, colors)
+            const bool accepted = config_.hasMeshOutput() ? config_.deliverMesh(config_.worldEpoch, key, nullptr, {}, colors)
                                                      : config_.nodeOutput(config_.worldEpoch, key, nullptr, {}, colors);
             if (!accepted) return false;
             resident_.erase(resident_.begin());
@@ -426,7 +426,7 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
     }
 
     const auto retire = [&](Key key) {
-        const bool accepted = meshWorkers_ ? config_.meshOutput(config_.worldEpoch, key, nullptr, {}, colors)
+        const bool accepted = meshWorkers_ ? config_.deliverMesh(config_.worldEpoch, key, nullptr, {}, colors)
                                            : config_.nodeOutput(config_.worldEpoch, key, nullptr, {}, colors);
         if (!accepted) return false;
         residentWater_.erase(key);
@@ -527,7 +527,7 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
             }
             if (built) {
                 const auto& page = *built->page;
-                if (!config_.meshOutput(config_.worldEpoch, key, &page.mesh, page.styles, colors)) {
+                if (!config_.deliverMesh(config_.worldEpoch, key, std::shared_ptr<const lod::v2::NodeQuadMesh>(built->page, &page.mesh), page.styles, colors)) {
                     traceWatched(key, "delivery-backpressure");
                     return false;
                 }

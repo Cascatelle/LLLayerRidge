@@ -10,6 +10,8 @@
 
 namespace horizon::render::v2 {
 
+inline constexpr unsigned kFrameRingCount = 6;
+
 struct MegaBufferStats {
     std::uint64_t capacityBytes{};
     std::uint64_t liveUsedBytes{};
@@ -32,6 +34,7 @@ struct BudgetFeedback {
 };
 
 struct GpuFrameStats {
+    bool usedOpaqueHistory{};
     std::uint32_t candidateNodes{};
     std::uint32_t frustumCulled{};
     std::uint32_t lodSkipped{};

@@ -22,6 +22,11 @@ namespace horizon::rd::live {
 struct V2NodeUpdate {
     lod::v2::NodeKey key{};
     std::optional<lod::v2::NodeQuadMesh> mesh; // std::nullopt = remove resident node
+    // Worker pages can be shared with the disk writer until the GPU upload is staged.
+    std::shared_ptr<const lod::v2::NodeQuadMesh> page;
+    std::vector<std::uint32_t> palette;
+    const lod::v2::NodeQuadMesh* data() const noexcept { return page ? page.get() : mesh ? &*mesh : nullptr; }
+
 };
 
 using Matrix4 = std::array<float, 16>;
@@ -101,7 +106,7 @@ public:
     [[nodiscard]] render::v2::V2PassOptions v2PassOptions() const;
     // 网格工作线程交付已生成的页；空指针退役该页，回压时返回 false。
     [[nodiscard]] bool deliverV2Mesh(std::int64_t epoch, lod::v2::NodeKey key,
-                                     const lod::v2::NodeQuadMesh* mesh,
+                                     std::shared_ptr<const lod::v2::NodeQuadMesh> mesh,
                                      std::span<const lod::v2::GpuQuadStyle> styles);
     // Production feedback getter matching WorldSessionConfig::nodeRequests.
     // Drains epoch-matched GPU page-miss requests and expands them into prioritized missing child NodeKeys.

@@ -1394,15 +1394,15 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         }
         session.dbPath = location.empty() ? std::filesystem::path(":memory:") :
             worldsDir_ / "v2" / std::format("{:016x}-{:016x}.mdb",hash,lod_engine::hashWorldIdentity(location,hash));
-        session.meshOutput = [bridge = renderBridge_, initialized = false](
-            std::int64_t epoch, lod::v2::NodeKey key, const lod::v2::NodeQuadMesh* mesh,
+        session.sharedMeshOutput = [bridge = renderBridge_, initialized = false](
+            std::int64_t epoch, lod::v2::NodeKey key, std::shared_ptr<const lod::v2::NodeQuadMesh> mesh,
             std::span<const lod::v2::GpuQuadStyle> styles, const lod::ColorLut& colors) mutable {
             if (!initialized) {
                 bridge->resetV2StyleTable();
                 bridge->setV2TextureAtlas(colors.atlas());
                 initialized = true;
             }
-            return bridge->deliverV2Mesh(epoch, key, mesh, styles);
+            return bridge->deliverV2Mesh(epoch, key, std::move(mesh), styles);
         };
         session.nodeRequests = [bridge = renderBridge_](std::int64_t epoch) {
             return bridge->takeV2RequestedChildren(epoch);

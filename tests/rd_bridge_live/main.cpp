@@ -3413,6 +3413,8 @@ void testV2B1B2B3() {
             const auto measured = spRenderer.shaderpackCameraFeedback(17);
             require(measured.serial == static_cast<unsigned>(serial+2) && measured.forward[2] == -1 &&
                     measured.focal == std::array<float,2>{0.81F,1.54F}, "New second texel carries exact focal lengths and facing");
+            require(spRenderer.lastFrameStats().usedOpaqueHistory && spRenderer.compositeSurfaceBytes() == 0,
+                    "Synchronized dual export must use prior opaque Hi-Z without color or translucent depth targets");
             ++attSp.shaderpackIdentity;
             const auto cold = sampleTiming({0,0,0,0});
             require(cold[5] == std::array<float,4>{1,0,0,-4097}, "A different pack cannot inherit the previous clock");
@@ -3570,6 +3572,18 @@ void testV2B1B2B3() {
             std::memcpy(turnX.data(), turnPixels.data() + sizeof(turnX), sizeof(turnX));
             auto axisLength = [](const auto& row) { return std::hypot(row[0], row[1], row[2]); };
             require(axisLength(turnX) < 0.94F * axisLength(px[1]), "Turning must expand horizontal export coverage");
+            require(spRenderer.compositeSurfaceBytes() == 0, "Arke must omit both composite-only render targets");
+            check(gpu.alloc->Reset(), "Reset native allocator after Arke");
+            check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset native list after Arke");
+            HostFrameAttachments native{};
+            native.submissionFence = gpu.nextFence + 1;
+            vSp.activeRenderMode = RenderMode::VanillaClassicDx12;
+            oSp.compositeToHost = false;
+            spRenderer.recordPass(gpu.list.Get(), vSp, native, oSp, gpu.queue.Get());
+            gpu.runAndWait();
+            spRenderer.collectCompleted(native.submissionFence);
+            require(spRenderer.compositeSurfaceBytes() == std::uint64_t{W} * H * 12,
+                    "Native rendering must allocate the missing RGBA16F and R32F surfaces at the same resolution");
             std::cout << "PASS B3 ArkeShaderpack RGBA32F Export (header=" << px[0][0]
                       << ", opaquePx=" << opaquePx << ", cutoutPx=" << cutoutPx
                       << ", waterOverBedPx=" << waterOverBedPx << ", restore=ok)\n";
@@ -3815,7 +3829,7 @@ void testV2BridgeQueueAndFeedback() {
         require(!bridge.removeV2Node(5, fixture.meshes[0].key), "Inactive bridge must reject v2 remove");
         require(!bridge.deliverV2Mesh(5, fixture.meshes[0].key, nullptr, {}),
                 "Inactive mesh delivery must reject retirement cleanly");
-        require(!bridge.deliverV2Mesh(5, fixture.meshes[0].key, &fixture.meshes[0], fixture.styles.entries()),
+        require(!bridge.deliverV2Mesh(5, fixture.meshes[0].key, std::make_shared<NodeQuadMesh>(fixture.meshes[0]), fixture.styles.entries()),
                 "Inactive bridge must reject prepared meshes");
         require(bridge.takeV2RequestedChildren(5).empty(), "Fresh takeV2RequestedChildren must be empty");
         require(bridge.takeV2PageRequests().empty(), "Fresh bridge must have no page-miss requests");
@@ -4182,8 +4196,98 @@ void testV2BridgeQueueAndFeedback() {
     std::cout << "PASS V2 Bridge TransferQueue (multithread enqueue, coalescing, atomic batch, child-key expansion, Classic/SRV Hi-Z guard, 4096-chunk radius/far-clip, failed-replacement old-rev preservation, epoch barrier)\n";
 }
 
+#include "recording_stress.hpp"
+
+void testIndexedBatchBoundary() {
+    using namespace horizon::lod::v2;
+    V2TransferQueue queue;
+    queue.setActive(true);
+    queue.setEpoch(7);
+    NodeQuadMesh first{};
+    first.key.x = 1;
+    NodeQuadMesh second{};
+    second.key.x = 2;
+    require(queue.tryEnqueueNode(7, first), "Queue initial page");
+    require(queue.enqueueBatch(7, {{first.key, first}, {second.key, second}}), "Queue atomic replacement");
+    first.revision = 3;
+    require(queue.tryEnqueueNode(7, first), "Queue newer page after atomic boundary");
+    auto drained = queue.drainForFrame(7, 0, 0, 1, 1);
+    require(drained.updates.size() == 1 && drained.updates.front().mesh->revision == 0,
+            "A later replacement cannot cross the intervening batch");
+    require(queue.removeNode(7, first.key) && queue.pendingCount() == 3,
+            "Draining an older occurrence must preserve the newest key index");
+    drained = queue.drainForFrame(7, 0, 0, 1, 1);
+    require(drained.updates.size() == 2, "Parent and children must remain indivisible");
+    drained = queue.drainForFrame(7, 0, 0);
+    require(drained.updates.size() == 1 && !drained.updates.front().data(), "Newest removal wins");
+
+    for (int i = 0; i < 256; ++i) {
+        first.key.x = i;
+        require(queue.tryEnqueueNode(7, first), "Fill the contiguous queue");
+    }
+    drained = queue.drainForFrame(7, 0, 0, 128, 128);
+    require(drained.updates.size() == 128, "Drain half the queue");
+    second.key.x = 300;
+    require(queue.tryEnqueueNode(7, second), "Append after reclaiming a consumed prefix");
+    first.key.x = 150;
+    require(queue.removeNode(7, first.key) && queue.pendingCount() == 129, "Compaction must relocate live indices");
+    drained = queue.drainForFrame(7, 0, 0, 256, 256);
+    require(drained.updates[22].key.x == 150 && !drained.updates[22].data(), "Removal replaced the correct slot");
+
+    auto page = std::make_shared<NodeQuadMesh>(first);
+    V2NodeUpdate update{.key = first.key, .page = page, .palette = {70000}};
+    require(queue.tryEnqueueUpdate(7, std::move(update)), "Accept immutable worker page");
+    drained = queue.drainForFrame(7, 0, 0);
+    require(drained.updates.front().data() == page.get() && drained.updates.front().palette.front() == 70000,
+            "Draining must retain the worker geometry and its full-width palette");
+}
+
+void benchmarkBridgeCpu() {
+    using horizon::rd::probe::HookActivity;
+    using Clock = std::chrono::steady_clock;
+    for (unsigned workers : {1u, 4u, 8u}) {
+        const auto start = Clock::now();
+        std::vector<std::jthread> threads;
+        for (unsigned i = 0; i < workers; ++i) threads.emplace_back([] {
+            for (unsigned j = 0; j < 500000; ++j) {
+                HookActivity outer, nested;
+                std::atomic_signal_fence(std::memory_order_seq_cst);
+            }
+        });
+        threads.clear();
+        require(HookActivity::active == 0, "All recording threads must leave before detach");
+        std::cout << "P2 activity " << workers << " " << std::chrono::duration<double,std::milli>(Clock::now()-start).count() << '\n';
+    }
+    horizon::rd::live::V2TransferQueue queue;
+    queue.setActive(true);
+    queue.setEpoch(1);
+    auto start = Clock::now();
+    for (int pass = 0; pass < 2; ++pass) for (int x = 0; x < 4096; ++x) {
+        horizon::lod::v2::NodeQuadMesh mesh{};
+        mesh.key.x = x;
+        require(queue.tryEnqueueNode(1,std::move(mesh)), "4096 distinct pages must coalesce in place");
+    }
+    std::cout << "P2 queue " << std::chrono::duration<double,std::milli>(Clock::now()-start).count() << '\n';
+    require(queue.pendingCount()==4096,"One pending update per key");
+    start = Clock::now();
+    CommandListSummary list{};
+    PassSummary pass{};
+    pass.depth.identity=7;
+    pass.clearDepth=1.f;
+    list.passes.push_back(pass);
+    std::array<const CommandListSummary*,1> lists{&list};
+    SplicePlannerScratch scratch;
+    for (unsigned i=0;i<100000;++i) require(!planSplice({lists},1280,720,true,false,false,&scratch),"A depth clear alone cannot splice");
+    std::cout << "P2 planner " << std::chrono::duration<double,std::milli>(Clock::now()-start).count() << '\n';
+}
+
 int main() {
     try {
+        if (GetEnvironmentVariableW(L"LLLAYER_P2_HOOKS",nullptr,0)) {
+            for (unsigned n : {4u, 8u}) recording_stress::run(n, 20000);
+            return 0;
+        }
+        if (GetEnvironmentVariableW(L"LLLAYER_P2_BENCH",nullptr,0)) { benchmarkBridgeCpu(); return 0; }
         if (GetEnvironmentVariableW(L"LLLAYER_P1_BENCH",nullptr,0)) {
             UINT adapter = 0;
             GpuHarness gpu(adapter);
@@ -4204,6 +4308,8 @@ int main() {
         testMaintenancePanel();
         testPanelQualitySettings();
         testTrackerLifetime();
+        testIndexedBatchBoundary();
+        recording_stress::run(4, 512);
         testSplicePlannerAllModes();
         {
             // 3LR 只接管 Z 范围；X/Y 映射（含宿主可能写入的亚像素偏移）必须原样保留，

@@ -37,6 +37,7 @@ public:
     void setWorldEpoch(std::int64_t epoch);
     [[nodiscard]] std::int64_t worldEpoch() const noexcept;
 
+    void setStyleSnapshot(std::shared_ptr<const std::vector<lod::v2::GpuQuadStyle>> styles);
     void setStyleTable(std::span<const lod::v2::GpuQuadStyle> styles);
     void setStyleTable(const lod::v2::QuadStyleTable& styles) { setStyleTable(styles.entries()); }
     void setTextureAtlas(std::shared_ptr<const lod::FaceTextureAtlas> atlas);
@@ -51,7 +52,8 @@ public:
     // Upload or replace a 32^3 node mesh; stale epochs are silently ignored.
     // Returns false if rejected due to epoch mismatch or pool hard cap.
     bool upsertNode(ID3D12GraphicsCommandList* list, std::int64_t epoch,
-                    const lod::v2::NodeQuadMesh& mesh, std::uint64_t submissionFence);
+                    const lod::v2::NodeQuadMesh& mesh, std::uint64_t submissionFence,
+                    std::span<const std::uint32_t> palette = {});
     void removeNode(std::int64_t epoch, const lod::v2::NodeKey& key, std::uint64_t submissionFence);
     void clearNodes(std::uint64_t submissionFence);
 
@@ -64,6 +66,7 @@ public:
     void collectCompleted(std::uint64_t completedFence);
     bool releaseWorldResources(std::uint64_t completedFence) noexcept;
 
+    [[nodiscard]] std::uint64_t compositeSurfaceBytes() const noexcept;
     [[nodiscard]] MegaBufferStats megaBufferStats() const noexcept;
     [[nodiscard]] GpuFrameStats lastFrameStats() const noexcept;
     [[nodiscard]] std::uint32_t shaderpackExportSerial() const noexcept;

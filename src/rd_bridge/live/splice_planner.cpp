@@ -2,8 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <map>
-#include <unordered_set>
 #include <utility>
 
 namespace horizon::rd::live {
@@ -85,8 +83,9 @@ struct ArkeMatch {
     std::optional<SplicePlan> plan;
 };
 
-ArkeMatch arkePlan(const SubmissionSummary& sub, UINT w, UINT h, bool allowComposite) {
-    std::unordered_map<std::uint64_t, std::shared_ptr<const CameraState>> depthCameras;
+ArkeMatch arkePlan(const SubmissionSummary& sub, UINT w, UINT h, bool allowComposite, SplicePlannerScratch& scratch) {
+    auto& depthCameras = scratch.depthCameras;
+    depthCameras.clear();
     for (std::size_t i = 0; i < sub.lists.size(); ++i) {
         const auto* list = sub.lists[i];
         if (!list) continue;
@@ -145,8 +144,9 @@ ArkeMatch arkePlan(const SubmissionSummary& sub, UINT w, UINT h, bool allowCompo
     return {};
 }
 
-std::optional<SplicePlan> deferredPlan(const SubmissionSummary& sub, UINT w, UINT h) {
-    std::unordered_map<std::uint64_t, const PassSummary*> gbufferDepths;
+std::optional<SplicePlan> deferredPlan(const SubmissionSummary& sub, UINT w, UINT h, SplicePlannerScratch& scratch) {
+    auto& gbufferDepths = scratch.gbufferDepths;
+    gbufferDepths.clear();
     const Attachment* color{};
     const PassSummary* depthPass{};
     std::optional<SplicePlan> fallback;
@@ -244,16 +244,11 @@ std::optional<SplicePlan> rayTracedPlan(const SubmissionSummary& sub, UINT w, UI
     return {};
 }
 
-std::optional<SplicePlan> classicPlan(const SubmissionSummary& sub, UINT w, UINT h) {
-    struct SceneDraws {
-        const Attachment* color{};
-        const Attachment* depth{};
-        UINT count{};
-        std::size_t lastList{};
-        std::shared_ptr<const CameraState> camera;
-    };
-    std::map<std::pair<std::uint64_t, std::uint64_t>, SceneDraws> scenes;
-    std::unordered_set<std::uint64_t> sceneStart;
+std::optional<SplicePlan> classicPlan(const SubmissionSummary& sub, UINT w, UINT h, SplicePlannerScratch& scratch) {
+    auto& scenes = scratch.scenes;
+    auto& sceneStart = scratch.sceneStart;
+    scenes.clear();
+    sceneStart.clear();
     for (std::size_t i = 0; i < sub.lists.size(); ++i) {
         const auto* list = sub.lists[i];
         if (!list) continue;
@@ -265,7 +260,7 @@ std::optional<SplicePlan> classicPlan(const SubmissionSummary& sub, UINT w, UINT
                         if (key.first != depth.identity || scene.lastList == i) continue;
                         // A sky-only frame can have just one to three scene draws. Its two
                         // depth clears still bracket a full-size world pass before the hand.
-                        if (scene.count < 4 && !sceneStart.contains(depth.identity)) continue;
+                        if (scene.count < 4 && sceneStart.find(depth.identity) == sceneStart.end()) continue;
                         const bool hardware = !srvDepth(*scene.depth, w, h);
                         if (hardware || srvDepth(*scene.depth, w, h)) {
                             if (auto plan = makePlan(sub, i, RenderMode::VanillaClassicDx12,
@@ -273,9 +268,9 @@ std::optional<SplicePlan> classicPlan(const SubmissionSummary& sub, UINT w, UINT
                         }
                     }
                 }
-                if (*pass.clearDepth >= 1.0F - 1e-6F) sceneStart.insert(depth.identity);
+                if (*pass.clearDepth >= 1.0F - 1e-6F) sceneStart[depth.identity] = true;
                 else sceneStart.erase(depth.identity);
-                std::erase_if(scenes, [&](const auto& item) { return item.first.first == depth.identity; });
+                scenes.eraseIf([&](const auto& item) { return item.first.first == depth.identity; });
             }
             if (!pass.draws || pass.colorCount != 1 || !fullSize(depth, w, h) || depth.depthReadOnly ||
                 depth.viewFormat != DXGI_FORMAT_D24_UNORM_S8_UINT ||
@@ -293,16 +288,29 @@ std::optional<SplicePlan> classicPlan(const SubmissionSummary& sub, UINT w, UINT
 } // namespace
 
 std::optional<SplicePlan> planSplice(const SubmissionSummary& sub, UINT swapW, UINT swapH, bool allowLegacyComposite,
-                                     bool allowArkeComposite, bool rayTraced) {
+                                     bool allowArkeComposite, bool rayTraced, SplicePlannerScratch* reusable) {
+    SplicePlannerScratch local;
+    auto& scratch = reusable ? *reusable : local;
     if (!swapW || !swapH || std::ranges::any_of(sub.lists, [](const auto* list) {
             return list && !list->complete;
         })) return {};
-    if (auto arke = arkePlan(sub, swapW, swapH, allowArkeComposite); arke.recognized) return std::move(arke.plan);
+    bool possibleArke = false, possibleDeferred = false;
+    for (const auto* list : sub.lists) if (list) {
+        for (const auto& pass : list->passes) {
+            possibleArke |= pass.depth.name == AttachmentName::Depthtex0;
+            possibleDeferred |= pass.draws && pass.colorCount >= 2;
+        }
+    }
+    if (possibleArke) {
+        auto arke = arkePlan(sub, swapW, swapH, allowArkeComposite, scratch);
+        if (arke.recognized) return std::move(arke.plan);
+    }
     if (!allowLegacyComposite) return {};
     if (rayTraced) return rayTracedPlan(sub, swapW, swapH);
-    auto deferred = deferredPlan(sub, swapW, swapH);
-    if (deferred) return deferred;
-    return classicPlan(sub, swapW, swapH);
+    if (possibleDeferred) {
+        if (auto plan = deferredPlan(sub, swapW, swapH, scratch)) return plan;
+    }
+    return classicPlan(sub, swapW, swapH, scratch);
 }
 
 } // namespace horizon::rd::live

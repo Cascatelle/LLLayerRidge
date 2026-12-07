@@ -52,7 +52,6 @@ using namespace lod::v2;
 constexpr std::uint64_t kQuadBytes = sizeof(CompactQuad); // 8 bytes
 constexpr std::uint64_t kPageBytes = 4ULL * 1024ULL * 1024ULL; // 4 MiB logical page
 constexpr std::uint64_t kMaxMegaBufferBytes = 1024ULL * 1024ULL * 1024ULL; // 1 GiB single raw SRV cap
-constexpr UINT kFrameRingCount = 4;
 constexpr UINT kHiZViews = 14; // A half-size 16384px D3D12 texture has at most 14 mips.
 constexpr UINT kAtlasPageCount = 32; // Full one-based 16-bit face ID range.
 constexpr UINT kAtlasPageSlices = 2048;
@@ -481,6 +480,7 @@ struct FrameReadbackSlot {
     std::vector<NodeKey> slotKeysSnapshot;
     std::uint64_t slotGeneration{};
     bool hasPendingReadback{};
+    bool usedOpaqueHistory{};
     bool hasTimestamps{};
     bool traceSelectedKeys{}, retainCaptureStats{};
     std::optional<std::array<std::int32_t, 5>> watchedNode;
@@ -543,7 +543,6 @@ struct V2GpuRenderer::Impl {
         initGpuBuffers();
 
         // Initialize fallback style table (entry 0).
-        styleCpu.push_back(GpuQuadStyle{});
         styleDirty = true;
 
         // Initialize query heap for GPU timing.
@@ -1108,7 +1107,8 @@ struct V2GpuRenderer::Impl {
     }
 
     bool upsertNode(ID3D12GraphicsCommandList* list, std::int64_t epoch,
-                    const NodeQuadMesh& mesh, std::uint64_t submissionFence) {
+                    const NodeQuadMesh& mesh, std::uint64_t submissionFence,
+                    std::span<const std::uint32_t> palette) {
         if (epoch != worldEpoch || !list) return false;
         latestSubmission = std::max(latestSubmission, submissionFence);
 
@@ -1132,7 +1132,9 @@ struct V2GpuRenderer::Impl {
         }
 
         const auto totalQuads = static_cast<std::uint32_t>(mesh.totalQuads());
-        const auto slots = static_cast<std::uint32_t>(mesh.uploadSlots());
+        if (palette.empty()) palette = mesh.residentStyleIds;
+        if (!totalQuads) palette = {};
+        const auto slots = totalQuads + static_cast<std::uint32_t>((palette.size() + 1) / 2);
         std::uint32_t offset = 0;
         if (totalQuads > 0) {
             auto alloc = tryAllocQuads(slots);
@@ -1166,10 +1168,10 @@ struct V2GpuRenderer::Impl {
                         cursor += static_cast<std::uint32_t>(quads.size());
                     }
                 }
-                if (!mesh.residentStyleIds.empty()) {
+                if (!palette.empty()) {
                     dst[slots - 1] = {};
-                    std::memcpy(dst + totalQuads, mesh.residentStyleIds.data(),
-                                mesh.residentStyleIds.size() * sizeof(std::uint32_t));
+                    std::memcpy(dst + totalQuads, palette.data(),
+                                palette.size() * sizeof(std::uint32_t));
                 }
             } catch (...) {
                 freeList.push_back({offset, slots});
@@ -1356,8 +1358,35 @@ struct V2GpuRenderer::Impl {
         return rtv;
     }
 
-    void ensureSurfaces(UINT width, UINT height, std::uint64_t fence) {
-        if (surfaces.width == width && surfaces.height == height && surfaces.lodColor) return;
+    void ensureCompositeSurfaces(UINT width, UINT height) {
+        D3D12_CLEAR_VALUE colorClear{};
+        colorClear.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        auto color = makeTexture2D(device, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                          D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                          D3D12_RESOURCE_STATE_RENDER_TARGET, &colorClear);
+
+        D3D12_CLEAR_VALUE tDepthClear{};
+        tDepthClear.Format = DXGI_FORMAT_R32_FLOAT;
+        auto depth = makeTexture2D(device, width, height, DXGI_FORMAT_R32_FLOAT,
+                                                  D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                                  D3D12_RESOURCE_STATE_RENDER_TARGET, &tDepthClear);
+        surfaces.lodColor = std::move(color);
+        surfaces.translucentDepth = std::move(depth);
+        surfaces.lodColorState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        surfaces.translucentDepthState = D3D12_RESOURCE_STATE_RENDER_TARGET;
+
+        auto rtv0 = rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        device->CreateRenderTargetView(surfaces.lodColor.Get(), nullptr, rtv0);
+        auto rtv1 = rtv0;
+        rtv1.ptr += rtvStride;
+        device->CreateRenderTargetView(surfaces.translucentDepth.Get(), nullptr, rtv1);
+    }
+
+    void ensureSurfaces(UINT width, UINT height, std::uint64_t fence, bool exportOnly) {
+        if (surfaces.width == width && surfaces.height == height && surfaces.lodDepth) {
+            if (!exportOnly && !surfaces.lodColor) ensureCompositeSurfaces(width, height);
+            return;
+        }
         if (surfaces.lodColor) deferredResources.push_back({std::move(surfaces.lodColor), fence});
         if (surfaces.lodDepth) deferredResources.push_back({std::move(surfaces.lodDepth), fence});
         if (surfaces.translucentDepth) deferredResources.push_back({std::move(surfaces.translucentDepth), fence});
@@ -1373,13 +1402,7 @@ struct V2GpuRenderer::Impl {
         for (UINT mip = 5; mip < surfaces.hiZMips; ++mip)
             surfaces.tailGroups += std::max(1u, surfaces.baseWidth >> mip) * std::max(1u, surfaces.baseHeight >> mip);
 
-        D3D12_CLEAR_VALUE colorClear{};
-        colorClear.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        surfaces.lodColor = makeTexture2D(device, width, height, DXGI_FORMAT_R16G16B16A16_FLOAT,
-                                          D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-                                          D3D12_RESOURCE_STATE_RENDER_TARGET, &colorClear);
-        surfaces.lodColorState = D3D12_RESOURCE_STATE_RENDER_TARGET;
-
+        if (!exportOnly) ensureCompositeSurfaces(width, height);
         D3D12_CLEAR_VALUE depthClear{};
         depthClear.Format = DXGI_FORMAT_D32_FLOAT;
         depthClear.DepthStencil.Depth = 0.0F; // Reverse-Z clear = 0.0
@@ -1387,13 +1410,6 @@ struct V2GpuRenderer::Impl {
                                           D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
                                           D3D12_RESOURCE_STATE_DEPTH_WRITE, &depthClear);
         surfaces.lodDepthState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
-
-        D3D12_CLEAR_VALUE tDepthClear{};
-        tDepthClear.Format = DXGI_FORMAT_R32_FLOAT;
-        surfaces.translucentDepth = makeTexture2D(device, width, height, DXGI_FORMAT_R32_FLOAT,
-                                                  D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-                                                  D3D12_RESOURCE_STATE_RENDER_TARGET, &tDepthClear);
-        surfaces.translucentDepthState = D3D12_RESOURCE_STATE_RENDER_TARGET;
 
         surfaces.hiZ = makeTexture2D(device, surfaces.baseWidth, surfaces.baseHeight, DXGI_FORMAT_R32_FLOAT,
                                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
@@ -1417,12 +1433,6 @@ struct V2GpuRenderer::Impl {
         handle.ptr += srvStride;
         srv.Texture2D.MipLevels = 1;
         device->CreateShaderResourceView(surfaces.lodDepth.Get(), &srv, handle);
-
-        auto rtv0 = rtvHeap->GetCPUDescriptorHandleForHeapStart();
-        device->CreateRenderTargetView(surfaces.lodColor.Get(), nullptr, rtv0);
-        auto rtv1 = rtv0;
-        rtv1.ptr += rtvStride;
-        device->CreateRenderTargetView(surfaces.translucentDepth.Get(), nullptr, rtv1);
 
         D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
         dsvDesc.Format = DXGI_FORMAT_D32_FLOAT;
@@ -1533,9 +1543,10 @@ struct V2GpuRenderer::Impl {
         if (styleDirty) {
             const GpuQuadStyle fallback{};
             uploadTable(list, fence, styleBuffer, styleBufferCapacity,
-                        styleCpu.empty() ? &fallback : styleCpu.data(),
-                        std::max<std::size_t>(1, styleCpu.size()) * sizeof(GpuQuadStyle),
+                        styleCpu && !styleCpu->empty() ? styleCpu->data() : &fallback,
+                        static_cast<std::size_t>(styleCount) * sizeof(GpuQuadStyle),
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            styleCpu.reset();
             styleDirty = false;
         }
 
@@ -1910,7 +1921,7 @@ struct V2GpuRenderer::Impl {
             }
         }
 
-        ensureSurfaces(width, height, fence);
+        ensureSurfaces(width, height, fence, attachments.shaderpackTarget != nullptr);
         uploadStylesAndAtlasIfNeeded(list, fence);
 
         const UINT ringIdx = nextFrameIndex++ % kFrameRingCount;
@@ -2016,6 +2027,7 @@ struct V2GpuRenderer::Impl {
             prevMode == activeMode && previousCut == currentCut && prevGeneration == attachments.resourceGeneration &&
             prevPackIdentity == attachments.shaderpackIdentity && moved < 8.0f && fDot > 0.96f &&
             view.lodProjReverseZ[0] == prevProjection[0] && view.lodProjReverseZ[5] == prevProjection[5];
+        frameSlot.usedOpaqueHistory = prevDepthUsable;
         const bool runHiZ = hostDepthUsable || prevDepthUsable;
         const bool hiZIsReverseZ = hostDepthUsable ? view.sceneDepthIsReverseZ : true;
         const auto hiZViewProj = hostDepthUsable ? sceneViewProj :
@@ -2277,7 +2289,7 @@ struct V2GpuRenderer::Impl {
                                       D3D12_RESOURCE_STATE_COPY_SOURCE));
             pageRequestsState = D3D12_RESOURCE_STATE_COPY_SOURCE;
 
-            if (surfaces.lodColorState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+            if (!exportingShaderpack && surfaces.lodColorState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
                 bars.push_back(transition(surfaces.lodColor.Get(), surfaces.lodColorState, D3D12_RESOURCE_STATE_RENDER_TARGET));
                 surfaces.lodColorState = D3D12_RESOURCE_STATE_RENDER_TARGET;
             }
@@ -2285,7 +2297,7 @@ struct V2GpuRenderer::Impl {
                 bars.push_back(transition(surfaces.lodDepth.Get(), surfaces.lodDepthState, D3D12_RESOURCE_STATE_DEPTH_WRITE));
                 surfaces.lodDepthState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
             }
-            if (hasTranslucent && surfaces.translucentDepthState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+            if (!exportingShaderpack && hasTranslucent && surfaces.translucentDepthState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
                 bars.push_back(transition(surfaces.translucentDepth.Get(), surfaces.translucentDepthState,
                                           D3D12_RESOURCE_STATE_RENDER_TARGET));
                 surfaces.translucentDepthState = D3D12_RESOURCE_STATE_RENDER_TARGET;
@@ -2377,7 +2389,7 @@ struct V2GpuRenderer::Impl {
             sSrv.Format = DXGI_FORMAT_UNKNOWN;
             sSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
             sSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            sSrv.Buffer.NumElements = static_cast<UINT>(std::max<std::size_t>(1, styleCpu.size()));
+            sSrv.Buffer.NumElements = styleCount;
             sSrv.Buffer.StructureByteStride = sizeof(GpuQuadStyle);
             device->CreateShaderResourceView(styleBuffer.Get(), &sSrv, cpuHandle(drawSrvIdx + 2));
 
@@ -2731,6 +2743,7 @@ struct V2GpuRenderer::Impl {
             std::memcpy(&gpuStats,slot.statsMapped,sizeof(gpuStats));
 
             GpuFrameStats parsed{};
+            parsed.usedOpaqueHistory = slot.usedOpaqueHistory;
             parsed.submissionFence = slot.fence;
             parsed.worldEpoch = slot.epoch;
             parsed.depthCameraQpc = slot.depthCameraQpc;
@@ -2853,7 +2866,8 @@ struct V2GpuRenderer::Impl {
 
     ComPtr<ID3D12Resource> nodeBuffer, styleBuffer, atlasBuffer;
     std::uint64_t nodeBufferCapacity{}, styleBufferCapacity{};
-    std::vector<GpuQuadStyle> styleCpu;
+    std::shared_ptr<const std::vector<GpuQuadStyle>> styleCpu;
+    UINT styleCount{1};
     bool styleDirty{};
     std::shared_ptr<const lod::FaceTextureAtlas> pendingAtlas;
     bool atlasDirty{};
@@ -2952,9 +2966,18 @@ VoxyCameraFeedback V2GpuRenderer::shaderpackCameraFeedback(std::uint64_t identit
 }
 
 void V2GpuRenderer::setStyleTable(std::span<const GpuQuadStyle> span) {
+    setStyleSnapshot(std::make_shared<const std::vector<GpuQuadStyle>>(span.begin(), span.end()));
+}
+
+std::uint64_t V2GpuRenderer::compositeSurfaceBytes() const noexcept {
+    const auto& s = impl_->surfaces;
+    return std::uint64_t{s.width} * s.height * ((s.lodColor ? 8u : 0u) + (s.translucentDepth ? 4u : 0u));
+}
+
+void V2GpuRenderer::setStyleSnapshot(std::shared_ptr<const std::vector<GpuQuadStyle>> styles) {
     impl_->reusableDepth = false;
-    impl_->styleCpu.assign(span.begin(), span.end());
-    if (impl_->styleCpu.empty()) impl_->styleCpu.push_back(GpuQuadStyle{});
+    impl_->styleCount = styles && !styles->empty() ? static_cast<UINT>(styles->size()) : 1;
+    impl_->styleCpu = std::move(styles);
     impl_->styleDirty = true;
 }
 
@@ -2981,8 +3004,9 @@ BudgetFeedback V2GpuRenderer::refreshBudget(ID3D12CommandQueue* queue, VramBudge
 BudgetFeedback V2GpuRenderer::budget() const noexcept { return impl_->budgetInfo; }
 
 bool V2GpuRenderer::upsertNode(ID3D12GraphicsCommandList* list, std::int64_t epoch,
-                               const NodeQuadMesh& mesh, std::uint64_t submissionFence) {
-    return impl_->upsertNode(list, epoch, mesh, submissionFence);
+                               const NodeQuadMesh& mesh, std::uint64_t submissionFence,
+                    std::span<const std::uint32_t> palette) {
+    return impl_->upsertNode(list, epoch, mesh, submissionFence, palette);
 }
 
 void V2GpuRenderer::removeNode(std::int64_t epoch, const NodeKey& key, std::uint64_t submissionFence) {

@@ -326,7 +326,7 @@ struct Session {
         if (config.cacheIdentity) lease = std::make_unique<lod_storage::CacheLease>(config.dbPath);
         importEligible = config.enableSingleplayerPreImport && config.singleplayerWorldDir &&
             fs::is_regular_file(*config.singleplayerWorldDir / "db" / "CURRENT");
-        if (config.nodeOutput || config.meshOutput) {
+        if (config.nodeOutput || config.hasMeshOutput()) {
             if (config.singleplayerWorldDir && fs::is_directory(*config.singleplayerWorldDir)) {
                 auto lockFile=config.dbPath;
                 lockFile += "-lock";
@@ -1686,7 +1686,7 @@ LodEngine::~LodEngine() {
 
 bool LodEngine::openWorld(const WorldSessionConfig& config) {
     if (config.worldEpoch <= 0 || config.dbPath.empty()) return false;
-    if (config.dbPath != ":memory:" && (config.dbPath.extension() == ".mdb") != bool(config.nodeOutput || config.meshOutput)) return false;
+    if (config.dbPath != ":memory:" && (config.dbPath.extension() == ".mdb") != bool(config.nodeOutput || config.hasMeshOutput())) return false;
     std::unique_lock lock(impl_->mutex, std::try_to_lock);
     if (!lock || (impl_->open && impl_->open->worldEpoch != config.worldEpoch)) return false;
     impl_->open = config;
