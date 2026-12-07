@@ -26,10 +26,18 @@ struct MeshPage {
 
 class MeshPageCache {
   public:
-    explicit MeshPageCache(std::filesystem::path directory);
+    explicit MeshPageCache(std::filesystem::path directory, std::size_t initialMapBytes = 256u << 20);
 
+    void flush() const;
     [[nodiscard]] std::optional<MeshPage> get(const MeshPageKey& key) const noexcept;
     void invalidateDimension(std::uint64_t world, int dimension, bool coarseOnly);
+    struct Write {
+        MeshPageKey key;
+        const lod::v2::NodeQuadMesh& mesh;
+        std::span<const lod::v2::GpuQuadStyle> styles;
+        std::span<const MeshSource> sources;
+    };
+    bool putBatch(std::span<const Write> pages) const noexcept;
     bool put(const MeshPageKey& key, const lod::v2::NodeQuadMesh& mesh,
              std::span<const lod::v2::GpuQuadStyle> styles, std::span<const MeshSource> sources = {}) const noexcept;
 
@@ -38,6 +46,7 @@ class MeshPageCache {
     [[nodiscard]] std::shared_ptr<Impl> open(bool create) const;
 
     std::filesystem::path directory_;
+    std::size_t initialMapBytes_;
     mutable std::mutex mutex_;
     mutable std::shared_ptr<Impl> impl_;
 };

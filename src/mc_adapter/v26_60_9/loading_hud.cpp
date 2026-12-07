@@ -69,13 +69,15 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRHudInit, ll::memory::HookPriority::Normal, HudScree
         bindingsRegistered = true;
         bindString(StringHash("#3lr_loading_text"), [ready] {
             try {
-                LoadingHudSnapshot current;
-                {
-                    std::lock_guard guard(hudMutex);
-                    if (!hudEnabled || !*ready) return std::string{};
-                    current = snapshot;
+                std::lock_guard guard(hudMutex);
+                if (!hudEnabled || !*ready) return std::string{};
+                static std::optional<LoadingHudSnapshot> previous;
+                static std::string cached;
+                if (!previous || *previous != snapshot) {
+                    cached = loadingText(snapshot);
+                    previous = snapshot;
                 }
-                return loadingText(current);
+                return cached;
             } catch (...) { return std::string{}; }
         }, always);
         for (const auto placement : placements) {
@@ -124,7 +126,10 @@ bool uninstallLoadingHud() noexcept {
 
 void publishLoadingHud(const LoadingHudSnapshot& next) noexcept {
     std::lock_guard lock(hudMutex);
-    if (hudEnabled) snapshot = next;
+    if (hudEnabled) {
+        snapshot = next;
+        snapshot.generation.activeMilliseconds = 0; // ETA is displayed only on the pause menu.
+    }
 }
 
 } // namespace horizon::ui

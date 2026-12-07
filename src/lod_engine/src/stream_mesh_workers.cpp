@@ -54,7 +54,7 @@ VoxelStream::MeshWorkers::MeshWorkers(std::shared_ptr<lod_storage::NodeStore> st
         fingerprint_ = colors_.meshFingerprint();
     }
     const auto count = std::clamp(config.meshWorkers, 1u, 4u);
-    capacity_ = count * 2;
+    capacity_ = count * 6;
     for (unsigned i = 0; i < count; ++i) {
         threads_.emplace_back([this](std::stop_token stop) { run(stop); });
     }
@@ -69,6 +69,7 @@ VoxelStream::MeshWorkers::~MeshWorkers() {
         cacheWriter_.request_stop();
         cacheReady_.notify_one();
         cacheWriter_.join();
+        cache_->flush();
     }
 }
 
@@ -128,7 +129,7 @@ void VoxelStream::MeshWorkers::run(std::stop_token stop) {
             const auto keys = meshKeys(job.key);
             auto batch = store_->readBatch(keys);
             if (const auto center = batch.stamp(job.key)) {
-                if (cache_ && job.key.lod >= 3) {
+                if (cache_ && job.key.lod >= 1) {
                     cacheKey = lod_storage::MeshPageKey{job.key, *center, haloStamp(batch, std::span{keys}.subspan(1)), fingerprint_};
                     if (auto page = cache_->get(*cacheKey); page && waterSourcesCurrent(*store_, page->waterSources)) {
                         result.page = std::make_shared<lod_storage::MeshPage>(std::move(*page));
@@ -201,16 +202,25 @@ void VoxelStream::MeshWorkers::run(std::stop_token stop) {
 void VoxelStream::MeshWorkers::writeCache(std::stop_token stop) {
     horizon::setCurrentThreadBelowNormal();
     for (;;) {
-        CacheWrite write;
+        std::vector<CacheWrite> batch;
         {
             std::unique_lock lock{mutex_};
             if (!cacheReady_.wait(lock, stop, [&] { return !cacheWrites_.empty(); })) return;
-            write = std::move(cacheWrites_.front());
-            cacheWrites_.pop_front();
+            cacheReady_.wait_for(lock,stop,std::chrono::milliseconds(250),[&] {return cacheWrites_.size() >= 32;});
+            while (!cacheWrites_.empty() && batch.size() < 32) {
+                batch.push_back(std::move(cacheWrites_.front()));
+                cacheWrites_.pop_front();
+            }
         }
-        static_cast<void>(cache_->put(write.key, write.page->mesh, write.page->styles, write.page->waterSources));
+        std::vector<lod_storage::MeshPageCache::Write> pages;
+        std::size_t bytes{};
+        for (const auto& write : batch) {
+            pages.push_back({write.key,write.page->mesh,write.page->styles,write.page->waterSources});
+            bytes += write.bytes;
+        }
+        static_cast<void>(cache_->putBatch(pages));
         std::lock_guard lock{mutex_};
-        cacheWriteBytes_ -= write.bytes;
+        cacheWriteBytes_ -= bytes;
     }
 }
 

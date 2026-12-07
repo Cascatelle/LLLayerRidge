@@ -398,7 +398,7 @@ std::uint64_t ColorLut::meshFingerprint() const {
     };
 
     // Mesh generation revision. Rebuild derived pages while retaining recorded voxels.
-    add(std::uint32_t{18});
+    add(std::uint32_t{19});
     add(v2::photonMaterialFingerprint());
     add(lilyPadTint_);
     size(emissions_);
@@ -442,11 +442,6 @@ std::uint64_t ColorLut::meshFingerprint() const {
     }
     add(static_cast<std::uint8_t>(nativeModels != nullptr));
     if (nativeModels) {
-        size(nativeModels->models);
-        for (const auto& [key, faces] : nativeModels->models) {
-            add(static_cast<std::uint32_t>(key));
-            model(faces);
-        }
         for (const auto occupancy : nativeModels->stairOccupancy) add(occupancy);
     }
     return hash == 0 ? 1 : hash;

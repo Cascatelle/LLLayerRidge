@@ -3,7 +3,9 @@
 #include "horizon/lod_storage/mesh_page_cache.hpp"
 #include "../fixtures/bedrock_world.hpp"
 
+#include <chrono>
 #include <fstream>
+#include <iostream>
 
 inline void testMeshPageCache(const std::filesystem::path& root) {
     using namespace horizon::lod::v2;
@@ -33,6 +35,39 @@ inline void testMeshPageCache(const std::filesystem::path& root) {
     mesh.channels[0].push_back(packQuad({1, 2, 3, 4, 1, FaceDir::PosY, 15, 6, 0, {1, 2, 3, 0}, 2}));
     mesh.channels[1].push_back(packQuad({4, 5, 6, 2, 1, FaceDir::NegZ, 1, 5, 1, {0, 2, 3, 1}, 1}));
 
+    // Force several map resizes with a single batch while another handle stays open.
+    const auto growing = root / "growing-pages";
+    std::vector<MeshPageCache::Write> writes;
+    std::vector<NodeQuadMesh> batch(32,mesh);
+    for (unsigned i=0;i<batch.size();++i) {
+        auto k=key;
+        k.node.lod = 0;
+        k.node.x += i;
+        auto& page=batch[i];
+        page.key=k.node;
+        for (int n=0;n<8000;++n) page.channels[0].push_back(packQuad({
+            static_cast<std::uint8_t>(n%32),static_cast<std::uint8_t>(n/32%32),static_cast<std::uint8_t>(n/1024),
+            1,1,FaceDir::PosY,15,0,0,{},0}));
+        writes.push_back({k,page,styles,{}});
+    }
+    {
+        MeshPageCache cache(growing,64u << 10);
+        check(cache.put(key, mesh, styles, sources), "Could not seed the reader before resize");
+        MeshPageCache reader(growing);
+        check(reader.get(key).has_value(), "Reader could not open the old mapping");
+        const auto start = std::chrono::steady_clock::now();
+        check(cache.putBatch(writes), "Atomic mesh batch failed while growing the map");
+        cache.flush();
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        check(reader.get(writes.back().key).has_value(), "Open reader did not see the grown mapping");
+        std::cout << "Mesh cache 32 pages + resize + forced sync (us): "
+                  << std::chrono::duration<double, std::micro>(elapsed).count() << '\n';
+        check(fs::file_size(growing/"data.mdb") > (64u << 10), "Fixture did not force map growth");
+    }
+    {
+        MeshPageCache reopened(growing);
+        for (const auto& w:writes) check(reopened.get(w.key).has_value(),"Batch lost a page on reopen");
+    }
     {
         MeshPageCache cache(dir);
         check(!cache.get(key) && !fs::exists(dir), "A cold mesh lookup should not create a cache");

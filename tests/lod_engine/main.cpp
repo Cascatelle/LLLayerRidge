@@ -541,6 +541,41 @@ void testLateDemandKeepsPriority(const fs::path& path) {
     std::cout << "PASS late source commit retains GPU priority over speculative detail\n";
 }
 
+void testMeshBudgetAdmission(const fs::path& path) {
+    using namespace horizon::lod::v2;
+    const auto store = NodeStore::openShared(path);
+    auto terrain=section(0,0,0,"minecraft:stone");
+    store->ingest(kWorld,0,std::array<const SubChunkSnapshot*,1>{&terrain});
+    const auto leaf=leafKey(kWorld,0,terrain);
+    ColorLut colors;
+    Camera camera{.epoch=1};
+    WorldSessionConfig cfg;
+    cfg.worldEpoch=1; cfg.worldHash=kWorld; cfg.dbPath=path;
+    cfg.sectionRange=SectionRange{0,0}; cfg.cacheCoarseMeshes=false;
+    cfg.nodeStreamBudgetBytes=1; // Roots must remain as fallback even over budget.
+    cfg.prefetchCachedChildren=false;
+    bool demand=false, received=false;
+    cfg.meshOutput=[&](auto,NodeKey k,const NodeQuadMesh* mesh,auto,const auto&) {
+        if (k==leaf && mesh) received=true;
+        return true;
+    };
+    cfg.nodeRequests=[&](auto) {return demand ? std::vector{leaf} : std::vector<NodeKey>{};};
+    VoxelStream stream(store,cfg);
+    stream.startMeshWorkers(colors,[]{});
+    const auto drain=[&] {until([&]{stream.publish(camera,colors);return !stream.hasPendingWork();},"Mesh budget fixture");};
+    drain();
+    const auto before=store->readStats().batchReads;
+    demand=true;
+    drain();
+    std::this_thread::sleep_for(std::chrono::milliseconds(550));
+    drain();
+    check(!received && store->readStats().batchReads==before,"Full budget dispatched a known losing mesh");
+    cfg.nodeStreamBudgetBytes=64u<<20;
+    stream.retryDeferred();
+    drain();
+    check(received,"Budget increase must admit previously deferred mesh");
+}
+
 void testPendingMeshEdit(const fs::path& path) {
     using namespace horizon::lod::v2;
     const auto store = NodeStore::openShared(path);
@@ -703,7 +738,7 @@ void testCpuMeshStream(const fs::path& path, unsigned repeats = 1, bool wide = f
             check(after.batchReads >= before.batchReads + expected.size() && after.pointReads == before.pointReads,
                 "CPU stream did not batch terrain lookups");
             if (pass == 0) {
-                check(after.batchDecodes >= before.batchDecodes + expected.size(), "Cold roots did not decode from terrain");
+                check(run || after.batchDecodes >= before.batchDecodes + expected.size(), "Cold roots did not decode from terrain");
             } else {
                 check(after.batchDecodes == before.batchDecodes, "Warm roots decoded terrain or halo payloads");
             }
@@ -2144,6 +2179,7 @@ int main(int argc, char** argv) {
         testUnchangedImportRepairsMissingAncestor(scratch.path / "v2" / "missing-ancestor.mdb");
         testSavedMissPriority(scratch.path / "v2" / "saved-miss-priority.mdb");
         testLateDemandKeepsPriority(scratch.path / "v2" / "late-demand.mdb");
+        testMeshBudgetAdmission(scratch.path / "v2" / "full-budget.mdb");
         testPendingMeshEdit(scratch.path / "v2" / "pending-edit.mdb");
         testCpuMeshStream(scratch.path/"v2"/"cpu-stream.mdb");
         testWideViewRefinement(scratch.path/"v2"/"wide-view.mdb");

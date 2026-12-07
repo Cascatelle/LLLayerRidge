@@ -19,9 +19,9 @@ public:
     // 单列需求与显式批量生成共用宿主采样路径，不抢占正在运行的任务。
     [[nodiscard]] bool requestColumn(Level* server, std::int64_t epoch, int dimension, ChunkPos target);
     // Copy already available integrated-server columns beyond the native view without acquiring tickets.
-    void sampleAvailable(Level& server, std::int64_t epoch, int dimension, ChunkPos center,
-                         unsigned firstSide, unsigned nativeRadius, unsigned detailRadius,
-                         lod_engine::LodEngine& engine);
+    std::vector<ChunkPos> sampleAvailable(Level& server, std::int64_t epoch, int dimension, ChunkPos center,
+                         unsigned firstSide, unsigned nativeRadius, unsigned detailRadius);
+    void requestAvailable(Level& server, std::int64_t epoch, int dim, ChunkPos pos);
     void cancel();
     void clear();
     [[nodiscard]] ui::GenerationProgress progress();

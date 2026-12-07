@@ -113,14 +113,14 @@ unsigned stairOccupancy(const lod::BlockModel& model, bool top) {
 }
 
 std::shared_ptr<const lod::NativeBlockModels> bakeNativeBlockModels(
-    BlockSource& region, const BlockPos& pos, const std::function<void(std::string_view)>& log) {
+    BlockSource& region, const BlockPos& pos, const std::function<void(std::string_view)>& log, bool stairsOnly) {
     const auto start=std::chrono::steady_clock::now();
     auto models=std::make_shared<lod::NativeBlockModels>();
     auto baker=std::make_unique<BlockTessellator>(&region);
     baker->setRegion(region);
     std::array<unsigned,3> seen{}, counts{};
     const std::array<const char*,3> names{"minecraft:wheat","minecraft:oak_fence","minecraft:oak_stairs"};
-    for (unsigned kind=0;kind<names.size();++kind) {
+    for (unsigned kind=stairsOnly ? 2 : 0;kind<names.size();++kind) {
         auto base=Block::tryGetFromRegistry(HashedString(names[kind]));
         if (!base) continue;
         base->getBlockType().forEachBlockPermutation([&](const Block& block) {
@@ -150,6 +150,7 @@ std::shared_ptr<const lod::NativeBlockModels> bakeNativeBlockModels(
                     const auto shape=lod::stairCornerShape(state,corner->second.get_ref<const std::string&>());
                     if (lod::hasStairCorner(shape)) models->stairOccupancy[shape]=static_cast<std::uint8_t>(mask);
                 }
+                if (stairsOnly) { ++counts[kind]; return true; }
                 key=lod::nativeStairKey(state,mask);
             }
             if (models->models.try_emplace(key,std::move(model)).second) ++counts[kind];

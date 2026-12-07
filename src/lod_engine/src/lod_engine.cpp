@@ -377,7 +377,7 @@ struct Session {
             importThread.request_stop();
             importThread.join();
         }
-
+        if (nodes) nodes->flush();
     }
 
     bool sampleNodeCount() {
@@ -612,8 +612,9 @@ struct Session {
         // 提交回执释放预生成的在途名额，不能排在普通编辑之后。
         const bool more = collect(true) || collect(false);
         if (processed.empty()) return false;
-        const auto changed = nodes->ingest(config.worldHash, config.dimension, snapshots, generated, revisions);
-        stream->changed(changed, !generated.empty() && camera ? &*camera : nullptr, requestedColumns);
+        lod_storage::NodeStore::BoundaryMasks boundaries;
+        const auto changed = nodes->ingest(config.worldHash, config.dimension, snapshots, generated, revisions,false,&boundaries);
+        stream->changed(changed, !generated.empty() && camera ? &*camera : nullptr, requestedColumns,boundaries);
         for (auto key : processed) {
             if (auto pending=pendingCommits.extract(key); pending)
                 for (const auto& receipt : pending.mapped().receipts) ++*receipt;
@@ -686,7 +687,7 @@ struct Session {
         demandBootstrap.reset();
         nextDemandImport = {};
         demandColumnsWithoutRecords.clear();
-        demandImport = preemptingSurvey = protectSurvey = false;
+        demandImport = false;
         scheduleDirty = recompute = true;
     }
 
@@ -724,8 +725,7 @@ struct Session {
             });
             if (!missing.empty() && config.savedColumnsWithoutRecords)
                 config.savedColumnsWithoutRecords(config.worldEpoch, config.dimension, missing);
-            nextDemandImport = now + 500ms;
-            protectSurvey = true; // 每次优先批后至少让一次后台扫描走完，避免反复取消。
+            nextDemandImport = now + 2s;
             return false;
         }
         if (!demandBootstrap) demandBootstrap = now + 50ms;
@@ -735,21 +735,13 @@ struct Session {
             return true;
         }
         if (now < nextDemandImport) return false;
-        if (importThread.joinable()) {
-            if (!preemptingSurvey && (protectSurvey || !stream->hasSavedSourceDetailMiss())) return false;
-            if (!importFinished.load()) {
-                preemptingSurvey = true;
-                importThread.request_stop();
-                return true;
-            }
-            importThread.join();
-            preemptingSurvey = false;
-        }
+        // Keep demand queued while the active reader finishes its survey.
+        if (importThread.joinable()) return false;
         std::vector<lod::v2::NodeKey> directLeaves;
         auto keys = stream->takeSavedSourceMisses(*camera, config.savedColumnsWithoutRecords ? &directLeaves : nullptr);
         if (keys.empty()) return false;
 
-        constexpr std::size_t maxColumns = 16;
+        constexpr std::size_t maxColumns = 64;
         const auto cx = static_cast<std::int64_t>(std::floor(camera->x / 16));
         const auto cz = static_cast<std::int64_t>(std::floor(camera->z / 16));
         const auto radius = static_cast<std::int64_t>(config.lodRadiusChunks);
@@ -840,7 +832,6 @@ struct Session {
                 return;
             }
             importThread.join();
-            protectSurvey = false;
             if (importSuccess) {
                 scanned.insert(importSector);
                 for (int z = -reach; z <= reach; ++z)
@@ -988,9 +979,10 @@ struct Session {
             refs.reserve(count);
             for (const auto& sections : batches)
                 for (const auto& section : sections) refs.push_back(&section);
-            auto changed=nodes->ingest(config.worldHash,config.dimension,refs,{},{},true);
+            lod_storage::NodeStore::BoundaryMasks boundaries;
+            auto changed=nodes->ingest(config.worldHash,config.dimension,refs,{},{},true,&boundaries);
             imported+=std::ranges::count_if(changed,[](const auto& k){ return k.lod==0; });
-            stream->changed(changed);
+            stream->changed(changed,nullptr,{},boundaries);
             if (camera) stream->prepareSavedLights(refs, *camera, colors);
             return;
         }
@@ -1326,7 +1318,7 @@ struct Session {
     ChunkCoord importSector;
     Clock::time_point retryAfter{}, nextDemandImport{};
     std::optional<Clock::time_point> demandBootstrap;
-    bool demandImport{}, preemptingSurvey{}, protectSurvey{};
+    bool demandImport{};
     // 补读线程写入；引擎线程只在 join 后读取或清理。
     decltype(leveldb_importer::ImportStats::exactColumnsWithoutRecords) demandColumnsWithoutRecords;
     // 补读线程写入，只在 join 后由引擎线程归还；避免一次失败永久吞掉缺页请求。
@@ -1359,12 +1351,15 @@ struct LodEngine::Impl {
         : output(std::move(outputValue)), error(std::move(errorValue)), importSetup(std::move(setupValue)),
           worker([this](std::stop_token stop) { run(stop); }) {}
 
-    void drain(Queue& work) {
-        for (auto& shard : shards) {
-            decltype(shard.index) retired;
+    using RetiredIndices = std::array<std::optional<decltype(Shard::index)>, 32>;
+    void drain(Queue& work, RetiredIndices& retired) {
+        if (!queued.load()) return;
+        for (unsigned i=0;i<shards.size();++i) {
+            auto& shard = shards[i];
             std::lock_guard lock(shard.mutex);
+            if (shard.queue.empty()) continue;
             queued.fetch_sub(shard.queue.size());
-            retired.swap(shard.index);
+            retired[i].emplace(std::move(shard.index));
             work.splice(work.end(), shard.queue);
         }
     }
@@ -1393,6 +1388,7 @@ struct LodEngine::Impl {
             std::optional<Camera> camera;
             std::optional<std::pair<std::int64_t, LoadedChunks>> loaded;
             Queue work;
+            RetiredIndices retired;
             std::optional<std::packaged_task<void()>> cacheWork;
             std::deque<GeneratedColumn> columns;
             std::optional<std::pair<std::int64_t, unsigned>> radius;
@@ -1417,7 +1413,7 @@ struct LodEngine::Impl {
                 refreshEpoch = std::exchange(nextRefresh, 0);
                 uploadEpoch = std::exchange(nextUpload, 0);
                 targetEpoch = desiredEpoch.load();
-                drain(work);
+                drain(work,retired);
                 columns.swap(generated);
             }
             try {
@@ -1631,7 +1627,8 @@ struct LodEngine::Impl {
                 for (auto& column : remainingColumns)
                     if (column.epoch == session->config.worldEpoch && column.dimension == session->config.dimension)
                         session->rememberGenerated(column);
-                drain(remaining);
+                RetiredIndices retired;
+                drain(remaining,retired);
                 for (auto& [_, sample] : remaining) {
                     if (sample.epoch == session->config.worldEpoch && sample.dimension == session->config.dimension)
                         session->remember(std::move(sample));
@@ -1663,7 +1660,7 @@ struct LodEngine::Impl {
     std::int64_t cacheEpoch{};
     fs::path desiredPath;
     std::atomic<std::int64_t> reopenEpoch{};
-    std::optional<Camera> nextCamera;
+    std::optional<Camera> nextCamera, lastCamera;
     std::optional<std::pair<std::int64_t, unsigned>> nextRadius;
     std::optional<std::pair<std::int64_t, std::size_t>> nextStreamBudget;
     std::int64_t nextRefresh{};
@@ -1693,6 +1690,7 @@ bool LodEngine::openWorld(const WorldSessionConfig& config) {
     impl_->desiredPath = config.dbPath;
     impl_->reopenEpoch = 0;
     impl_->open->lodRadiusChunks = std::clamp(config.lodRadiusChunks, 16U, 4096U);
+    impl_->lastCamera.reset();
     impl_->desiredEpoch = config.worldEpoch;
     impl_->failedEpoch = 0;
     impl_->wake.notify_one();
@@ -1840,6 +1838,18 @@ bool LodEngine::updateCamera(Camera camera) {
         std::abs(camera.z) >= 1.0e9 || impl_->desiredEpoch != camera.epoch) return false;
     std::unique_lock lock(impl_->mutex, std::try_to_lock);
     if (!lock || impl_->desiredEpoch != camera.epoch) return false;
+    if (impl_->lastCamera) {
+        const auto& prev = *impl_->lastCamera;
+        if (prev.epoch == camera.epoch && prev.dimension == camera.dimension &&
+            std::abs(camera.x-prev.x) < 0.01 && std::abs(camera.y-prev.y) < 0.01 &&
+            std::abs(camera.z-prev.z) < 0.01 && prev.forwardX == camera.forwardX &&
+            prev.forwardY == camera.forwardY && prev.forwardZ == camera.forwardZ &&
+            prev.vanillaRenderDistanceBlocks == camera.vanillaRenderDistanceBlocks &&
+            prev.verticalProjectionScale == camera.verticalProjectionScale && prev.aspectRatio == camera.aspectRatio &&
+            prev.continuousSurface == camera.continuousSurface && prev.minY == camera.minY && prev.maxY == camera.maxY)
+            return true;
+    }
+    impl_->lastCamera = camera;
     impl_->nextCamera = camera;
     impl_->wake.notify_one();
     return true;

@@ -11,6 +11,7 @@ struct SubChunk;
 
 namespace horizon::mc::v26_60_9 {
 
+class SectionReadLock;
 using rd::probe::SubChunkCopyStats;
 using LightNeighbors = std::array<std::shared_ptr<LevelChunk>,4>;
 LightNeighbors lightNeighbors(ChunkSource& source, const ChunkPos& position);
@@ -19,6 +20,6 @@ LightNeighbors lightNeighbors(ChunkSource& source, const ChunkPos& position);
 void captureSubChunkSnapshot(const LevelChunk& chunk, const SubChunk& subChunk,
                              std::int32_t dimensionId, std::int64_t worldEpoch, std::uint64_t revision,
                              lod::SubChunkSnapshot& outSnapshot, SubChunkCopyStats& stats,
-                             const LightNeighbors& neighbors = {}, bool readBorderLight = true);
+                             SectionReadLock& guard, const LightNeighbors& neighbors = {}, bool readBorderLight = true);
 
 } // namespace horizon::mc::v26_60_9

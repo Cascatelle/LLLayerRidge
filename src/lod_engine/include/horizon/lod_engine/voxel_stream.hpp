@@ -27,7 +27,8 @@ class VoxelStream {
      * are prioritised.
      */
     void changed(std::span<const lod::v2::NodeKey> keys, const Camera* generatedNear = nullptr,
-                 std::span<const std::array<int, 2>> requestedColumns = {});
+                 std::span<const std::array<int, 2>> requestedColumns = {},
+                 const lod_storage::NodeStore::BoundaryMasks& boundaries = {});
     void prepareSavedLights(std::span<const lod::SubChunkSnapshot* const> sections,
                             const Camera& camera, const lod::ColorLut& colors);
 
@@ -99,7 +100,6 @@ class VoxelStream {
     std::set<Key> unranked_, requested_, committedDemand_, directLeafRequests_;
     Ranked waitingMissing_, waitingRefresh_;
     Camera admissionView_{};
-    std::chrono::steady_clock::time_point nextAdmission_{};
     std::optional<std::array<int, 6>> rootBounds_; ///< x0, x1, y0, y1, z0, z1 in LOD9 cells.
     bool clearingResidents_{};
     std::size_t bytes_{};

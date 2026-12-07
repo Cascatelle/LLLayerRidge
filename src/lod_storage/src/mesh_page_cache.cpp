@@ -3,8 +3,9 @@
 #include "offline_io/binary.hpp"
 
 #include "dimension_cursor.hpp"
+#include "lmdb_sync.hpp"
 #include <lmdb.h>
-#include <zstd.h>
+#include "zstd_context.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -24,7 +25,6 @@ constexpr std::uint32_t kMagic = 0x354d4248;
 constexpr std::size_t kHeaderBytes = 4 + 3 * 8;
 constexpr std::size_t kMeshHeaderBytes = 8 + 2 + 4 + 6 + 4 + kChannelCount * 4;
 constexpr std::size_t kMaxPageBytes = 16u << 20;
-constexpr std::size_t kMaxCacheBytes = 256u << 20;
 constexpr std::size_t kMaxStyles = 1u << 16;
 
 Buffer nodeBytes(const NodeKey& node) {
@@ -165,11 +165,11 @@ Buffer encode(const MeshPageKey& key, const NodeQuadMesh& mesh, std::span<const 
     appendLe(out, key.haloRevision);
     appendLe(out, key.fingerprint);
     out.resize(kHeaderBytes + ZSTD_compressBound(raw.size()));
-    const std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> ctx(ZSTD_createCCtx(), ZSTD_freeCCtx);
-    if (!ctx || ZSTD_isError(ZSTD_CCtx_setParameter(ctx.get(), ZSTD_c_compressionLevel, 1)) ||
-        ZSTD_isError(ZSTD_CCtx_setParameter(ctx.get(), ZSTD_c_checksumFlag, 1)))
+    auto* ctx = detail::compressor();
+    if (!ctx || ZSTD_isError(ZSTD_CCtx_setParameter(ctx, ZSTD_c_compressionLevel, 1)) ||
+        ZSTD_isError(ZSTD_CCtx_setParameter(ctx, ZSTD_c_checksumFlag, 1)))
         return {};
-    const auto len = ZSTD_compress2(ctx.get(), out.data() + kHeaderBytes, out.size() - kHeaderBytes,
+    const auto len = ZSTD_compress2(ctx, out.data() + kHeaderBytes, out.size() - kHeaderBytes,
                                    raw.data(), raw.size());
     if (ZSTD_isError(len))
         return {};
@@ -190,7 +190,7 @@ std::optional<MeshPage> decode(const MeshPageKey& key, Bytes bytes) {
         ZSTD_findFrameCompressedSize(compressed.data(), compressed.size()) != compressed.size())
         return {};
     Buffer raw(static_cast<std::size_t>(size));
-    if (ZSTD_decompress(raw.data(), raw.size(), compressed.data(), compressed.size()) != raw.size())
+    if (ZSTD_decompressDCtx(detail::decompressor(), raw.data(), raw.size(), compressed.data(), compressed.size()) != raw.size())
         return {};
 
     Cursor c(raw);
@@ -264,21 +264,25 @@ std::optional<MeshPage> decode(const MeshPageKey& key, Bytes bytes) {
 struct MeshPageCache::Impl {
     Environment env{nullptr, mdb_env_close};
     MDB_dbi pages{};
+    std::shared_mutex mapping;
+    std::optional<detail::DeferredSync> sync;
 
-    explicit Impl(const std::filesystem::path& directory) {
+    Impl(const std::filesystem::path& directory, std::size_t initialMapBytes) {
         MDB_env* handle{};
         check(mdb_env_create(&handle));
         env.reset(handle);
-        check(mdb_env_set_mapsize(handle, kMaxCacheBytes));
+        check(mdb_env_set_mapsize(handle, initialMapBytes));
         const auto path = directory.u8string();
-        check(mdb_env_open(handle, reinterpret_cast<const char*>(path.c_str()), MDB_NOTLS, 0664));
+        check(mdb_env_open(handle, reinterpret_cast<const char*>(path.c_str()), MDB_NOTLS | MDB_NOSYNC | MDB_NOMETASYNC, 0664));
         auto txn = begin(handle, MDB_RDONLY);
         check(mdb_dbi_open(txn.get(), nullptr, 0, &pages));
         check(mdb_txn_commit(txn.release()));
+        sync.emplace(handle,mapping);
     }
 };
 
-MeshPageCache::MeshPageCache(std::filesystem::path directory) : directory_(std::move(directory)) {}
+MeshPageCache::MeshPageCache(std::filesystem::path directory, std::size_t initialMapBytes)
+    : directory_(std::move(directory)), initialMapBytes_(std::max<std::size_t>(initialMapBytes,64u << 10)) {}
 
 std::shared_ptr<MeshPageCache::Impl> MeshPageCache::open(bool create) const {
     std::lock_guard lock(mutex_);
@@ -300,10 +304,16 @@ std::shared_ptr<MeshPageCache::Impl> MeshPageCache::open(bool create) const {
     if (!impl_) {
         if (create)
             std::filesystem::create_directories(directory);
-        impl_ = std::make_shared<Impl>(directory);
+        impl_ = std::make_shared<Impl>(directory,initialMapBytes_);
         registry[directory] = impl_;
     }
     return impl_;
+}
+
+void MeshPageCache::flush() const {
+    std::shared_ptr<Impl> handle;
+    { std::lock_guard lock(mutex_); handle = impl_; }
+    if (handle) handle->sync->flush();
 }
 
 std::optional<MeshPage> MeshPageCache::get(const MeshPageKey& key) const noexcept {
@@ -313,6 +323,7 @@ std::optional<MeshPage> MeshPageCache::get(const MeshPageKey& key) const noexcep
             return {};
         const auto node = nodeBytes(key.node);
         auto slot = valueOf(node);
+        std::shared_lock mapping(impl->mapping);
         auto txn = begin(impl->env.get(), MDB_RDONLY);
         MDB_val record{};
         if (mdb_get(txn.get(), impl->pages, &slot, &record) != MDB_SUCCESS)
@@ -326,28 +337,57 @@ std::optional<MeshPage> MeshPageCache::get(const MeshPageKey& key) const noexcep
 void MeshPageCache::invalidateDimension(std::uint64_t world, int dim, bool coarseOnly) {
     const auto impl = open(false);
     if (!impl) return;
+    std::shared_lock mapping(impl->mapping);
     auto txn = begin(impl->env.get(), 0);
     detail::visitDimension(txn.get(), impl->pages, world, dim, coarseOnly ? 1 : 0,
                            [](NodeKey) { return true; }, check);
     check(mdb_txn_commit(txn.release()));
+    impl->sync->dirty();
 }
 
 bool MeshPageCache::put(const MeshPageKey& key, const NodeQuadMesh& mesh,
                        std::span<const GpuQuadStyle> styles, std::span<const MeshSource> sources) const noexcept {
+    const Write page{key,mesh,styles,sources};
+    return putBatch(std::span{&page,1});
+}
+
+bool MeshPageCache::putBatch(std::span<const Write> pages) const noexcept {
     try {
-        const auto record = encode(key, mesh, styles, sources);
-        if (record.empty())
-            return false;
+        std::vector<std::pair<Buffer,Buffer>> records;
+        for (const auto& p : pages) {
+            auto value = encode(p.key,p.mesh,p.styles,p.sources);
+            if (value.empty()) return false;
+            records.emplace_back(nodeBytes(p.key.node),std::move(value));
+        }
         const auto impl = open(true);
-        if (!impl)
-            return false;
-        const auto node = nodeBytes(key.node);
-        auto slot = valueOf(node);
-        auto value = valueOf(record);
-        auto txn = begin(impl->env.get(), 0);
-        if (mdb_put(txn.get(), impl->pages, &slot, &value, 0) != MDB_SUCCESS)
-            return false;
-        return mdb_txn_commit(txn.release()) == MDB_SUCCESS;
+        if (!impl) return false;
+        for (;;) {
+            std::size_t priorSize;
+            {
+                std::shared_lock mapping(impl->mapping);
+                MDB_envinfo info{};
+                check(mdb_env_info(impl->env.get(),&info));
+                priorSize = info.me_mapsize;
+                auto txn = begin(impl->env.get(),0);
+                int rc = MDB_SUCCESS;
+                for (const auto& [key,value] : records) {
+                    auto k = valueOf(key), v = valueOf(value);
+                    rc = mdb_put(txn.get(),impl->pages,&k,&v,0);
+                    if (rc != MDB_SUCCESS) break;
+                }
+                if (rc == MDB_SUCCESS) rc = mdb_txn_commit(txn.release());
+                if (rc == MDB_SUCCESS) { impl->sync->dirty(); return true; }
+                if (rc != MDB_MAP_FULL) return false;
+            }
+            std::unique_lock mapping(impl->mapping);
+            MDB_envinfo info{};
+            check(mdb_env_info(impl->env.get(),&info));
+            if (info.me_mapsize == priorSize) {
+                const auto increase = std::min<std::size_t>(priorSize,512u << 20);
+                if (priorSize > SIZE_MAX - increase) return false;
+                check(mdb_env_set_mapsize(impl->env.get(),priorSize+increase));
+            }
+        }
     } catch (...) {
         return false;
     }

@@ -2,7 +2,7 @@
 
 #include "offline_io/binary.hpp"
 
-#include <zstd.h>
+#include "zstd_context.hpp"
 
 #include <algorithm>
 #include <array>
@@ -117,11 +117,12 @@ EncodedTile TileCodec::encode(const lod::LodTile& tile) {
     writePalette(data, tile.materialPalette);
     writePalette(data, tile.biomePalette);
 
-    std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> context(ZSTD_createCCtx(), ZSTD_freeCCtx);
+    auto* context = detail::compressor();
     require(context != nullptr, "Unable to create Zstd tile compression context");
-    checkZstd(ZSTD_CCtx_setParameter(context.get(), ZSTD_c_checksumFlag, 1));
+    checkZstd(ZSTD_CCtx_setParameter(context, ZSTD_c_compressionLevel, ZSTD_CLEVEL_DEFAULT));
+    checkZstd(ZSTD_CCtx_setParameter(context, ZSTD_c_checksumFlag, 1));
     EncodedTile result{std::vector<std::uint8_t>(ZSTD_compressBound(data.size())), data.size()};
-    const auto size = ZSTD_compress2(context.get(), result.payload.data(), result.payload.size(),
+    const auto size = ZSTD_compress2(context, result.payload.data(), result.payload.size(),
         data.data(), data.size());
     checkZstd(size);
     result.payload.resize(size);
@@ -137,7 +138,7 @@ lod::LodTile TileCodec::decode(Bytes payload, std::size_t uncompressedBytes) {
         ZSTD_findFrameCompressedSize(payload.data(), payload.size()) == payload.size(),
         "Invalid Zstd tile frame size or trailing bytes");
     std::vector<std::uint8_t> decoded(uncompressedBytes);
-    const auto size = ZSTD_decompress(decoded.data(), decoded.size(), payload.data(), payload.size());
+    const auto size = ZSTD_decompressDCtx(detail::decompressor(), decoded.data(), decoded.size(), payload.data(), payload.size());
     checkZstd(size);
     require(size == decoded.size(), "Wrong decompressed tile size");
     Cursor source(decoded);

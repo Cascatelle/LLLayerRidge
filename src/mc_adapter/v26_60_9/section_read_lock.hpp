@@ -20,7 +20,8 @@ public:
             owns_ = true;
         }
     }
-    ~SectionReadLock() { if (owns_) lock_.unlock(); }
+    ~SectionReadLock() { release(); }
+    void release() { if (owns_) { owns_ = false; lock_.unlock(); } }
     explicit operator bool() const noexcept { return owns_; }
     SectionReadLock(const SectionReadLock&) = delete;
     SectionReadLock& operator=(const SectionReadLock&) = delete;

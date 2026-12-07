@@ -1951,8 +1951,81 @@ void testCoarseContactFacesRestored() {
 
 } // namespace
 
-int main() {
+static void testLayerCoverageAndWaterDepth() {
+    using namespace horizon::lod::v2;
+    const horizon::lod::ColorLut colors;
+    OwnedVoxelNode page;
+    page.voxels.resize(kNodeVoxelCount);
+    page.materialPalette = {"minecraft:air", "minecraft:grass_block", "minecraft:oak_slab", "minecraft:water"};
+    for (unsigned x : {2u, 6u}) {
+        page.voxels[voxelIndex(x, 1, 3)].materialId = 1;
+        auto& slab = page.voxels[voxelIndex(x, 2, 3)];
+        slab.materialId = 2;
+        slab.shape = verticalShape("minecraft:oak_slab", x == 6, 0);
+    }
+    for (unsigned depth = 1; depth <= 9; ++depth)
+        for (unsigned i = 0; i < depth; ++i)
+            page.voxels[voxelIndex(depth * 2, 16 - i, 8)].materialId = 3;
+    QuadStyleTable styles;
+    const auto mesh = buildNodeQuadMesh(page.view(), colors, styles);
+    const auto grassTop = [&](unsigned x) {
+        return std::ranges::any_of(mesh.channels[0], [&](CompactQuad packed) {
+            const auto q = unpackQuad(packed);
+            return q.x == x && q.y == 1 && q.z == 3 && q.face == FaceDir::PosY;
+        });
+    };
+    check(!grassTop(2) && grassTop(6), "Bottom slab seals grass, elevated slab preserves the visible top");
+    std::array<unsigned, 9> depths{};
+    for (auto packed : mesh.channels[unsigned(MaterialChannel::Water)]) {
+        const auto q = unpackQuad(packed);
+        if (q.face == FaceDir::PosY)
+            depths.at(q.x / 2 - 1) = (packed.hi >> 20) & 255u;
+    }
+    check(depths == std::array<unsigned, 9>{1,2,3,4,6,6,8,8,12}, "Shallow water stays exact and deep water merges by band");
+}
+
+static void meshBenchmark(bool verify) {
+    using namespace horizon::lod::v2;
+    const horizon::lod::ColorLut colors;
+    for (std::string_view name : {"snow_layer", "oak_slab", "oak_leaves", "water"}) {
+        for (const unsigned lod : {0u, 1u, 2u}) {
+            OwnedVoxelNode node;
+            node.key.lod = static_cast<uint8_t>(lod);
+            node.materialPalette.push_back("minecraft:" + std::string(name));
+            node.voxels.resize(kNodeVoxelCount);
+            for (unsigned z = 0; z < 32; ++z) for (unsigned x = 0; x < 32; ++x) {
+                const unsigned depth = name == "water" ? 1 + (x+z) % 16 : name == "oak_leaves" ? 12 : 1;
+                for (unsigned d = 0; d < depth; ++d) {
+                    auto& cell = node.voxels[voxelIndex(x,16-d,z)];
+                    cell.materialId = 1;
+                    cell.skyLight = 15;
+                }
+            }
+            std::vector<double> samples;
+            std::size_t count{};
+            for (int run = 0; run < (verify ? 1 : 7); ++run) {
+                QuadStyleTable styles;
+                const auto start = std::chrono::steady_clock::now();
+                count = buildNodeQuadMesh(node.view(),colors,styles).totalQuads();
+                samples.push_back(std::chrono::duration<double,std::micro>(std::chrono::steady_clock::now()-start).count());
+            }
+            if (!verify) {
+                std::ranges::sort(samples);
+                std::cout << name << " " << lod << " " << count << " " << samples[samples.size()/2] << std::endl;
+            } else if (lod == 0 && (name == "snow_layer" || name == "oak_slab")) {
+                check(count == 6, "Flat fractional slab must have exactly six merged exterior faces");
+            } else if (name == "oak_leaves") {
+                check(lod ? count < 200 : count == 1320, "Interior foliage is removed only at coarse LOD");
+            }
+        }
+    }
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--mesh-benchmark") { meshBenchmark(false); return 0; }
     try {
+        meshBenchmark(true);
+        testLayerCoverageAndWaterDepth();
         testPhotonMaterials();
         testIngest();
         testDownsample();

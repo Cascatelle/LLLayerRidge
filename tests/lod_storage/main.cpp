@@ -478,6 +478,53 @@ void testVoxelWorld(const fs::path& world,const fs::path& file) {
     std::cout << "PASS v2 LevelDB -> 32^3 -> LMDB/Zstd LOD0-9, overlay, negative Y, halo, rollback and reopen\n";
 }
 
+void storageBenchmark(const fs::path& path) {
+    using namespace horizon::lod::v2;
+    using Clock = std::chrono::steady_clock;
+    NodeStore store(path);
+    std::vector<SubChunkSnapshot> sections(64);
+    std::vector<const SubChunkSnapshot*> refs;
+    std::vector<NodeKey> keys;
+    for (int i=0;i<64;++i) {
+        auto& s=sections[i];
+        s.chunkX=2*(i%8); s.chunkZ=2*(i/8);
+        s.materialPalette.emplace_back("minecraft:stone");
+        for (unsigned k=0;k<s.mainLayer.size();++k) s.mainLayer[k]=(k*13u%59)<37;
+        refs.push_back(&s);
+        keys.push_back(leafKey(31,0,s));
+    }
+    const auto begin=Clock::now();
+    store.ingest(31,0,refs);
+    const auto committed=Clock::now();
+    for (unsigned r=0;r<11;++r) {
+        auto halo=store.readBatch(keys);
+        for (auto k:keys) check(halo.decode(k)!=nullptr,"Benchmark leaf missing");
+    }
+    const auto done=Clock::now();
+    std::cout << "ingest_us " << std::chrono::duration<double,std::micro>(committed-begin).count()
+              << " read_decode_us " << std::chrono::duration<double,std::micro>(done-committed).count()
+              << " decodes " << store.readStats().batchDecodes << std::endl;
+}
+
+void testEditHalo(const fs::path& file) {
+    using namespace horizon::lod::v2;
+    NodeStore store(file);
+    SubChunkSnapshot section;
+    section.materialPalette.push_back("minecraft:stone");
+    section.mainLayer.fill(0);
+    const auto key=leafKey(31,0,section);
+    NodeStore::BoundaryMasks masks;
+    const auto edit = [&](unsigned x,unsigned y,unsigned z) {
+        section.mainLayer[SubChunkSnapshot::blockIndex(x,y,z)] = 1;
+        store.ingest(31,0,std::array<const SubChunkSnapshot*,1>{&section},{},{},false,&masks);
+        return masks.at(key);
+    };
+    edit(3,3,3);
+    check(edit(4,4,4)==0,"An interior edit dirtied its neighbors");
+    check(edit(0,5,8)==1,"West edge must dirty only the west neighbor");
+    check(edit(0,5,0)==(1|16|64),"Northwest corner did not dirty the diagonal biome sample");
+}
+
 void testVoxelReadBatch(const fs::path& file) {
     using namespace horizon::lod::v2;
     SubChunkSnapshot center;
@@ -527,6 +574,12 @@ void testVoxelReadBatch(const fs::path& file) {
         const auto* newCenter = updated.decode(centerKey);
         const auto* newEast = updated.decode(eastKey);
         const auto* newNeighbor = updated.decode(nextEastKey);
+        const auto coldDecodes = store.readStats().batchDecodes;
+        for (unsigned n=0;n<11;++n) {
+            auto halo=store.readBatch(keys);
+            check(halo.decode(centerKey)==newCenter && halo.decode(eastKey)==newEast,"Shared decoded halo not reused");
+        }
+        check(store.readStats().batchDecodes == coldDecodes,"Warm halo unexpectedly decompressed");
         persistedStamp = updated.stamp(centerKey);
         check(persistedStamp && persistedStamp != centerStamp && updated.stamp(eastKey) != eastStamp &&
                   updated.stamp(nextEastKey) && newCenter && newEast && newNeighbor &&
@@ -778,6 +831,10 @@ void testVoxelLibrary(const fs::path& root) {
 int main(int argc,char** argv) {
     try {
         const Scratch scratch;
+        if (argc == 2 && std::string_view(argv[1]) == "--storage-bench") {
+            storageBenchmark(scratch.path / "bench.mdb");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--mesh-cache") {
             testVoxelReadBatch(scratch.path / "v2" / "batch.mdb");
             testMeshPageCache(scratch.path);
@@ -798,6 +855,7 @@ int main(int argc,char** argv) {
         testVoxelWorld(world, scratch.path / "v2" / "world.mdb");
         testVoxelReadBatch(scratch.path / "v2" / "batch.mdb");
         testMeshPageCache(scratch.path);
+        testEditHalo(scratch.path / "v2" / "halo.mdb");
         testOctants();
         testJointGeometry(scratch.path/"v2"/"joint.mdb");
         testRebuildRollback(scratch.path / "v2" / "rollback.mdb");

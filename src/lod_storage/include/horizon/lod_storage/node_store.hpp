@@ -11,6 +11,7 @@ namespace horizon::lod_storage {
 
 // One open handle per cache file. Reads and writes on this handle are thread safe.
 class NodeStore {
+    struct DecodedCache;
   public:
     using NodeKey = lod::v2::NodeKey;
     using VoxelNode = lod::v2::VoxelNode;
@@ -34,9 +35,10 @@ class NodeStore {
         struct Entry {
             std::optional<std::vector<std::uint8_t>> compressed;
             mutable std::optional<std::uint64_t> stamp;
-            std::optional<VoxelNode> node;
+            std::shared_ptr<const VoxelNode> node;
         };
         ReadBatch() = default;
+        std::shared_ptr<DecodedCache> cache_;
         std::map<NodeKey, Entry> entries_;
         std::shared_ptr<std::atomic_uint64_t> decodes_;
     };
@@ -62,9 +64,11 @@ class NodeStore {
     [[nodiscard]] bool generated(std::uint64_t world, int dim, int chunkX, int chunkZ) const;
     // All leaves, affected ancestors and generated-column markers commit atomically.
     // Only sections with data participate. Returned keys can invalidate resident meshes.
+    using BoundaryMasks = std::map<NodeKey,std::uint16_t>; // W/E/D/U/N/S, then four horizontal corners.
+    void flush();
     std::vector<NodeKey> ingest(std::uint64_t world, int dim, std::span<const lod::SubChunkSnapshot* const> sections,
                                 std::span<const std::array<int, 2>> generatedColumns = {},
-                                std::span<const std::uint64_t> sourceRevisions = {}, bool fromDisk = false);
+                                std::span<const std::uint64_t> sourceRevisions = {}, bool fromDisk = false, BoundaryMasks* boundaries = nullptr);
 
   private:
     struct Impl;

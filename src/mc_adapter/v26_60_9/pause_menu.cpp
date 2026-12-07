@@ -223,9 +223,20 @@ struct ControlForm {
             maintenance ? GenerationNotice::MaintenanceQueued : stop ? GenerationNotice::StopQueued : GenerationNotice::GenerateQueued);
     }
 
+    mutable std::optional<PauseMenuSnapshot> generationSnapshot;
+    mutable std::chrono::steady_clock::time_point nextGenerationRead{};
+    const std::optional<PauseMenuSnapshot>& generationRead() const {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= nextGenerationRead) {
+            generationSnapshot = read();
+            nextGenerationRead = now + std::chrono::milliseconds(50);
+        }
+        return generationSnapshot;
+    }
+
     std::string generationRadius() const {
         if (!active(Section::Generation)) return {};
-        const auto snapshot = read();
+        const auto& snapshot = generationRead();
         if (!snapshot) return {};
         return std::string(tr("已应用半径（区块）：", "Applied radius (chunks): ")) +
                std::to_string(snapshot->settings.radius);
@@ -233,7 +244,7 @@ struct ControlForm {
 
     std::string generationStatus() const {
         if (!active(Section::Generation)) return {};
-        const auto snapshot = read();
+        const auto& snapshot = generationRead();
         if (!snapshot) return tr("预生成：状态暂不可读", "Pre-gen: status unavailable");
         const auto& progress = snapshot->progress;
         const auto state = snapshot->generationEpoch ? progress.state : GenerationState::NoWorld;
@@ -260,7 +271,7 @@ struct ControlForm {
 
     std::string pipelineLabel() const {
         if (!active(Section::Display)) return {};
-        const auto snapshot = read();
+        const auto& snapshot = generationRead();
         const char* name = tr("未激活", "Inactive");
         if (snapshot && snapshot->pipeline) {
             using enum render::RenderMode;
@@ -278,7 +289,7 @@ struct ControlForm {
 
     std::string etaLabel() const {
         if (!active(Section::Generation)) return {};
-        const auto snapshot = read();
+        const auto& snapshot = generationRead();
         if (!snapshot || !snapshot->generationEpoch || snapshot->progress.state != GenerationState::Running) return {};
         const auto secs = snapshot->progress.etaSeconds();
         if (!secs) return tr("预计剩余：估算中", "ETA: estimating");
@@ -288,7 +299,7 @@ struct ControlForm {
 
     std::string cacheSummary(bool counts) const {
         if (!active(Section::Generation)) return {};
-        const auto snapshot = read();
+        const auto& snapshot = generationRead();
         if (!snapshot || snapshot->cache.state == lod_engine::CacheState::NoSession) return {};
         const auto& c = snapshot->cache;
         if (counts) return draft.english ? std::format("Dimension: {} leaves / {} nodes", c.leaves, c.nodes) :
@@ -297,7 +308,7 @@ struct ControlForm {
     }
 
     const char* clearLabel() const {
-        const auto snapshot = active(Section::Generation) ? read() : std::nullopt;
+        const auto snapshot = active(Section::Generation) ? generationRead() : std::nullopt;
         if (snapshot && clearConfirmation.armed(snapshot->generationEpoch, ClearConfirmation::Clock::now()))
             return tr("再次点击确认清空", "Click again to confirm clear");
         return tr("清空当前维度缓存", "Clear dimension cache");
@@ -305,7 +316,7 @@ struct ControlForm {
 
     const char* cacheFeedback() const {
         if (!active(Section::Generation)) return "";
-        const auto snapshot = read();
+        const auto& snapshot = generationRead();
         if (!snapshot) return tr("缓存状态暂不可读", "Cache status unavailable");
         if (snapshot->maintenanceRejected) return tr("维护未开始，请稍后重试", "Cache request declined; try again");
         using enum lod_engine::CacheState;

@@ -1,12 +1,14 @@
 #include "horizon/lod_storage/node_store.hpp"
 #include "offline_io/binary.hpp"
 #include "dimension_cursor.hpp"
+#include "lmdb_sync.hpp"
 #include <lmdb.h>
-#include <zstd.h>
+#include "zstd_context.hpp"
 #include <bit>
 #include <atomic>
 #include <cstring>
 #include <map>
+#include <list>
 #include <mutex>
 #include <random>
 #include <set>
@@ -72,6 +74,41 @@ bool sameContent(const VoxelNode& a, const VoxelNode& b) {
            a.biomePalette == b.biomePalette;
 }
 
+// Compare semantic voxel data even if rebuilding the node reordered its palettes.
+std::uint16_t changedBoundary(const VoxelNode* old, const VoxelNode& node) {
+    if (!old || old->knownEmpty != node.knownEmpty) return 0x3ff;
+    const bool sameNames = old->materialPalette == node.materialPalette && old->biomePalette == node.biomePalette;
+    const auto equalName = [](const auto& a, unsigned ai, const auto& b, unsigned bi) {
+        if (ai >= a.size() || bi >= b.size()) return ai == bi;
+        return a[ai] == b[bi];
+    };
+    const auto differs = [&](unsigned x,unsigned y,unsigned z) {
+        auto a = old->at(x,y,z), b = node.at(x,y,z);
+        if (!sameNames) {
+            if (!equalName(old->materialPalette,a.materialId,node.materialPalette,b.materialId) ||
+                !equalName(old->materialPalette,a.extraMaterialId,node.materialPalette,b.extraMaterialId) ||
+                !equalName(old->biomePalette,a.biomeId,node.biomePalette,b.biomeId)) return true;
+            a.materialId=b.materialId; a.extraMaterialId=b.extraMaterialId; a.biomeId=b.biomeId;
+        }
+        return a != b;
+    };
+    std::uint16_t mask{};
+    for (unsigned face=0;face<6;++face) {
+        const unsigned edge = face & 1 ? 31 : 0;
+        bool dirty = false;
+        for (unsigned v=0;v<32 && !dirty;++v) for (unsigned u=0;u<32;++u) {
+            if (face<2 ? differs(edge,v,u) : face<4 ? differs(u,edge,v) : differs(u,v,edge)) {dirty=true; break;}
+        }
+        if (dirty) mask |= 1u << face;
+    }
+    if (node.key.lod <= 1) for (unsigned corner=0;corner<4;++corner) {
+        const unsigned x = corner & 1, z = corner >> 1;
+        if (!(mask & (1u<<x)) || !(mask & (16u<<z))) continue;
+        for (unsigned y=0;y<32;++y) if (differs(31*x,y,31*z)) { mask |= 64u<<corner; break; }
+    }
+    return mask;
+}
+
 Buffer encode(const VoxelNode& n) {
     Buffer raw;
     appendLe(raw, std::uint32_t{0x314e4248}); // HBN1, node codec within the v2 cache.
@@ -95,7 +132,7 @@ Buffer encode(const VoxelNode& n) {
     if (raw.size() > maxRecord)
         throw std::length_error("Oversized node");
     Buffer out(ZSTD_compressBound(raw.size()));
-    const auto len = ZSTD_compress(out.data(), out.size(), raw.data(), raw.size(), 1);
+    const auto len = ZSTD_compressCCtx(detail::compressor(), out.data(), out.size(), raw.data(), raw.size(), 1);
     if (ZSTD_isError(len))
         throw std::runtime_error(ZSTD_getErrorName(len));
     out.resize(len);
@@ -106,7 +143,7 @@ VoxelNode decodeNode(NodeKey key, MDB_val value) {
     if (size > maxRecord || size < 16)
         throw std::runtime_error("Invalid compressed node size");
     Buffer raw(static_cast<std::size_t>(size));
-    if (ZSTD_decompress(raw.data(), raw.size(), value.mv_data, value.mv_size) != size)
+    if (ZSTD_decompressDCtx(detail::decompressor(), raw.data(), raw.size(), value.mv_data, value.mv_size) != size)
         throw std::runtime_error("Invalid compressed node");
     Cursor c(raw);
     if (c.le<std::uint32_t>() != 0x314e4248)
@@ -172,6 +209,47 @@ void put(MDB_txn* txn, MDB_dbi db, NodeKey key, const Buffer& data) {
 }
 } // namespace
 
+struct NodeStore::DecodedCache {
+    struct Item { NodeKey key; std::uint64_t stamp; std::shared_ptr<const VoxelNode> node; };
+    std::mutex mutex;
+    std::array<std::mutex,16> fills; // Unrelated cold pages can decompress in parallel.
+    std::list<Item> lru;
+    std::map<NodeKey, decltype(lru)::iterator> byKey;
+
+    std::shared_ptr<const VoxelNode> find(NodeKey key, std::uint64_t stamp) {
+        std::lock_guard lock(mutex);
+        auto it = byKey.find(key);
+        if (it == byKey.end() || it->second->stamp != stamp) return {};
+        lru.splice(lru.begin(),lru,it->second);
+        return it->second->node;
+    }
+    void forget(std::span<const NodeKey> keys) {
+        std::lock_guard lock(mutex);
+        for (auto key : keys) if (auto it=byKey.find(key); it!=byKey.end()) {
+            lru.erase(it->second);
+            byKey.erase(it);
+        }
+    }
+    void forgetDimension(std::uint64_t world,int dim) {
+        std::lock_guard lock(mutex);
+        std::erase_if(byKey,[&](const auto& entry) {
+            if (entry.first.worldHash != world || entry.first.dimension != dim) return false;
+            lru.erase(entry.second);
+            return true;
+        });
+    }
+    void insert(Item item) {
+        std::lock_guard lock(mutex);
+        if (auto prev = byKey.find(item.key); prev != byKey.end()) {
+            lru.erase(prev->second);
+            byKey.erase(prev);
+        }
+        lru.push_front(std::move(item));
+        byKey.emplace(lru.front().key,lru.begin());
+        if (byKey.size() > 256) { byKey.erase(lru.back().key); lru.pop_back(); }
+    }
+};
+
 struct NodeStore::Impl {
     struct TempDirectory {
         std::filesystem::path path;
@@ -191,6 +269,8 @@ struct NodeStore::Impl {
     std::shared_ptr<std::atomic_uint64_t> batchDecodes = std::make_shared<std::atomic_uint64_t>(0);
     mutable std::shared_mutex mapping;
     std::mutex writer;
+    std::shared_ptr<DecodedCache> decoded = std::make_shared<DecodedCache>();
+    std::optional<detail::DeferredSync> sync;
     std::filesystem::path dataFile;
     std::uint64_t summaryTxn{};
     std::map<std::pair<std::uint64_t, int>, DimensionSummary> summaries; // guarded by writer
@@ -209,6 +289,7 @@ struct NodeStore::Impl {
                 observeTransaction(revision - 1);
                 auto result = operation(t.get());
                 check(mdb_txn_commit(t.release()));
+                sync->dirty();
                 summaryTxn = revision;
                 return result;
             } catch (const DbError& e) {
@@ -241,21 +322,23 @@ struct NodeStore::Impl {
         env.reset(handle);
         check(mdb_env_set_maxdbs(handle, 2));
         const auto used = std::filesystem::exists(file) ? std::filesystem::file_size(file) : 0;
-        check(mdb_env_set_mapsize(handle, std::max<std::size_t>(8u << 20, used)));
+        check(mdb_env_set_mapsize(handle, used + (64u << 20)));
         dataFile = file;
         const auto path = file.u8string();
-        check(mdb_env_open(handle, reinterpret_cast<const char*>(path.c_str()), MDB_NOSUBDIR | MDB_NOTLS, 0664));
+        check(mdb_env_open(handle, reinterpret_cast<const char*>(path.c_str()), MDB_NOSUBDIR | MDB_NOTLS | MDB_NOSYNC | MDB_NOMETASYNC, 0664));
         auto t = begin(handle, 0);
         check(mdb_dbi_open(t.get(), "nodes", MDB_CREATE, &nodes));
         check(mdb_dbi_open(t.get(), "generated", MDB_CREATE, &columns));
         check(mdb_txn_commit(t.release()));
         auto snapshot = begin(handle, MDB_RDONLY);
+        sync.emplace(handle,mapping);
         sessionStart = mdb_txn_id(snapshot.get());
     }
 };
 NodeStore::NodeStore(const std::filesystem::path& file) : impl_(std::make_unique<Impl>(file)) {
 }
 NodeStore::~NodeStore() = default;
+void NodeStore::flush() { impl_->sync->flush(); }
 std::optional<NodeKey> NodeStore::firstLeaf(int dimension,std::optional<std::uint64_t> world) const {
     std::shared_lock lock(impl_->mapping);
     auto t=begin(impl_->env.get(),MDB_RDONLY);
@@ -336,6 +419,7 @@ std::uint64_t NodeStore::identify(const CacheIdentity& identity, std::uint64_t w
     auto key = val(identityKey), data = val(raw);
     check(mdb_put(t.get(), impl_->columns, &key, &data, 0));
     check(mdb_txn_commit(t.release()));
+    impl_->sync->dirty();
     return world;
 }
 void NodeStore::backupTo(const std::filesystem::path& file) const {
@@ -353,6 +437,7 @@ NodeStore::ReadBatch NodeStore::readBatch(std::span<const NodeKey> keys) const {
     ReadBatch batch;
     if (keys.empty())
         return batch;
+    batch.cache_ = impl_->decoded;
     batch.decodes_ = impl_->batchDecodes;
     for (auto key : keys)
         batch.entries_.try_emplace(key);
@@ -396,8 +481,16 @@ const VoxelNode* NodeStore::ReadBatch::decode(NodeKey key) {
         return nullptr;
     auto& entry = it->second;
     if (!entry.node) {
-        entry.node.emplace(decodeNode(key, val(*entry.compressed)));
-        decodes_->fetch_add(1, std::memory_order_relaxed);
+        const auto version = *stamp(key);
+        entry.node = cache_->find(key,version);
+        if (!entry.node) {
+            const auto stripe = (unsigned(key.x)*17u + unsigned(key.y)*7u + unsigned(key.z) + key.lod) % cache_->fills.size();
+            std::lock_guard fill(cache_->fills[stripe]);
+            if ((entry.node = cache_->find(key,version))) return entry.node.get();
+            entry.node = std::make_shared<VoxelNode>(decodeNode(key,val(*entry.compressed)));
+            cache_->insert({key,version,entry.node});
+            decodes_->fetch_add(1,std::memory_order_relaxed);
+        }
     }
     return &*entry.node;
 }
@@ -475,6 +568,7 @@ void NodeStore::rebuildCoarseLevels(std::uint64_t world, int dim) {
         }
         return result;
     });
+    impl_->decoded->forgetDimension(world,dim);
     impl_->summaries[{world, dim}] = counts;
 }
 
@@ -485,12 +579,14 @@ void NodeStore::clearDimension(std::uint64_t world, int dim) {
             detail::visitDimension(txn, db, world, dim, 0, [](NodeKey) { return true; }, check);
         return 0;
     });
+    impl_->decoded->forgetDimension(world,dim);
     impl_->summaries[{world, dim}] = {};
 }
 std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
                                        std::span<const lod::SubChunkSnapshot* const> sections,
                                        std::span<const std::array<int, 2>> generatedColumns,
-                                       std::span<const std::uint64_t> sourceRevisions, bool fromDisk) {
+                                       std::span<const std::uint64_t> sourceRevisions, bool fromDisk, BoundaryMasks* boundaries) {
+    BoundaryMasks masks;
     if (!sourceRevisions.empty() && sourceRevisions.size() != sections.size())
         throw std::invalid_argument("Expected one source revision per section");
     if (sections.empty() && generatedColumns.empty())
@@ -532,7 +628,9 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
             leaves[leafKey(world, dim, *s)].updates.push_back(s);
         }
         added = {};
+        masks.clear();
         std::map<NodeKey, unsigned> parents;
+        std::map<NodeKey,VoxelNode> built;
         std::set<NodeKey> checkedAncestors;
         std::vector<NodeKey> changed;
         for (const auto& [key, batch] : leaves) {
@@ -556,6 +654,8 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
                 continue;
             if (!old) { ++added.nodes; ++added.leaves; }
             put(txn, impl_->nodes, key, encode(node));
+            if (boundaries) masks.emplace(key,changedBoundary(old ? &*old : nullptr,node));
+            built.emplace(key,std::move(node));
             changed.push_back(key);
             parents[parentKey(key)] |= 1u << octant(key.x, key.y, key.z);
         }
@@ -573,6 +673,10 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
                                         key.x * 2 + (i & 1),
                                         key.y * 2 + ((i >> 1) & 1),
                                         key.z * 2 + (i >> 2)};
+                    if (auto it = built.find(child); it != built.end()) {
+                        children[i] = &it->second;
+                        continue;
+                    }
                     owned[i] = read(txn, impl_->nodes, child);
                     if (owned[i])
                         children[i] = &*owned[i];
@@ -581,6 +685,8 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
                 if (prior && sameContent(*prior, parent)) continue;
                 if (!prior) ++added.nodes;
                 put(txn, impl_->nodes, key, encode(parent));
+                if (boundaries) masks.emplace(key,changedBoundary(prior ? &*prior : nullptr,parent));
+                built.emplace(key,std::move(parent));
                 changed.push_back(key);
                 if (key.lod < kMaxNodeLod)
                     next[parentKey(key)] |= 1u << octant(key.x, key.y, key.z);
@@ -595,6 +701,8 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
         it->second.nodes += added.nodes;
         it->second.leaves += added.leaves;
     }
+    impl_->decoded->forget(result);
+    if (boundaries) boundaries->swap(masks);
     return result;
 }
 } // namespace horizon::lod_storage

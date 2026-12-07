@@ -89,13 +89,12 @@ bool PreGeneration::requestColumn(Level* server, std::int64_t epoch, int dimensi
     return true;
 }
 
-void PreGeneration::sampleAvailable(Level& server, std::int64_t epoch, int dim, ChunkPos center,
-                                    unsigned side, unsigned nativeRadius, unsigned detailRadius,
-                                    lod_engine::LodEngine& engine) {
-    if (nativeRadius >= detailRadius) return;
+std::vector<ChunkPos> PreGeneration::sampleAvailable(Level& server, std::int64_t epoch, int dim, ChunkPos center,
+                                    unsigned side, unsigned nativeRadius, unsigned detailRadius) {
+    if (nativeRadius >= detailRadius) return {};
     std::lock_guard lock(mutex_);
     auto job = job_.load();
-    if (job && (!job->background || job->state == State::Running)) return;
+    if (job && (!job->background || job->state == State::Running)) return {};
     // A completed manual batch retains its progress display. Native chunks inside the
     // fully visible inner ring already arrive through the client capture path.
     const unsigned inner = nativeRadius > 2 ? nativeRadius - 2 : 0;
@@ -111,9 +110,10 @@ void PreGeneration::sampleAvailable(Level& server, std::int64_t epoch, int dim, 
         scanCursor_ = start;
     }
     auto dimension = server.getDimension(dim).lock();
-    if (!dimension) return;
+    if (!dimension) return {};
     auto& source = dimension->getBlockSourceFromMainChunkSource().mChunkSource;
     // A missing chunk is just a lookup miss. No disk read or world generation is requested.
+    std::vector<ChunkPos> candidates;
     for (unsigned probe = 0; probe < 8; ++probe) {
         if (scanCursor_ >= end) scanCursor_ = start;
         const auto pos = targetAt(scanCenter_, scanCursor_++, side);
@@ -121,10 +121,16 @@ void PreGeneration::sampleAvailable(Level& server, std::int64_t epoch, int dim, 
         if (!chunk) continue;
         const auto state = chunk->mLoadState->load();
         if (state != ChunkState::Loaded && state != ChunkState::LightingFinished && state != ChunkState::NeedsLighting) continue;
-        if (engine.wasGenerated(epoch, dim, {pos.x, pos.z})) continue;
-        job_.store(std::shared_ptr<Job>(new Job{&server, epoch, dim, pos, 0, 1, 0, true, true}));
-        break;
+        candidates.push_back(pos);
     }
+    return candidates;
+}
+
+void PreGeneration::requestAvailable(Level& server, std::int64_t epoch, int dim, ChunkPos pos) {
+    std::lock_guard lock(mutex_);
+    auto job = job_.load();
+    if (job && (!job->background || job->state == State::Running)) return;
+    job_.store(std::shared_ptr<Job>(new Job{&server,epoch,dim,pos,0,1,0,true,true}));
 }
 
 void PreGeneration::cancel() {
@@ -326,7 +332,7 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
                   if (!guard) { waitStage_ = "section-lock"; sections_.pop_back(); return; }
                   if (sub->mBlocksReadPtr[0]) {
                     SubChunkCopyStats stats;
-                    captureSubChunkSnapshot(*chunk,*sub,job->dimension,epoch,columnRevision_,out,stats,
+                    captureSubChunkSnapshot(*chunk,*sub,job->dimension,epoch,columnRevision_,out,stats,guard,
                         neighbors_ ? *neighbors_ : emptyNeighbors,lit);
                     if (stats.borderLightContended) { waitStage_ = "border-light-lock"; sections_.pop_back(); return; }
                     incomplete = !stats.initialized || out.isPlaceholder || stats.unknownBlocks;

@@ -284,14 +284,24 @@ public:
     [[nodiscard]] std::uint64_t version() const noexcept { return version_; }
 
 private:
+    struct StyleView {
+        std::string_view material, biome;
+        std::uint8_t shape;
+        bool operator==(const StyleView&) const = default;
+    };
     struct StyleKey {
         std::string material;
         std::string biome;
         std::uint8_t shape{};
-        bool operator==(const StyleKey&) const = default;
+        operator StyleView() const noexcept { return {material, biome, shape}; }
     };
     struct StyleKeyHash {
-        std::size_t operator()(const StyleKey& k) const noexcept;
+        using is_transparent = void;
+        std::size_t operator()(StyleView k) const noexcept;
+    };
+    struct StyleEqual {
+        using is_transparent = void;
+        bool operator()(StyleView a, StyleView b) const noexcept { return a == b; }
     };
 
     struct RawStyleHash {
@@ -306,7 +316,7 @@ private:
     std::map<std::pair<std::uint16_t,std::uint32_t>,std::uint16_t> boxStyles_;
 
     std::vector<GpuQuadStyle> entries_;
-    std::unordered_map<StyleKey, std::uint16_t, StyleKeyHash> lookup_;
+    std::unordered_map<StyleKey, std::uint16_t, StyleKeyHash, StyleEqual> lookup_;
     std::unordered_map<GpuQuadStyle, std::uint32_t, RawStyleHash, RawStyleEqual> rawIndex_;
     std::uint64_t version_{1};
 };

@@ -11,7 +11,7 @@ namespace {
 constexpr std::array<std::array<int, 3>, 6> delta{
     {{-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}}};
 constexpr std::size_t maxAbsent = 65536;
-constexpr std::size_t batchCapacity = 12;
+constexpr std::size_t batchCapacity = 24;
 
 NodeKey neighbor(NodeKey key, unsigned face) {
     key.x += delta[face][0];
@@ -274,7 +274,8 @@ void VoxelStream::prepareSavedLights(std::span<const lod::SubChunkSnapshot* cons
 }
 
 void VoxelStream::changed(std::span<const Key> keys, const Camera* generatedNear,
-                          std::span<const std::array<int, 2>> requestedColumns) {
+                          std::span<const std::array<int, 2>> requestedColumns,
+                          const lod_storage::NodeStore::BoundaryMasks& boundaries) {
     const auto refresh = [&](Key key) {
         deferred_.erase(key);
         if (resident_.contains(key) && roots_.contains(rootOf(key))) queue(key);
@@ -322,10 +323,12 @@ void VoxelStream::changed(std::span<const Key> keys, const Camera* generatedNear
                 (meshWorkers_->inFlight.contains(parent) || meshWorkers_->completed.contains(parent))))
                 refresh(parent);
         }
-        for (unsigned face = 0; face < 6; ++face) refresh(neighbor(key, face));
+        const auto mask = boundaries.find(key);
+        const unsigned dirty = mask == boundaries.end() ? 0x3ff : mask->second;
+        for (unsigned face = 0; face < 6; ++face) if (dirty & (1u<<face)) refresh(neighbor(key, face));
         if (key.lod <= 1) {
             for (unsigned xFace : {0u,1u}) for (unsigned zFace : {4u,5u})
-                refresh(neighbor(neighbor(key,xFace),zFace));
+                if (dirty & (64u << (xFace + 2*(zFace-4)))) refresh(neighbor(neighbor(key,xFace),zFace));
         }
     }
 }
@@ -384,10 +387,9 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         if (meshWorkers_) meshWorkers_->discardQueuedOutside(roots_);
     }
     const auto now = std::chrono::steady_clock::now();
-    if (now >= nextAdmission_ || priorityChanged(admissionView_, camera)) {
+    if (priorityChanged(admissionView_, camera)) {
         deferred_.clear();
         admissionView_ = camera;
-        nextAdmission_ = now + std::chrono::milliseconds(500);
     }
     if (config_.nodeRequests)
         for (auto key : config_.nodeRequests(config_.worldEpoch)) {
@@ -449,6 +451,7 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
             break;
         }
         retiring_.erase(key);
+        deferred_.clear();
     }
 
     const RankingView view(camera);
@@ -482,6 +485,26 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         }
         if (bytes_ > config_.nodeStreamBudgetBytes && !victims.empty()) return true;
     }
+    const auto canAdmit = [&](Key key, std::size_t size) {
+        const auto budget = config_.nodeStreamBudgetBytes;
+        if (key.lod == kMaxNodeLod || resident_.contains(key) || (bytes_ <= budget && size <= budget-bytes_)) return true;
+        rankVictims();
+        const auto incoming = view.rank(key);
+        auto projected = bytes_ + size;
+        for (auto victim = victims.rbegin(); victim != victims.rend(); ++victim) {
+            if (!evictionPriority(incoming,*victim)) break;
+            if (auto r = resident_.find(victim->key); r != resident_.end()) projected -= r->second;
+            if (projected <= budget) return true;
+        }
+        return false;
+    };
+    const auto defer = [&](Key key) {
+        deferred_.insert(key);
+        pending_.erase(key);
+        requested_.erase(key);
+        committedDemand_.erase(key);
+        directLeafRequests_.erase(key);
+    };
     const auto hasWaiting = [&] { return !unranked_.empty() || !waitingMissing_.empty() || !waitingRefresh_.empty(); };
     if ((!meshWorkers_ || meshWorkers_->completed.empty()) &&
         (!hasWaiting() || (meshWorkers_ && !meshWorkers_->jobSlots())))
@@ -493,7 +516,10 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         const auto node = built ? std::optional<VoxelNode>{} : store_->get(key);
         const bool present = built ? bool(built->page) : bool(node);
         if (!present) {
-            if (resident_.contains(key) && !retire(key)) return false;
+            if (resident_.contains(key)) {
+                if (!retire(key)) return false;
+                deferred_.clear();
+            }
             traceWatched(key, "missing");
             // 唯一能写入负缓存的是已确认的缺键，不包括空节点、错误和上传回压。
             if (absent_.size() < maxAbsent) absent_.insert(key);
@@ -501,29 +527,13 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
             if (savedSourceDemand_ && !resident_.contains(key)) offerSavedMiss(view, key);
         } else {
             const auto size = built ? built->bytes : nodeBytes(*node);
-            const auto existing = resident_.find(key);
             const auto budget = config_.nodeStreamBudgetBytes;
-            const auto projected = bytes_ - (existing == resident_.end() ? 0 : existing->second) + size;
-            if (existing == resident_.end() && key.lod < kMaxNodeLod && projected > budget) {
-                rankVictims();
-                const auto incoming = view.rank(key);
-                std::size_t freed = 0;
-                for (auto victim = victims.rbegin(); victim != victims.rend(); ++victim) {
-                    if (!evictionPriority(incoming, *victim)) break;
-                    if (auto r = resident_.find(victim->key); r != resident_.end()) freed += r->second;
-                    if (freed >= projected - budget) break;
-                }
-                if (freed < projected - budget) {
-                    traceWatched(key, "budget-deferred");
-                    deferred_.insert(key);
-                    pending_.erase(key);
-                    if (built) meshWorkers_->completed.erase(key);
-                    else forgetWaiting(candidate);
-                    requested_.erase(key);
-                    committedDemand_.erase(key);
-                    directLeafRequests_.erase(key);
-                    return true;
-                }
+            if (!canAdmit(key,size)) {
+                traceWatched(key,"budget-deferred");
+                if (built) meshWorkers_->completed.erase(key);
+                else forgetWaiting(candidate);
+                defer(key);
+                return true;
             }
             if (built) {
                 const auto& page = *built->page;
@@ -557,6 +567,7 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
                 else residentWater_.erase(key);
             }
             auto& prior = resident_[key];
+            if (size < prior) deferred_.clear();
             bytes_ -= prior;
             prior = size;
             bytes_ += prior;
@@ -645,6 +656,11 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         for (std::size_t i = 0; i < count; ++i) {
             const auto& candidate = batch[i];
             if (meshWorkers_) {
+                if (!canAdmit(candidate.key,sizeof(lod_storage::MeshPage))) {
+                    forgetWaiting(candidate);
+                    defer(candidate.key);
+                    continue;
+                }
                 if (!meshWorkers_->submit(candidate.key, now)) break;
                 traceWatched(candidate.key, "build-dispatched");
                 forgetWaiting(candidate);
