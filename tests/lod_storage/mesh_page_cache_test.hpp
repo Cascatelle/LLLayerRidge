@@ -22,7 +22,7 @@ inline void testMeshPageCache(const std::filesystem::path& root) {
     mesh.childMask = 0xa1;
     mesh.hasUnobservedBoundary = true;
     mesh.uncertainOctants = 0x21;
-    // A resource-pack model can overhang both edges of the owning page.
+
     mesh.minCell = {-1, 2, 3};
     mesh.maxCell = {34, 10, 12};
     std::array<GpuQuadStyle, 2> styles{};
@@ -35,7 +35,6 @@ inline void testMeshPageCache(const std::filesystem::path& root) {
     mesh.channels[0].push_back(packQuad({1, 2, 3, 4, 1, FaceDir::PosY, 15, 6, 0, {1, 2, 3, 0}, 2}));
     mesh.channels[1].push_back(packQuad({4, 5, 6, 2, 1, FaceDir::NegZ, 1, 5, 1, {0, 2, 3, 1}, 1}));
 
-    // Force several map resizes with a single batch while another handle stays open.
     const auto growing = root / "growing-pages";
     std::vector<MeshPageCache::Write> writes;
     std::vector<NodeQuadMesh> batch(32,mesh);

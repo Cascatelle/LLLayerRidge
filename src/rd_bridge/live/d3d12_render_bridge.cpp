@@ -118,7 +118,7 @@ struct GpuFrame {
 };
 
 struct GpuContext {
-    ComPtr<ID3D12CommandQueue> queue; // Only our queue/device and objects are owned here.
+    ComPtr<ID3D12CommandQueue> queue;
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12Fence> fence;
     HANDLE event{};
@@ -168,8 +168,7 @@ struct GpuContext {
     bool wait(std::uint64_t value, DWORD timeoutMs = kWaitMs) {
         auto completed = fence->GetCompletedValue();
         if (completed == UINT64_MAX || completed >= value) return true;
-        // A previous timeout may still have an outstanding event registration. Check the
-        // fence after every wake, and keep the timeout total bounded.
+
         ResetEvent(event);
         if (FAILED(fence->SetEventOnCompletion(value, event))) return false;
         const auto deadline = GetTickCount64() + timeoutMs;
@@ -183,25 +182,25 @@ struct GpuContext {
         }
     }
 
-    bool drain() {
-        if (!lastExecuted || fence->GetCompletedValue() == UINT64_MAX) return true;
+    bool drain(bool allowWait = true) {
+        if (!lastExecuted || fence->GetCompletedValue() >= lastExecuted) return true;
         if (lastSignalled < lastExecuted) {
             if (FAILED(queue->Signal(fence.Get(), lastExecuted))) return FAILED(device->GetDeviceRemovedReason());
             lastSignalled = lastExecuted;
         }
-        return wait(lastExecuted);
+        return allowWait ? wait(lastExecuted) : fence->GetCompletedValue() >= lastExecuted;
     }
 };
 
 enum class Timing { RecordBefore, RecordAfter, Before, After, HotBefore, HotAfter, HotVoidAfter, Factory, Execute, Present, Resize };
 
-} // namespace
+}
 
 struct D3d12RenderBridge::Impl {
-    // Declared first so the allocator outlives even retained planner/list snapshots.
+
     std::pmr::synchronized_pool_resource cameraStorage;
     inline static std::shared_mutex gate;
-    // Serializes submission+signal against resize and unload. Never held by metadata detours.
+
     inline static std::mutex submissionGate;
     inline static Impl* observer{};
     inline static std::atomic<bool> tracking{};
@@ -360,7 +359,7 @@ struct D3d12RenderBridge::Impl {
     struct Recording {
         std::shared_ptr<ShaderpackInput> shaderpack;
         std::shared_ptr<ShaderpackInput> translucent;
-        // State at list entry, before Arke changes or draws to the feedback target.
+
         struct TimingTarget {
             ComPtr<ID3D12Resource> resource;
             D3D12_RESOURCE_STATES before{};
@@ -379,7 +378,7 @@ struct D3d12RenderBridge::Impl {
         std::uint64_t lastUse{};
     };
     struct Swap {
-        IDXGISwapChain3* chain3{}; // Non-owning alias, valid during calls on this swap.
+        IDXGISwapChain3* chain3{};
         DXGI_COLOR_SPACE_TYPE colorSpace{DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709};
         ID3D12CommandQueue* queue{};
         UINT width{}, height{};
@@ -391,14 +390,14 @@ struct D3d12RenderBridge::Impl {
     probe::HookOps ops{};
     probe::D3d12TopologyProbe::ErrorHandler onError;
     BridgeSettings settings;
-    // Read/write only under submissionGate. Never invoke user callbacks under gate.
+
     std::vector<Hook> hooks;
     std::unordered_map<void*, std::string_view> attempted;
     std::vector<HMODULE> modules;
     std::unordered_map<ID3D12Resource*, Resource> resources;
     std::unordered_map<SIZE_T, View> rtvs, dsvs;
     std::unordered_map<const void*, Recording> recordings;
-    // ID3D12GraphicsCommandList4's inherited methods are allowed a different COM address.
+
     std::unordered_map<const void*, const void*> listAliases;
     std::unordered_map<IDXGISwapChain*, Swap> swaps;
     std::unordered_map<const void*, IDXGISwapChain*> swapAliases;
@@ -463,8 +462,7 @@ struct D3d12RenderBridge::Impl {
     }
 
     lod::TileUpdate* pendingSingle(const lod::TileKey& key) {
-        // Cut changes are ordered transactions. Coalesce single-tile edits only
-        // within the suffix after the last cut change.
+
         for (auto it = pending.rbegin(); it != pending.rend() && it->size() == 1; ++it) {
             if (it->front().key == key) return &it->front();
         }
@@ -545,6 +543,11 @@ struct D3d12RenderBridge::Impl {
         list.As(&list4);
         if (base && base.Get() != list.Get()) listAliases[base.Get()] = list.Get();
         if (list4 && list4.Get() != list.Get()) listAliases[list4.Get()] = list.Get();
+#if defined(__ID3D12GraphicsCommandList7_INTERFACE_DEFINED__)
+        ComPtr<ID3D12GraphicsCommandList7> list7;
+        list.As(&list7);
+        if (list7 && list7.Get() != list.Get()) listAliases[list7.Get()] = list.Get();
+#endif
         listAliases.erase(list.Get());
         recordings.erase(list.Get());
         auto& record = recording(list.Get());
@@ -566,6 +569,10 @@ struct D3d12RenderBridge::Impl {
             "BeginRenderPass", list4.Get(), 68);
         hook<&ID3D12GraphicsCommandList4::EndRenderPass, &Impl::endPass, Timing::RecordBefore>(
             "EndRenderPass", list4.Get(), 69);
+#if defined(__ID3D12GraphicsCommandList7_INTERFACE_DEFINED__)
+        hook<&ID3D12GraphicsCommandList7::Barrier, &Impl::enhancedBarriers, Timing::RecordBefore>(
+            "EnhancedBarrier", list7.Get(), 80);
+#endif
     }
 
     void createdList(ID3D12Device* device, UINT, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator*,
@@ -732,8 +739,6 @@ struct D3d12RenderBridge::Impl {
         return found == listAliases.end() ? list : found->second;
     }
 
-    // D3D12 serializes recording on each individual list. Shared access pins
-    // its map entry and aliases while unrelated lists can record in parallel.
     inline static thread_local Recording* currentRecording{};
     template<class Fn>
     static void observeRecording(const void* list, Fn fn) noexcept {
@@ -750,7 +755,7 @@ struct D3d12RenderBridge::Impl {
                 return;
             }
         } catch (...) { observe([](Impl& state){ state.fail("Command recording observation failed"); }); return; }
-        observe(fn); // A list created before attachment needs exclusive registration.
+        observe(fn);
     }
 
     Recording& recording(const void* list) {
@@ -800,8 +805,6 @@ struct D3d12RenderBridge::Impl {
         const auto found = resources.find(view->second.resource);
         if (found == resources.end() || found->second.identity != view->second.identity) return {};
 
-        // Recording readers share the registry. A creation/submit tick suffices
-        // for eviction recency; concurrently bound descriptors need no global increment.
         for (auto* stamp : {&view->second.lastUse, &found->second.lastUse}) {
             std::atomic_ref recent(*stamp);
             if (recent.load(std::memory_order_relaxed) != metadataUse)
@@ -861,7 +864,7 @@ struct D3d12RenderBridge::Impl {
         auto& record = recording(list);
         if (!record.summary.complete || (!record.bindings.colorCount && !record.bindings.hasDepthBinding)) return;
         if (!record.batchOpen) {
-            // 每个地形批次保留自己的相机，其他深度目标不会覆盖它。
+
             if (record.bindings.depth.identity && !record.bindings.depth.depthReadOnly) {
                 std::lock_guard cameraLock(cameraMutex);
                 record.bindings.camera = camera;
@@ -884,7 +887,6 @@ struct D3d12RenderBridge::Impl {
         bool invalidateHeader{};
     };
 
-    // Opt-in marker specified by the shader pack. No host pipeline bindings are changed.
     MarkerCopy clearColor(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE handle,
                     const FLOAT* color, UINT rectCount, const D3D12_RECT*) {
         if (rectCount || !color || color[0] != 0.125F) return {};
@@ -916,12 +918,12 @@ struct D3d12RenderBridge::Impl {
             heap.Type = D3D12_HEAP_TYPE_DEFAULT;
             D3D12_CLEAR_VALUE clear{};
             clear.Format = single.Format;
-            // A host may return to a previous texture while its older command lists are in flight.
+
             UINT size = sizeof(ID3D12Resource*);
             if (FAILED(target.resource->GetPrivateData(storage, &size, input->texture.GetAddressOf()))) {
                 if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &single,
                         D3D12_RESOURCE_STATE_RENDER_TARGET, &clear, IID_PPV_ARGS(&input->texture)))) return {};
-                // Retain the copy source for the same GPU lifetime as Arke's destination.
+
                 if (FAILED(target.resource->SetPrivateDataInterface(storage, input->texture.Get()))) return {};
             }
             input->rtv = makeHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
@@ -957,13 +959,14 @@ struct D3d12RenderBridge::Impl {
         list->ResourceBarrier(2, barriers.data());
         if (copy.invalidateHeader) {
             constexpr float empty[4]{};
-            // A skipped producer must invalidate the copied frame. Readers reject the whole
-            // pair on header mismatch, so there is no need to clear two full-resolution images.
+
             constexpr D3D12_RECT headerPixel{0, 0, 1, 1};
             list->ClearRenderTargetView(copy.input->rtv->GetCPUDescriptorHandleForHeapStart(), empty, 1, &headerPixel);
+        } else {
+            constexpr float empty[4]{};
+
+            list->ClearRenderTargetView(copy.input->rtv->GetCPUDescriptorHandleForHeapStart(), empty, 0, nullptr);
         }
-        // Legacy path has no trailing clear: the export pass clears this texture at the start of every frame it runs, and a frame
-        // without a producer clears it in the empty-input branch, so a full-size clear here only costs bandwidth.
     }
 
     void barriers(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RESOURCE_BARRIER* barriers) {
@@ -1012,6 +1015,18 @@ struct D3d12RenderBridge::Impl {
         }
     }
 
+#if defined(__ID3D12GraphicsCommandList7_INTERFACE_DEFINED__)
+    void enhancedBarriers(ID3D12GraphicsCommandList7* list, UINT count, const D3D12_BARRIER_GROUP* groups) {
+
+        for (UINT i = 0; i < count; ++i) {
+            if (groups[i].Type == D3D12_BARRIER_TYPE_TEXTURE && groups[i].NumBarriers) {
+                recording(list).summary.complete = false;
+                return;
+            }
+        }
+    }
+#endif
+
     void beginPass(ID3D12GraphicsCommandList4* list, UINT count, const D3D12_RENDER_PASS_RENDER_TARGET_DESC* colors,
                    const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* depth, D3D12_RENDER_PASS_FLAGS flags) {
         std::array<D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> handles{};
@@ -1025,7 +1040,7 @@ struct D3d12RenderBridge::Impl {
             clearDepth(list, depth->cpuDescriptor, D3D12_CLEAR_FLAG_DEPTH,
                        depth->DepthBeginningAccess.Clear.ClearValue.DepthStencil.Depth, 0, 0, nullptr);
         }
-        // A discard/resolve ending cannot be treated as a retained full-size source.
+
         for (UINT i = 0; i < count; ++i) {
             const auto type = colors[i].EndingAccess.Type;
             if (type != D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE &&
@@ -1145,7 +1160,7 @@ struct D3d12RenderBridge::Impl {
     }
     template <class Fn, class Chain, class... Extra>
     static HRESULT present(Fn origin, Chain* chain, UINT interval, UINT flags, Extra... extra) {
-        // Both DXGI entry points (and all aliased implementations) share this guard.
+
         if (presentDepth || resizeDepth) return origin(chain, interval, flags, extra...);
         DepthScope depth(presentDepth);
         if (flags & DXGI_PRESENT_TEST) return origin(chain, interval, flags, extra...);
@@ -1258,7 +1273,12 @@ struct D3d12RenderBridge::Impl {
         bool needClearTiles{};
         bool useV2ThisFrame{};
         bool shouldSplice{};
+        GpuFrame* recordedSlot{};
+        std::uint64_t nextFenceValue{};
+        std::uint32_t packExportSerial{};
+        TerrainWork terrainWork = TerrainWork::None;
 
+        try {
         {
             std::unique_lock lock(gate);
             auto* state = observer;
@@ -1341,11 +1361,10 @@ struct D3d12RenderBridge::Impl {
                     packInput = record.shaderpack;
                     if (packInput->payload == ShaderpackPayload::VoxyOpaque) packTranslucent = record.translucent;
                     consumePackInput = record.consumesInput && (!packTranslucent || record.consumesTranslucent);
-                    // 适配包必须使用自己的采样视图；不能借别的深度通道的相机。
+
                     recordedCamera = record.shaderpackCamera;
                     if (packTranslucent) {
-                        // Only inspect the list immediately following our splice. Its first
-                        // transition supplies the exact prior state without a queue-wide guess.
+
                         for (const auto& slot : record.timing) {
                             if (slot.usable) {
                                 packTiming = slot.resource;
@@ -1359,7 +1378,7 @@ struct D3d12RenderBridge::Impl {
                     state->currentInput.reset();
                     state->currentTranslucent.reset();
                 }
-                // 使用选中深度批次的矩阵，不从提交时正在录制的下一帧重新取样。
+
                 const auto paired = [&](const std::shared_ptr<const CameraState>& sample) {
                     return sample && sample->inLevel && sample->worldEpoch == cam.worldEpoch &&
                            sample->qpc <= cam.qpc && cam.qpc - sample->qpc < state->frequency / 2;
@@ -1413,7 +1432,7 @@ struct D3d12RenderBridge::Impl {
                     (plan->hostSkyColor && !known(*plan->hostSkyColor))) plan.reset();
             }
             if (plan && !hasGeometry) {
-                // Classic needs an overlapping terrain surface. Tell the scheduler even when its first cut is empty.
+
                 state->continuousSurface = packInput || plan->mode == RenderMode::VanillaClassicDx12;
                 state->lastEmptyModeCheck = qpcNow;
                 state->matchedPath.store({cam.worldEpoch, plan->mode});
@@ -1436,21 +1455,21 @@ struct D3d12RenderBridge::Impl {
             return;
         }
 
-        ID3D12GraphicsCommandList* injectedList{};
-        std::uint64_t nextFenceValue{};
-        bool recordedOk = false;
-        std::uint32_t packExportSerial{};
-        TerrainWork terrainWork = TerrainWork::None;
-
-        try {
             InternalScope scope;
             auto* state = observer;
+            auto& patched = state->patchedLists;
+            if (count == UINT_MAX) { origin(queue, count, lists); return; }
+
+            patched.resize(static_cast<std::size_t>(count) + 1);
+            const auto split = std::min<std::size_t>(plan->insertBeforeIndex, count);
+            std::copy_n(lists, split, patched.begin());
+            std::copy_n(lists + split, count - split, patched.begin() + split + 1);
             if (!state->gpu || state->gpu->queue.Get() != queue) {
                 ComPtr<ID3D12Device> device;
                 if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || FAILED(device->GetDeviceRemovedReason())) {
                     origin(queue,count,lists); return;
                 }
-                if (state->gpu && !state->gpu->drain()) { origin(queue,count,lists); return; }
+                if (state->gpu && !state->gpu->drain(false)) { origin(queue,count,lists); return; }
                 auto replacement = std::make_unique<GpuContext>();
                 replacement->initialize(queue);
                 replacement->tileGeneration = curTileGen;
@@ -1469,16 +1488,14 @@ struct D3d12RenderBridge::Impl {
                 ctx.lastSignalled = ctx.lastExecuted;
             }
             auto& slot = ctx.frames[ctx.nextFrame % kFrameSlots];
-            // The shaderpack consumer clears its input every submission. Skipping on a
-            // briefly busy allocator would expose sky for the entire distant terrain.
-            if (slot.fence > ctx.fence->GetCompletedValue() &&
-                (!packInput || !ctx.wait(slot.fence))) {
-                origin(queue, count, lists);
-                return;
-            }
             const auto completed = ctx.fence->GetCompletedValue();
             if (completed == UINT64_MAX) {
                 throw std::runtime_error("D3D12 device removed before LOD splice");
+            }
+
+            if (slot.fence > completed) {
+                origin(queue, count, lists);
+                return;
             }
             if (ctx.clearDepthSample && ctx.clearDepthFence <= completed) {
                 try {
@@ -1566,7 +1583,7 @@ struct D3d12RenderBridge::Impl {
                 if (packTranslucent) cmd->ClearRenderTargetView(packTranslucent->rtv->GetCPUDescriptorHandleForHeapStart(), empty, 0, nullptr);
                 terrainWork = TerrainWork::Clear;
             } else if (canDrawThisFrame) {
-                // Create non-owning host RTV view.
+
                 D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
                 rtvDesc.Format = plan->colorTarget.viewFormat;
                 rtvDesc.ViewDimension = plan->colorTarget.samples > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMS : D3D12_RTV_DIMENSION_TEXTURE2D;
@@ -1593,7 +1610,7 @@ struct D3d12RenderBridge::Impl {
                     att.hostDsv = dsvHandle;
                     att.hostDsvFormat = plan->depthTarget.viewFormat;
                 } else if (!packInput && plan->depthTarget.shaderReadable && plan->depthTarget.samples == 1) {
-                    // Classic / MSAA frames skip compute Hi-Z; Deferred HDR & Arke L1 get compute-readable SRV depth.
+
                     const bool wantComputeDepth = useV2ThisFrame && v2Opts.enableHiZ &&
                         plan->mode != RenderMode::VanillaClassicDx12;
                     depthSrvStateUsed = wantComputeDepth
@@ -1676,8 +1693,7 @@ struct D3d12RenderBridge::Impl {
                 view.clearDepthOnly = liveRadius > 0.0F;
                 view.scaledSceneDepth = plan->depthTarget.width != plan->colorTarget.width ||
                     plan->depthTarget.height != plan->colorTarget.height;
-                // Classic terrain already contains native fog at the end of its view range.
-                // Fade in the depth-tested LOD surface before that fog reaches the sky colour.
+
                 if (view.clearDepthOnly && plan->mode == RenderMode::VanillaClassicDx12 && std::isfinite(cam.renderDistance))
                     view.classicFogDistance = std::max(0.0F, cam.renderDistance);
                 if (view.clearDepthOnly && cam.distanceFogAtNativeEdge &&
@@ -1704,7 +1720,7 @@ struct D3d12RenderBridge::Impl {
                 view.rain = cam.rain;
 
                 if (useV2ThisFrame) {
-                    // 显式抓取才采集；只保留一份在途或待取的样本，不等待 GPU。
+
                     auto captureEpoch = cam.worldEpoch;
                     if (v2Opts.watchedNode && captureEpoch > 0 && !ctx.clearDepthSample &&
                         (ctx.clearCapture.counts.empty() || ctx.clearDepthEpoch != captureEpoch) &&
@@ -1724,7 +1740,7 @@ struct D3d12RenderBridge::Impl {
                                 DXGI_SAMPLE_DESC{4, plan->depthTarget.sampleQuality});
                             sample->prepareLodDepth(ctx.device.Get());
                             if (plan->colorState == D3D12_RESOURCE_STATE_RENDER_TARGET) {
-                                // 不支持的颜色附件不影响原版与 LOD 深度采集。
+
                                 try { sample->prepareColor(ctx.device.Get(), plan->colorTarget.resource, att.rtvFormat); }
                                 catch (const std::exception&) {}
                             }
@@ -1764,11 +1780,7 @@ struct D3d12RenderBridge::Impl {
             }
 
             check(cmd->Close(), "Close LOD command list");
-            injectedList = cmd;
-            slot.fence = nextFenceValue;
-            ++ctx.nextFrame;
-            ctx.lastExecuted = nextFenceValue;
-            recordedOk = true;
+            patched[split] = cmd;
 
             std::lock_guard lock(gate);
             if (packExportSerial &&
@@ -1792,6 +1804,7 @@ struct D3d12RenderBridge::Impl {
             state->continuousSurface = packInput || plan->mode == RenderMode::VanillaClassicDx12;
             state->vanillaMode = plan->mode == RenderMode::VanillaClassicDx12 || plan->mode == RenderMode::VanillaDeferredHdr;
             ++state->spliceCount;
+            recordedSlot = &slot;
         } catch (const std::exception& e) {
             auto* state = observer;
             InternalScope scope;
@@ -1815,15 +1828,13 @@ struct D3d12RenderBridge::Impl {
             if (auto* state = observer) state->fail("Unknown D3D12 render bridge error");
         }
 
-        if (recordedOk && injectedList) {
+        if (recordedSlot) {
             auto& patched = observer->patchedLists;
-            patched.clear();
-            patched.reserve(static_cast<std::size_t>(count) + 1);
-            const auto split = std::min<std::size_t>(plan->insertBeforeIndex, count);
-            patched.insert(patched.end(), lists, lists + split);
-            patched.push_back(injectedList);
-            patched.insert(patched.end(), lists + split, lists + count);
+            auto& ctx = *observer->gpu;
             origin(queue, static_cast<UINT>(patched.size()), patched.data());
+            recordedSlot->fence = nextFenceValue;
+            ++ctx.nextFrame;
+            ctx.lastExecuted = nextFenceValue;
             if (packInput) packInput->initialized.store(true);
             if (packTranslucent) packTranslucent->initialized.store(true);
             {
@@ -1932,7 +1943,7 @@ void setTerrainFog(render::FrameViewContext& view, const BridgeSettings& setting
     view.fogStart = settings.lodFogStart;
     view.fogEnd = settings.lodFogEnd;
     if (liveRadius <= 0.0F) return;
-    // Start the default veil just beyond native terrain; closer presets approach the seam gently.
+
     const float edge = std::max(64.0F, nativeDistance);
     view.fogStart = edge * (0.85F + 0.25F * settings.lodFogStart / 280.0F);
     view.fogEnd = std::max(view.fogStart + 64.0F, liveRadius * (settings.lodFogEnd / 2400.0F));
@@ -2240,6 +2251,12 @@ std::size_t D3d12RenderBridge::uploadedV2NodeCount() const noexcept {
     return impl_->v2Queue.uploadedNodeCount(impl_->requestedEpoch.load());
 }
 
+D3d12RenderBridge::HudUploadStats D3d12RenderBridge::hudUploadStats() const noexcept {
+    const auto upload = impl_->v2Queue.uploadFrameStats();
+    return {upload.submissionFence, upload.recordedBytes, upload.cpuMicros, upload.acceptedNodes,
+        upload.retriedNodes, impl_->v2Queue.pendingCount(), impl_->v2Queue.pendingFeedbackCount()};
+}
+
 bool D3d12RenderBridge::usingVanillaPipeline() const noexcept {
     return impl_->vanillaMode.load(std::memory_order_relaxed) && now()-impl_->lastSplice < impl_->frequency/2;
 }
@@ -2317,4 +2334,4 @@ std::string D3d12RenderBridge::diagnostics() const {
         static_cast<unsigned>(state.lastDepthViewFormat), state.lastDepthShaderReadable, state.lastHardwareDepth, depthProbe);
 }
 
-} // namespace horizon::rd::live
+}

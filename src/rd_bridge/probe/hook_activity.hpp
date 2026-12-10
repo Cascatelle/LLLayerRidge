@@ -5,8 +5,6 @@
 
 namespace horizon::rd::probe {
 
-// Includes the call through to the host and any nested detours on that thread.
-// Detachment checks the count while host threads are paused.
 struct HookActivity {
     struct alignas(64) Slot { std::atomic_uint count{}; };
     struct Counts {
@@ -33,4 +31,4 @@ struct HookActivity {
 
 inline HookActivity::Counts HookActivity::active{};
 
-} // namespace horizon::rd::probe
+}

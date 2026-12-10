@@ -6,7 +6,6 @@ namespace horizon::lod::detail {
 
 struct DecorBox { int x0, y0, z0, x1, y1, z1; };
 
-// Called only for isDecorBoxShape(). Ladder facing points away from its support.
 inline DecorBox decorBox(std::uint8_t shape) noexcept {
     switch (shape) {
     case kChestShape: return {1,0,1,15,14,15};
@@ -16,11 +15,10 @@ inline DecorBox decorBox(std::uint8_t shape) noexcept {
     case kLadderShape+1: return {0,0,0,16,16,2};
     case kLadderShape+2: return {14,0,0,16,16,16};
     case kLadderShape+3: return {0,0,0,2,16,16};
-    default: return {0,0,0,16,7,16}; // campfire, lit or extinguished
+    default: return {0,0,0,16,7,16};
     }
 }
 
-// The down face in Bedrock's campfire material is the plain log, without flames.
 inline void useUnlitLogs(MaterialStyle& style) {
     style.faces.fill(style.faces[2]);
     style.topLinear = style.sideLinear;
@@ -47,4 +45,4 @@ void forEachGateBox(std::uint8_t shape, Emit emit) {
     }
 }
 
-} // namespace horizon::lod::detail
+}

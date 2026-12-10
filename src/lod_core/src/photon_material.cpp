@@ -18,7 +18,7 @@ constexpr Rule rules[]{
 };
 
 std::string_view javaName(std::string_view name) noexcept {
-    // Bedrock's grass is the terrain block. Java's historical "grass" is short grass.
+
     if (name == "grass") return "grass_block";
     if (name == "tallgrass") return "short_grass";
     if (name == "double_plant") return "tall_grass";
@@ -40,10 +40,10 @@ std::string_view javaName(std::string_view name) noexcept {
     return name;
 }
 
-} // namespace
+}
 
 std::uint64_t photonMaterialFingerprint() noexcept {
-    // Regenerating the table also invalidates derived pages in customized builds.
+
     static constexpr auto hash = [] {
         std::uint64_t value = 14695981039346656037ULL;
         const auto add = [&](std::uint8_t byte) { value = (value ^ byte) * 1099511628211ULL; };
@@ -71,7 +71,7 @@ std::uint8_t photonMaterial(std::string_view material, std::uint8_t shape, std::
     if (name == "iron_block" || name == "gold_block" || name == "netherite_block") return 13;
     if (name == "seagrass" && (shape == kLowerSeagrassShape || shape == kUpperSeagrassShape))
         return shape == kUpperSeagrassShape ? 4 : 3;
-    // Water has its own signed payload; its header and vertex tint stay byte-identical.
+
     if (isWaterBlock(material)) return 0;
 
     const auto half = shape == 0xc1 || shape == kUpperSeagrassShape ? State::Upper : State::Lower;
@@ -89,4 +89,4 @@ std::uint8_t photonMaterial(std::string_view material, std::uint8_t shape, std::
     return isSingleFlower(material) ? 2 : 0;
 }
 
-} // namespace horizon::lod::v2
+}

@@ -17,7 +17,7 @@ using Json = nlohmann::json;
 std::string hex(Address value) { return std::format("0x{:X}", value); }
 
 std::string formatName(DXGI_FORMAT format) {
-    // DXGI names are used verbatim so the output can be compared with PIX and SDK headers.
+
     switch (format) {
 #define FORMAT(name) case DXGI_FORMAT_##name: return "DXGI_FORMAT_" #name
     FORMAT(UNKNOWN);
@@ -344,7 +344,7 @@ Json presentJson(const Capture& capture, const Present& boundary) {
         {"method", boundary.method}};
 }
 
-} // namespace
+}
 
 ModuleId Capture::moduleAt(Address caller) const noexcept {
     auto it = std::ranges::upper_bound(modules, caller, {}, &Module::base);
@@ -373,7 +373,7 @@ Recording* Capture::recording(Address ptr, Site site) {
 
 Pass* Capture::pass(Recording& recording, Kind kind, Site site, const Bindings& bindings) {
     auto& list = *recording.list;
-    // A closed recording may be submitted again until its next successful Reset.
+
     if (list.closeQpc != 0 || recording.submitted) return nullptr;
     if (!list.passes.empty() && !recording.breakPass) {
         auto& current = list.passes.back();
@@ -407,7 +407,7 @@ void Pass::countNativeCall(ModuleId module, bool indexed, bool dispatch) {
     if (kind != Kind::RenderPass) return;
     auto entry = std::ranges::find(nativeCalls, module, &ModuleCalls::module);
     if (entry == nativeCalls.end()) {
-        // Keep per-module attribution bounded even when injected callers span many modules.
+
         constexpr std::size_t maxModules = 16;
         if (nativeCalls.size() == maxModules) {
             entry = std::ranges::find(nativeCalls, ModuleId{}, &ModuleCalls::module);
@@ -525,4 +525,4 @@ void writeCapture(const Capture& capture) {
     }
 }
 
-} // namespace horizon::rd::probe::d3d12
+}

@@ -36,7 +36,7 @@ constexpr ShaderpackPayload shaderpackClearPayload(AttachmentName name, const fl
 }
 
 struct Attachment {
-    ID3D12Resource* resource{}; // Identity only in the planner. Never dereferenced here.
+    ID3D12Resource* resource{};
     std::uint64_t identity{};
     DXGI_FORMAT format{DXGI_FORMAT_UNKNOWN};
     DXGI_FORMAT viewFormat{DXGI_FORMAT_UNKNOWN};
@@ -53,13 +53,12 @@ struct PassSummary {
     std::array<Attachment, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> colors{};
     UINT colorCount{};
     Attachment depth;
-    bool hasDepthBinding{}; // Distinguishes an unknown descriptor from DSV = none.
+    bool hasDepthBinding{};
     UINT draws{};
     std::optional<float> clearDepth;
     std::shared_ptr<const CameraState> camera;
 };
 
-// The small tables used during command recording and planning keep their high-water capacity.
 template<class Key, class Value>
 class FlatTable {
     std::vector<std::pair<Key, Value>> entries_;
@@ -70,7 +69,7 @@ public:
         return std::find_if(begin(), end(), [&](const auto& entry) { return entry.first == key; });
     }
     Value& operator[](const Key& key) {
-        // Preserve the original ordered scene selection when two candidates tie.
+
         auto it = std::lower_bound(entries_.begin(), entries_.end(), key,
             [](const auto& entry, const Key& value) { return entry.first < value; });
         if (it == entries_.end() || it->first != key) it = entries_.emplace(it, key, Value{});
@@ -97,18 +96,18 @@ struct SplicePlannerScratch {
 
 struct CommandListSummary {
     std::vector<PassSummary> passes;
-    // A null value means a split barrier is pending or the whole-resource state is ambiguous.
+
     FlatTable<std::uint64_t, std::optional<D3D12_RESOURCE_STATES>> endStates;
     std::optional<Attachment> shaderpackTranslucent;
-    std::optional<Attachment> shaderpackInput; // Full-target clear with the Horizon protocol signature.
-    UINT resolvedHdrWidth{}, resolvedHdrHeight{}; // FP16 ray output transitioned from UAV to shader input.
+    std::optional<Attachment> shaderpackInput;
+    UINT resolvedHdrWidth{}, resolvedHdrHeight{};
     bool complete{true};
     bool suspendsRenderPass{};
     bool resumesRenderPass{};
 };
 
 struct SubmissionSummary {
-    // Positions remain identical to the original ExecuteCommandLists array.
+
     std::span<const CommandListSummary* const> lists;
     const void* swapChain{};
     std::optional<UINT> backBufferIndex;
@@ -131,4 +130,4 @@ struct SplicePlan {
     const SubmissionSummary& sub, UINT swapW, UINT swapH, bool allowLegacyComposite = true,
     bool allowArkeComposite = false, bool rayTraced = false, SplicePlannerScratch* scratch = nullptr);
 
-} // namespace horizon::rd::live
+}

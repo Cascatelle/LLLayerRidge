@@ -8,7 +8,6 @@
 
 namespace horizon::render::v2 {
 
-// b0 in the V2 composite shaders. Each pass uses its own fence-owned CBV slice.
 struct alignas(16) CompositeConstants {
     Matrix4 inverseSceneProjection{};
     Matrix4 inverseLodProjection{};
@@ -47,7 +46,7 @@ inline void setCompositeSun(CompositeConstants& c, const FrameViewContext& frame
         return;
     const auto [x, y, z] = frame.sunDirection;
     const float worldLength = std::sqrt(x*x + y*y + z*z);
-    // The adapter gives the Nether and End a below-horizon sun.
+
     if (!(y > 0 && worldLength > 0 && frame.rain < 1 && frame.skyLightScale > 0)) return;
     const auto& m = frame.view;
     std::array direction{x*m[0] + y*m[4] + z*m[8], x*m[1] + y*m[5] + z*m[9], x*m[2] + y*m[6] + z*m[10]};
@@ -62,4 +61,4 @@ inline void setCompositeSun(CompositeConstants& c, const FrameViewContext& frame
     c.shadowFlags = ultra ? 1u : 0u;
 }
 
-} // namespace horizon::render::v2
+}

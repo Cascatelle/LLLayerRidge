@@ -20,7 +20,6 @@ float source(uint2 p) {
     return d > maxHistoryDepth ? 0.0 : d;
 }
 
-// A group owns a 32x32 source footprint and all five of its first reductions.
 [numthreads(16,16,1)]
 void CSHiZTiles(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex) {
     uint2 xy = group.xy * 16u + local.xy;
@@ -42,8 +41,6 @@ void CSHiZTiles(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint l
     }
 }
 
-// Each remaining texel independently reduces its footprint in mip 4. No inter-group
-// synchronization or reads from mips being produced in this dispatch.
 [numthreads(64,1,1)]
 void CSHiZTail(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     uint index = group.x + 1024u * group.y;

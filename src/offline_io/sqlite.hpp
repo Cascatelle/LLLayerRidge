@@ -125,4 +125,4 @@ private:
     sqlite3* db_;
 };
 
-} // namespace horizon::offline_io
+}

@@ -8,8 +8,6 @@
 
 namespace horizon::rd::live {
 
-// 仅诊断。调用方保证 DSV 与 RGBA8 RTV 的采样布局一致、资源处于正确状态，
-// 清空颜色目标并在提交完成前保留管线和附件。不写入深度或模板。
 class ClearDepthProbe {
 public:
     ClearDepthProbe(ID3D12Device* device, DXGI_SAMPLE_DESC samples);
@@ -22,7 +20,6 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_;
 };
 
-// 单个在途样本。只在对应提交 fence 完成后读取或复用。
 class ClearDepthSample {
 public:
     ClearDepthSample(ID3D12Device* device, UINT width, UINT height, DXGI_SAMPLE_DESC samples);
@@ -54,4 +51,4 @@ private:
     std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, 2> lodLayouts_{};
 };
 
-} // namespace horizon::rd::live
+}

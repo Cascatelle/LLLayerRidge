@@ -54,10 +54,8 @@ inline bool isSingleSlab(std::string_view name) noexcept {
     return name.ends_with("_slab") && name.find("double") == name.npos;
 }
 
-// Zero is the historical full block. Slabs and snow store their lower/upper
-// planes in eighths. Stairs store the Bedrock direction and upside-down bit.
 inline bool isStairShape(std::uint8_t shape) noexcept { return (shape & 0xf8) == 0x80; }
-// Explicit Bedrock state is optional. Historical snapshots only have facing or a generic fence.
+
 inline bool hasStairCorner(unsigned shape) noexcept { return (shape >= 0x10 && shape < 0x30) || (shape & 0xf8) == 0xe8; }
 inline std::uint8_t stairCornerShape(unsigned facing, std::string_view corner) noexcept {
     constexpr std::array<std::string_view,5> names{"inner_left","inner_right","outer_left","outer_right","none"};
@@ -117,6 +115,30 @@ inline bool isFullBlockShape(std::uint8_t shape) noexcept {
 }
 inline std::uint8_t pillarShape(std::string_view axis) noexcept {
     return axis == "x" ? 0xe1 : axis == "z" ? 0xe2 : 0;
+}
+
+struct PillarFaceMap {
+    std::array<unsigned, 6> faces;
+    std::array<unsigned, 6> turns;
+};
+inline constexpr PillarFaceMap kPillarAlongX{{2, 3, 1, 0, 4, 5}, {1, 1, 1, 1, 3, 1}};
+inline constexpr PillarFaceMap kPillarAlongZ{{0, 1, 5, 4, 2, 3}, {1, 3, 0, 2, 2, 0}};
+inline constexpr std::uint8_t kPillarTurnShift = 29;
+inline constexpr std::uint32_t kPillarTurnMask = 3u << kPillarTurnShift;
+inline PillarFaceMap const* horizontalPillarMap(std::uint8_t shape) noexcept {
+    return shape == 0xe1 ? &kPillarAlongX : shape == 0xe2 ? &kPillarAlongZ : nullptr;
+}
+inline std::array<std::uint32_t, 6> horizontalPillarFaces(std::uint8_t shape,
+                                                          std::array<std::uint32_t, 6> const& faces) {
+    auto const* map = horizontalPillarMap(shape);
+    if (!map) return faces;
+    std::array<std::uint32_t, 6> result{};
+    for (unsigned d = 0; d < 6; ++d) {
+        const auto source = faces[map->faces[d]];
+        result[d] = source ? (source & ~kPillarTurnMask) |
+            (static_cast<std::uint32_t>(map->turns[d]) << kPillarTurnShift) : 0u;
+    }
+    return result;
 }
 
 inline bool isSingleFlower(std::string_view name) noexcept {
@@ -186,8 +208,8 @@ inline std::uint8_t gateShape(std::string_view facing, int legacy, bool open, bo
                     facing == "east" ? 3 : (legacy & 3);
     return static_cast<std::uint8_t>(kGateShape | dir | (open ? 4 : 0) | (inWall ? 8 : 0));
 }
-// Persistent shape bytes. A zero in an older node uses the material's default shape.
-constexpr std::uint8_t kLadderShape = 0x8c; // north, south, west, east (outward facing)
+
+constexpr std::uint8_t kLadderShape = 0x8c;
 constexpr std::uint8_t kChestShape = 0x95, kBedShape = 0x96, kLilyPadShape = 0x97;
 constexpr std::uint8_t kCampfireShape = 0x9e, kExtinguishedCampfireShape = 0x9f;
 
@@ -287,7 +309,7 @@ static_assert(sizeof(HeightSpan) == 12);
 
 struct SectionRange {
     std::int16_t first{};
-    std::int16_t last{}; // Inclusive.
+    std::int16_t last{};
 
     bool operator==(const SectionRange&) const = default;
 };
@@ -301,9 +323,8 @@ struct LodTile {
     std::int64_t worldEpoch{};
     std::vector<std::string> materialPalette{"minecraft:air"};
     std::vector<std::string> biomePalette{"minecraft:unknown"};
-    std::optional<SectionRange> sampledSections; // Complete coverage refers to this window when present.
+    std::optional<SectionRange> sampledSections;
 
-    // Column spans are sorted by y0 with half-open endpoints. Surface classes may overlap.
     [[nodiscard]] std::span<const HeightSpan> columnSpans(std::size_t column) const {
         const auto first = columnSpanOffset.at(column);
         const auto last = columnSpanOffset.at(column + 1);
@@ -340,7 +361,7 @@ struct SubChunkSnapshot {
     std::array<std::uint8_t, kSectionBlockCount> blockLight{};
     std::array<std::uint16_t, kSectionColumnCount> biomeIds{};
     std::vector<std::string> materialPalette{"minecraft:air"};
-    std::vector<std::uint8_t> materialShapes{0}; // Parallel to the palette when state is available.
+    std::vector<std::uint8_t> materialShapes{0};
     std::vector<std::string> biomePalette{"minecraft:unknown"};
 
     [[nodiscard]] static constexpr std::size_t blockIndex(
@@ -356,7 +377,7 @@ struct SubChunkSnapshot {
     return static_cast<std::int64_t>(kTileCols) << lod;
 }
 
-} // namespace horizon::lod
+}
 
 template <>
 struct std::hash<horizon::lod::TileKey> : horizon::lod::TileKeyHash {};

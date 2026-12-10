@@ -227,4 +227,4 @@ struct Capture {
 [[nodiscard]] nlohmann::json toJson(const Capture& capture, Qpc frequency);
 void writeCapture(const Capture& capture);
 
-} // namespace horizon::rd::probe::d3d12
+}

@@ -8,8 +8,6 @@
 
 namespace horizon::lod_storage::detail {
 
-// Both LMDBs index fixed-size node keys by (world, dimension, LOD, x, y, z).
-// A true visitor result erases the current record inside the caller's transaction.
 template<class Visitor, class Check>
 void visitDimension(MDB_txn* txn, MDB_dbi db, std::uint64_t world, int dimension,
                     std::uint8_t firstLod, Visitor visit, Check check) {
@@ -35,4 +33,4 @@ void visitDimension(MDB_txn* txn, MDB_dbi db, std::uint64_t world, int dimension
     }
 }
 
-} // namespace horizon::lod_storage::detail
+}

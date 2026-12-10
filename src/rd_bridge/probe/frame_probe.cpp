@@ -28,7 +28,7 @@ using Clock = std::chrono::steady_clock;
 template <class T, std::size_t Capacity>
 class Ring {
 public:
-    // Return true when this record displaced the oldest record.
+
     bool push(T record, std::size_t limit = Capacity) noexcept {
         const bool full = size_ == limit;
         if (full) {
@@ -231,7 +231,7 @@ void writeCapture(Capture& capture) {
         if (const auto module = GetModuleHandleW(L"WinPixGpuCapturer.dll")) {
             auto entry = GetProcAddress(module, "PIXGpuCaptureNextFrames");
             if (entry == nullptr) {
-                // PIX's inline pix3_win.h wrapper resolves this export with the same signature.
+
                 entry = GetProcAddress(module, "CaptureNextFrame");
             }
             const auto captureNext = std::bit_cast<PixCapture>(entry);
@@ -305,7 +305,7 @@ void writeCapture(Capture& capture) {
     }
 }
 
-} // namespace
+}
 
 struct FrameProbe::Impl {
     std::mutex mutex;
@@ -345,7 +345,7 @@ struct FrameProbe::Impl {
                 onError(message);
             }
         } catch (...) {
-            // Logging must not terminate the worker.
+
         }
     }
 
@@ -514,7 +514,7 @@ void FrameProbe::recordSubChunk(std::unique_ptr<SampledSubChunk> sample) noexcep
         ring.erase(*firstUnpopulated);
         ++state.evictedRecords;
     } else if (ring.size() == state.subChunkLimit && !incomingPopulated) {
-        return; // Prefer populated sections when the sample budget is full.
+        return;
     }
     if (ring.push(std::move(sample), state.subChunkLimit)) {
         ++state.evictedRecords;
@@ -556,4 +556,4 @@ std::string FrameProbe::requestCapture(std::string_view reason, const std::files
     return id;
 }
 
-} // namespace horizon::rd::probe
+}

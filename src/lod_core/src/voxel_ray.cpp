@@ -27,13 +27,12 @@ VoxelRayResult raycastVoxelNode(const VoxelNode& node, const VoxelRay& ray) {
     }
     const double worldPerT = std::sqrt(direction[0] * direction[0] + direction[1] * direction[1] +
                                        direction[2] * direction[2]);
-    // Plane numbers increase along the ray (including for negative directions).
+
     const auto planeT = [&](int axis, int plane) {
         const auto gridPlane = step[axis] > 0 ? plane : kNodeSide - plane;
         return (min[axis] + gridPlane * cellSize - ray.origin[axis]) / direction[axis];
     };
 
-    // Clip against the node's world-space AABB before visiting any cells.
     double t = 0;
     double exit = inf;
     for (int axis = 0; axis < 3; ++axis) {
@@ -45,7 +44,7 @@ VoxelRayResult raycastVoxelNode(const VoxelNode& node, const VoxelRay& ray) {
             exit = std::min(exit, planeT(axis, kNodeSide));
         }
     }
-    if (!(t < exit)) return {}; // No positive-length overlap (e.g. a grazing corner).
+    if (!(t < exit)) return {};
 
     std::array<int, 3> cell{}, normal{}, along{};
     std::array<double, 3> next{};
@@ -57,8 +56,7 @@ VoxelRayResult raycastVoxelNode(const VoxelNode& node, const VoxelRay& ray) {
             next[axis] = inf;
             continue;
         }
-        // Find the last plane at or before entry with the same crossing math as the DDA.
-        // This avoids picking a zero-length side cell due to rounding an entry point.
+
         int low = 0, high = kNodeSide;
         while (high - low > 1) {
             const int mid = (low + high) / 2;
@@ -92,7 +90,7 @@ VoxelRayResult raycastVoxelNode(const VoxelNode& node, const VoxelRay& ray) {
                 normal[axis] = -step[axis];
                 entered = true;
             }
-            // Skip equal-time planes together; only cells with an interval are visited.
+
             do {
                 cell[axis] += step[axis];
                 next[axis] = planeT(axis, ++along[axis] + 1);
@@ -101,4 +99,4 @@ VoxelRayResult raycastVoxelNode(const VoxelNode& node, const VoxelRay& ray) {
     }
 }
 
-} // namespace horizon::lod::v2
+}

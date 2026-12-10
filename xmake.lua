@@ -165,6 +165,11 @@ target("lod_engine_tests")
     add_files("tests/lod_engine/main.cpp")
 target_end()
 
+target("pre_generation_path_tests")
+    set_kind("binary")
+    add_files("tests/pre_generation/path_test.cpp")
+target_end()
+
 target("lod_shaders")
     set_kind("phony")
     set_default(false)
@@ -238,13 +243,13 @@ target_end()
 
 target("rd_bridge_live_tests")
     set_kind("binary")
-    add_deps("rd_bridge_live", "lod_render_d3d12", "lod_core")
+    add_deps("rd_bridge_live", "lod_render_d3d12", "lod_core", "lod_engine")
     add_syslinks("d3d12", "dxgi", "d3dcompiler")
     add_files("tests/rd_bridge_live/main.cpp", "src/mc_adapter/v26_60_9/client_config.cpp")
 target_end()
 
 target("lllayerridge")
-    local mod_version = "0.1.0"
+    local mod_version = "0.1.1"
     set_kind("shared")
     set_symbols("debug")
     set_enabled(has_config("with_bedrock"))

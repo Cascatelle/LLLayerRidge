@@ -43,23 +43,37 @@
 #include <vector>
 
 namespace horizon::render::v2 {
+
+namespace detail {
+
+[[nodiscard]] bool realNodeBlocksPrediction(lod::v2::NodeKey predicted, lod::v2::NodeKey real) noexcept {
+    if (predicted.worldHash != real.worldHash || predicted.dimension != real.dimension) return false;
+    while (predicted.lod < real.lod) predicted = lod::v2::parentOf(predicted);
+    while (real.lod < predicted.lod) real = lod::v2::parentOf(real);
+    return predicted == real;
+}
+
+}
+
 namespace {
 
 using Microsoft::WRL::ComPtr;
 using namespace DirectX;
 using namespace lod::v2;
 
-constexpr std::uint64_t kQuadBytes = sizeof(CompactQuad); // 8 bytes
-constexpr std::uint64_t kPageBytes = 4ULL * 1024ULL * 1024ULL; // 4 MiB logical page
-constexpr std::uint64_t kMaxMegaBufferBytes = 1024ULL * 1024ULL * 1024ULL; // 1 GiB single raw SRV cap
-constexpr UINT kHiZViews = 14; // A half-size 16384px D3D12 texture has at most 14 mips.
-constexpr UINT kAtlasPageCount = 32; // Full one-based 16-bit face ID range.
+constexpr std::uint64_t kQuadBytes = sizeof(CompactQuad);
+constexpr std::uint64_t kPageBytes = 4ULL * 1024ULL * 1024ULL;
+constexpr std::uint64_t kMaxMegaBufferBytes = 1024ULL * 1024ULL * 1024ULL;
+constexpr UINT kHiZViews = 14;
+constexpr UINT kAtlasPageCount = 32;
 constexpr UINT kAtlasPageSlices = 2048;
 constexpr UINT kMaxDescriptorsPerFrame = 192;
 constexpr UINT kTotalSrvHeapSize = kFrameRingCount * kMaxDescriptorsPerFrame;
 constexpr UINT kMaxIndirectPerChannel = 65536;
 constexpr UINT kMaxPageMissRequests = 512;
-constexpr UINT kTimestampCount = 5; // start, after Hi-Z/uploads, cull, geometry and composite
+constexpr UINT kFocusedPageMissRequests = 64;
+constexpr float kScopedProjectionScale = 3.0F;
+constexpr UINT kTimestampCount = 5;
 
 void check(HRESULT hr, std::string_view op) {
     if (FAILED(hr)) {
@@ -91,7 +105,7 @@ ComPtr<ID3D12Resource> makeBuffer(ID3D12Device* device, D3D12_HEAP_TYPE heapType
     desc.SampleDesc.Count = 1;
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     desc.Flags = flags;
-    // D3D12 buffers on DEFAULT heap always start in COMMON and implicitly promote on first use.
+
     const auto initialState = (heapType == D3D12_HEAP_TYPE_DEFAULT) ? D3D12_RESOURCE_STATE_COMMON : state;
     ComPtr<ID3D12Resource> res;
     const auto result = device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, initialState, nullptr,
@@ -162,9 +176,6 @@ Matrix4 storeMatrix(const XMMATRIX& src) {
     return dst;
 }
 
-// Cover the incoming screen edges even when the shaderpack sample and the
-// recorded pass are separated by a frame of camera rotation. Both projections
-// are camera-relative; translating the eye must not change the angular margin.
 std::array<float,2> legacyShaderpackGuard(const FrameViewContext& view, const Matrix4* previousView) {
     std::array<float,2> extent{1.06F, 1.06F};
     if (previousView) {
@@ -187,8 +198,7 @@ std::array<float,2> legacyShaderpackGuard(const FrameViewContext& view, const Ma
 }
 
 struct VoxyGuard {
-    // Extra NDC beyond left, right, bottom and top. Retain two intervals to cover
-    // a duplicate host pose, a missed sample or a mouse direction reversal.
+
     using Margins = std::array<float,4>;
     std::array<Margins,2> recent{};
     std::uint64_t identity{};
@@ -204,7 +214,7 @@ struct VoxyGuard {
         const auto include = [&](const Matrix4* pose, bool incoming) {
             if (!pose) return;
             const auto from = rotation(*pose), to = rotation(view.view);
-            // Ignore translation and roundoff on a still camera.
+
             bool moved{};
             for (unsigned c=0; c<3; ++c) for (unsigned r=0; r<3; ++r)
                 moved |= std::abs((*pose)[4*r+c]-view.view[4*r+c]) > 1e-5F;
@@ -234,7 +244,7 @@ struct VoxyGuard {
                                                 view.shaderpackUncertainView ? 0.06F : 0.0F}));
         recent[1] = recent[0];
         recent[0] = current;
-        // Map the whole off-centre interval [-1-low,1+high] back to clip [-w,w].
+
         for (unsigned c=0; c<2; ++c) {
             const float low = guard[2*c], high = guard[2*c+1];
             if (low == 0 && high == 0) continue;
@@ -245,11 +255,8 @@ struct VoxyGuard {
     }
 };
 
-// Extract 6 inward-pointing normalized frustum planes for row-vector mul(v, viewProj) with D3D Z in [0, 1].
-// Reverse-Z only swaps what 0 and w mean, so the six clip inequalities are identical; no mode flag is needed.
 std::array<std::array<float, 4>, 6> extractFrustumPlanes(const Matrix4& vp) {
-    // Row-major Matrix4: element (r, c) is vp[r*4 + c].
-    // Column c of VP is (vp[c], vp[4+c], vp[8+c], vp[12+c]).
+
     const auto col = [&](int c) -> std::array<float, 4> {
         return {vp[c], vp[4 + c], vp[8 + c], vp[12 + c]};
     };
@@ -267,18 +274,17 @@ std::array<std::array<float, 4>, 6> extractFrustumPlanes(const Matrix4& vp) {
     const auto sub = [&](const auto& a, const auto& b) {
         return norm({a[0] - b[0], a[1] - b[1], a[2] - b[2], a[3] - b[3]});
     };
-    // D3D clip volume: -w <= x <= w, -w <= y <= w, 0 <= z <= w.
+
     return {
-        add(c3, c0), // Left:   x + w >= 0
-        sub(c3, c0), // Right:  w - x >= 0
-        add(c3, c1), // Bottom: y + w >= 0
-        sub(c3, c1), // Top:    w - y >= 0
-        norm(c2),    // Z >= 0 (far in reverse-Z, near in standard-Z)
-        sub(c3, c2), // Z <= w (near in reverse-Z, far in standard-Z)
+        add(c3, c0),
+        sub(c3, c0),
+        add(c3, c1),
+        sub(c3, c1),
+        norm(c2),
+        sub(c3, c2),
     };
 }
 
-// GPU struct mirrors (must match HLSL shaders byte-for-byte).
 struct GpuNodeRecord {
     std::array<float, 4> originRelAndScale{};
     std::array<float, 4> boundsMinAndLod{};
@@ -319,9 +325,9 @@ struct GpuCullStats {
     std::array<std::uint32_t, 4> drawnQuads{};
     std::array<std::uint32_t, 10> selectedNodesByLod{};
     std::array<std::uint32_t, 2> selectedKeyFingerprint{};
-    std::uint32_t watchedFlags{}, watchedChildren{};
+    std::uint32_t watchedFlags{}, watchedChildren{}, focusedMissCount{};
 };
-static_assert(sizeof(GpuCullStats) == 112);
+static_assert(sizeof(GpuCullStats) == 116);
 
 struct alignas(256) CullConstants {
     Matrix4 hiZViewProj{};
@@ -334,7 +340,7 @@ struct alignas(256) CullConstants {
     std::uint32_t requestWindowSize{};
     std::uint32_t waitForFineCoverage{};
     std::uint32_t squareTerrainRadius{};
-    std::uint32_t traceSelectedKeys{};
+    std::uint32_t traceSelectedKeys{}, focusedRequestLimit{};
 };
 static_assert(sizeof(CullConstants) == 256);
 
@@ -410,7 +416,6 @@ struct DeferredResource {
     std::uint64_t fence{};
 };
 
-// Virtual branches connect resident descendants through evicted intermediate levels.
 struct SpatialLink {
     SpatialLink* parent{};
     std::array<SpatialLink*,8> children{};
@@ -444,8 +449,6 @@ struct ResidentNode {
     bool wasSubdivided{};
 };
 
-// These are the only view/option inputs baked into a node record. Normal
-// camera rotations change GPU frustum planes but not radial screen error.
 struct RecordInputs {
     std::array<double,3> eye;
     Matrix4 legacyClip;
@@ -455,7 +458,6 @@ struct RecordInputs {
     bool operator==(const RecordInputs&) const = default;
 };
 
-// A menu change can withdraw an opaque parent even when the camera is stationary.
 struct HistoryCut {
     float terrainRadius, maxRadius, subdivide, coarsen, detailDistance;
     bool waitForFineCoverage, projectedError;
@@ -483,6 +485,7 @@ struct FrameReadbackSlot {
     bool usedOpaqueHistory{};
     bool hasTimestamps{};
     bool traceSelectedKeys{}, retainCaptureStats{};
+    std::uint32_t focusedRequestLimit{};
     std::optional<std::array<std::int32_t, 5>> watchedNode;
 };
 
@@ -493,7 +496,7 @@ struct Surfaces {
     ComPtr<ID3D12Resource> lodColor;
     ComPtr<ID3D12Resource> lodDepth, opaqueHistory;
     ComPtr<ID3D12Resource> translucentDepth;
-    ComPtr<ID3D12Resource> sunMask; // R8: zero for sky/water, positive for an opaque caster
+    ComPtr<ID3D12Resource> sunMask;
     D3D12_RESOURCE_STATES sunMaskState{D3D12_RESOURCE_STATE_RENDER_TARGET};
     ComPtr<ID3D12Resource> hiZ;
     D3D12_RESOURCE_STATES lodColorState{D3D12_RESOURCE_STATE_COMMON};
@@ -501,7 +504,7 @@ struct Surfaces {
     D3D12_RESOURCE_STATES translucentDepthState{D3D12_RESOURCE_STATE_COMMON};
     D3D12_RESOURCE_STATES hiZState{};
     UINT baseWidth{}, baseHeight{}, tailGroups{};
-    ComPtr<ID3D12DescriptorHeap> depthViews; // mip UAVs, full pyramid SRV, previous depth SRV
+    ComPtr<ID3D12DescriptorHeap> depthViews;
 };
 
 struct CompositePsoKey {
@@ -516,7 +519,7 @@ struct CompositePsoKey {
     }
 };
 
-} // namespace
+}
 
 struct V2GpuRenderer::Impl {
     Impl(ID3D12Device* dev, RenderMode modeVal, std::uint64_t initialPoolBytes)
@@ -542,10 +545,8 @@ struct V2GpuRenderer::Impl {
         initMegaBuffer(alignedPool);
         initGpuBuffers();
 
-        // Initialize fallback style table (entry 0).
         styleDirty = true;
 
-        // Initialize query heap for GPU timing.
         D3D12_QUERY_HEAP_DESC qdesc{};
         qdesc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
         qdesc.Count = kTimestampCount * kFrameRingCount;
@@ -553,7 +554,6 @@ struct V2GpuRenderer::Impl {
             timestampsSupported = true;
         }
 
-        // Initialize frame ring readbacks & constant upload buffers.
         for (UINT i = 0; i < kFrameRingCount; ++i) {
             auto& slot = frames[i];
             slot.statsReadback = makeBuffer(device, D3D12_HEAP_TYPE_READBACK, sizeof(GpuCullStats),
@@ -573,7 +573,6 @@ struct V2GpuRenderer::Impl {
             check(slot.cbUpload->Map(0, nullptr, reinterpret_cast<void**>(&slot.cbMapped)), "Map frame CB");
         }
 
-
         refreshBudget(nullptr);
     }
 
@@ -587,7 +586,7 @@ struct V2GpuRenderer::Impl {
     }
 
     void createPipelines() {
-        // 1. Hi-Z Root Signature & PSOs
+
         {
             D3D12_DESCRIPTOR_RANGE srvRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
             D3D12_DESCRIPTOR_RANGE uavRange{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, kHiZViews, 0, 0, 0};
@@ -615,7 +614,6 @@ struct V2GpuRenderer::Impl {
             check(device->CreateComputePipelineState(&redDesc, IID_PPV_ARGS(hiZReducePso.GetAddressOf())), "HiZReducePSO");
         }
 
-        // 2. Select & Cull Root Signature & PSO
         {
             D3D12_DESCRIPTOR_RANGE srvRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3u, 0, 0, 0};
             D3D12_DESCRIPTOR_RANGE uavRange{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 7u, 0, 0, 0};
@@ -638,21 +636,20 @@ struct V2GpuRenderer::Impl {
             check(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(selectPso.GetAddressOf())), "SelectCullPSO");
         }
 
-        // 3. Quad Render Root Signature, Command Signature & Channel PSOs (LH + RH)
         {
             D3D12_DESCRIPTOR_RANGE srvRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4 + kAtlasPageCount, 0, 0, 0};
             std::array<D3D12_ROOT_PARAMETER, 4> params{};
             params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-            params[0].Constants = {0, 0, 2}; // b0: nodeSlot and firstQuad (ExecuteIndirect)
+            params[0].Constants = {0, 0, 2};
             params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
             params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-            params[1].Constants = {2, 0, 1}; // b2: channelIndex
+            params[1].Constants = {2, 0, 1};
             params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
             params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-            params[2].Descriptor = {1, 0}; // b1: FrameConstants
+            params[2].Descriptor = {1, 0};
             params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
             params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            params[3].DescriptorTable = {1, &srvRange}; // t0..t3
+            params[3].DescriptorTable = {1, &srvRange};
             params[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
             std::array<D3D12_STATIC_SAMPLER_DESC, 4> samplers{};
             for (UINT i = 0; i < samplers.size(); ++i) {
@@ -717,8 +714,7 @@ struct V2GpuRenderer::Impl {
                 desc.RasterizerState.DepthClipEnable = TRUE;
 
                 desc.DepthStencilState.DepthEnable = TRUE;
-                // Opaque, Cutout, and Water write Reverse-Z depth; Translucent tests depth without writing
-                // so stained glass never clips water behind it while writing SV_Target1 translucentDepth.
+
                 desc.DepthStencilState.DepthWriteMask = (ch == 3)
                     ? D3D12_DEPTH_WRITE_MASK_ZERO : D3D12_DEPTH_WRITE_MASK_ALL;
                 desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
@@ -763,7 +759,6 @@ struct V2GpuRenderer::Impl {
             }
         }
 
-        // 4. Composite Root Signature (matches lod_composite.hlsl)
         {
             D3D12_DESCRIPTOR_RANGE srvRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 8, 0, 0, 0};
             std::array<D3D12_ROOT_PARAMETER, 2> params{};
@@ -843,7 +838,7 @@ struct V2GpuRenderer::Impl {
         auto& rt0 = desc.BlendState.RenderTarget[0];
         rt0.BlendEnable = FALSE;
         rt0.LogicOp = D3D12_LOGIC_OP_NOOP;
-        // Water pass writes ONLY the blue channel so submerged bed color/normal/light/depth survive.
+
         rt0.RenderTargetWriteMask = (kind == 2) ? D3D12_COLOR_WRITE_ENABLE_BLUE : D3D12_COLOR_WRITE_ENABLE_ALL;
 
         desc.SampleMask = std::numeric_limits<UINT>::max();
@@ -868,13 +863,13 @@ struct V2GpuRenderer::Impl {
 
     std::uint32_t exportSerial{};
     float previousExportRadius{};
+
+    float referenceProjY{};
     std::array<float,4> timingPacket{};
     std::array<float,4> timingCamera{};
     VoxyGuard voxyGuard;
     std::uint64_t timingIdentity{}, timingFence{};
 
-    // Photon reports its own clock and mode. Never substitute presentation count:
-    // skipped exports, F9 and pack reloads can change the relative phase.
     std::array<float,3> voxyRaster(std::uint64_t identity, UINT width) const {
         const auto [serial, frame, mode, magic] = timingPacket;
         const float age = float(exportSerial + 1) - serial;
@@ -925,7 +920,7 @@ struct V2GpuRenderer::Impl {
         std::array<std::array<float,4>,7> header{};
         header[0][0] = radius;
         header[4][0] = materialIds ? 1.0F : 0.0F;
-        header[4][3] = -2048.0F; // Long-range water carries three bits of surface skylight.
+        header[4][3] = -2048.0F;
         if (translucent) {
             exportSerial = (exportSerial % 0x00ffffffu) + 1;
             header[4] = {2.0F, previousExportRadius > 0 ? previousExportRadius : radius,
@@ -935,8 +930,7 @@ struct V2GpuRenderer::Impl {
                          float(slot.cameraPosition[2]), -4098.0F};
             previousExportRadius = radius;
         }
-        // The reader transforms its current world ray into this recorded pass's clip X/Y/W.
-        // Nonnegative RGB and negative A keep metadata invisible to older surface/water readers.
+
         for (unsigned row = 1; row <= 3; ++row) {
             const unsigned col = row == 3 ? 3 : row - 1;
             unsigned signs{};
@@ -1055,6 +1049,8 @@ struct V2GpuRenderer::Impl {
             budgetInfo.poolTargetBytes = megaCapacityBytes;
             return false;
         }
+
+        deferredResources.push_back({megaBuffer, fence});
         if (megaBufferState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
             const auto b = transition(megaBuffer.Get(), megaBufferState, D3D12_RESOURCE_STATE_COPY_SOURCE);
             list->ResourceBarrier(1, &b);
@@ -1063,7 +1059,6 @@ struct V2GpuRenderer::Impl {
         list->CopyBufferRegion(nextBuf.Get(), 0, megaBuffer.Get(), 0, megaCapacityBytes);
         const auto oldQuads = static_cast<std::uint32_t>(megaCapacityBytes / kQuadBytes);
         const auto newQuads = static_cast<std::uint32_t>(grown / kQuadBytes);
-        deferredResources.push_back({std::move(megaBuffer), fence});
         megaBuffer = std::move(nextBuf);
         megaBufferState = D3D12_RESOURCE_STATE_COPY_DEST;
         megaCapacityBytes = grown;
@@ -1086,7 +1081,7 @@ struct V2GpuRenderer::Impl {
 
     SpatialLink& spatialLink(const NodeKey& key) {
         auto [it, inserted] = links.try_emplace(key);
-        auto& link = it->second; // References survive unordered_map rehash.
+        auto& link = it->second;
         if (inserted && key.lod < kV2MaxLod) {
             link.parent = &spatialLink(parentOf(key));
             link.octant = octantOf(key.x,key.y,key.z);
@@ -1112,7 +1107,6 @@ struct V2GpuRenderer::Impl {
         if (epoch != worldEpoch || !list) return false;
         latestSubmission = std::max(latestSubmission, submissionFence);
 
-        // Allocate or reuse resident slot.
         std::uint32_t slotIdx = 0;
         bool isNew = false;
         if (const auto it = keyToSlot.find(mesh.key); it != keyToSlot.end()) {
@@ -1153,8 +1147,6 @@ struct V2GpuRenderer::Impl {
             }
             offset = *alloc;
 
-            // Upload packed quads via staging buffer; rollback the fresh span if staging fails
-            // so an existing active node remains completely untouched.
             const std::uint64_t uploadBytes = static_cast<std::uint64_t>(slots) * kQuadBytes;
             UploadSlice staging;
             try {
@@ -1197,8 +1189,7 @@ struct V2GpuRenderer::Impl {
         }
 
         auto& node = resident[slotIdx];
-        // A failed replacement must leave the old draw ranges live. Retire them only
-        // after recording the replacement upload successfully.
+
         if (node.active) retireQuads(node, submissionFence);
         if (!node.active) ++megaStats.residentNodes;
         reusableDepth = false;
@@ -1213,8 +1204,7 @@ struct V2GpuRenderer::Impl {
         node.keyHash = static_cast<UINT>(NodeKeyHash{}(mesh.key));
         node.revision = mesh.revision;
         node.childMask = mesh.childMask;
-        // In a partially populated octree an emitted cluster can extend into an octant
-        // outside the saved child mask. Keep drawing it and ask for its own replacement.
+
         if (mesh.key.lod && mesh.childMask) {
             for (unsigned oct = 0; oct < 8; ++oct)
                 for (std::size_t ch = 0; ch < kChannelCount; ++ch)
@@ -1278,11 +1268,13 @@ struct V2GpuRenderer::Impl {
         links.clear();
         ++slotGeneration;
         freeNodeSlots.clear();
+        requestWindowCursor = 0;
+        lastRequestWindowLimit = kMaxPageMissRequests;
         megaStats.residentNodes = 0;
         hasPrevFrameDepth = false;
     }
 
-    BudgetFeedback refreshBudget(ID3D12CommandQueue* /*queue*/) {
+    BudgetFeedback refreshBudget(ID3D12CommandQueue* ) {
         BudgetFeedback info{};
         if (simulatedBudgetBytes) {
             info.simulated = true;
@@ -1302,7 +1294,7 @@ struct V2GpuRenderer::Impl {
                 info.localBudgetBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
             }
         }
-        // Reserve host headroom first, then apply the selected share of the remaining budget.
+
         const std::uint64_t hostHeadroom = std::min<std::uint64_t>(info.localBudgetBytes / 3ULL,
                                                                    512ULL * 1024ULL * 1024ULL);
         const std::uint64_t usable = info.localBudgetBytes > hostHeadroom
@@ -1318,7 +1310,7 @@ struct V2GpuRenderer::Impl {
         } else if (budgetMode == VramBudgetMode::Ultra) {
             target = usable - usable / 5;
             pressureStart = 0.90;
-            // Growth temporarily holds both buffers until a GPU fence completes.
+
             const auto freeBytes = info.localBudgetBytes - std::min(info.localBudgetBytes, info.localUsageBytes);
             target = std::min(target, std::max(megaCapacityBytes, freeBytes));
         }
@@ -1335,7 +1327,7 @@ struct V2GpuRenderer::Impl {
         const double pressure = std::max(usageRatio, globalPressure);
         if (pressure > pressureStart) {
             info.underPressure = true;
-            // Smoothly relax distant subdivision error threshold up to 4x while keeping coarse coverage intact.
+
             info.errorScale = static_cast<float>(1.0 + std::clamp((pressure - pressureStart) / (1.0 - pressureStart), 0.0, 1.0) * 3.0);
         } else {
             info.underPressure = false;
@@ -1387,12 +1379,15 @@ struct V2GpuRenderer::Impl {
             if (!exportOnly && !surfaces.lodColor) ensureCompositeSurfaces(width, height);
             return;
         }
-        if (surfaces.lodColor) deferredResources.push_back({std::move(surfaces.lodColor), fence});
-        if (surfaces.lodDepth) deferredResources.push_back({std::move(surfaces.lodDepth), fence});
-        if (surfaces.translucentDepth) deferredResources.push_back({std::move(surfaces.translucentDepth), fence});
-        if (surfaces.sunMask) deferredResources.push_back({std::move(surfaces.sunMask), fence});
-        if (surfaces.opaqueHistory) deferredResources.push_back({std::move(surfaces.opaqueHistory), fence});
-        if (surfaces.hiZ) deferredResources.push_back({std::move(surfaces.hiZ), fence});
+        const auto retain = [&](const ComPtr<ID3D12Resource>& surface) {
+            if (surface) deferredResources.push_back({surface, fence});
+        };
+        retain(surfaces.lodColor);
+        retain(surfaces.lodDepth);
+        retain(surfaces.translucentDepth);
+        retain(surfaces.sunMask);
+        retain(surfaces.opaqueHistory);
+        retain(surfaces.hiZ);
         surfaces = {};
         surfaces.width = width;
         surfaces.height = height;
@@ -1405,7 +1400,7 @@ struct V2GpuRenderer::Impl {
         if (!exportOnly) ensureCompositeSurfaces(width, height);
         D3D12_CLEAR_VALUE depthClear{};
         depthClear.Format = DXGI_FORMAT_D32_FLOAT;
-        depthClear.DepthStencil.Depth = 0.0F; // Reverse-Z clear = 0.0
+        depthClear.DepthStencil.Depth = 0.0F;
         surfaces.lodDepth = makeTexture2D(device, width, height, DXGI_FORMAT_R32_TYPELESS,
                                           D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
                                           D3D12_RESOURCE_STATE_DEPTH_WRITE, &depthClear);
@@ -1453,12 +1448,9 @@ struct V2GpuRenderer::Impl {
     std::uint64_t uploadCapacity{}, uploadHead{}, uploadTail{};
     std::deque<UploadRange> uploadRanges;
 
-    // Monotonic byte cursors distinguish a full ring from an empty one. Never wrap
-    // a single CopyBufferRegion across the end of the physical allocation.
     UploadSlice stage(std::uint64_t bytes, std::uint64_t fence, std::uint64_t alignment = 16) {
         const auto align = [alignment](std::uint64_t value) { return (value + alignment - 1) & ~(alignment - 1); };
-        // Large atlas pages are one-time transfers. Keep their staging fence-owned
-        // instead of growing the permanent per-frame ring to the size of the pack.
+
         if (alignment == D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT && bytes > (8u << 20)) {
             auto page = makeBuffer(device, D3D12_HEAP_TYPE_UPLOAD, bytes, D3D12_RESOURCE_STATE_GENERIC_READ);
             void* mapped{};
@@ -1559,8 +1551,9 @@ struct V2GpuRenderer::Impl {
                 if (face && face <= count) meta[face - 1][1] = dense;
             uploadTable(list, fence, atlasBuffer, metaCapacity, meta.data(), meta.size() * sizeof(meta[0]),
                         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            for (auto& page : atlasPages)
-                if (page) deferredResources.push_back({std::move(page), fence});
+            for (const auto& page : atlasPages)
+                if (page) deferredResources.push_back({page, fence});
+            atlasPages = {};
             for (UINT first = 0; first < count; first += kAtlasPageSlices) {
                 const UINT slices = std::min(kAtlasPageSlices, count - first);
                 auto& page = atlasPages[first / kAtlasPageSlices];
@@ -1614,15 +1607,12 @@ struct V2GpuRenderer::Impl {
         }
     }
 
-    // Slot ownership, coverage and quad ranges only change when a resident mesh changes.
     void rebuildNodeHierarchy(ID3D12GraphicsCommandList* list, const V2PassOptions& options, std::uint64_t fence) {
         const auto count = resident.size();
         records.assign(std::max<std::size_t>(1, count), {});
         std::vector<ClusterRanges> clusters;
         maxChannelDraws.fill(0);
-        // Evaluate each resident subtree once, independent of upload/slot order. A
-        // meshless interior can replace the parent only if all required octants
-        // have coverage; a zero-quad unknown leaf is still not coverage.
+
         constexpr int kUncomputed = -1;
         std::vector<int> readyMasks(options.enableLodSelection ? count : 0, kUncomputed);
         const auto readyChildren = [&](auto&& self, std::size_t slot) -> std::uint8_t {
@@ -1636,9 +1626,9 @@ struct V2GpuRenderer::Impl {
                     const auto* childLink = node.link->children[oct];
                     if (!childLink || childLink->slot == UINT_MAX) continue;
                     const auto& child = resident[childLink->slot];
-                    // 未知不是空气；但父网格在此区没有任何面，不会因退场撤掉该区覆盖。
+
                     const bool noParentFaces = node.quadCapacity != 0 && !(node.faceOctants & (1u << oct));
-                    // A coarse cell built from incomplete samples cannot certify the missing child surface.
+
                     const bool uncertainParent = (node.uncertainOctants & (1u << oct)) != 0;
                     const bool drawableReplacement = child.quadCapacity != 0 &&
                         (!child.hasUnobservedBoundary || noParentFaces || uncertainParent);
@@ -1660,8 +1650,7 @@ struct V2GpuRenderer::Impl {
 
             std::uint32_t parentSlot = 0xFFFFFFFFU;
             std::uint32_t parentOctantMask = 0;
-            // A streaming eviction may leave a leaf and its covering grandparent resident.
-            // Connect them so the fallback and the leaf cannot both draw the same surface.
+
             for (auto* branch = node.link; branch->parent; branch = branch->parent) {
                 const auto slot = branch->parent->slot;
                 if (slot == UINT_MAX) continue;
@@ -1688,8 +1677,6 @@ struct V2GpuRenderer::Impl {
                     for (std::size_t ch = 0; ch < kChannelCount; ++ch) ranges[oct][ch] = node.octantStarts[ch][oct];
             }
 
-            // A whole page emits one command per nonempty channel. A partial page can emit
-            // one per octant, and every emitted range contains at least one quad.
             const UINT maxRanges = r.clusterIndex == UINT_MAX ? 1U : 8U;
             for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
                 maxChannelDraws[ch] = std::min(kMaxIndirectPerChannel,
@@ -1700,7 +1687,7 @@ struct V2GpuRenderer::Impl {
                 (parentOctantMask << 16U) | (static_cast<std::uint32_t>(node.faceOctants) << 24U);
             r.hierarchy[2] = parentSlot;
         }
-        // Only clustered parents need ranges. Leaves and camera motion do not add table traffic.
+
         if (clusters.empty()) clusters.emplace_back();
         uploadTable(list, fence, clusterBuffer, clusterCapacity, clusters.data(),
                     clusters.size() * sizeof(ClusterRanges), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -1727,15 +1714,19 @@ struct V2GpuRenderer::Impl {
         const float projX = std::abs(view.lodProjReverseZ[0]);
         const float projY = std::abs(view.lodProjReverseZ[5]);
         const float focalLengthPx = projY * view.viewport.Height * 0.5F;
-        // 按视口角落的斜距/轴深比估算像素误差，不让同一地形因转头而换级。
+
         const float edgeX = (1.0F + std::abs(view.lodProjReverseZ[8])) / std::max(projX, 0.01F);
         const float edgeY = (1.0F + std::abs(view.lodProjReverseZ[9])) / std::max(projY, 0.01F);
         const float screenErrorScale = 1.0F + edgeX * edgeX + edgeY * edgeY;
         Matrix4 legacyClip{};
         if (options.debugLegacyProjectedError) legacyClip = storeMatrix(XMMatrixMultiply(
             loadMatrix(view.view), loadMatrix(view.lodProjReverseZ)));
-        const float effSubdivide = options.subdividePxSq * budgetInfo.errorScale;
-        const float effCoarsen = options.coarsenPxSq * budgetInfo.errorScale;
+
+        if (referenceProjY <= 0.0F) referenceProjY = projY;
+        const float fovRatio = referenceProjY / std::max(projY, 0.05F);
+        const float fovScaleSq = std::clamp(fovRatio * fovRatio, 0.05F, 8.0F);
+        const float effSubdivide = options.subdividePxSq * budgetInfo.errorScale * fovScaleSq;
+        const float effCoarsen = options.coarsenPxSq * budgetInfo.errorScale * fovScaleSq;
         const RecordInputs inputs{view.cameraPosDouble,legacyClip,focalLengthPx,screenErrorScale,effSubdivide,
             effCoarsen,options.blockDetailDistance,options.debugLegacyProjectedError,options.traceSelectedKeys,options.watchedNode};
         if (lastRecordInputs == inputs && !traceCut) return;
@@ -1764,13 +1755,13 @@ struct V2GpuRenderer::Impl {
                 relY + static_cast<float>(node.maxCell[1]) * scale,
                 relZ + static_cast<float>(node.maxCell[2]) * scale,
             };
-            // 用相机到包围盒的距离，避免原地转头触发细分；CPU 与 GPU 共用同一个误差值。
+
             float distanceSq = 0.0F;
             for (std::size_t axis = 0; axis < 3; ++axis) {
                 const float nearest = std::clamp(0.0F, r.boundsMinAndLod[axis], r.boundsMaxAndErrorPxSq[axis]);
                 distanceSq += nearest * nearest;
             }
-            const float errorNumerator = scale * focalLengthPx; // 几何误差为 2^LOD 方块。
+            const float errorNumerator = scale * focalLengthPx;
             float radialErrPxSq = screenErrorScale * errorNumerator * errorNumerator / std::max(1.0F, distanceSq);
             if (options.debugLegacyProjectedError) {
                 float closestW = legacyClip[15];
@@ -1781,8 +1772,7 @@ struct V2GpuRenderer::Impl {
                 const float pixels = errorNumerator / std::max(1.0F, closestW);
                 radialErrPxSq = pixels * pixels;
             }
-            // A normal view should already resolve the cached shore before the player zooms.
-            // Pages containing water and land need finer sampling where coarse cells move the bank.
+
             if (options.blockDetailDistance > 0.0F && !options.debugLegacyProjectedError) {
                 const bool shoreline = node.channelCounts[2] && (node.channelCounts[0] || node.channelCounts[1]);
                 const float reach = options.blockDetailDistance * (shoreline && node.key.lod <= 2 ? 1.25F : 1.0F);
@@ -1791,15 +1781,16 @@ struct V2GpuRenderer::Impl {
             }
             r.boundsMaxAndErrorPxSq[3] = radialErrPxSq;
 
-            // 无可绘制的回退面不挡住已就绪的后代；缺页优先级仍使用实际误差。
             const auto readyMask = (r.hierarchy[1] >> 8U) & 255U;
             const bool noFallback = !node.knownEmpty && node.quadCapacity == 0;
             const bool coveredSubtree = node.childMask && (readyMask & node.childMask) == node.childMask;
             const bool refineIncomplete = node.hasUnobservedBoundary && coveredSubtree;
             const bool wasSubdivided = node.wasSubdivided;
             const float thresh = wasSubdivided ? effCoarsen : effSubdivide;
+
+            const bool refineWanted = refineIncomplete && radialErrPxSq > thresh;
             node.wasSubdivided = options.enableLodSelection && node.key.lod > 0 && node.childMask != 0 &&
-                (noFallback || refineIncomplete || radialErrPxSq > thresh) && coveredSubtree;
+                (noFallback || refineWanted || radialErrPxSq > thresh) && coveredSubtree;
 
             hysteresisChanged |= wasSubdivided != node.wasSubdivided;
             std::uint32_t flags = 1U;
@@ -1817,7 +1808,7 @@ struct V2GpuRenderer::Impl {
                     while (branch.lod + 1 < target[1]) branch = parentOf(branch);
                     const auto parent = parentOf(branch);
                     if (parent.x == target[2] && parent.y == target[3] && parent.z == target[4]) {
-                        // 按空间键归属，不依赖中间页驻留。保留直接子页与更细后代的区别。
+
                         const unsigned shift = branch.lod == node.key.lod ? 8u : 16u;
                         flags |= 1u << (shift + octantOf(branch.x, branch.y, branch.z));
                     }
@@ -1883,7 +1874,7 @@ struct V2GpuRenderer::Impl {
 
         if (hysteresisChanged) {
             reusableDepth = false;
-            lastRecordInputs.reset(); // The next record must see the new "was subdivided" state.
+            lastRecordInputs.reset();
         } else lastRecordInputs = inputs;
         uploadTable(list, fence, nodeBuffer, nodeBufferCapacity, records.data(),
                     records.size() * sizeof(GpuNodeRecord), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -1942,7 +1933,6 @@ struct V2GpuRenderer::Impl {
             list->EndQuery(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 0);
         }
 
-        // 兼容合成按水平正方形裁剪；选层阶段不能先裁掉对角区域。
         const bool squareTerrainRadius = !attachments.shaderpackTarget && options.compositeToHost &&
             attachments.rtvFormat != DXGI_FORMAT_UNKNOWN && view.terrainRadius > 0.0F;
         uploadNodeRecords(list, view, options, fence, frameSlot, squareTerrainRadius);
@@ -1965,7 +1955,6 @@ struct V2GpuRenderer::Impl {
         ID3D12DescriptorHeap* heaps[]{srvHeap.Get()};
         list->SetDescriptorHeaps(1, heaps);
 
-        // Compute current camera viewProj (Reverse-Z for LOD draw).
         const XMMATRIX viewMat = loadMatrix(view.view);
         auto lodProjection = view.lodProjReverseZ;
         const bool timedVoxy = attachments.shaderpackTarget && attachments.shaderpackTranslucentTarget &&
@@ -1976,7 +1965,7 @@ struct V2GpuRenderer::Impl {
             raster = voxyRaster(attachments.shaderpackIdentity, width);
         }
         if (attachments.shaderpackTarget) {
-            // 给光影重投影留出边缘余量；裁剪、绘制和投影帧头使用同一个矩阵。
+
             const auto* previous = hasPrevFrameDepth ? &prevView : nullptr;
             std::array<float,2> guardScale{1,1};
             if (timedVoxy) {
@@ -2000,10 +1989,9 @@ struct V2GpuRenderer::Impl {
         const Matrix4 lodViewProj = storeMatrix(XMMatrixMultiply(viewMat, lodProj));
         const Matrix4 sceneViewProj = storeMatrix(XMMatrixMultiply(viewMat, loadMatrix(view.proj)));
 
-        // Determine Hi-Z depth source & detect camera teleport / fast turn for prev-frame LOD depth safety.
         const bool hasTranslucent = maxChannelDraws[3] != 0;
         const bool exportingShaderpack = (attachments.shaderpackTarget != nullptr);
-        // Smaller targets cannot advertise the material format in header texel (4,0).
+
         const bool dualExport = exportingShaderpack && attachments.shaderpackTranslucentTarget && attachments.shaderpackTranslucentRtv.ptr;
         const bool exportMaterialIds = exportingShaderpack && (dualExport || attachments.shaderpackMaterialIds) &&
                                        attachments.shaderpackTarget->GetDesc().Width >= 5;
@@ -2032,17 +2020,15 @@ struct V2GpuRenderer::Impl {
         const bool hiZIsReverseZ = hostDepthUsable ? view.sceneDepthIsReverseZ : true;
         const auto hiZViewProj = hostDepthUsable ? sceneViewProj :
             historyProjection(prevLodViewProj, view.cameraPosDouble, prevCameraPos);
-        // During translation a close occluder can move many pixels by parallax. Reject
-        // depths nearer than 32 blocks and widen the tested footprint by that worst-case shift.
+
         const float motion = prevDepthUsable ? moved : 0.f;
         const float minAxisDepth = 32.f;
         const float clipW = std::copysign(minAxisDepth, prevProjection[11]);
         const float maxDepth = motion > 0.f ? (clipW * prevProjection[10] + prevProjection[14]) /
             (clipW * prevProjection[11] + prevProjection[15]) : 1.f;
 
-        // 1. Build Hi-Z Pyramid (if enabled and depth source is valid)
         if (runHiZ) {
-            // Prepare mip 0 source SRV.
+
             const UINT srcSrvIdx = allocDesc(1);
             std::array<D3D12_RESOURCE_BARRIER,2> beginBuild{};
             UINT barriers = 0;
@@ -2089,7 +2075,6 @@ struct V2GpuRenderer::Impl {
             list->EndQuery(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 1);
         }
 
-        // 2. Zero drawCounts and cullStats buffers before Compute Select & Cull.
         {
             std::vector<D3D12_RESOURCE_BARRIER> bars;
             if (drawCountsState != D3D12_RESOURCE_STATE_COPY_DEST) {
@@ -2124,12 +2109,10 @@ struct V2GpuRenderer::Impl {
             list->ResourceBarrier(static_cast<UINT>(bars.size()), bars.data());
         }
 
-        // Write CullConstants & DrawFrameConstants into frame ring CB upload buffer.
         CullConstants cullCb{};
         cullCb.hiZViewProj = hiZViewProj;
         cullCb.frustumPlanes = extractFrustumPlanes(lodViewProj);
-        // A sideways translation has no vertical parallax. Bound each axis
-        // separately using the translation in homogeneous clip coordinates.
+
         const float dw = std::abs(hiZViewProj[15] - prevLodViewProj[15]);
         const auto margin = [&](UINT axis, UINT size) {
             if (!prevDepthUsable) return 0.f;
@@ -2155,9 +2138,14 @@ struct V2GpuRenderer::Impl {
             static_cast<std::uint32_t>(worldEpoch & 0xFFFFFFFFLL),
             options.enableLodSelection ? 1U : 0U,
         };
-        // 每帧轮转缺页配额，持续未满足的节点不能堵住其余节点。
+
         const auto nodeCount = cullCb.configFlags[0];
-        cullCb.requestWindowSize = std::min(nodeCount, kMaxPageMissRequests);
+
+        cullCb.focusedRequestLimit = nodeCount > kMaxPageMissRequests &&
+            std::abs(view.proj[5]) > kScopedProjectionScale ? kFocusedPageMissRequests : 0;
+        frameSlot.focusedRequestLimit = cullCb.focusedRequestLimit;
+        lastRequestWindowLimit = kMaxPageMissRequests - cullCb.focusedRequestLimit;
+        cullCb.requestWindowSize = std::min(nodeCount, lastRequestWindowLimit);
         cullCb.waitForFineCoverage = options.waitForFineCoverage ? 1u : 0u;
         cullCb.squareTerrainRadius = squareTerrainRadius ? 1u : 0u;
         cullCb.traceSelectedKeys = options.traceSelectedKeys ? 1u : 0u;
@@ -2197,7 +2185,6 @@ struct V2GpuRenderer::Impl {
         drawCb.shaderpackRadius = view.terrainRadius > 0.0F ? view.terrainRadius : options.maxRadiusBlocks;
         std::memcpy(frameSlot.cbMapped + sizeof(CullConstants), &drawCb, sizeof(drawCb));
 
-        // Bind select/cull descriptors (t0=nodes, t1=Hi-Z, t2=octant ranges, u0..u6).
         const UINT selSrvIdx = allocDesc(3);
         {
             D3D12_SHADER_RESOURCE_VIEW_DESC nSrv{};
@@ -2271,7 +2258,6 @@ struct V2GpuRenderer::Impl {
             list->EndQuery(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 2);
         }
 
-        // Transition indirect argument/count buffers -> INDIRECT_ARGUMENT and readbacks -> COPY_SOURCE.
         {
             std::vector<D3D12_RESOURCE_BARRIER> bars;
             for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
@@ -2305,12 +2291,10 @@ struct V2GpuRenderer::Impl {
             list->ResourceBarrier(static_cast<UINT>(bars.size()), bars.data());
         }
 
-        // Copy CullStats and PageRequests to readback buffers.
         list->CopyBufferRegion(frameSlot.statsReadback.Get(), 0, cullStatsBuffer.Get(), 0, sizeof(GpuCullStats));
         list->CopyBufferRegion(frameSlot.requestsReadback.Get(), 0, pageRequestsBuffer.Get(), 0,
                                sizeof(GpuPageMissRequest) * kMaxPageMissRequests);
 
-        // 3. Per-Channel ExecuteIndirect Vertex Pulling Draw Pass!
         CompositeConstants comp{};
         if (!exportingShaderpack && options.compositeToHost && attachments.rtvFormat != DXGI_FORMAT_UNKNOWN)
             setCompositeSun(comp, view, view.activeRenderMode.value_or(mode), options.quality.sunShadows);
@@ -2356,7 +2340,7 @@ struct V2GpuRenderer::Impl {
             for (UINT q = 0; q < capacity; ++q)
                 for (UINT corner : order) *indices++ = 4 * q + corner;
             auto buffer = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COPY_DEST);
-            if (indexBuffer) deferredResources.push_back({std::move(indexBuffer), fence});
+            if (indexBuffer) deferredResources.push_back({indexBuffer, fence});
             indexBuffer = std::move(buffer);
             indexCapacity = capacity;
             list->CopyBufferRegion(indexBuffer.Get(), 0, upload.resource, upload.offset, bytes);
@@ -2420,8 +2404,6 @@ struct V2GpuRenderer::Impl {
             }
         };
 
-        // Water and alpha-tested geometry cannot certify coverage in the next frame.
-        // Preserve just opaque depth when a later channel will write the same DSV.
         savedOpaqueCopy = canSaveDepth && !resident.empty() &&
             (maxChannelDraws[1] || maxChannelDraws[2] || (exportingShaderpack && maxChannelDraws[3]));
         const auto preserveOpaque = [&] {
@@ -2455,25 +2437,25 @@ struct V2GpuRenderer::Impl {
         prevProjection = view.lodProjReverseZ;
         prevLodViewProj = lodViewProj;
         if (raster[0] != 1.f) {
-            // Map the scaled, bottom-aligned TAAU viewport into full texture coordinates.
+
             for (UINT row = 0; row < 4; ++row)
                 for (UINT col = 0; col < 2; ++col)
                     prevLodViewProj[4*row+col] = raster[0]*lodViewProj[4*row+col] + (raster[0]-1.f)*lodViewProj[4*row+3];
         }
         if (exportingShaderpack) {
-            // v1 overlays the water word on the bed. v2 switches RTVs after cutout and retains both layers.
+
             list->OMSetRenderTargets(1, &attachments.rtv, FALSE, &dsv);
             if (!resident.empty()) {
                 const std::array<std::pair<std::uint32_t, std::size_t>, 4> exportOrder{{
-                    {0U, 0U}, // Opaque
-                    {1U, 1U}, // Cutout (no backface cull)
-                    {3U, 3U}, // Non-water Translucent (nearest surface per ARKE_SHADERPACK.md)
-                    {2U, 2U}, // Water (BLUE-only write mask)
+                    {0U, 0U},
+                    {1U, 1U},
+                    {3U, 3U},
+                    {2U, 2U},
                 }};
                 for (const auto [ch, psoKind] : exportOrder) {
                     if (dualExport && ch == 3)
                         list->OMSetRenderTargets(1, &attachments.shaderpackTranslucentRtv, FALSE, &dsv);
-                    // Both transparent channels depth-test against the bed and each other.
+
                     list->SetPipelineState(getShaderpackPso(dualExport && ch == 2 ? 3 : psoKind, rightHanded));
                     drawChannel(ch);
                     if (ch == 0 && maxChannelDraws[0] && cullCb.lodParams[3] > 0) {
@@ -2511,7 +2493,7 @@ struct V2GpuRenderer::Impl {
                 drawChannel(ch);
                 if (ch == 0) preserveOpaque();
             }
-            // Channel 3 (Translucent) -> 2 RTVs (lodColor + translucentDepth) + read-only depth test
+
             if (hasTranslucent) {
                 const std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 2> rtvs{rtv0, rtv1};
                 list->OMSetRenderTargets(2, rtvs.data(), FALSE, &dsv);
@@ -2524,13 +2506,10 @@ struct V2GpuRenderer::Impl {
             list->EndQuery(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 3);
         }
 
-        // Save frame view for next-frame LOD Hi-Z reprojection when host depth is absent.
         prevCameraPos = view.cameraPosDouble;
         prevView = view.view;
         hasPrevFrameDepth = true;
 
-        // 4. Composite onto Host RTV (supports Classic, Vibrant Visuals Deferred HDR, Arke, StandaloneViewer,
-        //    and missing depth fallback when neither sceneDepthSrv nor hostDsv is provided).
         if (options.compositeToHost && attachments.rtvFormat != DXGI_FORMAT_UNKNOWN) {
             const std::array<D3D12_RESOURCE_BARRIER, 3> toSrv{
                 transition(surfaces.lodColor.Get(), surfaces.lodColorState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
@@ -2650,8 +2629,7 @@ struct V2GpuRenderer::Impl {
             bindComposite(kCompositeOffset);
             list->SetGraphicsRootDescriptorTable(1, gpuHandle(compSrvIdx));
             list->DrawInstanced(3, 1, 0, 0);
-            // Classic 2x MSAA HW-DSV two-pass composite: fill clear-sky remainder for samples
-            // inside [0, 0.97 * classicFogDistance] where Pass 1 applied partial or zero coverage.
+
             if (hwDepth && view.clearDepthOnly && view.classicFogDistance > 0.0F) {
                 comp.depthFlags |= kCompClassicSkyRemainder;
                 bindComposite(kCompositeOffset + kCompositeStride);
@@ -2684,9 +2662,7 @@ struct V2GpuRenderer::Impl {
                     if (child.knownEmpty || child.enclosedSolid ||
                         (child.quadCapacity && !child.hasUnobservedBoundary)) continue;
                     if (child.childMask && child.key.lod > 0) {
-                        // The covering ancestor suppresses GPU work below it, and the
-                        // streamer ignores a request for an already resident key.
-                        // Request the unresolved frontier instead of that interior.
+
                         const auto ready = it->second < records.size()
                             ? static_cast<std::uint8_t>(records[it->second].hierarchy[1] >> 8U) : 0;
                         appendPageMisses(key, child.childMask & ~ready, priority, prefetch);
@@ -2709,7 +2685,6 @@ struct V2GpuRenderer::Impl {
         }
         if (uploadRanges.empty()) uploadHead = uploadTail = 0;
 
-        // 1. Recycle completed Mega-Buffer spans.
         const auto recycled = std::erase_if(retiredSpans, [&](const RetiredSpan& span) {
             if (span.fence > completed) return false;
             const auto bytes = static_cast<std::uint64_t>(span.countQuads) * kQuadBytes;
@@ -2720,10 +2695,8 @@ struct V2GpuRenderer::Impl {
         });
         if (recycled) coalesceFreeList();
 
-        // 2. Release deferred staging / resized buffers.
         std::erase_if(deferredResources, [&](const DeferredResource& r) { return r.fence <= completed; });
 
-        // 3. Parse completed frame readbacks (stats, page-miss requests, GPU timestamps).
         for (auto& slot : frames) {
             if (!slot.hasPendingReadback || slot.fence > completed) continue;
             slot.hasPendingReadback = false;
@@ -2754,7 +2727,10 @@ struct V2GpuRenderer::Impl {
             parsed.lodSkipped = gpuStats.lodSkipped;
             parsed.hiZCulled = gpuStats.hiZCulled;
             parsed.drawnNodes = gpuStats.drawnNodes;
-            parsed.pageMissCount = gpuStats.pageMissCount;
+            const auto regularLimit = kMaxPageMissRequests - slot.focusedRequestLimit;
+            const auto regularCount = std::min(gpuStats.pageMissCount, regularLimit);
+            const auto focusedCount = std::min(gpuStats.focusedMissCount, slot.focusedRequestLimit);
+            parsed.pageMissCount = regularCount + focusedCount;
             parsed.indirectDraws = gpuStats.indirectDraws;
             parsed.drawnQuads = gpuStats.drawnQuads;
             parsed.selectedNodesByLod = gpuStats.selectedNodesByLod;
@@ -2785,19 +2761,20 @@ struct V2GpuRenderer::Impl {
                 lastStats = parsed;
             }
 
-            // Only emit page-miss requests matching the current live worldEpoch (drop stale epochs).
-            if (slot.epoch == worldEpoch && gpuStats.pageMissCount > 0) {
-                const auto reqCount = std::min<std::uint32_t>(gpuStats.pageMissCount, kMaxPageMissRequests);
+            if (slot.epoch == worldEpoch && parsed.pageMissCount > 0) {
                 const auto* raw = static_cast<const GpuPageMissRequest*>(slot.requestsMapped);
-                for (std::uint32_t i = 0; i < reqCount; ++i) {
-                    if (raw[i].nodeSlot < slot.slotKeysSnapshot.size()) {
+                const auto consume = [&](std::uint32_t first, std::uint32_t count) {
+                    for (std::uint32_t i = first; i < first + count; ++i) {
+                        if (raw[i].nodeSlot >= slot.slotKeysSnapshot.size()) continue;
                         float prio{};
                         std::memcpy(&prio, &raw[i].priorityBits, sizeof(float));
                         appendPageMisses(slot.slotKeysSnapshot[raw[i].nodeSlot],
                                         static_cast<std::uint8_t>(raw[i].missingChildMask & 0xFFU), prio,
                                         (raw[i].missingChildMask & 256U) != 0);
                     }
-                }
+                };
+                consume(regularLimit, focusedCount);
+                consume(0, regularCount);
             }
         }
     }
@@ -2851,7 +2828,7 @@ struct V2GpuRenderer::Impl {
     ComPtr<ID3D12CommandSignature> commandSig;
     ComPtr<ID3D12PipelineState> hiZCopyPso, hiZReducePso, selectPso;
     std::array<ComPtr<ID3D12PipelineState>, kChannelCount> channelPsoLh, channelPsoRh;
-    std::array<ComPtr<ID3D12PipelineState>, 8> shaderpackPsos; // [opaque/cutout/legacy water/edge or alpha][lh/rh]
+    std::array<ComPtr<ID3D12PipelineState>, 8> shaderpackPsos;
     std::map<CompositePsoKey, ComPtr<ID3D12PipelineState>> compositePsos;
 
     ComPtr<ID3D12Resource> dummyFloatTex, dummyRgbaTex, zeroStatsUpload;
@@ -2902,6 +2879,7 @@ struct V2GpuRenderer::Impl {
     std::array<FrameReadbackSlot, kFrameRingCount> frames;
     UINT nextFrameIndex{};
     std::uint32_t requestWindowCursor{};
+    std::uint32_t lastRequestWindowLimit{kMaxPageMissRequests};
     ComPtr<ID3D12QueryHeap> timestampHeap;
     bool timestampsSupported{};
     std::uint64_t timestampFrequency{};
@@ -3050,7 +3028,8 @@ void V2GpuRenderer::requestCutTrace() noexcept { impl_->traceCut = true; }
 std::span<const V2GpuRenderer::CutEntry> V2GpuRenderer::cutTrace() const noexcept { return impl_->tracedCut; }
 
 std::size_t V2GpuRenderer::pageRequestSweepFrames() const noexcept {
-    return std::max<std::size_t>(1, (impl_->resident.size() + kMaxPageMissRequests - 1) / kMaxPageMissRequests);
+    const auto limit = impl_->lastRequestWindowLimit;
+    return std::max<std::size_t>(1, (impl_->resident.size() + limit - 1) / limit);
 }
 
-} // namespace horizon::render::v2
+}

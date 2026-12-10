@@ -20,7 +20,7 @@ def parse_properties(text):
     for line in re.sub(r"\\\r?\n[ \t]*", " ", text).splitlines():
         line = line.strip()
         if line.startswith("#if "):
-            # Select modern block names and the concrete (non-registry-tag) rules.
+
             conditions = {"MC_VERSION >= 11300": True, "IRIS_TAG_SUPPORT > 1": False}
             if line[4:] not in conditions:
                 raise ValueError("Preprocess unsupported condition first: " + line)

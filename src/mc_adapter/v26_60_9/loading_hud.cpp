@@ -6,6 +6,7 @@
 #include "mc/deps/core/string/StringHash.h"
 
 #include <array>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -29,13 +30,19 @@ std::recursive_mutex hudMutex;
 LoadingHudSnapshot snapshot;
 bool hookInstalled{}, hudEnabled{}, bindingsRegistered{};
 
-bool isLoading(const LoadingHudSnapshot& state) noexcept {
+bool hasDetail(LoadingHudSnapshot const& state) noexcept {
+    return state.detailText && !state.detailText->empty();
+}
+
+bool isVisible(LoadingHudSnapshot const& state) noexcept {
     return state.worldActive && state.position != LoadingHudPosition::Off &&
-           (state.bootstrapping || state.queuedSnapshots != 0 || state.generation.state == GenerationState::Running);
+           (hasDetail(state) || state.bootstrapping || state.queuedSnapshots != 0 ||
+            state.generation.state == GenerationState::Running);
 }
 
 std::string loadingText(const LoadingHudSnapshot& state) {
-    if (!isLoading(state)) return {};
+    if (!isVisible(state)) return {};
+    if (hasDetail(state)) return *state.detailText;
     std::string text = state.english ? "3LR Loading" : "3LR 加载中";
     text += '\n';
     text += state.english ? "Active streamed LOD pages: " : "当前流送活动页: ";
@@ -64,7 +71,7 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRHudInit, ll::memory::HookPriority::Normal, HudScree
     std::lock_guard lock(hudMutex);
     if (!hudEnabled) return result;
     try {
-        // 只向原版 HUD 控制器添加绑定，不创建场景、不写入宿主控件布局。
+
         const auto ready = std::make_shared<bool>(false);
         bindingsRegistered = true;
         bindString(StringHash("#3lr_loading_text"), [ready] {
@@ -78,22 +85,22 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRHudInit, ll::memory::HookPriority::Normal, HudScree
                     previous = snapshot;
                 }
                 return cached;
-            } catch (...) { return std::string{}; }
+            } catch (std::exception const&) { return std::string{}; }
         }, always);
         for (const auto placement : placements) {
             bindBool(StringHash(placement.visibleBinding), [ready, pos = placement.position] {
                 std::lock_guard guard(hudMutex);
-                return hudEnabled && *ready && snapshot.position == pos && isLoading(snapshot);
+                return hudEnabled && *ready && snapshot.position == pos && isVisible(snapshot);
             }, always);
         }
         *ready = true;
-    } catch (...) {
-        // 原版 HUD 继续运行；部分注册的绑定不会显示。
+    } catch (std::exception const&) {
+
     }
     return result;
 }
 
-} // namespace
+}
 
 bool installLoadingHud() {
     std::lock_guard lifecycle(lifecycleMutex);
@@ -117,7 +124,7 @@ bool uninstallLoadingHud() noexcept {
         std::lock_guard lock(hudMutex);
         hudEnabled = false;
         snapshot = {};
-        // 原版控制器释放时仍可能执行 DLL 闭包的析构函数。
+
         nativeBindingsExist = bindingsRegistered;
     }
     if (hookInstalled) hookInstalled = !ThreeLRHudInit::unhook();
@@ -128,8 +135,8 @@ void publishLoadingHud(const LoadingHudSnapshot& next) noexcept {
     std::lock_guard lock(hudMutex);
     if (hudEnabled) {
         snapshot = next;
-        snapshot.generation.activeMilliseconds = 0; // ETA is displayed only on the pause menu.
+        snapshot.generation.activeMilliseconds = 0;
     }
 }
 
-} // namespace horizon::ui
+}

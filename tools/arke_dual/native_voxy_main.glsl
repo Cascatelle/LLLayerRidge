@@ -25,7 +25,7 @@ void main() {
 #ifdef HB_TRANSLUCENT
     bool water = (word & (2u << 16u)) != 0u;
     if (water) sampleData.customId = hbCustomId(1u);
-    // Projected float depths can coincide well before these linear Z values do.
+
     float backZ = bed.w;
     if (backZ <= 0.0 && texelFetch(depthtex1,p,0).r < 1.0)
         backZ = hbNativeZ(p,depthtex1);
@@ -33,8 +33,7 @@ void main() {
                            * length(sampleData.position)/layer.w;
     sampleData.sampledColour.a = coverage;
     if (water) {
-        // Native water treats the grayscale tile and its biome tint separately.
-        // Preserve their RGB24 product, including the wave tile's brightness.
+
         vec3 rgb = sampleData.sampledColour.rgb;
         float value = max(rgb.r,max(rgb.g,rgb.b));
         sampleData.sampledColour.rgb = vec3(value);

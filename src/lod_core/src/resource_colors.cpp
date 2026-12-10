@@ -46,8 +46,6 @@ unsigned le32(const unsigned char* p) {
     return unsigned(p[0]) | unsigned(p[1]) << 8 | unsigned(p[2]) << 16 | unsigned(p[3]) << 24;
 }
 
-// Bedrock's version-1 directory archive has a 16-byte header followed by fixed
-// 256-byte entries. Offsets are relative to the end of that index.
 struct Archive {
     Bytes bytes;
     std::map<std::string, std::span<const unsigned char>, std::less<>> entries;
@@ -107,8 +105,7 @@ TextureSample bakeFrame(const unsigned char* pixels, int w, int h, bool tintMask
                 for (int sx = int(x0); sx < x1; ++sx) {
                     const double area = dy * (std::min(x1, sx + 1.0) - std::max(x0, double(sx)));
                     const auto* p = pixels + 4 * (sy * w + sx);
-                    // The native foliage atlas filters straight RGBA. Bedrock leaf sprites
-                    // carry shaded RGB even in transparent texels; alpha still controls coverage.
+
                     const double weight = area * (tintMask || foliage ? 255 : p[3]);
                     sum.area += area;
                     sum.alpha += area * p[3];
@@ -175,8 +172,6 @@ std::vector<TextureSample> readTexture(std::span<const unsigned char> bytes, boo
     return frames;
 }
 
-// Keep a pack's own leaf colors when it supplies only the cutout texture.
-// Fill the gaps with shaded foliage before filtering so every mip stays opaque.
 auto denseLeafMips(const TextureSample& frame) {
     constexpr auto width = FaceTextureAtlas::width;
     std::array<unsigned char, width * width * 4> pixels{};
@@ -224,7 +219,7 @@ std::map<std::string, Flipbook> readFlipbooks(std::span<const fs::path> layers) 
         for (const auto& item : list) {
             if (!item.is_object() || !item.contains("atlas_tile") || !item["atlas_tile"].is_string() ||
                 !item.contains("flipbook_texture") || !item["flipbook_texture"].is_string()) continue;
-            // The block palette currently resolves variant zero of a terrain texture array.
+
             if (item.value("atlas_tile_variant", Json(0)) != 0) continue;
             Flipbook anim;
             anim.path = textureKey(item["flipbook_texture"].get<std::string>());
@@ -286,7 +281,7 @@ std::vector<fs::path> selectedPacks(const fs::path& world, const fs::path& commo
     const auto globalSelection = globalPacks ? jsonFile(global) : Json{}, worldSelection = world.empty() ? Json{} : jsonFile(worldList);
     if ((!globalSelection.is_array() || globalSelection.empty()) && (!worldSelection.is_array() || worldSelection.empty()))
         return {};
-    // Resolve UUID AND version; embedded packs take precedence over other installed copies.
+
     std::vector<fs::path> roots{common / ("development_" + kind), common / kind};
     if (!world.empty()) roots.insert(roots.begin(),world / kind);
     if (common.filename() == "com.mojang" && common.parent_path().filename() == "games") {
@@ -326,7 +321,7 @@ std::vector<fs::path> selectedPacks(const fs::path& world, const fs::path& commo
     return result;
 }
 
-} // namespace
+}
 
 std::vector<fs::path> activeWorldResourcePacks(const fs::path& world) {
     return selectedPacks(world,world.parent_path().parent_path(),"resource_packs",true);
@@ -386,7 +381,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
                     if (id == "grass_side" && variants.is_array() && variants.size() >= 17)
                         paths["horizon:snowed_side"] = textureKey(textureName(variants.back()));
                     if (variants.is_array()) {
-                        // Legacy atlases group species. Match the opaque image to this species' texture.
+
                         for (const auto& variant : variants) {
                             if (textureKey(textureName(variant)) == resolved + "_opaque") {
                                 opaquePaths[id] = resolved + "_opaque";
@@ -454,7 +449,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
             }
         }
     }
-    // Declarations and image overrides may come from different pack layers.
+
     std::set<std::string> foliagePaths;
     std::map<std::string, std::vector<TextureSample>> foliageSamples;
     for (const auto& [id, keys] : faces) {
@@ -555,7 +550,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
     if (faces.contains("minecraft:grass")) faces.try_emplace("minecraft:grass_block", faces.at("minecraft:grass"));
     if (faces.contains("minecraft:short_grass")) faces.try_emplace("minecraft:tallgrass", faces.at("minecraft:short_grass"));
     if (auto flower=faces.find("minecraft:chorus_flower"); flower!=faces.end() && paths.contains("horizon:dead_chorus"))
-        flower->second[1]="horizon:dead_chorus"; // Runtime flower meshing selects a single sprite for all six faces.
+        flower->second[1]="horizon:dead_chorus";
     if (faces.contains("minecraft:reeds")) faces.try_emplace("minecraft:sugar_cane",faces.at("minecraft:reeds"));
     const auto loadCubeFaces = [&](const std::string& id, const auto& keys) {
         auto result = lookup(id);
@@ -630,8 +625,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
                 }
             }
             auto texture = it->second;
-            // Binary alpha in an otherwise solid face is a cutout. TGA alpha
-            // used as a biome tint mask has a different meaning.
+
             if (result.surface != SpanFlags::Opaque) texture &= ~kFaceCutout;
             if (result.surface == SpanFlags::Water) texture |= kFaceTint;
             if (leaves) {
@@ -657,8 +651,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
     };
     for (const auto& [id, keys] : faces)
         if (id.starts_with("minecraft:")) loadCubeFaces(id,keys);
-    // Bedrock model UVs can refer to a small rectangle in a large sheet. Crop
-    // from the source image before building each 16x16 face and its mip chain.
+
     using Pixels = std::unique_ptr<stbi_uc, decltype(&stbi_image_free)>;
     struct ModelImage { Pixels pixels{nullptr,stbi_image_free}; int width{}, height{}; };
     std::map<std::string,ModelImage> originals;
@@ -691,7 +684,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
                 original.width=w; original.height=strip && h>w && h%w==0 ? w : h;
             }
         } else if (inserted) {
-            // Add-on model atlases can live outside textures/blocks.
+
             for (auto layer=layers.rbegin(); layer!=layers.rend() && !original.pixels; ++layer) {
                 for (auto ext : {".png",".tga"}) {
                     const auto data=read(*layer / fs::u8path(name+ext));
@@ -707,7 +700,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
                                      original.width,original.height};
         const auto fallback=samples.find(name);
         if (fallback==samples.end() || fallback->second.empty()) return {};
-        // Sample mip words are RGBA in increasing byte order on supported Windows targets.
+
         const auto* bytes=reinterpret_cast<const std::uint8_t*>(fallback->second.front().mips.data());
         return {{bytes,16*16*4},16,16};
     };
@@ -738,7 +731,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
         regions.emplace(key,index);
         return index;
     };
-    // End rods and lanterns have a small model sheet, not a tiled cube texture.
+
     const auto modelFace = [&](const char* key,std::array<float,4> pixels) {
         for (auto& p : pixels) p /= 16.0F;
         auto face = resolve(key,pixels);
@@ -771,7 +764,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
         for (const auto& face : faces) {
             if (auto slice=resolve(face.texture,face.rect)) textures.push_back(slice);
             else {
-                // No direct geometry will reference this model's provisional rectangles.
+
                 atlas->faces.resize(checkpoint);
                 std::erase_if(regions,[&](const auto& pair){return pair.second>checkpoint;});
                 textures.clear();
@@ -780,7 +773,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
         }
         return textures;
     };
-    // Compare the actual texels after hashing, including alpha and transparent borders.
+
     std::map<std::uint64_t,std::vector<std::uint32_t>> bakedSlices;
     const auto storeBaked = [&](const detail::BakedFace& face) -> std::uint32_t {
         std::uint64_t hash=14695981039346656037ULL;
@@ -799,7 +792,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
         table[id]=block.style;
         if (block.geometry) models_.emplace(id,std::move(block.geometry));
     }
-    // RP-only blocks still use their block textures if no usable behavior geometry was supplied.
+
     for (const auto& [id, keys] : faces)
         if (!id.starts_with("minecraft:") && !table.contains(id)) loadCubeFaces(id,keys);
     const auto count = table.size();
@@ -807,4 +800,4 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
     if (!atlas->faces.empty()) atlas_ = std::move(atlas);
     return count;
 }
-} // namespace horizon::lod
+}

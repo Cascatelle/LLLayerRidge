@@ -22,10 +22,6 @@
 
 namespace horizon::rd::live {
 
-// Thread-safe handoff queue between CPU/game/worker threads and the D3D12 render thread
-// for LLLayerRidge 2.0 32^3 voxel nodes, style/atlas snapshots, and GPU feedback.
-// Lock order contract: callers may hold D3d12RenderBridge::Impl::gate before locking this
-// queue, and this queue NEVER acquires external locks or invokes user callbacks.
 class V2TransferQueue {
 public:
     static constexpr std::size_t kPendingNodes = 4096;
@@ -133,7 +129,6 @@ public:
         return passOptions_;
     }
 
-    // Blocking producer enqueue with stop_token backpressure. Rejects stale epochs or inactive bridge.
     [[nodiscard]] bool enqueueNode(std::int64_t epoch, lod::v2::NodeQuadMesh mesh, std::stop_token stop = {}) {
         const auto key = mesh.key;
         std::unique_lock lock(mutex_);
@@ -161,7 +156,6 @@ public:
         return queueSingleLocked(epoch, {key, std::nullopt});
     }
 
-    // Atomic batch enqueue (e.g. parent + 8 children LOD swap). Preserves batch ordering.
     [[nodiscard]] bool enqueueBatch(std::int64_t epoch, std::vector<V2NodeUpdate> changes) {
         std::lock_guard lock(mutex_);
         if (!active_ || failed_ || epoch != epoch_) return false;
@@ -191,8 +185,6 @@ public:
         return true;
     }
 
-    // Render-thread drain: pops complete batches up to per-frame upload/byte budgets and
-    // snapshots any updated style table / texture atlas revisions.
     [[nodiscard]] DrainBatch drainForFrame(std::int64_t expectedEpoch,
                                            std::uint64_t appliedStyleRevision,
                                            std::uint64_t appliedAtlasRevision,
@@ -215,7 +207,7 @@ public:
         out.atlasRevision = atlasRevision_;
         if (styleRevision_ != appliedStyleRevision) {
             if (pendingStyles_) {
-                // Freeze by moving the backing storage. No mutable references survive publication.
+
                 styleTable_ = std::make_shared<const std::vector<lod::v2::GpuQuadStyle>>(std::move(*pendingStyles_));
                 pendingStyles_.reset();
             }
@@ -229,7 +221,6 @@ public:
             return out;
         }
 
-        // A host frame can contain multiple submissions. Standalone callers drain once per frame.
         if (!present || present != budgetPresent_) {
             budgetPresent_ = present;
             frameUploads_ = frameChanges_ = 0;
@@ -246,7 +237,7 @@ public:
                     batchBytes += static_cast<std::uint64_t>((mesh->uploadSlots() + (item.palette.size() + 1) / 2)) * sizeof(lod::v2::CompactQuad);
                 }
             }
-            // An indivisible oversized first batch gets one frame to itself.
+
             if (frameChanges_ > 0 &&
                 (frameUploads_ + batchUploads > maxUploads.value_or(limits.meshes) ||
                  frameChanges_ + size > maxChanges ||
@@ -277,8 +268,6 @@ public:
         return out;
     }
 
-    // Render-thread feedback publication after V2GpuRenderer::collectCompleted().
-    // Automatically discards stale-epoch page-miss requests and coalesces duplicates by NodeKey.
     void publishFeedback(std::int64_t completedEpoch,
                          std::vector<render::v2::PageMissRequest> requests,
                          const render::v2::GpuFrameStats& frameStats,
@@ -329,8 +318,7 @@ private:
     }
 
 public:
-    // Render-thread helper: collects GPU completions, publishes page-miss/stats feedback,
-    // synchronizes epoch/styles/atlas, and applies one frame budget of uploads/removals.
+
     [[nodiscard]] render::v2::V2PassOptions consumeToRenderer(
         ID3D12GraphicsCommandList* list,
         render::v2::V2GpuRenderer& renderer,
@@ -384,7 +372,7 @@ public:
                     renderer.removeNode(expectedEpoch, item.key, submissionFence);
                 }
             }
-            drained.updates.clear(); // Release worker pages outside the producer lock.
+            drained.updates.clear();
             const auto mb = renderer.megaBufferStats();
             const auto cpu = std::chrono::steady_clock::now() - start;
             std::lock_guard lock(mutex_);
@@ -395,8 +383,7 @@ public:
                     clearSatisfiedMissLocked(childKey);
                 }
                 if (retry && !retry->empty()) {
-                    // A producer may have replaced or removed the same node during recording.
-                    // Newer queued changes take precedence over a budget-limited retry.
+
                     for (std::size_t i = pendingHead_; i < pending_.size(); ++i) retry->erase(pending_[i].update.key);
                     for (auto& [key, update] : *retry) {
                         appendSingleLocked(std::move(update));
@@ -422,7 +409,6 @@ public:
         return drained.passOptions;
     }
 
-    // Game/scheduler-thread GPU page-miss feedback intake (sorted highest priority first).
     [[nodiscard]] std::vector<render::v2::PageMissRequest> takePageRequests() {
         std::unique_lock lock(mutex_);
         std::vector<render::v2::PageMissRequest> out;
@@ -439,8 +425,6 @@ public:
         return out;
     }
 
-    // Expands epoch-matching GPU PageMissRequests into deduplicated missing child NodeKeys
-    // ordered by descending screen-space priority. Stale epochs return empty without draining current epoch.
     [[nodiscard]] std::vector<lod::v2::NodeKey> takeRequestedChildren(std::int64_t expectedEpoch) {
         std::vector<render::v2::PageMissRequest> reqs;
         {
@@ -563,8 +547,6 @@ private:
         return found == trailing_.end() ? nullptr : &pending_[found->second].update;
     }
 
-    // Reclaim a consumed prefix only after at least as many slots have been
-    // drained as will be moved. Indices also survive vector capacity growth.
     void compactPendingLocked() {
         if (pendingHead_ < 128 || pendingHead_ < pending_.size() - pendingHead_) return;
         pending_.erase(pending_.begin(), pending_.begin() + pendingHead_);
@@ -617,7 +599,7 @@ private:
     render::v2::V2PassOptions passOptions_{};
     struct PendingSlot {
         V2NodeUpdate update;
-        std::size_t batchSize{}; // On the first element of each indivisible group.
+        std::size_t batchSize{};
     };
     std::vector<PendingSlot> pending_;
     std::size_t pendingHead_{};
@@ -636,4 +618,4 @@ private:
     std::atomic<std::int64_t> uploadedEpoch_{};
 };
 
-} // namespace horizon::rd::live
+}

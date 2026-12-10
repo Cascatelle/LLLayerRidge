@@ -25,7 +25,6 @@ constexpr std::uint16_t bedrockIndex(std::size_t x, std::size_t y, std::size_t z
     return static_cast<std::uint16_t>((x << 8U) | (z << 4U) | y);
 }
 
-// Bedrock storage advances Y first. The lod_core snapshot advances X first.
 static_assert(bedrockIndex(1, 2, 3) == 0x132);
 static_assert(lod::SubChunkSnapshot::blockIndex(1, 2, 3) == 0x231);
 static_assert(bedrockIndex(15, 15, 15) == lod::kSectionBlockCount - 1);
@@ -36,8 +35,6 @@ std::uint8_t lightAt(const LightBytes& storage, std::uint16_t index) noexcept {
     return static_cast<std::uint8_t>((index & 1U) ? value >> 4U : value & 0x0fU);
 }
 
-// A uniform nibble array has the same value on every interior face. Neighbor sections
-// still contribute their own light in the border pass below.
 std::optional<std::uint8_t> uniformLight(const LightBytes* storage, std::uint8_t fallback) {
     if (!storage) return fallback;
     const auto& bytes = *storage;
@@ -51,7 +48,7 @@ std::optional<std::uint8_t> uniformLight(const LightBytes* storage, std::uint8_t
 std::uint8_t surfaceLight(const LightBytes& storage, std::uint16_t index, bool solid) noexcept {
     auto value = lightAt(storage,index);
     if (!solid || value == 15) return value;
-    // Opaque blocks can contain zero light even when the air touching their faces is sunlit.
+
     for (const unsigned shift : {0u,4u,8u}) {
         const auto coord = (index >> shift) & 15u;
         const auto step = 1u << shift;
@@ -221,7 +218,7 @@ public:
             }
         }
         cached = entry->second;
-        // Emission can depend on block state even when the mesh palette is shared.
+
         if (!block.isAir()) cached->emission = block.getBlockType().getLightEmission(block).mValue;
         previous_ = &block;
         return previousMaterial_ = *cached;
@@ -235,7 +232,7 @@ private:
     std::map<std::pair<std::string_view,std::uint8_t>, Material> materials_;
 };
 
-} // namespace
+}
 
 LightNeighbors lightNeighbors(ChunkSource& source, const ChunkPos& p) {
     return {source.getAvailableChunk({p.x-1,p.z}), source.getAvailableChunk({p.x+1,p.z}),
@@ -272,7 +269,6 @@ void captureSubChunkSnapshot(const LevelChunk& chunk, const SubChunk& subChunk,
         out.skyLight.fill(15);
     }
 
-    // The game's placeholder query may inspect the standard layer.
     out.isPlaceholder = subChunk.mSubChunkState == SubChunk::SubChunkState::NeedsRequest ||
                         (stats.initialized && main != nullptr && subChunk.isPlaceHolderSubChunk());
     if (stats.initialized && !out.isPlaceholder && !main && !extra &&
@@ -287,8 +283,6 @@ void captureSubChunkSnapshot(const LevelChunk& chunk, const SubChunk& subChunk,
         return;
     }
 
-    // Block permutations are immutable registry entries. Only the layer storage and
-    // nibble arrays belong to the mutable subchunk.
     struct RawLayer {
         std::array<const Block*, lod::kSectionBlockCount> blocks;
         bool uniform;
@@ -321,8 +315,6 @@ void captureSubChunkSnapshot(const LevelChunk& chunk, const SubChunk& subChunk,
         return;
     }
 
-    // Only solid main-layer cells consume neighboring light. Keep local light in air.
-    // Section storage is resolved through the chunk API while its owner is held.
     std::array<std::array<std::uint8_t,256>,6> border;
     std::array<bool,6> hasBorder{};
     for (unsigned face = 0; readBorderLight && !mainAir && face < 6; ++face) {
@@ -428,4 +420,4 @@ void captureSubChunkSnapshot(const LevelChunk& chunk, const SubChunk& subChunk,
     stats.knownAir = stats.mainAirBlocks == lod::kSectionBlockCount && extraAllAir;
 }
 
-} // namespace horizon::mc::v26_60_9
+}

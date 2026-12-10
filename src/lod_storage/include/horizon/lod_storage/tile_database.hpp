@@ -52,12 +52,12 @@ public:
     [[nodiscard]] DatabaseStats stats(std::optional<std::int32_t> dimension = std::nullopt) const;
     [[nodiscard]] std::vector<lod::TileKey> keys(
         std::uint64_t worldHash, std::int32_t dimension, std::uint8_t lod) const;
-    // Bounds of tiles with geometry, grouped by world and LOD.
+
     [[nodiscard]] std::vector<TileBounds> terrainBounds(std::int32_t dimension) const;
     [[nodiscard]] std::optional<lod::TileKey> nearestTerrainTile(
         std::uint64_t worldHash, std::int32_t dimension, std::uint8_t lod,
         std::int32_t tileX, std::int32_t tileZ) const;
-    // Publish a complete offline import atomically for this world and dimension.
+
     void replaceWorldFrom(const std::filesystem::path& stagingPath, std::uint64_t worldHash, std::int32_t dimension);
 
 private:
@@ -72,9 +72,8 @@ public:
     AsyncTileStore(const AsyncTileStore&) = delete;
     AsyncTileStore& operator=(const AsyncTileStore&) = delete;
 
-    // Returns false on contention, a full queue or a writer failure. The tile is moved only on success.
     [[nodiscard]] bool tryEnqueue(lod::LodTile&& tile);
-    // Waits for pending writes and surfaces any writer failure. Use outside the render thread.
+
     void flush();
 
 private:
@@ -82,4 +81,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace horizon::lod_storage
+}

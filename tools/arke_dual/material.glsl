@@ -1,6 +1,6 @@
 #ifndef HORIZON_DUAL_MATERIAL
 #define HORIZON_DUAL_MATERIAL
-// Semantic classes are private to this include. The raw byte remains the Photon material mask.
+
 const int HB_SOLID=0, HB_WATER=1, HB_PLANT=2, HB_LEAF=3, HB_SAND=4, HB_ICE=5,
           HB_METAL=6, HB_WOOD=7, HB_LAVA=8, HB_EMISSIVE=9, HB_SNOW=10, HB_GLASS=11;
 bool hbEmissive(uint id) { return id >= 32u && id <= 63u && id != 46u; }
@@ -19,7 +19,7 @@ int hbSemantic(uint id) {
     return HB_SOLID;
 }
 #ifdef HB_USE_DH_MATERIALS
-// DH categories are supplied by the consuming pack/loader, never assumed to equal Photon IDs.
+
 int hbDhMaterial(uint id) {
     switch (hbSemantic(id)) {
     case HB_WATER: return DH_BLOCK_WATER;

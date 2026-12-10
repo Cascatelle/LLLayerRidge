@@ -8,7 +8,7 @@
 namespace horizon::lod::detail {
 namespace {
 constexpr int samples = 2, resolution = 16 * samples;
-using Rgba = std::array<double, 4>; // Premultiplied linear RGB, coverage in alpha.
+using Rgba = std::array<double, 4>;
 struct Point {
     double x, y, depth;
     std::array<float, 2> uv;
@@ -16,7 +16,7 @@ struct Point {
 
 Point project(const BakeVertex& v, unsigned face) {
     const auto [x, y, z] = v.position;
-    // Same texel axes as sampleQuadAlbedo(), including the downward face.
+
     switch (face) {
     case 0:
         return {z, 16 - y, x, v.uv};
@@ -109,7 +109,7 @@ struct Fragment {
 Rgba rasterFace(std::span<const BakePolygon> polygons, unsigned face, BakedFace& output) {
     auto triangles = projectTriangles(polygons, face);
     std::array<Rgba, 16 * 16> texels{};
-    // Bound transparent fragment storage to one scanline even for overlapping high-poly models.
+
     std::array<std::vector<Fragment>, resolution> layers;
     for (int sy = 0; sy < resolution; ++sy) {
         std::array<Rgba, resolution> row{};
@@ -175,7 +175,7 @@ Rgba rasterFace(std::span<const BakePolygon> polygons, unsigned face, BakedFace&
     }
     return total;
 }
-} // namespace
+}
 
 BakedModel bakeSixFaces(std::span<const BakePolygon> polygons) {
     BakedModel result;
@@ -202,4 +202,4 @@ BakedModel bakeSixFaces(std::span<const BakePolygon> polygons) {
     }
     return result;
 }
-} // namespace horizon::lod::detail
+}

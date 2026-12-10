@@ -230,7 +230,7 @@ std::string currentManifest(InputFiles& files, const Path& directory) {
 }
 
 struct Manifest {
-    using Table = std::pair<std::uint32_t, std::uint64_t>; // Level and file number.
+    using Table = std::pair<std::uint32_t, std::uint64_t>;
     std::map<Table, std::uint64_t> tables;
     std::optional<std::uint64_t> logNumber;
     std::uint64_t previousLogNumber{};
@@ -245,18 +245,18 @@ struct Manifest {
                     "Unsupported LevelDB comparator");
                 break;
             case 2: logNumber = edit.varint<std::uint64_t>(); break;
-            case 3: // Next file number.
-            case 4: static_cast<void>(edit.varint<std::uint64_t>()); break; // Last sequence.
-            case 5: // Compaction pointer.
+            case 3:
+            case 4: static_cast<void>(edit.varint<std::uint64_t>()); break;
+            case 5:
                 static_cast<void>(edit.varint<std::uint32_t>());
                 static_cast<void>(edit.lengthPrefixed());
                 break;
             case 6: tables.erase(Table{edit.varint<std::uint32_t>(), edit.varint<std::uint64_t>()}); break;
             case 7: {
                 const Table table{edit.varint<std::uint32_t>(), edit.varint<std::uint64_t>()};
-                added.emplace_back(table, edit.varint<std::uint64_t>()); // File size.
-                static_cast<void>(edit.lengthPrefixed()); // Smallest internal key.
-                static_cast<void>(edit.lengthPrefixed()); // Largest internal key.
+                added.emplace_back(table, edit.varint<std::uint64_t>());
+                static_cast<void>(edit.lengthPrefixed());
+                static_cast<void>(edit.lengthPrefixed());
                 break;
             }
             case 9: previousLogNumber = edit.varint<std::uint64_t>(); break;
@@ -377,8 +377,6 @@ Buffer inflateBlock(Bytes encoded, bool raw, bool terrain, std::stop_token stop)
     }
     if (result.size() == size) return result;
 
-    // Large structure-template values can share a data block with actual terrain.
-    // Replay its compressed stream, retaining terrain and optional biome metadata.
     Cursor footer(tail);
     const std::size_t count = footer.le<std::uint32_t>();
     require(count > 0 && count < size / 4, "Invalid LevelDB block restart count");
@@ -398,8 +396,7 @@ Buffer inflateBlock(Bytes encoded, bool raw, bool terrain, std::stop_token stop)
         const auto parsed = terrainKey(Bytes(key).first(key.size() - 8));
         const bool keepValue = parsed && (parsed->tag == 47 || value <= kMaxBiomeBytes);
         if (parsed) {
-            // Keep the key and sequence even for an invalid optional value so an
-            // older biome record cannot win the merge or abort a valid terrain import.
+
             const auto length = keepValue ? value : 0;
             require(key.size() + std::size_t(length) + 16 <= kMaxBlockBytes - result.size(), "Oversized terrain data");
             result.push_back(0);
@@ -526,13 +523,12 @@ public:
             Cursor signature(Bytes{footer}.last(8));
             require(signature.le<std::uint64_t>() == kTableMagic, "Invalid LevelDB table magic");
             Cursor handles(Bytes{footer}.first(40));
-            static_cast<void>(readHandle(handles)); // Optional filters in the metaindex are unnecessary for scanning.
+            static_cast<void>(readHandle(handles));
             const auto index = readHandle(handles);
             BlockEntries entries(readBlock(files_, path_, index, end_, stats_));
             std::uint64_t lower{};
             while (entries.next()) {
-                // The separator is an inclusive upper bound in bytewise user-key order.
-                // Keep both blocks when a separator splits versions of the same chunk.
+
                 require(entries.key.size() >= 8, "Invalid LevelDB index separator");
                 const auto user = std::string_view(entries.key).substr(0, entries.key.size()-8);
                 std::uint64_t upper{}, nextLower{};
@@ -678,7 +674,7 @@ void indexBatch(Bytes batch, const Path& path, std::span<const Fragment> fragmen
     require(cursor.remaining() == 0, "Trailing LevelDB WAL batch bytes");
 }
 
-} // namespace
+}
 
 std::optional<SubChunkKey> parseSubChunkKey(std::span<const std::uint8_t> key) {
     if ((key.size() != 10 && key.size() != 14) || key[key.size() - 2] != 0x2f) {
@@ -828,4 +824,4 @@ LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter&
     return stats;
 }
 
-} // namespace horizon::leveldb_importer
+}

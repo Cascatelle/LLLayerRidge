@@ -1,4 +1,4 @@
-/* RENDERTARGETS: 1,7,8,19,20 */
+
 uniform sampler2D colortex1,colortex7,colortex8,depthtex0,depthtex1;
 uniform mat4 gbufferModelView,gbufferModelViewInverse,gbufferProjection,gbufferProjectionInverse;
 uniform vec3 cameraPosition;

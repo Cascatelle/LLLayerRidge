@@ -109,7 +109,7 @@ struct GenerationProgress {
     GenerationState state{};
     unsigned completed{}, total{}, radius{};
     bool waitingForSimulation{};
-    // 诊断补列或自动补列的单元任务：进度只写日志，不占用用户的预生成面板和 HUD。
+
     bool background{};
     std::uint64_t activeMilliseconds{};
     std::optional<std::uint64_t> etaSeconds() const {
@@ -120,4 +120,4 @@ struct GenerationProgress {
     bool operator==(const GenerationProgress&) const = default;
 };
 
-} // namespace horizon::ui
+}

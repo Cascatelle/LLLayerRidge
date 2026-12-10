@@ -6,18 +6,18 @@ from pathlib import Path
 ASSETS = Path(__file__).with_name("photon_voxy")
 WORLDS = {"world0": "WORLD_OVERWORLD", "world-1": "WORLD_NETHER", "world1": "WORLD_END"}
 VOXY_UNIFORMS = """
-#include "/include/horizon/format.glsl"
+
 uniform sampler2D colortex19;
 uniform sampler2D colortex20;
-#define vxDepthTexOpaque colortex19
-#define vxDepthTexTrans colortex20
-#define vxProj hbProjection(gbufferProjection,1.0,max(2.0,hbRadius()))
-#define vxProjInv inverse(vxProj)
-#define vxProjPrev hbProjection(gbufferPreviousProjection,1.0,max(2.0,texelFetch(colortex17,ivec2(4,0),0).y))
-#define combined_near near
-#define combined_far (hbActive() ? hbRadius() : far)
-#define combined_projection_matrix (hbActive() ? hbProjection(gbufferProjection,near,combined_far) : gbufferProjection)
-#define combined_projection_matrix_inverse (hbActive() ? inverse(combined_projection_matrix) : gbufferProjectionInverse)
+
+
+
+
+
+
+
+
+
 """
 
 def replace(s, old, new):
@@ -45,7 +45,7 @@ struct VoxyFragmentParameters {
     uint customId;
     float thickness;
 };
-#include "/include/horizon/sample.glsl"
+
 """
     s = replace(source, '#include "/include/global.glsl"', '#include "/include/global.glsl"\n' + uniforms)
     start = s.index("    // Discard if vanilla opaque")
@@ -70,7 +70,7 @@ def virtual_sources(native):
         changes[name] = replace(changes.get(name, native[name]), old, new)
 
     buffers = native["include/buffers.glsl"]
-    # The Arke pack loader reads declarations from final even if no Iris mod is present.
+
     changes["include/buffers.glsl"] = replace(replace(buffers, "#ifdef VOXY", "#if 1"), "#endif\n*/", "#endif\n" + FORMATS + "*/")
     path = "include/misc/lod_mod_support.glsl"
     s = native[path]
@@ -79,7 +79,7 @@ def virtual_sources(native):
     s = s[:start] + VOXY_UNIFORMS + "\n" + s[end:]
     s = replace(s, "#define lod_depth_tex_scale 1.0", "#define lod_depth_tex_scale taau_render_scale")
     changes[path] = replace(s, "(vxRenderDistance * 16)", "combined_far")
-    # Runtime gates for compile-time Voxy branches that would otherwise affect native pixels at F9.
+
     path = "include/fog/simple_fog.glsl"
     s = native[path]
     start = s.index("float border_fog(")
@@ -124,8 +124,8 @@ def virtual_sources(native):
     edit(path,"bool is_water = min_of(gbuffer_data) > eps;", "bool is_water = (uint(hbFront.z) & (2u<<16)) != 0u;")
     edit(path,"length_knowing_direction(\n                        lod_position_world - back_position_world,\n                        direction_world\n                    )",
          "max(0.0, (hbBed.w > 0.0 ? hbBed.w : hbRadius()) - hbFront.w) / max(0.0001,-normalize(lod_position_view).z)")
-    # Recover the positions on the current ray before refraction and fog consume them.
-    # Two distinct raw axial depths can share the same R32F projected depth.
+
+
     edit(path, "    vec3 front_position_scene =", """    if (front_is_lod_terrain) {
         float axial = hbFront.w > 0.0 ? hbFront.w : hbBed.w;
         front_position_view *= axial / max(-front_position_view.z, 0.00001);

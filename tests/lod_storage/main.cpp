@@ -242,7 +242,7 @@ void testTileCache(const fs::path& root) {
 
 void testDecorationStates() {
     const auto verify = [](std::string_view name, auto writeStates, std::uint8_t shape, unsigned light) {
-        Bytes data{9,1,0,0}; // v9, one uniform storage, section Y=0
+        Bytes data{9,1,0,0};
         nbtTag(data,10,"");
         nbtTag(data,8,"name"); nbtString(data,name);
         nbtTag(data,10,"states");
@@ -431,7 +431,7 @@ void testVoxelWorld(const fs::path& world,const fs::path& file) {
         const std::array<std::array<int,2>,1> receipt{{{-1,1}}}, badReceipt{{{99,99}}};
         const auto changed=store.ingest(19,0,one,receipt);
         check(changed.size()==10 && changed.back()==root,"Changed more than the leaf and its nine ancestors");
-        // One minority material changes the leaf while all coarser representatives stay stone.
+
         SubChunkSnapshot stone;
         stone.materialPalette = {"minecraft:air", "minecraft:stone", "minecraft:dirt"};
         stone.mainLayer.fill(1);
@@ -444,12 +444,12 @@ void testVoxelWorld(const fs::path& world,const fs::path& file) {
         const auto edited = store.ingest(22, 0, patch);
         check(edited == std::vector{patchKey} && store.get(parent)->revision == oldParent->revision,
               "An unchanged LOD representative was rewritten or published");
-        // Adding an octant must still publish the parent's new child mask.
+
         stone.chunkX = 2;
         const auto expanded = store.ingest(22, 0, patch);
         check(std::ranges::find(expanded, parent) != expanded.end() &&
               store.get(parent)->childMask != oldParent->childMask, "New octant missing after incremental ingest");
-        // A lagging disk import fills holes while retaining this session's newer live block.
+
         SubChunkSnapshot live;
         live.chunkX=25; live.chunkZ=2; live.sectionY=1;
         live.materialPalette.push_back("minecraft:glass"); live.mainLayer[0]=1;
@@ -626,7 +626,7 @@ void testOctants() {
         check(merged.materialPalette.at(v.materialId)=="block_"+std::to_string(octant(x/16,y/16,z/16)),
               "Packed index or XYZ downsampling mismatch");
     }
-    // Updating disjoint octants must match rebuilding every child, including palette order.
+
     auto amended = owned;
     auto all = children;
     std::array<const VoxelNode*, 8> patch{};
@@ -773,8 +773,6 @@ void testRebuildRollback(const fs::path& path) {
         originalRevision = store.get(parentKey(leaf))->revision;
     }
 
-    // Damage the origin leaf in a closed test fixture. Rebuilding discovers this only
-    // after the old coarse keys have been removed inside the uncommitted transaction.
     MDB_env* raw{};
     const auto ok = [](int rc) { check(rc == MDB_SUCCESS, mdb_strerror(rc)); };
     ok(mdb_env_create(&raw));
@@ -826,7 +824,7 @@ void testVoxelLibrary(const fs::path& root) {
     std::cout << "PASS v2 cache panel list, snapshot copy, identity, lease and deletion\n";
 }
 
-} // namespace
+}
 
 int main(int argc,char** argv) {
     try {

@@ -17,6 +17,7 @@
 #include "rd_bridge/live/v2_transfer_queue.hpp"
 
 #include "mc_adapter/v26_60_9/client_config.hpp"
+#include "mc_adapter/v26_60_9/hud_diagnostics.hpp"
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <DirectXMath.h>
@@ -38,6 +39,10 @@
 #include <source_location>
 #include <stdexcept>
 #include <vector>
+
+namespace horizon::render::v2::detail {
+[[nodiscard]] bool realNodeBlocksPrediction(lod::v2::NodeKey predicted, lod::v2::NodeKey real) noexcept;
+}
 
 namespace {
 
@@ -159,9 +164,26 @@ void testSplicePlannerAllModes() {
         clear.clearDepth = 1.0F;
         frame[3].endStates[worldDepth.identity] = std::nullopt;
         require(!match(), "DXR must reject incomplete world depth transitions");
+        frame[3].endStates.clear();
+        require(match().has_value(), "DXR must recover when depth transitions are known again");
+        const std::array<const CommandListSummary*,7> unknown{
+            &frame[0], &frame[1], &frame[2], &frame[3], nullptr, &frame[4], &frame[5]};
+        require(!planSplice({unknown,swap,0},W,H,true,false,true),
+                "Unobserved command lists must not be treated as state-preserving");
+        CommandListSummary hud{};
+        const std::array<const CommandListSummary*,8> trailingUnknown{
+            &frame[0], &frame[1], &frame[2], &frame[3], &frame[4], &frame[5], &hud, nullptr};
+        const auto baseline = match();
+        const auto withTrailingUnknown = planSplice({trailingUnknown,swap,0},W,H,true,false,true);
+        require(baseline && withTrailingUnknown && withTrailingUnknown->insertBeforeIndex == baseline->insertBeforeIndex,
+                "Unobserved trailing lists must not invalidate an earlier proven DXR boundary");
+        auto adjacentUnknown = trailingUnknown;
+        adjacentUnknown[baseline->insertBeforeIndex] = nullptr;
+        require(!planSplice({adjacentUnknown,swap,0},W,H,true,false,true),
+                "Unobserved command list adjacent to the splice must still block injection");
     }
     std::array<CommandListSummary, 3> arkeFrame;
-    // 1. Arke + Photon 1.4 topology (CL[6] Arke Iris -> CL[7..9] Bedrock HUD)
+
     {
         const auto depth0 = fakeAtt(0x3000, 2, DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_D24_UNORM_S8_UINT, W, H, 1, AttachmentName::Depthtex0);
         const auto arkeFinal = fakeAtt(0x3010, 3, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, W, H, 1, AttachmentName::ArkeFinal);
@@ -212,7 +234,7 @@ void testSplicePlannerAllModes() {
         const auto pair = planned();
         require(pair && pair->mode == RenderMode::ArkeShaderpack && pair->insertBeforeIndex == 1 &&
                 pair->colorTarget.name == AttachmentName::Colortex17Main, "Both marked Voxy inputs bind before Arke");
-        clArke.passes = {pTerrain, pBlit}; // iterationRP presents directly to the swap chain.
+        clArke.passes = {pTerrain, pBlit};
         const auto direct = planned();
         require(direct && direct->mode == RenderMode::ArkeShaderpack && direct->insertBeforeIndex == 1,
                 "Paired Voxy targets identify direct presentation without an intermediate final");
@@ -238,7 +260,6 @@ void testSplicePlannerAllModes() {
         require(!planned(), "Incompatible pack input must not fall back to a late composite");
     }
 
-    // 2. Vanilla Vibrant Visuals / Deferred topology (GBuffer -> HDR + depth -> HDR sky DSV=none -> Clouds)
     {
         const auto gb0 = fakeAtt(0x4000, 10, DXGI_FORMAT_R16G16B16A16_UINT, DXGI_FORMAT_R16G16B16A16_UINT, W, H);
         const auto gb1 = fakeAtt(0x4010, 11, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, W, H);
@@ -284,7 +305,6 @@ void testSplicePlannerAllModes() {
             "Upscaled deferred rendering must use the internal scene extent");
     }
 
-    // 3. Vanilla Classic MSAA 2x topology (terrain draws -> mid-frame ClearDepth(1.0) before Hand/UI)
     {
         const auto msColor = fakeAtt(0x5000, 20, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM, W, H, 2);
         const auto msDepth = fakeAtt(0x5010, 21, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D24_UNORM_S8_UINT, W, H, 2);
@@ -400,8 +420,7 @@ struct GpuHarness {
         if (fence->GetCompletedValue() < v) {
             check(fence->SetEventOnCompletion(v, event), "SetEventOnCompletion");
             if (WaitForSingleObject(event, 15000) != WAIT_OBJECT_0) {
-                // A timed-out submission still owns its resources. Drain it before the
-                // test unwinds, so the debug layer reports the original timeout.
+
                 check(fence->SetEventOnCompletion(v, nullptr), "Drain timed-out submission");
                 throw std::runtime_error(std::format("Fence {} timeout at {}:{}", v, caller.function_name(), caller.line()));
             }
@@ -410,8 +429,6 @@ struct GpuHarness {
         return v;
     }
 
-    // Draw the near half of the synthetic scene. A second rectangle clear with a
-    // different depth would itself violate the resource's optimized clear value.
     auto drawOccluder(D3D12_CPU_DESCRIPTOR_HANDLE dsv, UINT w, UINT h, UINT samples,
                       std::optional<float> recessedDepth = {}, UINT sampleMask = UINT_MAX,
                       DXGI_FORMAT depthFormat = DXGI_FORMAT_D24_UNORM_S8_UINT) {
@@ -460,7 +477,7 @@ struct GpuHarness {
             list->RSSetScissorRects(1, &recess);
             list->DrawInstanced(3, 1, 0, 0);
         }
-        return std::pair{root, pso}; // Retain until the command list finishes.
+        return std::pair{root, pso};
     }
 
     void checkDebugClean() const {
@@ -549,15 +566,11 @@ void testGpuRhWindingAndOcclusion(UINT& nextAdapter) {
     constexpr UINT W = 128, H = 128;
     const ColorLut colors;
 
-    // Camera at (0, 64, 0) looking straight along -Z (RH identity view!)
-    // Put a huge monolith tile spanning X=[-32, 32], Y=[0, 128], Z=[-224, -192] (LOD2: 128m tile, or LOD1: 64m tile)
-    // With LOD1 (tileBlockSize=64): tileX=-1 -> X=[-64..0], tileX=0 -> X=[0..64], tileZ=-4 -> Z=[-256..-192]
     const TileKey kLeft{1, 0, 1, -1, -4};
     const TileKey kRight{1, 0, 1, 0, -4};
     const auto meshLeft = makeMonolithTile(kLeft, 0, 32, 0, 128, 8, 24, colors);
     const auto meshRight = makeMonolithTile(kRight, 0, 32, 0, 128, 8, 24, colors);
 
-    // Bedrock-style RH Standard-Z [0, 1] projection (near=0.05, far=2512.0, fov~66 deg, aspect=1.0)
     const auto sceneProjMat = XMMatrixPerspectiveFovRH(XMConvertToRadians(66.0F), 1.0F, 0.05F, 2512.0F);
     FrameViewContext view{};
     view.view = storeMatrix(XMMatrixIdentity());
@@ -727,7 +740,7 @@ void testGpuRhWindingAndOcclusion(UINT& nextAdapter) {
         require(std::abs(int(sdr10&1023)-int(rgb&255)*4)<=5,"10-bit SDR transfer mismatch");
         const auto linear=renderFormat(DXGI_FORMAT_R16G16B16A16_FLOAT,false,false);
         const auto pq=renderFormat(DXGI_FORMAT_R10G10B10A2_UNORM,false,true);
-        // Normalized FP16 fixture; decode the three positive, normal half floats.
+
         auto sc=[&](unsigned i){unsigned h=(linear>>(16*i))&65535;
             return std::ldexp(1.0+(h&1023)/1024.0,int(h>>10)-15);};
         double r2020=.627404*sc(0)+.329283*sc(1)+.043313*sc(2);
@@ -757,7 +770,7 @@ void testGpuRhWindingAndOcclusion(UINT& nextAdapter) {
         submerged.waterVertices = meshRight.opaqueVertices;
         submerged.waterIndices = meshRight.opaqueIndices;
         for (auto& vertex : submerged.waterVertices) {
-            vertex.z += 4; // Top layer eight world blocks closer in this LOD1 fixture.
+            vertex.z += 4;
             vertex.packedLight |= 256;
             vertex.rgba = {32, 96, 180, 160};
         }
@@ -784,7 +797,6 @@ void testGpuRhWindingAndOcclusion(UINT& nextAdapter) {
         require(pixel[3] == 0, "Sky must carry empty shaderpack depth");
     }
 
-    // --- Test A: SRV Standard-Z occlusion (ArkeL1Composite) ---
     {
         LodRendererD3D12 renderer(gpu.device.Get(), RenderMode::ArkeL1Composite);
         D3D12_CLEAR_VALUE clrColor{};
@@ -814,10 +826,10 @@ void testGpuRhWindingAndOcclusion(UINT& nextAdapter) {
         const auto fenceVal = gpu.nextFence + 1;
         renderer.uploadTile(gpu.list.Get(), kLeft, meshLeft, fenceVal);
         renderer.uploadTile(gpu.list.Get(), kRight, meshRight, fenceVal);
-        // Draw a half-screen foreground occluder against the clear sky depth.
+
         gpu.list->ClearRenderTargetView(rtvH->GetCPUDescriptorHandleForHeapStart(), clrColor.Color, 0, nullptr);
         gpu.list->ClearDepthStencilView(dsvH->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, 1.0F, 0, 0, nullptr);
-        // Model a recessed facade at 320 m behind the monolith. Right half stays clear.
+
         const float recessedDepth = XMVectorGetZ(XMVector3TransformCoord(XMVectorSet(0, 0, -320, 1), sceneProjMat));
         const auto occluder = gpu.drawOccluder(dsvH->GetCPUDescriptorHandleForHeapStart(), W, H, 1, recessedDepth);
         D3D12_RESOURCE_BARRIER toSrv{};
@@ -890,7 +902,7 @@ void testGpuRhWindingAndOcclusion(UINT& nextAdapter) {
         gpu.runAndWait();
         renderer.collectCompleted(att.submissionFence);
         const auto livePixels = readbackRgba(gpu, colorTex.Get(), W, H, D3D12_RESOURCE_STATE_RENDER_TARGET);
-        const auto* hostRgba = pixels.data(); // Upper-left pixel behind the near occluder.
+        const auto* hostRgba = pixels.data();
         unsigned protectedPixels = 0, skyLodPixels = 0;
         for (UINT y = 0; y < H; ++y) {
             for (UINT x = 0; x < W; ++x) {
@@ -909,7 +921,6 @@ void testGpuRhWindingAndOcclusion(UINT& nextAdapter) {
         std::cout << "PASS GPU clearDepthOnly: " << protectedPixels << " recessed facade pixels protected, "
                   << skyLodPixels << " sky LOD pixels preserved\n";
 
-        // One quantized D24 step below clear is still native geometry.
         check(gpu.alloc->Reset(), "Reset near-clear depth allocator");
         check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset near-clear depth list");
         auto toDepth = toSrv;
@@ -1057,7 +1068,6 @@ void testGpuRhWindingAndOcclusion(UINT& nextAdapter) {
                   << " host red water/glass=" << int(reflected[0]) << "/" << int(glass[0]) << "\n";
     }
 
-    // --- Test B: Hardware-DSV 2x MSAA SV_Depth occlusion (VanillaClassicDx12 ms=2) ---
     for (const float nativeRange : {-1.0F, 0.0F, 800.0F, 320.0F, 235.0F, 100.0F}) {
         const bool live = nativeRange >= 0;
         LodRendererD3D12 renderer(gpu.device.Get(), RenderMode::VanillaClassicDx12);
@@ -1132,7 +1142,7 @@ void testGpuRhWindingAndOcclusion(UINT& nextAdapter) {
     std::cout << "PASS D3D12 Debug Layer clean (0 warnings/errors)\n";
 }
 
-} // namespace
+}
 
 void testTrackerLifetime() {
     using horizon::rd::live::makeMetadataRoom;
@@ -1214,8 +1224,7 @@ void testPartialWallCoverage(GpuHarness& gpu, const FrameViewContext& view,
         const auto empty = render(nullptr);
         const auto reference = render(&whole);
         if (continuous) {
-            // Force the next real material beyond the 16-bit page index; the same wall must
-            // survive both remapping and GPU upload without changing a single rendered pixel.
+
             QuadStyleTable residentStyles = styles;
             GpuQuadStyle filler{};
             for (unsigned i = 0; i < 65536; ++i) {
@@ -1223,7 +1232,7 @@ void testPartialWallCoverage(GpuHarness& gpu, const FrameViewContext& view,
                 residentStyles.internResident(filler);
             }
             std::vector<GpuQuadStyle> local(styles.entries().begin(), styles.entries().end());
-            for (auto& entry : local) entry.textureTintRgb ^= 0x80000000u; // Distinct shaderpack material ID.
+            for (auto& entry : local) entry.textureTintRgb ^= 0x80000000u;
             auto extended = whole;
             remapQuadStyles(extended, local, residentStyles);
             require(!extended.residentStyleIds.empty() && extended.residentStyleIds.front() > 65535,
@@ -1253,8 +1262,6 @@ void testPartialWallCoverage(GpuHarness& gpu, const FrameViewContext& view,
     }
 }
 
-
-// A complete flat strip of octrees spanning 128 chunks, with the real client defaults.
 void testBalancedLodDistribution(GpuHarness& gpu, FrameViewContext view) {
     using namespace horizon::lod::v2;
     using namespace horizon::render::v2;
@@ -1329,7 +1336,6 @@ void testBalancedLodDistribution(GpuHarness& gpu, FrameViewContext view) {
     }
 }
 
-// Fixed seed, draw order and texture mip chains for comparing two renderer binaries.
 void testTexturedRidges(GpuHarness& gpu, bool benchmark) {
     using namespace horizon::lod::v2;
     using namespace horizon::render::v2;
@@ -1345,7 +1351,7 @@ void testTexturedRidges(GpuHarness& gpu, bool benchmark) {
         for (unsigned size = 16; size; size /= 2) {
             for (unsigned y = 0; y < size; ++y) for (unsigned x = 0; x < size; ++x) {
                 unsigned alpha = i == 1 && ((x + y) % 3 == 0) ? 0 : 255;
-                if (i == 0) alpha = (x & 1) ? 192 : 64; // Coverage of the grass-side tint mask.
+                if (i == 0) alpha = (x & 1) ? 192 : 64;
                 tex[offset++] = (alpha << 24) | ((48 + i * 16) << 16) |
                                 ((90 + ((x ^ y) & 7) * 8) << 8) | (60 + 24 * i);
             }
@@ -1353,7 +1359,7 @@ void testTexturedRidges(GpuHarness& gpu, bool benchmark) {
         GpuQuadStyle style{};
         style.faceTextures.fill(i + 1);
         if (i == 0) {
-            style.textureTintRgb = 0x00317821; // Linear, packed RGB like the CPU biome LUT.
+            style.textureTintRgb = 0x00317821;
             style.faceTextures.fill(1u | kFaceTint | kFaceTintMask);
             style.faceTextures[3] = 1u | kFaceTint;
         }
@@ -1363,7 +1369,7 @@ void testTexturedRidges(GpuHarness& gpu, bool benchmark) {
         }
         if (i == 2) style.faceTextures.fill((i + 1) | (1u << 28));
         if (i == 4) {
-            // Bake a sloped roof from a two-color source swatch, including its five mip levels.
+
             using namespace horizon::lod::detail;
             const std::array<std::uint8_t,8> swatch{104,48,23,255, 191,91,52,255};
             BakePolygon roof{};
@@ -1437,7 +1443,7 @@ void testTexturedRidges(GpuHarness& gpu, bool benchmark) {
             check(gpu.list->Reset(gpu.alloc.Get(),nullptr),"Reset ridge list");
             att.submissionFence = gpu.nextFence + 1;
             if (!quality && !frame) {
-                // Submit the back ridges first to expose overdraw in an unsorted renderer.
+
                 for (int z = 39; z >= 0; --z) for (int x = 0; x < 8; ++x) {
                     NodeQuadMesh mesh{};
                     mesh.key = {42,0,0,x,0,z};
@@ -1449,7 +1455,7 @@ void testTexturedRidges(GpuHarness& gpu, bool benchmark) {
                         unsigned material = (row / 4 + col / 2 + z) % ids.size();
                         UnpackedQuad q{};
                         q.x = col; q.y = crest; q.z = row; q.skyLight = 15;
-                        q.width = 4; q.height = 2; q.styleId = ids[material]; // +Y uses U=Z, V=X.
+                        q.width = 4; q.height = 2; q.styleId = ids[material];
                         mesh.channels[material == 1].push_back(packQuad(q));
                         q.face = FaceDir::NegZ; q.y = 0; q.width = crest; q.height = 2;
                         mesh.channels[material == 1].push_back(packQuad(q));
@@ -1476,7 +1482,7 @@ void testTexturedRidges(GpuHarness& gpu, bool benchmark) {
     }
 
     if (benchmark) {
-        // Isolate VS reuse from Hi-Z and fullscreen composition on an identical draw set.
+
         auto geometryOnly = options;
         geometryOnly.enableHiZ = false;
         geometryOnly.compositeToHost = false;
@@ -1509,8 +1515,6 @@ void testTexturedRidges(GpuHarness& gpu, bool benchmark) {
         std::cout << "P1_VERTEX " << nlohmann::json{{"quads",quads},{"vsInvocations",pipeline.VSInvocations}}.dump() << '\n';
     }
 
-    // Replay each pose on the exact same mesh, first with temporal culling then
-    // without it. Compare the entire target, including newly uncovered pixels.
     view.activeRenderMode = RenderMode::VanillaClassicDx12;
     std::uint64_t present = 0;
     auto replay = [&](bool enabled) {
@@ -1561,7 +1565,6 @@ void testV2B1B2B3() {
 
     const ColorLut colors;
 
-    // --- B1-1: CompactQuad 64-bit round-trip & 6-face outward winding ---
     {
         constexpr UnpackedQuad abiProbe{.blockLight = 10, .styleId = 0xC321, .cornerAo = {0, 3, 2, 1}, .aux = 13};
         static_assert(packQuad(abiProbe).hi == 0xD6CC321AU);
@@ -1578,7 +1581,7 @@ void testV2B1B2B3() {
             uq.skyLight = static_cast<std::uint8_t>((f * 3U) & 15U);
             uq.blockLight = static_cast<std::uint8_t>((15U - f * 2U) & 15U);
             uq.styleId = static_cast<std::uint16_t>(100U + f * 317U);
-            uq.cornerAo = {0, 3, 2, 1}; // triggers AO diagonal flip (0+1 < 3+2)
+            uq.cornerAo = {0, 3, 2, 1};
             uq.aux = static_cast<std::uint8_t>(f + 2U);
             const auto packed = packQuad(uq);
             require(unpackQuad(packed) == uq, "CompactQuad bit-layout round-trip mismatch");
@@ -1646,7 +1649,7 @@ void testV2B1B2B3() {
         OwnedVoxelNode canopy{};
         canopy.materialPalette = {"minecraft:air", "minecraft:oak_leaves", "minecraft:copper_grate"};
         canopy.voxels.resize(kNodeVoxelCount);
-        // The upper leaf meets one edge of each target's top face.
+
         for (unsigned x : {4u, 12u}) {
             canopy.voxels[voxelIndex(x, 5, 5)].materialId = x == 4 ? 1 : 2;
             canopy.voxels[voxelIndex(x + 1, 6, 5)].materialId = 1;
@@ -1672,13 +1675,13 @@ void testV2B1B2B3() {
         meadow.voxels.resize(kNodeVoxelCount);
         ColorLut plantColors;
         auto grass = colors.lookup("minecraft:tall_grass");
-        grass.faces = {91,91,21,32,91,91}; // Sides use the pack's sunflower head texture.
+        grass.faces = {91,91,21,32,91,91};
         plantColors.replaceOverrides({{"minecraft:tall_grass", grass}, {"minecraft:sunflower", grass}});
         for (unsigned y = 1; y <= 2; ++y) {
             auto& stem = meadow.voxels[voxelIndex(2,y,3)];
             stem.materialId = 1;
             stem.shape = static_cast<std::uint8_t>(0xbf + y);
-            meadow.voxels[voxelIndex(6,y,3)].materialId = 2; // Existing cache without an upper bit.
+            meadow.voxels[voxelIndex(6,y,3)].materialId = 2;
         }
         for (unsigned y=1; y<=6; ++y) meadow.voxels[voxelIndex(8,y,3)].materialId = 3;
         meadow.voxels[voxelIndex(9,6,3)].materialId = 3;
@@ -1760,23 +1763,22 @@ void testV2B1B2B3() {
         std::cout << "PASS grass halves, crossed flowers, sunflower head, shallow/deep water columns\n";
     }
 
-    // --- B1-2: 4 Boundary states & A1 VoxelNode direct integration ---
     {
         SubChunkSnapshot sec{};
         sec.chunkX = 0;
         sec.chunkZ = 0;
-        sec.sectionY = -1; // Negative Y section [-16, -1]
+        sec.sectionY = -1;
         sec.materialPalette = {"minecraft:air", "minecraft:stone", "minecraft:oak_leaves", "minecraft:water", "minecraft:oak_fence"};
         sec.materialShapes = {0, 0, 0, 0, fenceShape("minecraft:oak_fence")};
         sec.biomePalette = {"minecraft:plains"};
         sec.mainLayer.fill(0);
         sec.skyLight.fill(15);
         sec.blockLight.fill(0);
-        // Solid stone cube at (15, 0..3, 0..3) flush to +X boundary of subchunk (x=15)
+
         for (int y = 0; y < 4; ++y)
             for (int z = 0; z < 4; ++z)
                 sec.mainLayer[SubChunkSnapshot::blockIndex(0, y, z)] = 1;
-        // Leaf block + waterlogged fence
+
         sec.mainLayer[SubChunkSnapshot::blockIndex(4, 4, 4)] = 2;
         sec.extraLayer.emplace();
         sec.extraLayer->fill(0);
@@ -1790,7 +1792,7 @@ void testV2B1B2B3() {
 
         QuadStyleTable st;
         NodeNeighbors nb{};
-        // Unsampled neighbor on -X suppresses boundary face; KnownAir empty neighbor emits it.
+
         const auto mUnsampled = buildNodeQuadMesh(a1Node, nb, colors, st);
         VoxelNode emptyNeighbor{};
         emptyNeighbor.key = {77, 0, 0, nk.x - 1, nk.y, nk.z};
@@ -1802,7 +1804,6 @@ void testV2B1B2B3() {
         require(!mKnownAir.channels[1].empty() && !mKnownAir.channels[2].empty(),
                 "A1 VoxelNode direct mesher must emit Cutout leaves and Waterlogged water channels");
 
-        // Downsample A1 node to LOD 1 and mesh it.
         std::array<const VoxelNode*, 8> kids{};
         kids[octant(nk.x, nk.y, nk.z)] = &a1Node;
         const VoxelNode lod1 = downsample(parentKey(nk), kids, 2);
@@ -1811,7 +1812,6 @@ void testV2B1B2B3() {
         std::cout << "PASS B1 CompactQuad bit-layout, 6-face winding, 4 boundary states & A1 VoxelNode integration\n";
     }
 
-    // --- B2 & B3: Run on primary hardware GPU AND forced WARP software fallback ---
     for (UINT adapterIdx = 0; ;) {
     GpuHarness gpu(adapterIdx);
     constexpr UINT W = 256, H = 256;
@@ -1822,7 +1822,6 @@ void testV2B1B2B3() {
         const auto fixture = makeJointV2FixtureScene(colors, 0xBEEFULL);
         renderer.setStyleTable(fixture.styles);
 
-        // 1) Upload 2,048 resident geometry nodes (> 1,536 requirement!)
         constexpr std::uint32_t kStressNodes = 2048;
         check(gpu.alloc->Reset(), "Reset B2 stress alloc");
         check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset B2 stress list");
@@ -1840,7 +1839,6 @@ void testV2B1B2B3() {
         require(statsFull.liveUsedBytes > 0 && statsFull.uploadedBytesTotal == statsFull.liveUsedBytes,
                 "Mega-Buffer upload accounting mismatch");
 
-        // 2) Fence-gated recycling: remove 512 nodes at f2, confirm pending before fence, recycled after fence.
         const auto f2 = gpu.nextFence + 1;
         for (std::uint32_t i = 0; i < 512; ++i) {
             renderer.removeNode(10, {0xBEEFULL, 0, 0, static_cast<std::int32_t>(i % 64U), 0,
@@ -1856,7 +1854,6 @@ void testV2B1B2B3() {
         require(statsAfterFence.pendingRecycleBytes == 0 && statsAfterFence.recycledBytesTotal == expectedRecycled,
                 "Completed fence must recycle retired Mega-Buffer spans");
 
-        // Re-upload 512 nodes -> must reuse recycled free-list without growing capacity!
         const auto capBeforeReupload = statsAfterFence.capacityBytes;
         check(gpu.alloc->Reset(), "Reset reupload alloc");
         check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset reupload list");
@@ -1872,7 +1869,6 @@ void testV2B1B2B3() {
         require(renderer.megaBufferStats().capacityBytes == capBeforeReupload,
                 "Recycled Mega-Buffer spans should be reused without unnecessary growth");
 
-        // 3) Budget shrink & recovery verification.
         renderer.setSimulatedBudgetBytes(4ULL * 1024ULL * 1024ULL);
         const auto shrunk = renderer.budget();
         require(shrunk.simulated && shrunk.underPressure && shrunk.errorScale > 1.0F,
@@ -1906,16 +1902,14 @@ void testV2B1B2B3() {
                   << statsFull.liveUsedBytes << " B live, " << expectedRecycled
                   << " B fence-recycled, budget shrink/recover ok)\n";
 
-        // 4) Parent/Child LOD switching + Page-Miss Request + Epoch filtering + Hi-Z Occlusion!
         renderer.clearNodes(gpu.nextFence + 1);
         renderer.collectCompleted(gpu.nextFence + 1);
         renderer.setWorldEpoch(20);
 
-        // Create parent LOD 1 node at (0,0,0) covering [0,64)^3 with childMask = 0xFF, plus 4 of 8 LOD0 children.
         NodeQuadMesh parentMesh = fixture.meshes[1];
         parentMesh.key = {0xCAFEULL, 0, 1, 0, 0, 0};
         parentMesh.childMask = 0xFFU;
-        // 合成测试把第七子区分别标为有、无父面，独立验证接管判定。
+
         parentMesh.faceOctants = 0xFFU;
         check(gpu.alloc->Reset(), "Reset lod alloc");
         check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset lod list");
@@ -2000,7 +1994,6 @@ void testV2B1B2B3() {
             return renderer.lastFrameStats();
         };
 
-        // Finish residency, but leave octant 7 with neither geometry nor proof of emptiness.
         NodeQuadMesh unresolved{};
         unresolved.key = childOf(parentMesh.key, 7);
         unresolved.revision = 1;
@@ -2037,7 +2030,6 @@ void testV2B1B2B3() {
         require(renderer.takePageRequests().size() == 1, "An unresolved octant must continue requesting detail");
         std::cout << "PASS resident pages cannot retire unresolved coarse coverage\n";
 
-        // 升降时缺页不能造成父级提前消失，也不能停止请求缺页。
         for (const double y : {24.0, 48.0, 12.0, 24.0}) {
             vClose = makeV2Cam(32.0, y, -30.0);
             const auto moving = drawLodUpdate([](auto) {});
@@ -2062,7 +2054,7 @@ void testV2B1B2B3() {
         });
         require(stFineHandoff.selectedNodesByLod[0] == 7 && stFineHandoff.selectedNodesByLod[1] == 0 &&
                     renderer.takePageRequests().empty(), "Uncovered air octant must not block drawable siblings");
-        // 固定驻留数据和机位，只转视角；可见细级不能重新被粗父级覆盖。
+
         for (const float yaw : {-0.05F, 0.05F, 0.0F}) {
             vClose = makeV2Cam(32.0, 24.0, -30.0, yaw);
             const auto turned = drawLodUpdate([](auto) {});
@@ -2145,14 +2137,14 @@ void testV2B1B2B3() {
         std::cout << "PASS vertical LOD handoff through eviction and reload\n";
 
         {
-            // 逐簇：粗页在两个八分区有面，只有一个子区已有可画细页时，粗页只应画剩下的簇。
+
             V2GpuRenderer partial(gpu.device.Get(), RenderMode::StandaloneViewer, 4ULL * 1024ULL * 1024ULL);
             partial.setWorldEpoch(24);
             partial.setStyleTable(fixture.styles);
             NodeQuadMesh coarse{};
             coarse.key = {0xCAFEULL, 0, 2, 0, 0, 0};
             coarse.revision = 1;
-            coarse.childMask = 0x01; // Only octant 0 is indexed, but octant 1 still owns a coarse face.
+            coarse.childMask = 0x01;
             coarse.minCell = {0, 0, 0};
             coarse.maxCell = {20, 2, 2};
             coarse.channels[0] = {
@@ -2183,7 +2175,7 @@ void testV2B1B2B3() {
             const auto clustered = partial.lastFrameStats();
             std::cout << "  cluster probe: nodes=" << clustered.drawnNodes << " draws=" << clustered.indirectDraws[0]
                       << " quads=" << clustered.drawnQuads[0] << " skipped=" << clustered.lodSkipped << "\n";
-            // 粗页只画未让位的那一个簇，细页画自己的整页：两次绘制、两个四边形，而不是整页粗几何。
+
             require(clustered.drawnNodes == 2 && clustered.indirectDraws[0] == 2 &&
                         clustered.drawnQuads[0] == 2,
                     "A yielded octant must stop the coarse page from redrawing that cluster");
@@ -2230,7 +2222,7 @@ void testV2B1B2B3() {
                         "Rotation LOD fixture must keep exactly one in-view level selected");
                 return stats.drawnQuads[0];
             };
-            // 旧 clip-W 误差在两种朝向约为 16.6 和 21.6 px²，足以跨过滞回区间。
+
             require(draw(-100.0, 0.0F, true) == 1 && draw(-100.0, 0.50F) == 1 && draw(-100.0, 0.0F) == 1,
                     "Rotating a fixed camera must not switch LOD for a visible node");
             require(draw(-75.0, 0.50F) == 2 && draw(-92.0, 0.0F) == 2 && draw(-100.0, 0.0F) == 1,
@@ -2288,7 +2280,7 @@ void testV2B1B2B3() {
                     auto staleParent = parent;
                     staleParent.revision++;
                     staleParent.childMask = 0x02;
-                    staleParent.faceOctants = 0xf0; // Coarse surface in the upper Z half only.
+                    staleParent.faceOctants = 0xf0;
                     require(edge.upsertNode(gpu.list.Get(), 21, staleParent, fence), "Upload parent without fine octant");
                 }
                 edgeOptions.maxRadiusBlocks = radius;
@@ -2302,7 +2294,7 @@ void testV2B1B2B3() {
                 gpu.list->ClearRenderTargetView(edgeAtt.rtv, clr.Color, 0, nullptr);
                 edge.recordPass(gpu.list.Get(), edgeView, edgeAtt, edgeOptions, gpu.queue.Get());
                 const auto submittedEye = edgeView.cameraPosDouble;
-                edgeView.cameraPosDouble[1] += 100.; // 录制后修改调用方相机，不得污染异步回读。
+                edgeView.cameraPosDouble[1] += 100.;
                 gpu.runAndWait();
                 edge.collectCompleted(fence);
                 const auto stats = edge.lastFrameStats();
@@ -2357,7 +2349,6 @@ void testV2B1B2B3() {
             std::cout << "PASS culled ancestor does not suppress valid fine terrain\n";
         }
 
-        // Verify Hi-Z occlusion culling with a full-screen foreground host depth occluder!
         D3D12_CLEAR_VALUE clrD{DXGI_FORMAT_D24_UNORM_S8_UINT, {}};
         clrD.DepthStencil = {0.05F, 0};
         auto depthTex = makeTex(gpu.device.Get(), W, H, DXGI_FORMAT_R24G8_TYPELESS, 1,
@@ -2376,7 +2367,7 @@ void testV2B1B2B3() {
         check(gpu.alloc->Reset(), "Reset hiz alloc");
         check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset hiz list");
         const auto fHiZ = gpu.nextFence + 1;
-        // Fill entire depth buffer with very close Standard-Z depth (0.05) -> Hi-Z must cull all 8 distant nodes!
+
         gpu.list->ClearDepthStencilView(dsvH->GetCPUDescriptorHandleForHeapStart(), D3D12_CLEAR_FLAG_DEPTH, 0.05F, 0, 0, nullptr);
         D3D12_RESOURCE_BARRIER dToSrv{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {}};
         dToSrv.Transition = {depthTex.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -2397,7 +2388,7 @@ void testV2B1B2B3() {
         require(stHiZ.hiZCulled == 8 && stHiZ.drawnNodes == 0,
                 "Conservative Hi-Z must cull all nodes strictly behind a close foreground occluder");
         {
-            // The simplified parent is behind the host plane, but its finer surface is in front.
+
             V2GpuRenderer split(gpu.device.Get(), RenderMode::StandaloneViewer, 4ULL * 1024ULL * 1024ULL);
             split.setWorldEpoch(23);
             split.setStyleTable(fixture.styles);
@@ -2440,7 +2431,7 @@ void testV2B1B2B3() {
             splitOpts.watchedNode = std::array<std::int32_t, 5>{0, 0, 0, 0, 0};
             auto splitView = makeV2Cam(16., 16., -20.);
             splitView.enableDepthCompare = true;
-            // 先清除上一帧颜色；否则选中计数无法证明本次细页写入了像素。
+
             gpu.list->ClearRenderTargetView(splitAtt.rtv, clr.Color, 0, nullptr);
             split.recordPass(gpu.list.Get(), splitView, splitAtt, splitOpts, gpu.queue.Get());
             gpu.runAndWait();
@@ -2475,8 +2466,7 @@ void testV2B1B2B3() {
         const auto gap = renderer.lastFrameStats();
         require(gap.drawnNodes == 1 && gap.lodSkipped == 8 && gap.pageMissCount == 1,
                 "A missing middle level must request the child and draw only the covering grandparent");
-        // The intermediate page can be evicted while the older grandparent still
-        // contains a coarse face in that octant, even if its child bit is absent.
+
         check(gpu.alloc->Reset(), "Reset face-only ancestor allocator");
         check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset face-only ancestor list");
         const auto fFaceOnly = gpu.nextFence + 1;
@@ -2494,9 +2484,7 @@ void testV2B1B2B3() {
                     renderer.cutTrace().size() == 1 && renderer.cutTrace().front().key == grandparent.key,
                 "Face-only grandparent must not double draw an overlapping fine branch across an evicted middle page");
         std::cout << "PASS face-only grandparent protects coverage across an evicted middle page\n";
-        // A resident meshless middle level must not trap selection at the coarse draw.
-        // Force the threshold between LOD2 and LOD1 at equal radial distance so the
-        // middle level cannot simply depend on its own ordinary subdivision decision.
+
         renderer.setWorldEpoch(22);
         att.sceneDepthSrv = {};
         att.sceneDepthComputeReadable = false;
@@ -2669,11 +2657,30 @@ void testV2B1B2B3() {
         require(requested.size() == requestCount,
                 "Persistent misses must not starve other nodes while the camera is stationary");
         std::cout << "PASS saturated page requests rotate within budget without camera movement\n";
+
+        renderer.setWorldEpoch(25);
+        vClose = makeV2Cam(32, 64, 0);
+        vClose.proj[0] *= 5; vClose.proj[5] *= 5;
+        vClose.lodProjReverseZ[0] *= 5; vClose.lodProjReverseZ[5] *= 5;
+        const NodeKey zoomTarget{0xCAFEULL, 0, 1, 0, 0, 5};
+        const auto scoped = drawLodUpdate([&](auto fence) {
+            renderer.clearNodes(fence);
+            for (int i = 0; i < 512; ++i) {
+                behind.key = {0xCAFEULL, 0, 1, i % 8 - 4, i / 64 - 4, (i / 8) % 8 - 12};
+                require(renderer.upsertNode(gpu.list.Get(), 25, behind, fence), "Upload off-axis zoom fixture");
+            }
+            behind.key = zoomTarget;
+            require(renderer.upsertNode(gpu.list.Get(), 25, behind, fence), "Upload zoom target after the rotation window");
+        });
+        const auto zoomRequests = renderer.takePageRequests();
+        require(scoped.pageMissCount <= 512 && std::ranges::any_of(zoomRequests, [&](auto const& req) {
+            return req.nodeKey == zoomTarget && !req.prefetch;
+        }), "Scoped view must request its visible target before the rotating window reaches it");
+        std::cout << "PASS scoped page requests reach the visible target on the first readback\n";
         std::cout << "PASS B2 Parent/Child LOD swap, PageMissRequest (0xF0), Hi-Z occlusion (8/8 culled, gpuMs="
                   << stHiZ.gpuTotalMs << ")\n";
     }
 
-    // --- B3: 3-Mode Host Splice/Composite Acceptance (Classic 1x/2x MSAA/No-Depth, Deferred HDR, Arke) ---
     {
         const auto fixture = makeJointV2FixtureScene(colors, 0x1234ULL);
         const auto runMode = [&](RenderMode mode, DXGI_FORMAT rtvFmt, UINT samples, bool hasSrvDepth,
@@ -2833,8 +2840,6 @@ void testV2B1B2B3() {
         runMode(RenderMode::VanillaClassicDx12, DXGI_FORMAT_R8G8B8A8_UNORM, 4, false, true, false, true, 1.0F,
                 "Classic 4x MSAA HW-DSV (live attachment sample count)");
 
-        // Classic HW-DSV: both live clear-only and the optional fog-band path
-        // must distinguish untouched depth from the last occupied D24 step.
         for (const UINT sampleCount : {2u, 4u}) {
             V2GpuRenderer msaaR(gpu.device.Get(), RenderMode::VanillaClassicDx12, 4ULL * 1024ULL * 1024ULL);
             msaaR.setWorldEpoch(1);
@@ -2887,7 +2892,7 @@ void testV2B1B2B3() {
             vM.fogEnd = 2000.0F;
             vM.terrainRadius = 2048.0F;
             vM.clearDepthOnly = true;
-            vM.classicFogDistance = 128.0F; // Entire fixture (< 92 blocks) discarded by Pass 1 -> Pass 2 MUST fill sky!
+            vM.classicFogDistance = 128.0F;
             vM.rightHanded = true;
             vM.outputSrgbEncode = true;
             vM.enableDepthCompare = true;
@@ -2973,7 +2978,7 @@ void testV2B1B2B3() {
             const auto fgWrites = runMsaaCase(fgDsv, occupiedDepth, false);
             require(fgWrites == 0 && skyFilled == 41899,
                     "Classic MSAA sky remainder must fill sky but preserve the last occupied D24 step");
-            vM.classicFogDistance = 0.0F; // 无有效原版视距时回退到只补天空样本。
+            vM.classicFogDistance = 0.0F;
             const auto liveSkyFilled = runMsaaCase(skyDsv, 1.0F, false);
             const auto liveFgWrites = runMsaaCase(fgDsv, occupiedDepth, false);
             require(liveFgWrites == 0 && liveSkyFilled == skyFilled,
@@ -2984,7 +2989,7 @@ void testV2B1B2B3() {
                 std::vector<std::uint8_t> sky, foreground, mixedEdge;
                 runMsaaCase(skyDsv, 1.0F, false, 0, &sky);
                 runMsaaCase(fgDsv, occupiedDepth, false, 0, &foreground);
-                // Write native depth to 1, 2 and 3 samples of the same pixel in turn.
+
                 for (UINT occupied : {1u, 2u, 3u}) {
                     runMsaaCase(skyDsv, 1.0F, false, (1u << occupied) - 1, &mixedEdge);
                     unsigned tested = 0;
@@ -3004,7 +3009,6 @@ void testV2B1B2B3() {
                 }
                 std::cout << "PASS B3 Classic 4x MSAA mixed native/sky depth at 1/2/3 occupied samples\n";
 
-                // 原版实机使用强类型 D24，不建立深度 SRV。逐样本比较后仅解析颜色掩码。
                 auto typedDepth = makeTex(gpu.device.Get(), W, H, DXGI_FORMAT_D24_UNORM_S8_UINT, 4,
                     D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, &clrSkyD);
                 gpu.device->CreateDepthStencilView(typedDepth.Get(), &dsvd, skyDsv);
@@ -3028,7 +3032,6 @@ void testV2B1B2B3() {
                 gpu.device->CreateRenderTargetView(colorTex.Get(), nullptr, rtvH->GetCPUDescriptorHandleForHeapStart());
                 std::cout << "PASS typed D24 4x hardware probe counts 0..4 clear samples without depth SRV\n";
 
-                // 同一相机与原版深度：仅逐出并恢复一个远景页，读回每帧最终颜色。
                 constexpr UINT nativeSamples = 0x03;
                 const auto& page = fixture.meshes.at(1);
                 std::vector<std::uint8_t> before, missingPage, restoredPage, fullyNative;
@@ -3077,8 +3080,6 @@ void testV2B1B2B3() {
         runMode(RenderMode::ArkeL1Composite, DXGI_FORMAT_R8G8B8A8_UNORM, 1, true, false, true, true, 1.0F,
                 "Arke L1 Composite (FlipY + HostSky)");
 
-        // ArkeShaderpack RGBA32F export ABI: verify (0,0) radius header, opaque/cutout material packing,
-        // positive viewDepth, and BLUE-only negative water packing preserving submerged bed R/G/A!
         {
             V2GpuRenderer spRenderer(gpu.device.Get(), RenderMode::ArkeShaderpack, 4ULL * 1024ULL * 1024ULL);
             spRenderer.setWorldEpoch(1);
@@ -3099,7 +3100,7 @@ void testV2B1B2B3() {
             surfaceNode.materialPalette.emplace_back("minecraft:fern");
             for (int x = 10; x < 22; ++x)
                 surfaceNode.voxels[voxelIndex(x, 5, 1)].materialId = grassId + (x & 1);
-            // The tall-grass halves deliberately collide with v1's emitter and foliage codes.
+
             struct Swatch { const char* name; std::uint8_t shape{}; };
             constexpr Swatch swatches[]{
                 {"minecraft:tall_grass",0xc0}, {"minecraft:tall_grass",0xc1}, {"minecraft:sand"},
@@ -3121,11 +3122,11 @@ void testV2B1B2B3() {
             neighbours[static_cast<unsigned>(FaceDir::PosX)] = &east;
             glassFixture.meshes[1] = buildNodeQuadMesh(surfaceNode.view(neighbours), glassColors, glassFixture.styles);
             auto atlas = std::make_shared<FaceTextureAtlas>();
-            atlas->faces.emplace_back().fill(0x66ff0000u); // Blue with the stock texture's 102/255 interior alpha.
+            atlas->faces.emplace_back().fill(0x66ff0000u);
             atlas->faces.emplace_back();
-            atlas->faces.emplace_back().fill(0x380000ffu); // Red fern fringe, below even the coarse mip cutoff.
+            atlas->faces.emplace_back().fill(0x380000ffu);
             atlas->faces.resize(2049);
-            atlas->faces.back().fill(0xff00ff00u); // Grass on page 1, slice 0.
+            atlas->faces.back().fill(0xff00ff00u);
             spRenderer.setTextureAtlas(atlas);
             spRenderer.setStyleTable(glassFixture.styles);
 
@@ -3173,7 +3174,7 @@ void testV2B1B2B3() {
             attSp.restoreContext = &restoredSp;
 
             V2PassOptions oSp{};
-            oSp.enableHiZ = true; // Must be skipped cleanly for ArkeShaderpack!
+            oSp.enableHiZ = true;
             oSp.enableLodSelection = false;
             spRenderer.recordPass(gpu.list.Get(), vSp, attSp, oSp, gpu.queue.Get());
             gpu.runAndWait();
@@ -3186,7 +3187,6 @@ void testV2B1B2B3() {
             std::vector<std::array<float, 4>> px(W * H);
             std::memcpy(px.data(), raw.data(), px.size() * sizeof(std::array<float, 4>));
 
-            // Disabling AO may clear only the occlusion byte on non-water surface pixels.
             check(gpu.alloc->Reset(), "Reset Arke quality allocator");
             check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset Arke quality list");
             attSp.submissionFence = gpu.nextFence + 1;
@@ -3201,7 +3201,7 @@ void testV2B1B2B3() {
             auto expected = px;
             unsigned shadedPixels{};
             for (auto& pixel : expected) {
-                if (pixel[3] <= 0 || pixel[2] < 0) continue; // header, sky or packed water
+                if (pixel[3] <= 0 || pixel[2] < 0) continue;
                 const auto bits = static_cast<unsigned>(pixel[2]);
                 shadedPixels += (bits >> 16) != 0;
                 pixel[2] = static_cast<float>(bits & 65535u);
@@ -3210,8 +3210,6 @@ void testV2B1B2B3() {
                     "AO off must clear occlusion and preserve every other Arke byte");
             oSp.quality = {};
 
-            // Render exactly the same view with the extended single-texture contract.
-            // Apart from the advertised format and the material byte, compare every bit.
             using namespace horizon::rd::live;
             constexpr float legacyClear[]{0.125F,0.25F,0.5F,0};
             constexpr float materialClear[]{0.125F,0.375F,0.5F,0};
@@ -3270,7 +3268,7 @@ void testV2B1B2B3() {
             check(gpu.alloc->Reset(), "Reset Voxy allocator");
             check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset Voxy list");
             attSp.submissionFence = gpu.nextFence + 1;
-            // Match the intentionally wider legacy projection for the bitwise payload comparison.
+
             auto sameRaster = vSp;
             sameRaster.shaderpackReferenceView = vSp.view;
             for (unsigned row=0; row<4; ++row) {
@@ -3333,7 +3331,7 @@ void testV2B1B2B3() {
             std::memcpy(otherView.data(), &rotated, sizeof(rotated));
             const auto moving = projectionHeader(otherView)[1];
             require(moving[largest] < still[largest], "Mouse motion widens the export");
-            // Test the actual GPU header against four corners on both sides of a 30-degree reversal.
+
             const auto savedView = vSp;
             vSp.view = storeMatrix(XMMatrixIdentity());
             const auto wide = XMMatrixPerspectiveFovRH(XMConvertToRadians(70.0F),16.0F/9.0F,1,8192);
@@ -3358,7 +3356,7 @@ void testV2B1B2B3() {
             for (int i=0; i<2; ++i) projectionHeader(vSp.view);
             require(projectionHeader(vSp.view)[1][0] == vSp.proj[0], "Stationary guard returns to exactly 1:1 in three frames");
             vSp = savedView;
-            // Feed a completed Photon frame through a genuine 1x1 RT -> readback copy.
+
             ComPtr<ID3D12DescriptorHeap> timingHeap;
             check(gpu.device->CreateDescriptorHeap(&rtvHd, IID_PPV_ARGS(&timingHeap)), "Timing RTV heap");
             const auto timingRtv = timingHeap->GetCPUDescriptorHandleForHeapStart();
@@ -3373,7 +3371,7 @@ void testV2B1B2B3() {
                 attSp.shaderpackTiming = timingTexture.Get();
                 check(gpu.alloc->Reset(), "Reset timing allocator");
                 check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset timing list");
-                // Supply real texels: a two-pixel camera packet has two distinct values.
+
                 D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_UPLOAD};
                 D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER,0,256,1,1,1,DXGI_FORMAT_UNKNOWN,
                                          {1,0},D3D12_TEXTURE_LAYOUT_ROW_MAJOR,D3D12_RESOURCE_FLAG_NONE};
@@ -3422,7 +3420,6 @@ void testV2B1B2B3() {
             attSp.shaderpackTranslucentTarget = nullptr;
             attSp.shaderpackTranslucentRtv = {};
 
-            // 1) Header texel (0, 0) = (terrainRadius, 0, 0, 0)
             require(std::abs(px[0][0] - 2048.0F) < 1e-3F && px[0][1] == 0.0F && px[0][2] == 0.0F && px[0][3] == 0.0F,
                     "ArkeShaderpack header texel (0,0) must encode (terrainRadius, 0, 0, 0)");
 
@@ -3475,7 +3472,7 @@ void testV2B1B2B3() {
                         mostGrassAo = std::max(mostGrassAo, matPack >> 16u);
                     }
                     if (mat == 0U) ++opaquePx;
-                    else if (mat == 4U) ++cutoutPx; // The cutout geometry in this scene is an oak canopy.
+                    else if (mat == 4U) ++cutoutPx;
                 }
             }
             if (!(opaquePx > 2000 && cutoutPx > 10 && waterOverBedPx > 50)) {
@@ -3486,8 +3483,7 @@ void testV2B1B2B3() {
             require(leastGrassAo < 25 && mostGrassAo > 75 && mostGrassAo <= 102,
                     "Arke grass tips and roots must carry the interpolated 0 to 0.4 AO gradient");
             require(std::ranges::none_of(px, redFringe), "Plant cutout must reject transparent fringes");
-            // At 40% alpha, six samples per 4x4 tile can carry the glass surface.
-            // Remaining samples must keep the previous surface (or sky) and its depth.
+
             unsigned interiorGlassTiles{}, glassOverTerrain{};
             for (unsigned y=0; y+3<H; y+=4) for (unsigned x=0; x+3<W; x+=4) {
                 unsigned glass{};
@@ -3510,7 +3506,7 @@ void testV2B1B2B3() {
             require(interiorGlassTiles && glassOverTerrain,"Export must preserve terrain behind translucent glass");
             std::cout << "PASS B3 Arke glass coverage: " << interiorGlassTiles << " full tiles, "
                       << glassOverTerrain << " with farther terrain\n";
-            // At distance, micro-detail may alter the packed albedo word only, including submerged beds.
+
             const auto farSurface = [&](bool microDetail) {
                 check(gpu.alloc->Reset(), "Reset far material allocator");
                 check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset far material list");
@@ -3538,7 +3534,7 @@ void testV2B1B2B3() {
             require(changedAlbedos > 0, "Distant Arke terrain albedos must respond to micro-detail");
             std::cout << "PASS Arke distant micro-detail changed only albedo on " << changedAlbedos << " pixels\n";
             vSp.cameraPosDouble = {16, 10, -24};
-            // Leave node culling wide open so this also checks pages that straddle the stream edge.
+
             vSp.terrainRadius = 40.0F;
             check(gpu.alloc->Reset(), "Reset radius allocator");
             check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset radius list");
@@ -3685,7 +3681,7 @@ void testPanelQualitySettings() {
             qualityPreset(initial) == QualityPreset::Custom, "Legacy custom thresholds must survive migration");
     auto draft = initial;
     draft.english = true;
-    // An external edit between opening the panel and applying a language-only draft must survive.
+
     saveLodSettings(path, {{"lodFogStart", 345}});
     auto delta = panelChanges(initial, draft);
     require(delta == nlohmann::json{{"panelLanguage","en-US"}}, "Only the edited language belongs in the patch");
@@ -3698,7 +3694,7 @@ void testPanelQualitySettings() {
         applyPreset(draft, preset);
         require(qualityPreset(draft) == preset && draft.fogStart == 345 && draft.english,
                 "Presets must preserve unrelated settings");
-        // Use the current file as baseline on each independent edit.
+
         saveLodSettings(path, panelChanges(panelSettings(loadConfig(path, true)), draft));
         const auto parsed = loadConfig(path, true);
         require(panelSettings(parsed) == draft, "Preset fields must round-trip through config.json");
@@ -3743,6 +3739,21 @@ void testPanelQualitySettings() {
             saved.at("lodMicroDetail") == true, "Ultra settings persist by name");
     require(saved.at("privateOption") == 73, "Preserve unknown config keys");
     input.close();
+    require(!loadConfig(path, true).hudDetails, "HUD details must remain opt-in");
+    saveLodSettings(path, {{"hudDetails",true},{"hudMemory",false},{"hudSlowRefresh",true}});
+    auto hudConfig = loadConfig(path, true);
+    require(hudConfig.hudDetails && !hudConfig.hudMemory && hudConfig.hudSlowRefresh,
+            "Debug HUD settings did not survive reload");
+    hudConfig.panelEnglish = true;
+    horizon::mc::v26_60_9::HudMetrics metrics{.epoch = 4};
+    metrics.engine.worldEpoch = 4;
+    metrics.engine.queuedSnapshots = 13;
+    metrics.gpu.worldEpoch = 3;
+    metrics.gpu.submissionFence = 1;
+    metrics.gpu.gpuTotalMs = 4.5;
+    const auto detail = horizon::mc::v26_60_9::formatHudDetails(hudConfig, metrics);
+    require(detail->find("Queued 13") != std::string::npos && detail->find("GPU timings: unavailable") != std::string::npos &&
+            detail->find("4.50") == std::string::npos, "HUD must hide stale GPU frame timing");
     saveLodSettings(path, {{"uploadBudgetMode","invalid"}});
     bool rejected{};
     try { (void)loadConfig(path, true); } catch (const std::invalid_argument&) { rejected = true; }
@@ -3776,7 +3787,7 @@ void testV2BridgeQueueAndFeedback() {
         const auto batch = queue.drainForFrame(1, 0, 0);
         require(batch.updates.size() == count && batch.passOptions.quality == options.quality,
                 "Frame drain must use the requested budget");
-        (void)queue.drainForFrame(1, 0, 0); // Drain the final small mesh before testing the byte cap.
+        (void)queue.drainForFrame(1, 0, 0);
         mesh.channels[0].resize(limits.bytes / (2 * sizeof(CompactQuad)) + 1);
         for (int i = 0; i < 2; ++i) {
             ++mesh.key.x;
@@ -3812,7 +3823,6 @@ void testV2BridgeQueueAndFeedback() {
                     merged[0].priorityPxSq == 1.F, "Promoting a page must use the on-screen error and retain both children");
     }
 
-    // 1) D3d12RenderBridge public v2 API contract (inactive/stale-epoch rejection & diagnostics).
     {
         D3d12RenderBridge bridge;
         bridge.setWorldEpoch(5);
@@ -3824,7 +3834,7 @@ void testV2BridgeQueueAndFeedback() {
         bridge.setV2PassOptions(opts);
         require(bridge.v2PassOptions().subdividePxSq == 12.0F, "setV2PassOptions must persist");
         bridge.setV2StyleTable(fixture.styles);
-        // Inactive bridge rejects uploads cleanly without blocking.
+
         require(!bridge.tryEnqueueV2Node(5, fixture.meshes[0]), "Inactive bridge must reject v2 upload");
         require(!bridge.removeV2Node(5, fixture.meshes[0].key), "Inactive bridge must reject v2 remove");
         require(!bridge.deliverV2Mesh(5, fixture.meshes[0].key, nullptr, {}),
@@ -3838,7 +3848,6 @@ void testV2BridgeQueueAndFeedback() {
                 "diagnostics() must report v2 queue/node counters");
     }
 
-    // 2) Full game-thread -> render-thread V2TransferQueue -> V2GpuRenderer -> GPU PageMissRequest loop!
     UINT adapterIdx = 0;
     GpuHarness gpu(adapterIdx);
     constexpr UINT W = 256, H = 256;
@@ -3854,13 +3863,11 @@ void testV2BridgeQueueAndFeedback() {
     passOpts.coarsenPxSq = 2.0F;
     queue.setPassOptions(passOpts);
 
-    // Prepare LOD1 parent + 4 partial children (octants 0..3) and a transient node that gets coalesced to removal.
     NodeQuadMesh parentMesh = fixture.meshes[1];
     parentMesh.key = {0x7777ULL, 0, 1, 0, 0, 0};
     parentMesh.childMask = 0xFFU;
     const NodeKey transientKey{0x7777ULL, 0, 0, 99, 0, 99};
 
-    // Game-thread producer: queues style/nodes from a separate thread, verifies coalescing and stale-epoch rejection.
     std::jthread producer([&](std::stop_token st) {
         require(!queue.tryEnqueueNode(41, parentMesh), "Stale epoch must be rejected");
         require(queue.enqueueNode(42, parentMesh, st), "Enqueue LOD1 parent");
@@ -3876,7 +3883,7 @@ void testV2BridgeQueueAndFeedback() {
         }
     });
     producer.join();
-    // 1 parent + 1 coalesced transient removal + 4 children = 6 pending items.
+
     require(queue.pendingCount() == 6, "Trailing single-key edit must coalesce cleanly");
 
     V2GpuRenderer renderer(gpu.device.Get(), RenderMode::StandaloneViewer, 4ULL * 1024ULL * 1024ULL);
@@ -3930,7 +3937,6 @@ void testV2BridgeQueueAndFeedback() {
         completedFence = nextFence;
     };
 
-    // Frame 1: consumes parent + 4 partial children, submits GPU select/draw.
     renderFrame(42);
     require(queue.uploadedNodeCount(42) == 5 && queue.pendingCount() == 0,
             "Render thread must consume parent + 4 children and ignore coalesced transient");
@@ -3938,13 +3944,13 @@ void testV2BridgeQueueAndFeedback() {
     require(initialUploads.submissionFence == completedFence && initialUploads.recordedBytes > 0 &&
                 initialUploads.acceptedNodes == 5 && initialUploads.retriedNodes == 0,
             "Upload metrics must describe the batch recorded at the frame fence");
-    // Frame 2: collects Frame 1 readback and publishes GPU PageMissRequest back to game thread!
+
     renderFrame(42);
     const auto idleUploads = queue.uploadFrameStats();
     require(idleUploads.submissionFence == completedFence && idleUploads.recordedBytes == 0 &&
                 idleUploads.acceptedNodes == 0,
             "Idle recording must not reuse upload counts from the prior frame");
-    // Stale epoch query must NOT drain epoch 42's requests!
+
     require(queue.takeRequestedChildren(41).empty(), "Stale epoch takeRequestedChildren must return empty");
     const auto missingKids = queue.takeRequestedChildren(42);
     require(missingKids.size() == 4, "takeRequestedChildren(42) must expand 0xF0 into 4 exact child NodeKeys");
@@ -3954,7 +3960,6 @@ void testV2BridgeQueueAndFeedback() {
     }
     require(queue.takePageRequests().empty(), "takeRequestedChildren() must drain requests once");
 
-    // Game thread responds to GPU page-miss by enqueueing remaining 4 children as an atomic batch!
     std::vector<V2NodeUpdate> missingBatch;
     for (std::uint8_t oct = 4; oct < 8; ++oct) {
         NodeQuadMesh kid = fixture.meshes[1];
@@ -3963,13 +3968,12 @@ void testV2BridgeQueueAndFeedback() {
         missingBatch.push_back({kid.key, std::move(kid)});
     }
     require(queue.enqueueBatch(42, std::move(missingBatch)), "Atomic batch enqueue of missing children");
-    renderFrame(42); // Uploads 4 missing children & draws all 8 children
-    renderFrame(42); // Collects completed stats
+    renderFrame(42);
+    renderFrame(42);
     const auto stComplete = queue.frameStats();
     require(stComplete.drawnNodes == 8 && stComplete.lodSkipped == 1 && queue.takePageRequests().empty(),
             "Atomic batch upload must resolve PageMissRequest with 8 children drawn and 0 remaining misses");
 
-    // Epoch switch (42 -> 43): immediately discards stale queues/requests and clears GPU nodes on next frame.
     queue.setEpoch(43);
     require(queue.uploadedNodeCount(43) == 0 && queue.takePageRequests().empty(),
             "Epoch switch must invalidate old uploaded counts and stale feedback immediately");
@@ -3978,8 +3982,6 @@ void testV2BridgeQueueAndFeedback() {
     require(renderer.residentNodeCount() == 0 && renderer.worldEpoch() == 43,
             "Render thread must clear GPU resident nodes on epoch bump");
 
-    // 3) Verify Classic & invalid compute-SRV skip Hi-Z, while Deferred HDR with valid 1x compute SRV runs Hi-Z,
-    //    and verify liveRadiusBlocks / maxRadiusBlocks + far clip plane up to 4096 chunks (65536 blocks).
     {
         D3D12_CLEAR_VALUE clrD{DXGI_FORMAT_D24_UNORM_S8_UINT, {}};
         clrD.DepthStencil = {0.05F, 0};
@@ -4037,12 +4039,11 @@ void testV2BridgeQueueAndFeedback() {
         runHiZGuardCheck(RenderMode::VanillaDeferredHdr, false, 0, "Non-compute-readable SRV depth must skip Hi-Z");
         runHiZGuardCheck(RenderMode::VanillaDeferredHdr, true, 1, "Deferred HDR with valid 1x compute SRV must run Hi-Z");
 
-        // Verify extreme render distance (4096 chunks = 65536 blocks) far-clip & radius culling.
         V2GpuRenderer rFar(gpu.device.Get(), RenderMode::StandaloneViewer, 4ULL * 1024ULL * 1024ULL);
         rFar.setWorldEpoch(1);
         rFar.setStyleTable(fixture.styles);
         NodeQuadMesh farNode = fixture.meshes[1];
-        // LOD 7 node (size = 32 * 128 = 4096 blocks), placed at z = 40960 blocks (2560 chunks away).
+
         farNode.key = {0x7777ULL, 0, 7, 0, 0, 10};
         farNode.childMask = 0;
         check(gpu.alloc->Reset(), "Reset far alloc");
@@ -4075,13 +4076,12 @@ void testV2BridgeQueueAndFeedback() {
                 "Node beyond liveRadiusBlocks must be culled by GPU maxRadiusBlocks");
     }
 
-    // 4) Budget-exhausted replacement failure must keep old revision live, unretired, and pixel-identical!
     {
-        constexpr std::uint64_t kCapBytes = 4ULL * 1024ULL * 1024ULL; // 4 MiB = 524,288 quads
+        constexpr std::uint64_t kCapBytes = 4ULL * 1024ULL * 1024ULL;
         V2GpuRenderer rCap(gpu.device.Get(), RenderMode::StandaloneViewer, kCapBytes);
         rCap.setWorldEpoch(77);
         rCap.setStyleTable(fixture.styles);
-        // Pin simulated budget to 4 MiB so poolTargetBytes == 4 MiB and growMegaBuffer cannot expand.
+
         rCap.setSimulatedBudgetBytes(kCapBytes);
         rCap.refreshBudget();
 
@@ -4095,7 +4095,6 @@ void testV2BridgeQueueAndFeedback() {
         oCap.enableHiZ = false;
         oCap.enableLodSelection = false;
 
-        // Upload rev1 and capture baseline pixels.
         check(gpu.alloc->Reset(), "Reset cap1 alloc");
         check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset cap1 list");
         const auto fCap1 = gpu.nextFence + 1;
@@ -4111,9 +4110,8 @@ void testV2BridgeQueueAndFeedback() {
         const auto pxRev1 = readbackRgba(gpu, colorTex.Get(), W, H, D3D12_RESOURCE_STATE_RENDER_TARGET, 4);
         require(rCap.lastFrameStats().drawnNodes == 1, "Baseline rev1 must draw");
 
-        // Fill remaining 4 MiB pool with offscreen filler nodes (behind camera so frustum-culled) until < 1024 quads remain.
         NodeQuadMesh fillerTemplate;
-        fillerTemplate.channels[0].assign(16384, rev1.channels[0][0]); // 16384 quads = 128 KiB per filler
+        fillerTemplate.channels[0].assign(16384, rev1.channels[0][0]);
         fillerTemplate.minCell = {0, 0, 0};
         fillerTemplate.maxCell = {32, 32, 32};
         fillerTemplate.revision = 1;
@@ -4123,7 +4121,7 @@ void testV2BridgeQueueAndFeedback() {
         std::int32_t fillerId = 0;
         while (rCap.megaBufferStats().capacityBytes - rCap.megaBufferStats().liveUsedBytes >= 16384ULL * sizeof(CompactQuad)) {
             NodeQuadMesh fNode = fillerTemplate;
-            fNode.key = {0x7777ULL, 0, 0, fillerId++, 0, -500}; // far behind camera
+            fNode.key = {0x7777ULL, 0, 0, fillerId++, 0, -500};
             require(rCap.upsertNode(gpu.list.Get(), 77, fNode, fFill), "Fill capped Mega-Buffer");
         }
         gpu.runAndWait();
@@ -4132,10 +4130,9 @@ void testV2BridgeQueueAndFeedback() {
         require(statsBeforeFail.pendingRecycleBytes == 0 && statsBeforeFail.capacityBytes == kCapBytes,
                 "Capped pool should be nearly full at 4 MiB with 0 pending recycle bytes");
 
-        // Build a larger rev2 mesh for the SAME key that exceeds remaining free space -> replacement MUST fail!
         NodeQuadMesh rev2 = rev1;
         rev2.revision = 2;
-        rev2.channels[0].resize(32768, rev1.channels[0][0]); // 256 KiB > remaining free space
+        rev2.channels[0].resize(32768, rev1.channels[0][0]);
         check(gpu.alloc->Reset(), "Reset capFail alloc");
         check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset capFail list");
         const auto fFail = gpu.nextFence + 1;
@@ -4156,7 +4153,6 @@ void testV2BridgeQueueAndFeedback() {
                     failedUpload.acceptedNodes == 0 && failedUpload.retriedNodes == 1,
                 "Rejected replacement must count as a retry, not a recorded upload");
 
-        // Old rev1 allocation MUST NOT be retired or altered!
         const auto statsAfterFail = rCap.megaBufferStats();
         require(statsAfterFail.pendingRecycleBytes == 0 &&
                 statsAfterFail.liveUsedBytes == statsBeforeFail.liveUsedBytes &&
@@ -4164,7 +4160,6 @@ void testV2BridgeQueueAndFeedback() {
                 statsAfterFail.residentNodes == statsBeforeFail.residentNodes,
                 "Failed replacement must leave old revision allocation unretired and accounting untouched");
 
-        // Complete fence & render again: old rev1 must still draw pixel-identically with 0 corruption!
         attCap.submissionFence = fFail;
         gpu.list->ClearRenderTargetView(attCap.rtv, clr.Color, 0, nullptr);
         rCap.recordPass(gpu.list.Get(), vCap, attCap, oCap, gpu.queue.Get());
@@ -4174,7 +4169,6 @@ void testV2BridgeQueueAndFeedback() {
         require(rCap.lastFrameStats().drawnNodes == 1 && pxAfterFail == pxRev1,
                 "Old rev1 must continue rendering pixel-identically after failed rev2 replacement and fence recycle");
 
-        // Once budget recovers, rev2 replacement succeeds and cleanly retires/recycles rev1's span!
         rCap.setSimulatedBudgetBytes(64ULL * 1024ULL * 1024ULL);
         rCap.refreshBudget();
         check(gpu.alloc->Reset(), "Reset capRecover alloc");
@@ -4281,8 +4275,43 @@ void benchmarkBridgeCpu() {
     std::cout << "P2 planner " << std::chrono::duration<double,std::milli>(Clock::now()-start).count() << '\n';
 }
 
+namespace {
+
+void testPredictionOverlapPolicy() {
+    using namespace horizon::lod::v2;
+    using horizon::render::v2::detail::realNodeBlocksPrediction;
+
+    const NodeKey parent{0x77, 0, 3, -2, -1, 2};
+    const auto child = childOf(parent, 5);
+    const auto deepChild = childOf(childOf(child, 6), 7);
+    const auto sibling = childOf(parent, 2);
+    require(realNodeBlocksPrediction(child, child), "Real key must block a same-key prediction");
+    require(realNodeBlocksPrediction(child, parent), "Real parent must block a predicted child");
+    require(realNodeBlocksPrediction(parent, child), "Real child must block a predicted parent");
+    require(realNodeBlocksPrediction(deepChild, parent) && realNodeBlocksPrediction(parent, deepChild),
+            "Overlap crosses missing levels and rounds negative coordinates down");
+    require(!realNodeBlocksPrediction(child, sibling) && !realNodeBlocksPrediction(deepChild, sibling),
+            "Adjacent octants sharing a parent must not block each other");
+
+    NodeQuadMesh knownAir{};
+    knownAir.key = deepChild;
+    knownAir.knownEmpty = true;
+    require(!knownAir.hasGeometry() && realNodeBlocksPrediction(parent, knownAir.key),
+            "Known-empty real child must block the predicted parent without geometry");
+
+    auto other = deepChild;
+    ++other.dimension;
+    require(!realNodeBlocksPrediction(parent, other), "Keys in different dimensions must not overlap");
+    other = deepChild;
+    ++other.worldHash;
+    require(!realNodeBlocksPrediction(parent, other), "Keys in different worlds must not overlap");
+}
+
+}
+
 int main() {
     try {
+        testPredictionOverlapPolicy();
         if (GetEnvironmentVariableW(L"LLLAYER_P2_HOOKS",nullptr,0)) {
             for (unsigned n : {4u, 8u}) recording_stress::run(n, 20000);
             return 0;
@@ -4312,12 +4341,11 @@ int main() {
         recording_stress::run(4, 512);
         testSplicePlannerAllModes();
         {
-            // 3LR 只接管 Z 范围；X/Y 映射（含宿主可能写入的亚像素偏移）必须原样保留，
-            // 否则近远景会相对原版地形错开。
+
             horizon::rd::live::Matrix4 scene{};
             scene[0] = 1.732F; scene[5] = 2.309F;
-            scene[8] = 0.125F; scene[9] = -0.0625F;      // 非对称视锥/倾斜
-            scene[12] = 0.00195F; scene[13] = -0.00098F; // 亚像素偏移
+            scene[8] = 0.125F; scene[9] = -0.0625F;
+            scene[12] = 0.00195F; scene[13] = -0.00098F;
             scene[11] = 1.0F; scene[10] = -1.0F / 1023.0F; scene[14] = 1024.0F / 1023.0F;
             const auto lod = horizon::rd::live::makeLodProjReverseZ(scene, 1.0F, 8192.0F);
             for (const auto index : {0, 1, 4, 5, 8, 9, 12, 13}) {

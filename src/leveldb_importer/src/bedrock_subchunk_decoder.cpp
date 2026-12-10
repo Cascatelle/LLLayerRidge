@@ -120,12 +120,12 @@ void skipNbt(Cursor& input, std::uint8_t type, unsigned depth) {
         invalid("Bedrock NBT nesting exceeds limit");
     }
     switch (type) {
-    case 1: input.take(1); break; // Byte
-    case 2: input.take(2); break; // Short
-    case 3: // Int
-    case 5: input.take(4); break; // Float
-    case 4: // Long
-    case 6: input.take(8); break; // Double
+    case 1: input.take(1); break;
+    case 2: input.take(2); break;
+    case 3:
+    case 5: input.take(4); break;
+    case 4:
+    case 6: input.take(8); break;
     case 7: input.take(readCount(input, 1)); break;
     case 8: static_cast<void>(readString(input)); break;
     case 9: {
@@ -150,7 +150,7 @@ BlockEntry readBlockEntry(Cursor& input) {
     if (input.le<std::uint8_t>() != 10) {
         invalid("Bedrock block palette entry is not an NBT compound");
     }
-    static_cast<void>(readString(input)); // Root tag name is normally empty.
+    static_cast<void>(readString(input));
     BlockEntry result;
     readCompound(input, 0, &result);
     if (result.name.empty()) {
@@ -176,7 +176,7 @@ bool readLayer(Cursor& input, std::uint8_t version, Layer* layer, SubChunkSnapsh
     const auto blocksPerWord = bits == 0 ? kSectionBlockCount : 32 / bits;
     const auto wordCount = bits == 0 ? 0 : (kSectionBlockCount + blocksPerWord - 1) / blocksPerWord;
     Cursor words(input.take(wordCount * sizeof(std::uint32_t)));
-    // Version 1 worlds can use the older one-entry count prefix. v8 and v9 put NBT directly after header 0.
+
     const bool legacyUniformCount = bits == 0 && version == 1 &&
         input.remaining() != 0 && [&] { auto probe = input; return probe.le<std::uint8_t>() != 10; }();
     const auto count = bits == 0 && !legacyUniformCount ? 1U : input.le<std::uint32_t>();
@@ -264,7 +264,7 @@ bool readLayer(Cursor& input, std::uint8_t version, Layer* layer, SubChunkSnapsh
     return true;
 }
 
-} // namespace
+}
 
 std::optional<DecodedSubChunk> decodeSubChunk(const RawSubChunkRecord& record) {
     try {
@@ -309,4 +309,4 @@ std::optional<DecodedSubChunk> decodeSubChunk(const RawSubChunkRecord& record) {
     }
 }
 
-} // namespace horizon::leveldb_importer
+}

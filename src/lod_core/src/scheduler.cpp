@@ -73,7 +73,7 @@ bool planSplit(const TileSet& cut, const TileKey& parent, const LodScheduler::Lo
         }
         ready = ready && slot == TileSlotState::GpuReady;
     }
-    // Plan dependencies up the level hierarchy before editing the visible cut.
+
     for (const auto& neighbor : coarserNeighbors(cut, parent)) {
         if (neighbor && !planSplit(cut, *neighbor, state, requested, plan)) {
             ready = false;
@@ -112,7 +112,7 @@ std::vector<TileKey> sortedKeys(const TileSet& keys) {
     return result;
 }
 
-} // namespace
+}
 
 bool TileSlot::advance(TileSlotState expected, TileSlotState next) noexcept {
     if (state_ != expected || state_ == TileSlotState::GpuReady ||
@@ -190,4 +190,4 @@ TileSelection LodScheduler::select(std::span<const TileKey> roots,
     return {sortedKeys(cut), sortedKeys(requested)};
 }
 
-} // namespace horizon::lod
+}

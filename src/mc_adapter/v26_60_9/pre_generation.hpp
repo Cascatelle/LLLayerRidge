@@ -16,9 +16,9 @@ namespace horizon::mc::v26_60_9 {
 class PreGeneration {
 public:
     void request(Level* server, std::int64_t epoch, int dimension, ChunkPos center, unsigned radius, unsigned firstSide);
-    // 单列需求与显式批量生成共用宿主采样路径，不抢占正在运行的任务。
+
     [[nodiscard]] bool requestColumn(Level* server, std::int64_t epoch, int dimension, ChunkPos target);
-    // Copy already available integrated-server columns beyond the native view without acquiring tickets.
+
     std::vector<ChunkPos> sampleAvailable(Level& server, std::int64_t epoch, int dimension, ChunkPos center,
                          unsigned firstSide, unsigned nativeRadius, unsigned detailRadius);
     void requestAvailable(Level& server, std::int64_t epoch, int dim, ChunkPos pos);
@@ -44,7 +44,7 @@ private:
     std::int64_t scanEpoch_{};
     ChunkPos scanCenter_{};
     unsigned scanSide_{}, scanInner_{}, scanCursor_{};
-    // Only the integrated server tick touches the active batch.
+
     Level* owner_{};
     std::thread::id serverThread_{};
     std::shared_ptr<Job> active_;
@@ -57,6 +57,6 @@ private:
     bool provisionalLight_{};
     unsigned idleTicks_{}, lastCommitted_{};
     std::size_t sampledHighWater_{};
-    const char* waitStage_{"starting"}; // 只在服务端 tick 上更新。
+    const char* waitStage_{"starting"};
 };
 }

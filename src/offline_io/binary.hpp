@@ -81,4 +81,4 @@ void appendLe(std::vector<std::uint8_t>& dest, T value) {
     }
 }
 
-} // namespace horizon::offline_io
+}

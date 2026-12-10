@@ -156,7 +156,6 @@ public:
     FrameProbe(const FrameProbe&) = delete;
     FrameProbe& operator=(const FrameProbe&) = delete;
 
-    // Lifecycle calls are serialized by the owner.
     void start(std::filesystem::path triggerFile = {}, std::size_t subChunkLimit = kSubChunkCapacity,
                ErrorHandler onError = {});
     void stop();
@@ -166,7 +165,6 @@ public:
     [[nodiscard]] bool fileTriggerPending() const noexcept;
     void acknowledgeFileTrigger() noexcept;
 
-    // Producers never wait for buffer ownership. Evictions and recording failures are counted separately.
     void recordFrame(CameraFrameSample sample) noexcept;
     void recordEvent(HookEventSample sample) noexcept;
     void recordSubChunk(std::unique_ptr<SampledSubChunk> sample) noexcept;
@@ -181,10 +179,10 @@ public:
         std::optional<std::array<std::uint32_t, 2>> selectedKeyFingerprint{};
         std::optional<std::array<std::int32_t, 5>> watchedNode{};
         bool watchedResident{}, watchedSelected{};
-        std::uint8_t watchedSkipReason{}; // Matches the GPU cull diagnostic codes.
-        std::array<std::uint8_t, 5> watchedChildMasks{}; // Required, ready, resident, selected direct, selected deeper.
+        std::uint8_t watchedSkipReason{};
+        std::array<std::uint8_t, 5> watchedChildMasks{};
     };
-    // Returns an ID when queued. An empty result means the producer can retry next frame.
+
     [[nodiscard]] std::string requestCapture(std::string_view reason,
         const std::filesystem::path& captureDir, bool enablePixTrigger,
         std::optional<CompletedLodDraw> completedDraw = std::nullopt);
@@ -194,4 +192,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace horizon::rd::probe
+}

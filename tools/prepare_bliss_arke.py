@@ -4,7 +4,7 @@ from pathlib import Path
 from zipfile import ZipFile, ZIP_DEFLATED
 
 EXPECTED = '3eccc8a5b38894073df31e237075045f851eacefcb6eff0d60db76c3f97f3f1e'
-# Arke scans these directives in comments (as in Photon); RGBA32F is not a GLSL variable.
+
 SETUP = '''
 /* 3LR opt-in attachment. Keep colortex15 (flat normal + AO) intact.
 const int colortex16Format = RGBA32F;
@@ -91,7 +91,7 @@ def build_legacy(original: Path, output: Path):
         assert b'COLOR = horizonComposite' in z.read('shaders/dimensions/final.fsh')
         assert b'colortex16ClearColor = vec4(0.125, 0.25, 0.5, 0.0)' in z.read('shaders/dimensions/composite5.fsh')
         injected = z.read('shaders/dimensions/final.fsh').decode('utf-8')
-        # 注入代码必须留在 GLSL 1.20 的能力内，且不得改动入口的 #version。
+
         for forbidden in ('texelFetch', 'textureSize', 'uint', '#version 130'):
             assert forbidden not in injected, forbidden
         for dim in ('world0', 'world-1', 'world1'):

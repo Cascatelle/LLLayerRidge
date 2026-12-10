@@ -20,7 +20,7 @@ struct Interval {
 };
 
 struct MeshSpan {
-    int y0, y1; // Eighths of a world block.
+    int y0, y1;
     HeightSpan source;
 };
 using MeshSpans = std::array<std::vector<MeshSpan>, detail::kSurfaceCount>;
@@ -42,7 +42,6 @@ struct Column {
     std::vector<Interval> beaconBase, paneSupports;
 };
 
-// The blockers are sorted, disjoint half-open intervals.
 template <class Emit>
 void subtract(Interval interval, std::span<const Interval> blockers, Emit emit) {
     auto first = interval.first;
@@ -185,8 +184,7 @@ std::vector<Column> visibleColumns(const LodTile& tile, const ColorLut& colors,
             extendCoverage(column.foliageShadow, {});
         }
         column.occupied = column.solid;
-        // An occupied solid voxel hides its stored extra water layer. Open water in the
-        // neighboring cells and the exposed part of any partly blocked span survive.
+
         for (std::size_t surface = 1; surface < column.spans.size(); ++surface) {
             for (auto span : input[surface]) {
                 subtract({span.y0, span.y1}, column.occupied, [&](Interval piece) {
@@ -204,8 +202,6 @@ std::vector<Column> visibleColumns(const LodTile& tile, const ColorLut& colors,
     return output;
 }
 
-// Smooth the surface tint across biome boundaries, including both sides of a
-// tile edge. A summed-area table keeps the work independent of filter radius.
 using WaterTint = std::array<std::uint8_t, 3>;
 constexpr int kWaterGrid = static_cast<int>(kTileCols) + 1;
 std::vector<WaterTint> waterCornerTints(const LodTile& tile, const TileNeighbors& neighbors, const ColorLut& colors) {
@@ -264,12 +260,12 @@ struct FaceKey {
     std::uint8_t sky;
     std::uint8_t block;
     std::uint8_t flags;
-    std::uint8_t cornerOcclusion; // Two bits per corner in vertex order.
+    std::uint8_t cornerOcclusion;
 
-    std::uint8_t waterDepth{}; // Water blocks between this surface and the bed.
+    std::uint8_t waterDepth{};
     std::uint8_t submerged{};
     std::uint8_t pillar{};
-    std::array<std::uint8_t,4> waterDrop{}; // Sixteenths below the full block plane in vertex order.
+    std::array<std::uint8_t,4> waterDrop{};
 
     std::uint16_t waterGradientCell{};
     auto operator<=>(const FaceKey&) const = default;
@@ -311,7 +307,7 @@ void emitQuad(TileMesh& mesh, const FaceKey& face, const MaterialStyle& material
     const auto direction = static_cast<std::size_t>(face.normal);
     std::array<std::int8_t, 4> normal{};
     normal[direction / 2] = direction % 2 == 0 ? -127 : 127;
-    // Model-space material face and quarter-turns of its UV for a horizontal pillar.
+
     constexpr unsigned xFaces[]{2,3,1,0,4,5}, xTurns[]{1,1,1,1,3,1};
     constexpr unsigned zFaces[]{0,1,5,4,2,3}, zTurns[]{1,3,0,2,2,0};
     unsigned modelFace = static_cast<unsigned>(direction), turns = 0;
@@ -400,7 +396,7 @@ void emitPlant(TileMesh& mesh, const HeightSpan& span, MaterialStyle material, i
     const auto faces = material.faces;
     for (int y = span.y0; y < span.y1; ++y) {
         unsigned side = (span.shape & 1) ? 3u : 2u;
-        // The vanilla pack assigns four animated kelp stems to down/up/north/south and the crown to east.
+
         if (span.shape == kKelpShape)
             side = y + 1 == span.y1 && !kelpAbove ? 1u : 2u + (static_cast<unsigned>(x + 3*z + y) & 3u);
         if (span.shape == kSeagrassShape) side = 3;
@@ -410,7 +406,7 @@ void emitPlant(TileMesh& mesh, const HeightSpan& span, MaterialStyle material, i
         material.faces.fill(faces[side]);
         for (int slope : {-1, 1}) for (int side : {-1, 1}) {
             const auto normal = side > 0 ? Normal::PosZ : Normal::NegZ;
-            // Cutout pixels write opaque depth behind the independent water layer.
+
             const auto liquid = std::ranges::find_if(water, [y](Interval layer) { return layer.first <= y*8 && y*8 < layer.last; });
             const auto depth = liquid == water.end() ? std::uint8_t{} : static_cast<std::uint8_t>(std::clamp((liquid->last - y*8)/8, 1, 7));
             const FaceKey face{normal, z, span.materialId, span.biomeId, span.skyLight, span.blockLight,
@@ -434,7 +430,7 @@ void emitPlant(TileMesh& mesh, const HeightSpan& span, MaterialStyle material, i
 
 void mergePlane(TileMesh& mesh, const FaceKey& face, const MaterialStyle& material,
                 const std::vector<Strip>& strips) {
-    // Joining non-uniform gradients would stretch one block's contact shadow over the roof.
+
     if (face.cornerOcclusion != (face.cornerOcclusion & 3) * 0x55 ||
         !std::ranges::all_of(face.waterDrop, [&](auto drop) { return drop == face.waterDrop.front(); })) {
         for (const auto strip : strips)
@@ -450,7 +446,6 @@ void mergePlane(TileMesh& mesh, const FaceKey& face, const MaterialStyle& materi
     std::ranges::sort(edges);
     edges.erase(std::unique(edges.begin(), edges.end()), edges.end());
 
-    // The horizontal axis is 32 cells. Compress the other axis by actual span edges.
     static_assert(kTileCols == std::numeric_limits<std::uint32_t>::digits);
     std::vector<std::uint32_t> rows(edges.size() - 1);
     for (const auto strip : strips) {
@@ -510,7 +505,7 @@ void emitBox(TileMesh& mesh, const HeightSpan& span, const MaterialStyle& materi
         countFace(span.flags == static_cast<std::uint8_t>(SpanFlags::Opaque) ?
             mesh.statistics.rawOpaque : mesh.statistics.rawWater, normal);
     };
-    // Both ends of a rail meet either the center post or the adjacent block.
+
     if (railAxis != 0) {
         face(Normal::NegX,x0,z0,z1,y0,y1);
         face(Normal::PosX,x1,z0,z1,y0,y1);
@@ -601,7 +596,7 @@ void emitFence(TileMesh& mesh, const HeightSpan& span, const MaterialStyle& mate
     }
     if (span.shape == kWallShape) {
         const int arm = stackedWall ? 16 : 14;
-        // Low wall arms meet at the central column. Straight low walls omit the raised post.
+
         const bool straight = (connects[0] && connects[1] && !connects[2] && !connects[3]) ||
                               (connects[2] && connects[3] && !connects[0] && !connects[1]);
         if (straight && !stackedWall) {
@@ -625,7 +620,7 @@ void emitFence(TileMesh& mesh, const HeightSpan& span, const MaterialStyle& mate
     }
 }
 
-} // namespace
+}
 
 std::array<float, 3> computeTileOriginRelative(std::int64_t tileBlockX, std::int64_t tileBlockZ,
                                                double camX, double camY, double camZ) noexcept {
@@ -705,7 +700,7 @@ TileMesh buildTileMesh(const LodTile& tile, const ColorLut& colors, const TileNe
             }
             if ((it->source.shape & 0xf8) == 0xf8) return 0;
             maxDrop = std::min(maxDrop,(top-it->y0)*2-1);
-            // Adjacent source cells carry more weight than the shallow edge of a stream.
+
             const unsigned level = (it->source.shape & 0xf8) == 0xf0 ? it->source.shape & 7 : 0;
             const int height = (16 * (8 - int(level)) + 4) / 9;
             const int weight = level == 0 ? 10 : 1;
@@ -868,7 +863,7 @@ TileMesh buildTileMesh(const LodTile& tile, const ColorLut& colors, const TileNe
             }
             for (const auto& pane : column.panes) {
                 auto material = colors.tinted(tile.materialPalette[pane.materialId], tile.biomePalette[pane.biomeId]);
-                // Bedrock names the broad pane face "north" and the narrow edge "east".
+
                 const auto side = material.faces[4], edge = material.faces[1];
                 material.faces.fill(side);
                 material.faces[2] = material.faces[3] = edge;
@@ -1018,12 +1013,12 @@ TileMesh buildTileMesh(const LodTile& tile, const ColorLut& colors, const TileNe
                         std::array<std::uint8_t,4> faceDrop{};
                         if (normal == Normal::PosY) faceDrop = drops;
                         else if (waterDepth && v.last == span.y1 && normal != Normal::NegY) {
-                            // Side vertices 2/3 meet the same two corners as the liquid top.
+
                             if (normal == Normal::NegX) { faceDrop[2] = drops[3]; faceDrop[3] = drops[0]; }
                             if (normal == Normal::PosX) { faceDrop[2] = drops[2]; faceDrop[3] = drops[1]; }
                             if (normal == Normal::NegZ) { faceDrop[2] = drops[1]; faceDrop[3] = drops[0]; }
                             if (normal == Normal::PosZ) { faceDrop[2] = drops[2]; faceDrop[3] = drops[3]; }
-                            // An adjacent partial block can hide all but a thin strip of this side.
+
                             const int exposedHeight = (v.last - v.first) * 2;
                             faceDrop[0] = static_cast<std::uint8_t>(std::max(0, int(faceDrop[3])-exposedHeight));
                             faceDrop[1] = static_cast<std::uint8_t>(std::max(0, int(faceDrop[2])-exposedHeight));
@@ -1040,8 +1035,7 @@ TileMesh buildTileMesh(const LodTile& tile, const ColorLut& colors, const TileNe
                         planes[key].push_back({u, v.first, v.last});
                         countFace(counts, normal);
                         if (!leafShell) return;
-                        // A canopy silhouette includes the leaves visible through the first layer.
-                        // Keep one actual inward layer only where a neighboring leaf exists.
+
                         key.cornerOcclusion = 0;
                         if (normal == Normal::PosY || normal == Normal::NegY) {
                             key.plane += normal == Normal::PosY ? -8 : 8;
@@ -1087,14 +1081,12 @@ TileMesh buildTileMesh(const LodTile& tile, const ColorLut& colors, const TileNe
                     const auto side = [&](Normal normal, int plane, int u, int nx, int nz) {
                         const unsigned direction = nx < 0 ? 0 : nx >= width ? 1 : nz < 0 ? 2 : 3;
                         if (opaque && (nx < 0 || nx >= width || nz < 0 || nz >= width) && (transitionEdges & (1u << direction))) {
-                            // A different-resolution neighbor has a different height profile.
-                            // Close the actual span, including thin bridges and overhangs.
+
                             add(normal,plane,u,{span.y0,span.y1});
                             return;
                         }
                         const auto* adjacent = neighboringColumn(nx,nz);
-                        // A missing streamed column is not evidence of a cliff. Its
-                        // true faces will be meshed as soon as that neighbor arrives.
+
                         if (hideUnobservedEdges && (!adjacent || adjacent->unobserved)) return;
                         if (!opaque && !adjacent) return;
                         const auto emitExposed = [&](Interval exposed) {
@@ -1102,8 +1094,7 @@ TileMesh buildTileMesh(const LodTile& tile, const ColorLut& colors, const TileNe
                                 add(normal, plane, u, exposed);
                                 return;
                             }
-                            // On a stair-stepped hillside the block below the outward
-                            // face shadows its lower corners, even with open sky above.
+
                             const int tx = nz != z, tz = nx != x;
                             const auto front = shadowAt(nx, nz);
                             const auto left = shadowAt(nx - tx, nz - tz);
@@ -1149,8 +1140,7 @@ TileMesh buildTileMesh(const LodTile& tile, const ColorLut& colors, const TileNe
         if (inserted) {
             const auto& name = tile.materialPalette.at(face.material);
             it->second = colors.tinted(name,tile.biomePalette.at(face.biome));
-            // Keep the physical cutout for meshing. When drawn, the open fraction
-            // of a distant grating must blend over the opaque backing or the sky.
+
             if (name.starts_with("minecraft:") && name.ends_with("copper_grate")) {
                 for (auto& texture : it->second.faces)
                     if (texture & kFaceCutout) texture = (texture & ~kFaceCutout) | kFaceGlass;
@@ -1165,15 +1155,13 @@ TileMesh buildTileMesh(const LodTile& tile, const ColorLut& colors, const TileNe
         const auto firstIndex = mesh.waterIndices.size();
         mergePlane(mesh, drawFace, it->second, strips);
         if (grate) {
-            // The liquid and the grating can share a plane in a waterlogged cell.
-            // Draw its filtered holes over the liquid after all ordinary surfaces.
+
             auto indices = std::span(mesh.waterIndices).subspan(firstIndex);
             grateOverlay.insert(grateOverlay.end(), indices.begin(), indices.end());
             mesh.waterIndices.resize(firstIndex);
         }
         if (mesh.lod != 0 || face.normal != Normal::PosY || face.block == 0 || face.block == 15) continue;
-        // Share the lamp sample at a corner between exposed, coplanar faces.
-        // A different floor or a roof in the next column must not light this face.
+
         for (auto& v : std::span(vertices).subspan(first)) {
             unsigned sum{}, count{};
             for (int dz : {-1,0}) for (int dx : {-1,0}) {
@@ -1207,7 +1195,7 @@ void appendDistantBamboo(TileMesh& mesh,const LodTile& leaf,const ColorLut& colo
     const int offsetX = int(std::int64_t(leaf.key.tileX)*width - mesh.originBlockX);
     const int offsetZ = int(std::int64_t(leaf.key.tileZ)*width - mesh.originBlockZ);
     const auto first = mesh.opaqueVertices.size();
-    // An isolated stalk survives every level. Dense stands share one real crown per coarse cell.
+
     for (int z=0; z<width; z+=stride) for (int x=0; x<width; x+=stride) {
         int best = -1, top = std::numeric_limits<int>::min();
         for (int dz=0; dz<stride; ++dz) for (int dx=0; dx<stride; ++dx) {
@@ -1259,4 +1247,4 @@ void appendDistantBeaconBeams(TileMesh& mesh,const LodTile& leaf,const ColorLut&
     }
 }
 
-} // namespace horizon::lod
+}

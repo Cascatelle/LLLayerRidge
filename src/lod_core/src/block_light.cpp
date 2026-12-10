@@ -121,4 +121,4 @@ LodTile withBlockLight(const LodTile& tile, const TileNeighbors& neighbors) {
     result.columnSpanOffset.back()=static_cast<std::uint32_t>(result.spans.size());
     return result;
 }
-} // namespace horizon::lod::detail
+}

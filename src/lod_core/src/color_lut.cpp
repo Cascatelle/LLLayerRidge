@@ -28,7 +28,7 @@ MaterialStyle style(std::uint32_t top, std::uint32_t side,
     return {linearRgb(top), linearRgb(side), surface, alpha};
 }
 
-} // namespace
+}
 
 ColorLut::ColorLut()
     : defaults_{
@@ -354,7 +354,7 @@ MaterialStyle ColorLut::tinted(std::string_view material, std::string_view biome
 
 std::uint64_t ColorLut::meshFingerprint() const {
     std::uint64_t hash = 14695981039346656037ULL;
-    // 固定字节序，不依赖对象布局。
+
     const auto add = [&](auto value) {
         for (std::size_t byte = 0; byte < sizeof(value); ++byte) {
             hash ^= static_cast<std::uint8_t>(value >> (byte * 8U));
@@ -397,8 +397,7 @@ std::uint64_t ColorLut::meshFingerprint() const {
         }
     };
 
-    // Mesh generation revision. Rebuild derived pages while retaining recorded voxels.
-    add(std::uint32_t{19});
+    add(std::uint32_t{20});
     add(v2::photonMaterialFingerprint());
     add(lilyPadTint_);
     size(emissions_);
@@ -462,4 +461,4 @@ void ColorLut::replaceOverrides(Table overrides) {
     atlas_.reset();
 }
 
-} // namespace horizon::lod
+}

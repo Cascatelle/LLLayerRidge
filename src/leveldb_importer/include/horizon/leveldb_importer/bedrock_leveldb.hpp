@@ -22,7 +22,7 @@ struct SubChunkKey {
 struct RawSubChunkRecord {
     SubChunkKey key;
     std::uint64_t sequence{};
-    std::span<const std::uint8_t> payload; // Valid for the duration of the callback.
+    std::span<const std::uint8_t> payload;
 };
 
 struct LevelDbStats {
@@ -39,7 +39,6 @@ public:
     using Visitor = std::function<bool(const RawSubChunkRecord&)>;
     using Filter = std::function<bool(const SubChunkKey&)>;
 
-    // Reads a closed world or a consistent snapshot. Returning false stops enumeration.
     [[nodiscard]] LevelDbStats forEachSubChunk(
         const Visitor& visit, const Filter& filter = {}, std::stop_token stop = {},
         std::span<const std::uint64_t> sortedChunkPrefixes = {}, const Visitor& biomeVisitor = {}) const;
@@ -48,4 +47,4 @@ private:
     std::filesystem::path directory_;
 };
 
-} // namespace horizon::leveldb_importer
+}

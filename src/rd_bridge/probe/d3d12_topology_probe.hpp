@@ -23,7 +23,6 @@ public:
     D3d12TopologyProbe(const D3d12TopologyProbe&) = delete;
     D3d12TopologyProbe& operator=(const D3d12TopologyProbe&) = delete;
 
-    // Call before the application's D3D12 initialization. Lifecycle calls are serialized by the owner.
     void start(HookOps ops, ErrorHandler onError);
     [[nodiscard]] bool stop() noexcept;
     [[nodiscard]] bool readyForCapture() const;
@@ -35,4 +34,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace horizon::rd::probe
+}

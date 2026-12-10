@@ -1,7 +1,12 @@
 #include "pause_menu.hpp"
 
 #include "ll/api/memory/Hook.h"
+#include "ll/api/mod/NativeMod.h"
+#include "mc/client/game/IClientInstance.h"
+#include "mc/client/gui/SceneStackNavigation.h"
+#include "mc/client/gui/SceneType.h"
 #include "mc/client/gui/ViewRequest.h"
+#include <Windows.h>
 #include "mc/client/gui/controls/UIPropertyBag.h"
 #include "mc/client/gui/screens/TextEditScreenEventData.h"
 #include "mc/client/gui/screens/controllers/PauseScreenController.h"
@@ -27,7 +32,10 @@ constexpr auto always = [] { return true; };
 std::mutex lifecycleMutex;
 std::recursive_mutex uiMutex;
 PauseMenuCallbacks callbacks;
-bool initHooked{}, callbacksRegistered{};
+bool initHooked{}, callbacksRegistered{}, f7Down{}, f7Armed{};
+using MenuClock = std::chrono::steady_clock;
+MenuClock::time_point hotkeyRequest{}, lastDiagnosticsRead{};
+constexpr auto requestLifetime = std::chrono::milliseconds(750);
 
 constexpr ::ui::ViewRequest refresh() noexcept {
     return static_cast<::ui::ViewRequest>(static_cast<unsigned>(::ui::ViewRequest::ConsumeEvent) |
@@ -36,7 +44,7 @@ constexpr ::ui::ViewRequest refresh() noexcept {
 
 std::optional<PauseMenuSnapshot> read() noexcept {
     try { return callbacks.read ? callbacks.read() : std::nullopt; }
-    catch (...) { return std::nullopt; }
+    catch (std::exception const&) { return std::nullopt; }
 }
 
 struct DebugField {
@@ -51,6 +59,12 @@ constexpr std::array fields{
     DebugField{"button.3lr_debug_error", "#3lr_debug_error", "旧版投影误差", "Legacy projected error", &PauseMenuDebugOptions::debugLegacyProjectedError},
     DebugField{"button.3lr_debug_prefetch", "#3lr_debug_prefetch", "禁用缓存预取", "Disable cache prefetch", &PauseMenuDebugOptions::debugDisableCachedPrefetch},
     DebugField{"button.3lr_debug_import", "#3lr_debug_import", "禁用按需存档导入", "Disable demand import", &PauseMenuDebugOptions::debugDisableDemandImport},
+    DebugField{"button.3lr_hud_details", "#3lr_hud_details", "HUD 详细模式", "Detailed HUD", &PauseMenuDebugOptions::hudDetails},
+    DebugField{"button.3lr_hud_loading", "#3lr_hud_loading", "HUD 加载进度", "HUD loading progress", &PauseMenuDebugOptions::hudLoading},
+    DebugField{"button.3lr_hud_timing", "#3lr_hud_timing", "HUD 耗时数据", "HUD timings", &PauseMenuDebugOptions::hudTiming},
+    DebugField{"button.3lr_hud_memory", "#3lr_hud_memory", "HUD 内存与显存", "HUD memory and VRAM", &PauseMenuDebugOptions::hudMemory},
+    DebugField{"button.3lr_hud_render", "#3lr_hud_render", "HUD 渲染数据", "HUD rendering stats", &PauseMenuDebugOptions::hudRender},
+    DebugField{"button.3lr_hud_slow", "#3lr_hud_slow", "HUD 低频刷新", "Slow HUD refresh", &PauseMenuDebugOptions::hudSlowRefresh},
 };
 
 constexpr char radiusSlider[] = "3lr_settings_radius_slider";
@@ -95,7 +109,8 @@ struct ControlForm {
     ClearConfirmation clearConfirmation;
     Section section{};
     std::string radiusText;
-    bool registered{}, open{}, queuedAny{}, radiusValid{true};
+    bool registered{}, open{}, queuedAny{}, radiusValid{true}, openedByHotkey{};
+    std::optional<bool> lastVisibility;
 
     const char* tr(const char* zh, const char* en) const { return draft.english ? en : zh; }
     const char* onOff(bool value) const { return value ? tr("开", "On") : tr("关", "Off"); }
@@ -126,7 +141,7 @@ struct ControlForm {
 
     void slideRadius(float fraction) {
         if (!active(Section::Lod) || !callbacks.submit || !std::isfinite(fraction)) return;
-        // 原版连续滑块使用 [0, 1]；输入框与滑块共享按 1 区块取整的草稿。
+
         const auto radius = kMinRadiusChunks + static_cast<unsigned>(std::lround(
             std::clamp(fraction, 0.0F, 1.0F) * radiusSpan));
         if (radiusValid && radius == draft.radius) return;
@@ -161,16 +176,16 @@ struct ControlForm {
         bool settingsAccepted = !settingsChanged;
         bool debugAccepted = !debugChanged;
         if (auto snapshot = read()) {
-            // 只把本页改动合入最新快照，不回写打开页面时的隐藏设置。
+
             if (settingsChanged && callbacks.submit) {
                 try { settingsAccepted = callbacks.submit(PauseMenuAction::Apply, initial, draft, 0); }
-                catch (...) {}
+                catch (std::exception const&) {}
                 if (settingsAccepted) {
                     static_cast<PanelSettings&>(initial) = draft;
                     queuedAny = true;
                 }
             }
-            // 两个队列独立受理；重试时只发送尚未受理的部分。
+
             if (debugChanged && callbacks.submitDebug) {
                 for (const auto field : fields) {
                     if (draft.debug.*field.member != initial.debug.*field.member) {
@@ -178,7 +193,7 @@ struct ControlForm {
                     }
                 }
                 try { debugAccepted = callbacks.submitDebug(snapshot->debug); }
-                catch (...) {}
+                catch (std::exception const&) {}
                 if (debugAccepted) {
                     initial.debug = draft.debug = snapshot->debug;
                     queuedAny = true;
@@ -215,10 +230,10 @@ struct ControlForm {
         }
         if (action == PauseMenuAction::ClearDimension &&
             !clearConfirmation.click(snapshot->generationEpoch, ClearConfirmation::Clock::now())) return;
-        // Generate 使用已应用的设置，不提交草稿。
+
         bool accepted = false;
         try { accepted = callbacks.submit(action, snapshot->settings, snapshot->settings, snapshot->generationEpoch); }
-        catch (...) {}
+        catch (std::exception const&) {}
         reportGeneration(!accepted ? GenerationNotice::Busy :
             maintenance ? GenerationNotice::MaintenanceQueued : stop ? GenerationNotice::StopQueued : GenerationNotice::GenerateQueued);
     }
@@ -370,7 +385,6 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
     std::lock_guard lock(uiMutex);
     if (!callbacks.read || (!callbacks.submit && !callbacks.submitDebug)) return result;
 
-    // 仅向已有暂停控制器注册界面数据和按钮，不创建或推入原生场景。
     try {
         const auto state = std::make_shared<ControlForm>();
         const auto button = [this](const char* id, auto callback) {
@@ -385,7 +399,7 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
                 return std::string(text());
             }, always);
         };
-        // 即使中途注册失败，原生控制器也可能已持有 DLL 闭包。
+
         callbacksRegistered = true;
         bindBool(StringHash("#3lr_debug_available"), [state] {
             std::lock_guard lock(uiMutex);
@@ -393,7 +407,14 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
         }, always);
         bindBool(StringHash("#3lr_debug_open"), [state] {
             std::lock_guard lock(uiMutex);
-            return state->available() && state->open;
+            const bool visible = state->available() && state->open;
+            if (state->lastVisibility != visible) {
+                state->lastVisibility = visible;
+                if (auto mod = ll::mod::NativeMod::current()) {
+                    mod->getLogger().info("3LR 暂停 UI 绑定已读取：#3lr_debug_open={}", visible);
+                }
+            }
+            return visible;
         }, always);
         using Section = ControlForm::Section;
         const auto category = [this, state, &button](Section target, const char* action, const char* visible, bool diagnostics) {
@@ -404,6 +425,7 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
             button(action, [state, target, diagnostics] {
                 if (state->available() && state->open && (diagnostics ? callbacks.submitDebug != nullptr : callbacks.submit != nullptr)) {
                     if (state->section != target) state->clearConfirmation = {};
+                    lastDiagnosticsRead = {};
                     state->section = target;
                 }
                 return refresh();
@@ -421,7 +443,6 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
         category(Section::Display, "button.3lr_tab_display", "#3lr_display_controls", false);
         category(Section::Generation, "button.3lr_tab_generation", "#3lr_generation_controls", false);
         category(Section::Diagnostics, "button.3lr_tab_diagnostics", "#3lr_debug_controls", true);
-        label("#3lr_debug_title", [state] { return state->tr("3LR 远景设置", "3LR LOD Settings"); });
         label("#3lr_settings_enabled", [state] {
             return std::string(state->tr("启用远景", "Enable LOD")) + ": " + state->onOff(state->draft.enabled);
         });
@@ -466,7 +487,6 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
         button("button.3lr_generation_stop", [state] { state->submitGeneration(PauseMenuAction::Stop); return refresh(); });
         label("#3lr_debug_status", [state] { return state->status(); });
         label("#3lr_debug_apply", [state] { return state->tr("应用", "Apply"); });
-        label("#3lr_debug_close", [state] { return state->tr("返回", "Back"); });
         const auto lodToggle = [&button, state](const char* action, bool PanelSettings::*member) {
             button(action, [state, member] {
                 if (state->active(Section::Lod) && callbacks.submit) {
@@ -593,7 +613,7 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
             if (!state->active(Section::Lod) || !callbacks.submit) return ::ui::ViewRequest::ConsumeEvent;
             const auto* properties = event.properties;
             if (!properties) return ::ui::ViewRequest::ConsumeEvent;
-            // common.text_edit_box_label 将原版可编辑文本放在 #item_name 属性。
+
             const auto& value = properties->mJsonValue.get()["#item_name"];
             if (value.isString()) state->typeRadius(value.asString(""));
             return refresh();
@@ -614,27 +634,108 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
                 return refresh();
             });
         }
-        button("button.3lr_debug_open", [state] { state->show(); return refresh(); });
+        button("button.3lr_debug_open", [state] {
+            if (!state->available() || state->open) return ::ui::ViewRequest::None;
+            state->show();
+            if (state->open) return refresh();
+            if (auto mod = ll::mod::NativeMod::current()) {
+                mod->getLogger().warn("3LR 暂停 UI：设置快照不可用，保留原版暂停菜单");
+            }
+            return ::ui::ViewRequest::None;
+        });
+        label("#3lr_diagnostics_live", [state] {
+            if (!state->active(Section::Diagnostics)) return std::string{};
+            lastDiagnosticsRead = MenuClock::now();
+            auto const& snapshot = state->generationRead();
+            if (snapshot && snapshot->diagnosticText) return *snapshot->diagnosticText;
+            if (snapshot && !snapshot->generationEpoch)
+                return std::string(state->tr("当前无远景会话", "No active LOD session"));
+            return std::string(state->tr("等待诊断采样", "Waiting for diagnostics"));
+        });
         button("button.3lr_debug_apply", [state] { state->apply(); return refresh(); });
-        button("button.3lr_debug_close", [state] { state->clearConfirmation = {}; state->open = false; return refresh(); });
-        button("button.3lr_debug_blocked", [] { return ::ui::ViewRequest::ConsumeEvent; });
+        button("button.3lr_debug_close", [state] {
+            if (!state->open) return ::ui::ViewRequest::None;
+            state->clearConfirmation = {};
+            state->open = false;
+            lastDiagnosticsRead = {};
+            if (!state->openedByHotkey) return refresh();
+            return static_cast<::ui::ViewRequest>(static_cast<unsigned>(refresh()) |
+                                                  static_cast<unsigned>(::ui::ViewRequest::Exit));
+        });
         state->registered = true;
-    } catch (...) {
-        // 原版暂停菜单仍可使用；本页绑定保持隐藏。
+        const auto requested = std::exchange(hotkeyRequest, {});
+        if (requested != MenuClock::time_point{} && MenuClock::now() - requested <= requestLifetime) {
+            state->show();
+            state->openedByHotkey = state->open;
+        }
+    } catch (std::exception const&) {
+
+        if (auto mod = ll::mod::NativeMod::current()) {
+            mod->getLogger().warn("3LR 暂停 UI：原版控制器已创建，但注册绑定失败");
+        }
     }
     return result;
 }
 
-} // namespace
+}
+
+void pollPauseMenuHotkey(IClientInstance& client) noexcept {
+    try {
+        const bool down = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
+        {
+            std::lock_guard lock(uiMutex);
+            if (!initHooked || !callbacks.read) return;
+            const bool wasDown = std::exchange(f7Down, down);
+            const bool pressed = down && !wasDown;
+            if (!down) f7Armed = true;
+            if (!pressed || !f7Armed) return;
+            DWORD foreground{};
+            GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
+            if (foreground != GetCurrentProcessId() || !client.getLocalPlayer()) return;
+            switch (client.getTopSceneType()) {
+            case ::ui::SceneType::PauseScene:
+            case ::ui::SceneType::SettingsScene:
+            case ::ui::SceneType::StartMenuScene:
+            case ::ui::SceneType::ProgressScene:
+            case ::ui::SceneType::DisplayErrorLogScene: return;
+            default: break;
+            }
+            hotkeyRequest = MenuClock::now();
+        }
+
+        ::SceneStackNavigation::openPauseMenu(client.getMinecraftGame_DEPRECATED());
+    } catch (const std::exception& error) {
+        std::lock_guard lock(uiMutex);
+        hotkeyRequest = {};
+        if (auto mod = ll::mod::NativeMod::current()) mod->getLogger().warn("3LR F7: {}", error.what());
+    }
+}
 
 bool installPauseMenu(PauseMenuCallbacks next) {
     if (!next.read || (!next.submit && !next.submitDebug)) return false;
     std::lock_guard lifecycle(lifecycleMutex);
     std::lock_guard lock(uiMutex);
-    if (!initHooked) initHooked = ThreeLRPauseInit::hook() == 0;
-    if (!initHooked) return false;
+    if (!initHooked) {
+        const auto result = ThreeLRPauseInit::hook();
+        initHooked = result == 0;
+        if (!initHooked) {
+            if (auto mod = ll::mod::NativeMod::current()) {
+                mod->getLogger().warn("3LR 暂停 UI：当前运行时无法挂接原版暂停控制器（错误 {}）；保留原版暂停菜单", result);
+            }
+            return false;
+        }
+    }
     callbacks = next;
+    f7Down = f7Armed = false;
+    hotkeyRequest = lastDiagnosticsRead = {};
     return true;
+}
+
+bool settingsDiagnosticsVisible() noexcept {
+    std::lock_guard lock(uiMutex);
+    constexpr auto visibleLifetime = std::chrono::seconds(1);
+    return callbacks.read && lastDiagnosticsRead != MenuClock::time_point{} &&
+        MenuClock::now() - lastDiagnosticsRead <= visibleLifetime;
 }
 
 bool uninstallPauseMenu() noexcept {
@@ -643,11 +744,12 @@ bool uninstallPauseMenu() noexcept {
     {
         std::lock_guard lock(uiMutex);
         callbacks = {};
-        // 暂停控制器持有 DLL 闭包，注册后不允许热卸载。
+        hotkeyRequest = lastDiagnosticsRead = {};
+
         nativeCallbacksExist = callbacksRegistered;
     }
     if (initHooked) initHooked = !ThreeLRPauseInit::unhook();
     return !nativeCallbacksExist && !initHooked;
 }
 
-} // namespace horizon::ui
+}

@@ -53,7 +53,6 @@ void require(bool condition, std::string_view description) {
     }
 }
 
-// xmake and the SDK can run the smoke test on a machine with hardware D3D12 or WARP.
 class Commands {
 public:
     explicit Commands(bool debug)
@@ -521,7 +520,6 @@ int v2HeadlessSmoke(const std::optional<std::filesystem::path>& pngOut) {
     const auto hostColor = subresource(color.Get());
     const auto download = placed(readback.Get(), colorFootprint);
 
-    // Upload the 3 joint fixture nodes (neg-Y cave, main terrace/water/leaves/glass, east cross-node wall).
     commands.begin();
     const auto uploadFence = commands.nextFence();
     for (const auto& mesh : fixture.meshes) {
@@ -530,7 +528,6 @@ int v2HeadlessSmoke(const std::optional<std::filesystem::path>& pngOut) {
     commands.execute();
     renderer.collectCompleted(commands.wait());
 
-    // Position camera looking across negative-Y cave entrance, grass/water/leaves/glass, and east wall.
     Camera cam{};
     cam.position = {16.0, 10.0, -24.0};
     cam.yaw = 0.08F;
@@ -607,9 +604,9 @@ int v2HeadlessSmoke(const std::optional<std::filesystem::path>& pngOut) {
     farCam.pitch = -0.05F;
     require(renderOnce(farCam, false) != renderOnce(farCam, false, noDetail),
             "Distant natural terrain must receive world-space micro-detail");
-    // Verify teleport + turn + near-plane straddle never drops visible geometry.
+
     Camera nearCam{};
-    nearCam.position = {16.0, 6.0, 1.5}; // Straddling inside node (0,0,0)
+    nearCam.position = {16.0, 6.0, 1.5};
     nearCam.yaw = 0.0F;
     nearCam.pitch = -0.15F;
     const auto nearPixels = renderOnce(nearCam, true);
@@ -623,7 +620,6 @@ int v2HeadlessSmoke(const std::optional<std::filesystem::path>& pngOut) {
         writePng(*pngOut, width, height, copy);
     }
 
-    // Oblique striped ground with a complete mip chain distinguishes all three tap patterns.
     auto atlas = std::make_shared<horizon::lod::FaceTextureAtlas>();
     auto& face = atlas->faces.emplace_back();
     unsigned offset = 0;
@@ -1155,7 +1151,7 @@ void renderVoxelCache(const OfflineOptions& opts, const fs::path& dbPath,
     const auto pageState = [&](const voxel::NodeQuadMesh& mesh) {
         PageState result{mesh.hasGeometry(), mesh.knownEmpty || mesh.enclosedSolid};
         if (mesh.key.lod < 3) return result;
-        // 调用方已将样式号映射到共享表。按实际顶点包围盒保守记录交叠，分割面两侧都计入。
+
         for (const auto& channel : mesh.channels) for (const auto quad : channel) {
             const auto id = voxel::unpackQuad(quad).styleId;
             const auto style = mesh.residentStyleIds.empty() ? id : mesh.residentStyleIds[id];
@@ -1182,7 +1178,7 @@ void renderVoxelCache(const OfflineOptions& opts, const fs::path& dbPath,
             residencyChanged=true;
             return true;
         }
-        // 页内样式编号独立，上传前转换到共享样式表。
+
         auto output=*mesh;
         voxel::remapQuadStyles(output,pageStyles,styles);
         recordedUpload=true;
@@ -1232,14 +1228,14 @@ void renderVoxelCache(const OfflineOptions& opts, const fs::path& dbPath,
     std::unordered_map<voxel::NodeKey, gpu::PageMissRequest, voxel::NodeKeyHash> observedMisses;
     std::size_t uploadedStyles{};
     bool more=true;
-    // 实地形对照要等细页扫完，不能把 30 秒时尚未加载完的画面当最终结果。
+
     const auto deadline=loadStart+std::chrono::seconds(120);
     stream.startMeshWorkers(colors,[event=meshReady.get()]{SetEvent(event);});
     commands.begin();
     bool settled = false;
     while (frames<4096 && Clock::now()<deadline) {
         if (!more && requests.empty() && !stream.meshResultsReady() && stream.hasPendingWork()) {
-            // 等工作线程产出；超时后也重试 GPU 背压，不消耗绘制帧额度。
+
             const auto delay=std::chrono::ceil<std::chrono::milliseconds>(deadline-Clock::now());
             if (delay.count()<=0) break;
             const auto wait=WaitForSingleObject(meshReady.get(),static_cast<DWORD>(std::min<std::int64_t>(16,delay.count())));
@@ -1260,7 +1256,7 @@ void renderVoxelCache(const OfflineOptions& opts, const fs::path& dbPath,
             requestedSinceChange.clear();
         }
         if (firstUploadMs<0 && renderer.megaBufferStats().uploadedBytesTotal!=0) {
-            // 首次上传单独过 fence，避免把绘制耗时记成上传耗时。
+
             commands.execute();
             renderer.collectCompleted(commands.wait());
             firstUploadMs=elapsedMs();
@@ -1292,7 +1288,7 @@ void renderVoxelCache(const OfflineOptions& opts, const fs::path& dbPath,
         ++frames;
         recordedUpload=residencyChanged=false;
         commands.begin();
-        // 一帧没有缺页不代表轮转窗口已扫完所有槽。
+
         if (!stream.hasPendingWork() && requests.empty()) {
             if (++quietFrames >= renderer.pageRequestSweepFrames()) {
                 settled = true;
@@ -1302,7 +1298,7 @@ void renderVoxelCache(const OfflineOptions& opts, const fs::path& dbPath,
             quietFrames = 0;
         }
     }
-    // 同一最终帧记录 CPU 选层和实际 GPU 计数；保留原遮挡设置。
+
     renderer.requestCutTrace();
     list->ClearRenderTargetView(rtv,kSky.data(),0,nullptr);
     HostFrameAttachments finalAttachments;
@@ -1663,7 +1659,7 @@ int windowedViewer() {
     return 0;
 }
 
-} // namespace
+}
 
 int wmain(int argc, wchar_t** argv) {
     try {

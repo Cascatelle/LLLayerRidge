@@ -5,7 +5,7 @@
 namespace horizon::leveldb_importer {
 namespace {
 std::string_view biomeName(std::uint32_t id) {
-    // BDS legacy biome IDs (pmmp/BedrockData, biome_id_map.json).
+
     switch (id) {
     case 0: return "minecraft:ocean";
     case 1: return "minecraft:plains";
@@ -139,7 +139,7 @@ ChunkBiomes decodeBiomes(unsigned tag, std::span<const std::uint8_t> payload) {
                 return value.le<std::uint32_t>();
             };
             for (unsigned x = 0; x < 16; ++x) for (unsigned z = 0; z < 16; ++z) {
-                const auto pos = (x*16+z)*16+8; // Same vertical sample as the live snapshot.
+                const auto pos = (x*16+z)*16+8;
                 const auto id = (word(words,pos/perWord) >> (bits*(pos%perWord))) & ((1U<<bits)-1);
                 if (id >= count) return {};
                 grid[z*16+x] = word(palette,id);

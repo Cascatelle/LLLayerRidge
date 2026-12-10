@@ -9,7 +9,7 @@ EXPECTED = '01d9aa0b102a05ebd58de11479e412a1c5d56e854d3b37ce61d96794e7873395'
 SSRT = '''#ifdef HORIZON_TERRAIN_INPUT
         ivec2 hbTexel = ivec2(dithered_pos.xy * view_res * taau_render_scale);
         depth = horizonDepth(depth, horizonSurface(hbTexel).w);
-#endif
+
 '''
 OLD = '    vec4 hb = horizonSurface(texel);\n    bool hbVisible = depth >= 1.0 && hb.w > 0.0;'
 NEW = '''    // A native opaque surface wins without sampling or reprojecting 3LR.
@@ -18,8 +18,8 @@ NEW = '''    // A native opaque surface wins without sampling or reprojecting 3L
     bool hbVisible = depth >= 1.0 && hb.w > 0.0;'''
 
 
-# Keep sampling where an opaque LOD bed or distant water could win. This mirrors
-# HorizonLayers, without assuming that a native solid always hides distant water.
+
+
 LAYER_ANCHOR = 'struct HorizonLayers {'
 LAYER_GUARD = '''vec4 horizonSurfaceForLayers(ivec2 pixel, float front, float solid, out float axialScale) {
     axialScale = 1.0;

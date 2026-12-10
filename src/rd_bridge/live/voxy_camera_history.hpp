@@ -7,15 +7,13 @@
 
 namespace horizon::rd::live {
 
-// Present numbers belong to the swap chain. Export serials belong to the shaderpack.
-// Join them only after the renderer actually wrote a header, never by counting submissions.
 struct VoxyCameraHistory {
     struct Sample {
         std::uint64_t present{};
         std::uint32_t serial{};
         std::shared_ptr<const CameraState> clear;
     };
-    // Readback can be 16 exports old; keep its three predecessor candidates as well.
+
     std::array<Sample, 24> samples{};
     std::uint64_t identity{}, generation{};
     unsigned lag{1}, lastFeedback{};
@@ -62,8 +60,7 @@ struct VoxyCameraHistory {
         unsigned best = lag;
         for (unsigned age=0; age<=3; ++age)
             if (error(age) + 1e-7F < error(best)) best = age;
-        // An intermediate mouse pose might match none of the available CPU samples.
-        // Keep the established phase in that case. A stationary tie also preserves it.
+
         if (error(best) > 1e-5F) {
             uncertainUntil = present+2;
             return;
@@ -72,10 +69,10 @@ struct VoxyCameraHistory {
         const auto& proj = at(stamp->present,lag)->clear->proj;
         for (unsigned i=0; i<2; ++i) {
             const float ratio = feedback.focal[i] / proj[5*i];
-            // Correct viewport rounding, never replay an old zoom or a broken projection.
+
             focalScale[i] = std::abs(ratio-1) < 0.005F ? ratio : 1.0F;
         }
     }
 };
 
-} // namespace horizon::rd::live
+}

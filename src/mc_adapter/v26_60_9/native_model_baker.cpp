@@ -18,7 +18,7 @@
 
 namespace horizon::mc::v26_60_9 {
 namespace {
-// Work only on private CPU buffers. No engine-owned chunk mesh or GPU upload enters the LOD worker.
+
 lod::BlockModel readModel(BlockTessellator& baker, const Block& block, const BlockPos& pos,
                           int variant, bool plant) {
     const auto* graphics = BlockGraphics::getForBlock(block);
@@ -67,7 +67,7 @@ lod::BlockModel readModel(BlockTessellator& baker, const Block& block, const Blo
         model.push_back(face);
     }
     if (!plant) {
-        // The top of these two solid models is unambiguous. Match the LOD index winding once per template.
+
         const auto top=std::ranges::find_if(model,[](const auto& face) {
             return std::ranges::all_of(face.corners,[](const auto& point){return point[1]==16;}) &&
                 std::abs(face.normal[1])==127;
@@ -93,7 +93,6 @@ unsigned fenceEnds(const lod::BlockModel& model) {
     return ends;
 }
 
-// Inspect the extreme horizontal surface. Its four quadrant centers identify the narrow tread.
 unsigned stairOccupancy(const lod::BlockModel& model, bool top) {
     unsigned bits=0;
     for (const auto& face:model) {

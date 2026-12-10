@@ -6,13 +6,13 @@
 namespace horizon::lod {
 
 struct LodVertex {
-    std::int16_t x{}; // Tile-local cell coordinate. Scale x/z by 2^LOD.
-    std::int16_t y{}; // World block height. The tile has a Y origin of zero.
+    std::int16_t x{};
+    std::int16_t y{};
     std::int16_t z{};
-    std::int16_t packedLight{}; // Sky 0–3, block 4–7, water 8, Y eighths 9–11 and extra sixteenth 12.
+    std::int16_t packedLight{};
     std::array<std::int8_t, 4> normal{};
-    std::array<std::uint8_t, 4> rgba{}; // Linear RGB and straight alpha.
-    std::uint32_t faceTexture{}; // Index / flags 0–19, X/Z sixteenths 20–27, animation 28, UV orientation 29–30.
+    std::array<std::uint8_t, 4> rgba{};
+    std::uint32_t faceTexture{};
 };
 
 static_assert(sizeof(LodVertex) == 20);
@@ -37,7 +37,7 @@ struct MeshStatistics {
 struct TileMesh {
     std::vector<LodVertex> opaqueVertices;
     std::vector<std::uint32_t> opaqueIndices;
-    std::vector<LodVertex> waterVertices; // Water and other translucent surfaces.
+    std::vector<LodVertex> waterVertices;
     std::vector<std::uint32_t> waterIndices;
     std::int64_t originBlockX{};
     std::int64_t originBlockZ{};
@@ -48,18 +48,18 @@ struct TileMesh {
 
 struct TileUpdate {
     TileKey key;
-    std::optional<TileMesh> mesh; // A disengaged mesh removes the tile.
+    std::optional<TileMesh> mesh;
 };
 
 [[nodiscard]] std::array<float, 3> computeTileOriginRelative(
     std::int64_t tileBlockX, std::int64_t tileBlockZ, double camX, double camY, double camZ) noexcept;
 
-using TileNeighbors = std::array<const LodTile*, 8>; // W, E, N, S, NW, NE, SW, SE at the same LOD.
+using TileNeighbors = std::array<const LodTile*, 8>;
 void appendDistantBeaconBeams(TileMesh& mesh, const LodTile& leaf, const ColorLut& colors, const TileNeighbors& neighbors);
 void appendDistantBamboo(TileMesh& mesh, const LodTile& leaf, const ColorLut& colors);
 [[nodiscard]] std::optional<TileKey> horizontalNeighbor(TileKey tile, unsigned direction);
 [[nodiscard]] TileMesh buildTileMesh(const LodTile& tile, const ColorLut& colors,
                                      const TileNeighbors& neighbors = {}, bool hideUnobservedEdges = false,
-                                     std::uint8_t transitionEdges = 0); // Bits W/E/N/S for mixed-resolution boundaries.
+                                     std::uint8_t transitionEdges = 0);
 
-} // namespace horizon::lod
+}

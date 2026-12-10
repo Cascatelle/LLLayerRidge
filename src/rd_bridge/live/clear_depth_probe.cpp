@@ -12,7 +12,7 @@ using Microsoft::WRL::ComPtr;
 void check(HRESULT hr, const char* operation) {
     if (FAILED(hr)) throw std::runtime_error(operation);
 }
-} // namespace
+}
 
 ClearDepthProbe::ClearDepthProbe(ID3D12Device* device, DXGI_SAMPLE_DESC samples) {
     ComPtr<ID3DBlob> serialized;
@@ -116,7 +116,7 @@ std::vector<std::uint8_t> ClearDepthSample::readCounts() const {
 }
 
 void ClearDepthSample::prepareLodDepth(ID3D12Device* device) {
-    // 两层均为单采样 32 位；行、子资源偏移分别按 D3D12 对齐。
+
     const UINT pitch = (width_ * 4u + 255u) & ~255u;
     lodStride_ = (UINT64{pitch} * height_ + 511u) & ~UINT64{511};
     lodLayouts_ = {{{0, {DXGI_FORMAT_R32_TYPELESS, width_, height_, 1, pitch}},
@@ -234,4 +234,4 @@ std::vector<std::uint8_t> ClearDepthSample::readColor() const {
     return rgba;
 }
 
-} // namespace horizon::rd::live
+}

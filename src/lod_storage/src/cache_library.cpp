@@ -94,7 +94,6 @@ void writeIdentity(sqlite3 *db, const CacheIdentity &owner, std::uint64_t world)
     write.run();
 }
 
-// SQLite publishes a backup only on SQLITE_DONE. A failed or interrupted copy rolls back.
 void backup(sqlite3 *from, sqlite3 *to) {
     auto *copy = sqlite3_backup_init(to, "main", from, "main");
     if (!copy)
@@ -113,7 +112,7 @@ void backup(sqlite3 *from, sqlite3 *to) {
     if (rc != SQLITE_DONE || finish != SQLITE_OK)
         sqlError(to, "Copy cache");
 }
-} // namespace
+}
 
 CacheLease::CacheLease(const fs::path &file) {
     const auto name = file.wstring() + L".lock";
@@ -209,7 +208,7 @@ void copyCache(const fs::path &root, const std::string &source, const std::strin
         return;
     }
     auto in = openSql(src, SQLITE_OPEN_READONLY);
-    sqlExec(in.get(), "BEGIN"); // Keep the source identity, WAL and tiles in a single snapshot.
+    sqlExec(in.get(), "BEGIN");
     const auto origin = describe(src, in.get());
     if (!canReuse(origin, targetEntry))
         throw std::runtime_error("Incompatible or unknown world");
@@ -219,7 +218,7 @@ void copyCache(const fs::path &root, const std::string &source, const std::strin
     Statement version(in.get(), "PRAGMA user_version");
     if (!version.step() || version.integer(0) > 18)
         throw std::runtime_error("Unsupported cache version");
-    // An unnamed SQLite temporary database is removed by SQLite even on failure.
+
     auto staging = openSql(fs::path{}, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE);
     backup(in.get(), staging.get());
     writeIdentity(staging.get(), *targetEntry.owner, origin.world);
@@ -235,7 +234,7 @@ void deleteCache(const fs::path &root, const std::string &file) {
         if (!DeleteFileW(target.c_str())) throw std::runtime_error("Cache deletion failed");
         return;
     }
-    // A live pre-library client has no lease. Switching journal mode requires its WAL readers to leave.
+
     if (fs::exists(fs::path(target.wstring() + L"-wal")) || fs::exists(fs::path(target.wstring() + L"-journal"))) {
         auto db = openSql(target, SQLITE_OPEN_READWRITE);
         Statement rollback(db.get(), "PRAGMA journal_mode=DELETE");
@@ -245,4 +244,4 @@ void deleteCache(const fs::path &root, const std::string &file) {
     if (!DeleteFileW(target.c_str()))
         throw std::runtime_error("Cache deletion failed");
 }
-} // namespace horizon::lod_storage
+}

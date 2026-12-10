@@ -1,4 +1,5 @@
 #include "pre_generation.hpp"
+#include "pre_generation_path.hpp"
 #include "section_read_lock.hpp"
 #include "snapshot_adapter.hpp"
 #include "ll/api/mod/NativeMod.h"
@@ -16,19 +17,10 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using State = ui::GenerationState;
 
-// Walk the square rings used by the LOD selector. Each corner belongs to exactly one side.
 ChunkPos targetAt(ChunkPos center, unsigned index, unsigned firstSide) {
     if (!index) return center;
-    const int r = (static_cast<int>(std::sqrt(index)) + 1) / 2;
-    const int side = 2 * r;
-    const int offset = static_cast<int>(index) - (side - 1) * (side - 1);
-    const int t = offset % side;
-    switch ((offset / side + firstSide) % 4) {
-    case 0: return {center.x - r + t, center.z - r};
-    case 1: return {center.x + r, center.z - r + t};
-    case 2: return {center.x + r - t, center.z + r};
-    default: return {center.x - r, center.z + r - t};
-    }
+    const auto offset = pre_generation_detail::ringOffset(pre_generation_detail::locateOnRing(index), firstSide);
+    return {center.x + offset.x, center.z + offset.z};
 }
 
 Bounds chunkBounds(ChunkPos a, ChunkPos b) {
@@ -50,7 +42,7 @@ struct PreGeneration::Job {
     int dimension;
     ChunkPos center;
     unsigned radius, total, firstSide;
-    bool background{}; // 单列补洞：不占用用户可见的预生成进度
+    bool background{};
     bool existingOnly{};
     ChunkPos target(unsigned i) const { return targetAt(center,i,firstSide); }
     std::shared_ptr<std::atomic_uint> committed{std::make_shared<std::atomic_uint>(0)};
@@ -95,8 +87,7 @@ std::vector<ChunkPos> PreGeneration::sampleAvailable(Level& server, std::int64_t
     std::lock_guard lock(mutex_);
     auto job = job_.load();
     if (job && (!job->background || job->state == State::Running)) return {};
-    // A completed manual batch retains its progress display. Native chunks inside the
-    // fully visible inner ring already arrive through the client capture path.
+
     const unsigned inner = nativeRadius > 2 ? nativeRadius - 2 : 0;
     const unsigned start = (2 * inner + 1) * (2 * inner + 1);
     const unsigned end = (2 * detailRadius + 1) * (2 * detailRadius + 1);
@@ -112,15 +103,17 @@ std::vector<ChunkPos> PreGeneration::sampleAvailable(Level& server, std::int64_t
     auto dimension = server.getDimension(dim).lock();
     if (!dimension) return {};
     auto& source = dimension->getBlockSourceFromMainChunkSource().mChunkSource;
-    // A missing chunk is just a lookup miss. No disk read or world generation is requested.
+
+    constexpr unsigned kProbesPerScan = 8;
     std::vector<ChunkPos> candidates;
-    for (unsigned probe = 0; probe < 8; ++probe) {
+    for (unsigned probe = 0; probe < kProbesPerScan; ++probe) {
         if (scanCursor_ >= end) scanCursor_ = start;
         const auto pos = targetAt(scanCenter_, scanCursor_++, side);
         const auto chunk = source.getExistingChunk(pos);
         if (!chunk) continue;
         const auto state = chunk->mLoadState->load();
         if (state != ChunkState::Loaded && state != ChunkState::LightingFinished && state != ChunkState::NeedsLighting) continue;
+        if (candidates.empty()) candidates.reserve(kProbesPerScan);
         candidates.push_back(pos);
     }
     return candidates;
@@ -149,7 +142,7 @@ void PreGeneration::clear() {
 ui::GenerationProgress PreGeneration::progress() {
     const auto job = job_.load();
     if (!job) return {};
-    // 单列补洞只写日志；面板和 HUD 继续显示用户自己的批量任务状态。
+
     if (job->background) return {};
     const auto state = job->state.load();
     const auto lastTick = Clock::time_point{Clock::duration{job->lastServerTick.load()}};
@@ -186,8 +179,7 @@ void PreGeneration::ensureArea(Level& level, ChunkPos pos) {
         active_->state = State::Cancelled;
         return;
     }
-    // The native manager can return a valid pending ticket before activation.
-    // Retry only after 10 seconds of server ticks without terrain or commit progress.
+
     if (area_ && (!idleTicks_ || idleTicks_ % 200 != 0)) return;
     auto& manager = level.getTickingAreasMgr();
     if (area_) {
@@ -195,14 +187,11 @@ void PreGeneration::ensureArea(Level& level, ChunkPos pos) {
         area_.reset();
     }
     if (idleTicks_ > 1 && idleTicks_ % 20 != 0) return;
-    areaEnd_ = next_ + 1;
-    ChunkPos previous = pos;
-    for (; areaEnd_ < std::min(active_->total,next_+20); ++areaEnd_) {
-        const auto p = active_->target(areaEnd_);
-        if ((p.x != pos.x && p.z != pos.z) || std::abs(p.x-previous.x)+std::abs(p.z-previous.z) != 1) break;
-        previous = p;
-    }
-    const auto bounds = chunkBounds(pos,previous);
+    constexpr unsigned kMaxTicketColumns = 20;
+    const auto run = pre_generation_detail::ticketRun(next_, active_->total, active_->firstSide, kMaxTicketColumns);
+    areaEnd_ = run.end;
+    const ChunkPos last{active_->center.x + run.last.x, active_->center.z + run.last.z};
+    const auto bounds = chunkBounds(pos, last);
     const auto id = mce::UUID::random();
     const auto ticket = manager.addTransientScopedArea(active_->dimension,"LLLayerRidge",id.a,id,bounds);
     if (static_cast<bool>(*ticket.mUuid)) area_ = *ticket.mUuid;
@@ -238,7 +227,7 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
         sampledHighWater_ = 0;
         waitStage_ = "starting";
     }
-    // 发布本 tick 已交付的列数，包括从回执复用的列。
+
     struct PublishSubmitted {
         Job& job;
         const unsigned& next;
@@ -293,8 +282,7 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
             idleTicks_ = 0;
             continue;
         }
-        // Integrated servers can leave distant, fully decorated terrain at NeedsLighting until
-        // a player requests it. Avoid sampling the lighting worker while it owns the column.
+
         auto chunk = source.getExistingChunk(pos);
         const auto state = chunk ? chunk->mLoadState->load() : ChunkState::Unloaded;
         if (samplingChunk_ && (samplingChunk_ != chunk || (state != ChunkState::Loaded &&
@@ -337,7 +325,7 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
                     if (stats.borderLightContended) { waitStage_ = "border-light-lock"; sections_.pop_back(); return; }
                     incomplete = !stats.initialized || out.isPlaceholder || stats.unknownBlocks;
                     if (!incomplete) {
-                        // 重复采同一列的前几节不算有进展。
+
                         if (sections_.size() > sampledHighWater_) {
                             sampledHighWater_ = sections_.size();
                             idleTicks_ = 0;
@@ -348,7 +336,7 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
                 }
                 if (incomplete) { waitStage_ = "section-incomplete"; sections_.pop_back(); ensureArea(level,pos); return; }
             }
-            // Fully loaded server columns may omit uniform empty sections.
+
             out.chunkX = pos.x; out.chunkZ = pos.z; out.sectionY = static_cast<std::int16_t>(y);
             out.mainLayer.fill(lod::kAirMaterialId);
         }

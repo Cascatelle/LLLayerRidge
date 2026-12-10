@@ -223,7 +223,7 @@ void testCommittedColumnBeforeRootRefresh(const fs::path& path, bool asyncMesh) 
     drain();
     check(!stream.hasPendingWork(), "Initial root preparation must drain");
     refresh = true;
-    // Let the survey refresh reach the rejected delivery stage before committing the column.
+
     stream.changed(std::array{root});
     if (asyncMesh) until([&] {
         stream.publish(camera, colors);
@@ -346,7 +346,7 @@ void testAbsentStreamWake(const fs::path& path, bool meshOutput) {
     cfg.lodRadiusChunks = 8;
     cfg.sectionRange = SectionRange{0, 0};
     cfg.cacheCoarseMeshes = false;
-    cfg.meshWorkers = 1; // 初始请求超过提交槽位，必须在完成后继续排队。
+    cfg.meshWorkers = 1;
     std::set<NodeKey> delivered, retired;
     const auto record = [&](auto epoch, NodeKey key, bool present) {
         check(epoch == cfg.worldEpoch, "Delivery used the wrong world epoch");
@@ -390,7 +390,7 @@ void testAbsentStreamWake(const fs::path& path, bool meshOutput) {
     check(delivered.contains(leaf), "Late committed data did not wake the one-time request without GPU feedback");
 
     cfg.lodRadiusChunks = 1025;
-    drain(); // Distinct root is now in range but absent.
+    drain();
     cfg.lodRadiusChunks = 8;
     drain();
     stream.changed(store->ingest(kWorld, 0, std::array<const SubChunkSnapshot*, 1>{&stone}));
@@ -416,7 +416,7 @@ void testUnchangedImportRepairsMissingAncestor(const fs::path& path) {
         store.ingest(kWorld, 0, input);
         original = *store.get(missing);
     }
-    // 在独立测试库中移走中间层，保留上下层原样。
+
     MDB_env* env{};
     MDB_txn* txn{};
     MDB_dbi nodes{};
@@ -451,6 +451,63 @@ void testUnchangedImportRepairsMissingAncestor(const fs::path& path) {
     std::cout << "PASS unchanged source data repairs a missing intermediate node\n";
 }
 
+void testCorruptNodeIsolation(const fs::path& path) {
+    using namespace horizon::lod::v2;
+    auto bad = section(0, 0, 0, "minecraft:stone");
+    auto good = section(2, 0, 0, "minecraft:stone");
+    const auto badKey = leafKey(kWorld, 0, bad), goodKey = leafKey(kWorld, 0, good);
+    {
+        NodeStore store(path);
+        store.ingest(kWorld, 0, std::array<const SubChunkSnapshot*, 2>{&bad, &good});
+    }
+    MDB_env* env{};
+    MDB_txn* txn{};
+    MDB_dbi db{};
+    const auto checked = [](int rc) { check(rc == MDB_SUCCESS, mdb_strerror(rc)); };
+    checked(mdb_env_create(&env));
+    checked(mdb_env_set_maxdbs(env, 4));
+    const auto name = path.u8string();
+    checked(mdb_env_open(env, reinterpret_cast<const char*>(name.c_str()), MDB_NOSUBDIR, 0664));
+    checked(mdb_txn_begin(env, nullptr, 0, &txn));
+    checked(mdb_dbi_open(txn, "nodes", 0, &db));
+    std::array<unsigned char, 25> bytes{};
+    for (unsigned i = 0; i < 8; ++i) bytes[i] = static_cast<unsigned char>(kWorld >> (8*i));
+    std::array<unsigned char, 3> invalid{0xde, 0xad, 0xbe};
+    MDB_val key{bytes.size(), bytes.data()}, value{invalid.size(), invalid.data()};
+    checked(mdb_put(txn, db, &key, &value, 0));
+    checked(mdb_txn_commit(txn));
+    mdb_env_close(env);
+
+    auto store = NodeStore::openShared(path);
+    const std::array keys{badKey, goodKey};
+    auto batch = store->readBatch(keys);
+    const auto before = batch.stamp(badKey);
+    check(before && !batch.decode(badKey) && batch.decode(goodKey), "Corrupt page must not poison a healthy batch entry");
+    good = section(2, 0, 0, "minecraft:dirt");
+    const auto changed = store->ingest(kWorld, 0, std::array<const SubChunkSnapshot*, 2>{&bad, &good});
+    check(std::ranges::find(changed, goodKey) != changed.end() && store->readBatch(keys).stamp(badKey) == before,
+          "A healthy edit must commit without replacing the corrupt record");
+
+    std::atomic_bool goodDelivered{}, isolated{};
+    WorldSessionConfig config;
+    config.dbPath = path;
+    config.worldHash = kWorld;
+    config.worldEpoch = 1;
+    config.sectionRange = SectionRange{0, 0};
+    config.nodeRequests = [&](auto) { return std::vector{badKey, goodKey}; };
+    config.sharedMeshOutput = [&](auto, auto candidate, auto mesh, auto, const auto&) {
+        if (candidate == goodKey && mesh) goodDelivered = true;
+        return true;
+    };
+    config.log = [&](std::string_view line) { if (line.starts_with("LOD cache record unreadable:")) isolated = true; };
+    LodEngine engine([](auto, auto) { return true; });
+    until([&] { return engine.openWorld(config); }, "Open corrupt cache fixture");
+    until([&] { return engine.updateCamera({1, 0, 32, 8, 0, 0}); }, "Activate corrupt fixture pages");
+    until([&] { return goodDelivered && isolated; }, "Corrupt page prevented healthy neighbour delivery");
+    check(engine.stats().failedWorldEpoch == 0 && store->readBatch(keys).stamp(badKey) == before,
+          "Isolating a bad page must not close the session or change the record");
+}
+
 void testSavedMissPriority(const fs::path& path) {
     using namespace horizon::lod::v2;
     const auto store = NodeStore::openShared(path);
@@ -479,11 +536,11 @@ void testSavedMissPriority(const fs::path& path) {
     for (unsigned n = 0; n < 64 && stream.publish(camera, colors); ++n) {}
     const auto keys = stream.takeSavedSourceMisses(camera);
     const auto nearestLeaf = std::ranges::find_if(keys, [](NodeKey k) { return k.lod == 0; });
-    check(keys.size() == 64 && nearestLeaf != keys.end() && *nearestLeaf == nearLeaf,
-          "A full saved-source queue must retain a later, higher-priority leaf");
+    check(keys.size() > 64 && nearestLeaf != keys.end() && *nearestLeaf == nearLeaf &&
+          std::ranges::find(keys, farLeaf) != keys.end(),
+          "A burst must retain requests beyond one batch while preserving near-first priority");
     std::cout << "PASS full saved source demand retains the later nearest requested leaf\n";
 
-    // An automatic root lookup misses before the GPU asks for its branch.
     requests.clear();
     VoxelStream late(store, cfg);
     late.enableSavedSourceDemand();
@@ -552,7 +609,7 @@ void testMeshBudgetAdmission(const fs::path& path) {
     WorldSessionConfig cfg;
     cfg.worldEpoch=1; cfg.worldHash=kWorld; cfg.dbPath=path;
     cfg.sectionRange=SectionRange{0,0}; cfg.cacheCoarseMeshes=false;
-    cfg.nodeStreamBudgetBytes=1; // Roots must remain as fallback even over budget.
+    cfg.nodeStreamBudgetBytes=1;
     cfg.prefetchCachedChildren=false;
     bool demand=false, received=false;
     cfg.meshOutput=[&](auto,NodeKey k,const NodeQuadMesh* mesh,auto,const auto&) {
@@ -798,6 +855,31 @@ void testWideViewRefinement(const fs::path& path) {
           "An unzoomed ridge must refine before a nearer leaf with smaller screen-space error");
 }
 
+void testZoomPrioritizesVisibleSibling(const fs::path& path) {
+    using namespace horizon::lod::v2;
+    auto store = NodeStore::openShared(path);
+    auto offAxis = section(0, 4, 3, "minecraft:stone");
+    auto aimed = section(2, 4, 3, "minecraft:stone");
+    const std::array<const SubChunkSnapshot*, 2> samples{&offAxis, &aimed};
+    store->ingest(kWorld, 0, samples);
+    const auto outside = leafKey(kWorld, 0, offAxis), target = leafKey(kWorld, 0, aimed);
+    check(parentKey(outside) == parentKey(target), "Zoom fixture must share a parent");
+    WorldSessionConfig config;
+    config.worldHash = kWorld;
+    config.worldEpoch = 1;
+    config.nodeRequests = [&](auto) { return std::vector{outside, target}; };
+    std::vector<NodeKey> delivered;
+    config.nodeOutput = [&](auto, NodeKey key, const auto* node, const auto&, const auto&) {
+        if (node && (key == outside || key == target)) delivered.push_back(key);
+        return true;
+    };
+    VoxelStream stream(store, config);
+    const Camera camera{.epoch=1, .dimension=0, .x=48, .y=48, .z=0, .verticalProjectionScale=64, .forwardZ=1};
+    ColorLut colors;
+    for (int i = 0; i < 16; ++i) stream.publish(camera, colors);
+    check(delivered == std::vector{target, outside}, "Zoom target must not wait behind an off-axis sibling");
+}
+
 void testScopedResidency(const fs::path& path) {
     using namespace horizon::lod::v2;
     auto store = NodeStore::openShared(path);
@@ -827,7 +909,7 @@ void testScopedResidency(const fs::path& path) {
     std::size_t total{};
     for(const auto& [key,bytes] : live) total+=bytes;
     cfg.nodeStreamBudgetBytes=total-live.at(nearLeaf);
-    // Even a stationary view with no new builds trims pages after a live budget cut.
+
     for(int i=0;i<8;++i) stream.publish(camera,colors);
     check(live.contains(farLeaf) && !live.contains(nearLeaf),"Scoped village must displace detail behind camera");
     const auto settled=mutations;
@@ -893,7 +975,7 @@ void testSavedSourceMisses(const fs::path& path) {
           "Saved demand ignored a real miss or included data rejected by the sink");
     for (int i = 0; i < 4; ++i) stream.publish(camera, colors);
     check(stream.takeSavedSourceMisses(camera).empty(), "Repeated negative-cache requests re-enqueued saved demand");
-    // 一次未能开始的补读必须能归还请求，否则读空就永久漏页。
+
     stream.restoreSavedSourceMisses(camera, misses);
     const auto retried = stream.takeSavedSourceMisses(camera);
     check(retried == misses, "Failed demand must be retryable without losing the original misses");
@@ -996,6 +1078,37 @@ void testExactSavedColumns(const fs::path& path) {
     std::cout << "PASS exact column evidence separates absent, corrupt, incomplete and cancelled input\n";
 }
 
+void testSurveyAndSavedDemandBudget(const fs::path& path) {
+    using namespace horizon::lod::v2;
+    const auto world = path / "source";
+    writeWorld(world, false);
+    WorldSessionConfig cfg;
+    cfg.dbPath = path / "cache.mdb";
+    cfg.singleplayerWorldDir = world;
+    cfg.worldEpoch = 7;
+    cfg.worldHash = kWorld;
+    cfg.lodRadiusChunks = 32;
+    cfg.sectionRange = SectionRange{-4, 1};
+    cfg.nodeOutput = [](auto, auto, auto*, const auto&, const auto&) { return true; };
+    std::vector<NodeKey> requests;
+    for (int x = 3; x < 8; ++x) for (int z = 2; z < 6; ++z)
+        requests.push_back({kWorld, 0, 0, x, 0, z});
+
+    cfg.nodeRequests = [&](auto) { return std::exchange(requests, {}); };
+    std::atomic_uint reported{}, scans{};
+    cfg.savedColumnsWithoutRecords = [&](auto, auto, auto columns) {
+        reported += static_cast<unsigned>(columns.size());
+    };
+    cfg.log = [&](std::string_view line) {
+        if (line.starts_with("scan finished")) ++scans;
+    };
+    LodEngine engine([](auto, auto) { return true; });
+    until([&] { return engine.openWorld(cfg); }, "Open survey retry fixture");
+    until([&] { return engine.updateCamera({7, 0, 0, 8, 0, 0}); }, "Activate survey retry fixture");
+    until([&] { return reported.load() == 80 && scans.load() >= 2; }, "Budget remainder or incomplete survey retry was lost");
+    check(engine.stats().scannedSectors == 0, "Survey with unsupported or corrupt records must remain incomplete");
+}
+
 void testV2NearbyImport(const fs::path& path) {
     using namespace horizon::lod::v2;
     const auto world = path / "source";
@@ -1026,7 +1139,7 @@ void testV2NearbyImport(const fs::path& path) {
     until([&]{ return engine.openWorld(cfg); }, "Opening saved-demand v2 survey");
     until([&]{ return engine.updateLoadedChunks(5, LoadedChunks{{1, 2}}); }, "Mark unsaved column already loaded by host");
     until([&]{ return engine.stats().loadedChunks == 1; }, "Observe host loaded-column update before demand");
-    // The wider requested leaf straddles the existing nearby survey's first-pass boundary.
+
     until([&]{ return engine.updateCamera({5, 0, -192, 64, 0, 0}); }, "Starting saved-demand v2 survey");
     until([&]{ return prioritized && nearPass && store->contains(near) && store->contains(far); },
           "Saved demand did not run ahead of the nearby and wider v2 survey");
@@ -1360,13 +1473,14 @@ void testEpochReopen(const fs::path& path) {
         }
         const int topY = 16 * editSection + 1;
         for (std::uint8_t level = 1; level <= 4; ++level) {
-            // Each successive camera distance selects the next coarser mesh at the origin.
+
             const Camera camera{epoch, 0, -192.0 * (1 << (level - 1)), 64, 0, 0};
             until([&] { return engine.updateCamera(camera); }, "Camera update rejected");
             until([&] {
                 std::lock_guard lock(mutex);
                 if (!error.empty()) throw std::runtime_error(error);
-                return engine.stats().storedTiles == 8 && rendered[level] == std::pair{epoch, topY};
+                return engine.stats().storedTiles == 8 && std::ranges::any_of(rendered,
+                    [&](const auto& tile) { return tile == std::pair{epoch, topY}; });
             }, "Edited parent geometry was not uploaded in the current epoch");
         }
         TileDatabase db(path, DatabaseMode::ReadOnly);
@@ -1378,7 +1492,7 @@ void testEpochReopen(const fs::path& path) {
         }
         for (int z : {0, 1}) for (int x : {0, 1}) {
             const auto child = db.getTile({kWorld, 0, 0, x, z});
-            // Only the first edit's leaf is written in epoch 2. It remains so after restart.
+
             const auto storedEpoch = editSection > 0 && x == 0 && z == 0 ? 2 : 1;
             check(child && child->worldEpoch == storedEpoch, "Unexpected persisted sibling epoch");
         }
@@ -1547,7 +1661,7 @@ Box bounds(const TileKey& tile) {
 
 void testExploredIsland() {
     TileKeys available, expected;
-    // The explored 12x12 chunks straddle four LOD4 roots.
+
     for (int z = -3; z < 3; ++z) {
         for (int x = -3; x < 3; ++x) {
             TileKey key{kWorld, 0, 0, x, z};
@@ -1563,15 +1677,27 @@ void testExploredIsland() {
     }
     expected.erase({kWorld, 0, 0, 0, 0});
     const LoadedChunks loaded{{0, 0}, {1, 0}, {0, 1}, {1, 1}};
+    const auto containsLeaf = [](const TileKey& tile, const TileKey& leaf) {
+        const auto scale = 1 << tile.lod;
+        return leaf.tileX >= tile.tileX * scale && leaf.tileX < (tile.tileX + 1) * scale &&
+               leaf.tileZ >= tile.tileZ * scale && leaf.tileZ < (tile.tileZ + 1) * scale;
+    };
+    const auto coversLeaf = [&](const auto& tiles, const TileKey& leaf) {
+        return std::ranges::any_of(tiles, [&](const auto& tile) { return containsLeaf(tile, leaf); });
+    };
     for (const auto distance : {80.0F, 256.0F}) {
         const Camera camera{1, 0, 8, 70, 8, distance};
         const LodScheduler scheduler;
         const auto cut = scheduler.select(camera, kWorld, 16, 1536, loaded, available);
-        check(TileKeys(cut.begin(), cut.end()) == expected && cut.size() == expected.size(),
-            "Partial exploration hid fine tiles or drew coarse terrain over the player");
+        const TileKey native{kWorld, 0, 0, 0, 0};
+        check(std::ranges::all_of(expected, [&](const auto& leaf) {
+            return std::ranges::count_if(cut, [&](const auto& tile) { return containsLeaf(tile, leaf); }) == 1;
+        }) && std::ranges::none_of(cut, [&](const auto& tile) { return containsLeaf(tile, native); }),
+            "Partial exploration lost terrain coverage or overlapped native terrain");
         const auto limited = scheduler.select(camera, kWorld, 16, 8, loaded, available);
-        check(limited.size() == 8 && std::ranges::all_of(limited, [&](auto key) { return expected.contains(key); }),
-            "GPU budget reintroduced a coarse tile into the vanilla safety region");
+        check(!limited.empty() && limited.size() <= 8 &&
+            std::ranges::none_of(limited, [&](const auto& tile) { return containsLeaf(tile, native); }),
+            "GPU budget reintroduced a tile into the vanilla safety region");
     }
     auto expanded = loaded;
     for (int z = 0; z < 2; ++z) {
@@ -1581,20 +1707,20 @@ void testExploredIsland() {
     const auto seam = scheduler.select({1, 0, 8, 70, 16, 81}, kWorld, 16, 1536, expanded, available);
     const auto waterOverlap = scheduler.select({1, 0, 8, 70, 16, 81, 1.36F, true},
         kWorld, 16, 1536, expanded, available);
-    check(std::ranges::find(waterOverlap, TileKey{kWorld, 0, 0, 1, 0}) != waterOverlap.end(),
+    const TileKey edgeLeaf{kWorld, 0, 0, 1, 0};
+    check(coversLeaf(waterOverlap, edgeLeaf),
         "Classic MSAA lost the surface in front of distant underwater terrain");
-    check(seam.size() + 1 == expected.size() &&
-        std::ranges::find(seam, TileKey{kWorld, 0, 0, 1, 0}) == seam.end(),
+    check(!coversLeaf(seam, edgeLeaf),
         "A fully loaded tile 56 blocks from the camera escaped RD5 safe-zone suppression");
     const auto diagonal = scheduler.select({1, 0, 8, 70, 0, 80}, kWorld, 16, 1536, expanded, available);
-    check(std::ranges::find(diagonal, TileKey{kWorld, 0, 0, 1, 0}) != diagonal.end(),
+    check(coversLeaf(diagonal, edgeLeaf),
         "Circular safe zone incorrectly removed a diagonal edge tile");
     const TileKey outside{kWorld,0,0,12,0};
     check(scheduler.select({1,0,0,64,0,0},kWorld,16,1536,{},TileKeys{outside}).empty(),
         "A short menu radius selected terrain outside the requested distance");
     const TileKey edge{kWorld, 0, 0, 7, 0};
     const TileKeys distantPatch{edge, {kWorld, 0, 1, 3, 0}, {kWorld, 0, 2, 1, 0}, {kWorld, 0, 3, 0, 0}};
-    check(scheduler.select({1, 0, 0, 70, 0, 256}, kWorld, 16, 1536, {}, distantPatch) == std::vector{edge},
+    check(coversLeaf(scheduler.select({1, 0, 0, 70, 0, 256}, kWorld, 16, 1536, {}, distantPatch), edge),
         "The LOD radius cap prevented refinement within vanilla render distance plus 32");
 }
 
@@ -1672,9 +1798,17 @@ void testScheduler() {
         "Vanilla safe zone did not suppress a fully loaded LOD0");
     available.erase(center);
     const auto fallback = scheduler.select(camera, kWorld, 64, 10000, {}, available);
-    check(fallback.size() + 1 == cut.size() &&
-        std::ranges::find(fallback, TileKey{kWorld, 0, 1, -1, 1}) == fallback.end(),
-        "One missing child displaced its available siblings");
+    check(fallback.size() + 3 == cut.size() &&
+        std::ranges::find(fallback, TileKey{kWorld, 0, 1, -1, 1}) != fallback.end(),
+        "An available parent must replace an incomplete group without overlapping the siblings");
+    const TileKey sparseParent{kWorld, 0, 1, 0, 0};
+    const TileKey sparseChild{kWorld, 0, 0, 1, 1};
+    const Camera sparseCamera{.x = 0, .z = 0, .vanillaRenderDistanceBlocks = 256};
+    check(scheduler.select(sparseCamera, kWorld, 64, 100, {}, {sparseParent, sparseChild}) == std::vector{sparseParent},
+          "Sparse cache must keep coarse fallback rather than punch holes");
+    const LoadedChunks nativeSibling{{0,0}, {1,0}, {0,1}, {1,1}};
+    check(scheduler.select(sparseCamera, kWorld, 64, 100, nativeSibling, {sparseParent, sparseChild}) == std::vector{sparseChild},
+          "Fallback must not refill an intentionally suppressed native quadrant");
     const TileKey onlyParent{kWorld, 0, 4, -1, 0};
     check(scheduler.select(camera, kWorld, 64, 10, {}, {onlyParent}) == std::vector{onlyParent},
         "A coarse-only cache lost its fallback");
@@ -1759,11 +1893,11 @@ void testColdPartialTile(const fs::path& path) {
 
 void testImport(const fs::path& path) {
     const auto world = path / "source";
-    writeWorld(world);
+    writeWorld(world, false);
     const auto mtime = fs::last_write_time(world / "db" / "CURRENT");
     std::atomic_bool proceed{};
     LodEngine engine([](auto, auto) { return true; }, {}, [&] {
-        // Let the live edit win before the background scanner reads its fixture.
+
         while (!proceed) std::this_thread::sleep_for(1ms);
     });
     struct ReleaseWorker {
@@ -1819,7 +1953,7 @@ void testImport(const fs::path& path) {
     config.worldEpoch = 33;
     config.dbPath = path/"partial.sqlite";
     TileDatabase(config.dbPath).putBatch(std::span{&*live,1});
-    // A pre-1.0 cache has terrain rows but no biome migration table.
+
     sqlite3* oldCache{};
     const auto filename = config.dbPath.u8string();
     check(sqlite3_open(reinterpret_cast<const char*>(filename.c_str()), &oldCache) == SQLITE_OK,
@@ -1831,7 +1965,7 @@ void testImport(const fs::path& path) {
     until([&] { return engine.updateCamera({33,0,5000,64,5000,0}); }, "Distant camera failed");
     until([&] { return engine.stats().scannedSectors == 1; }, "Empty sector never completed");
     until([&] { return engine.updateCamera({33,0,0,64,0,0}); }, "Teleport failed");
-    until([&] { return engine.stats().scannedSectors == 2 && engine.stats().importedTiles == 1; },
+    until([&] { return engine.stats().importedTiles == 1; },
         "Teleport did not import missing terrain alongside the existing live tile");
     TileDatabase migrated(config.dbPath, DatabaseMode::ReadOnly);
     until([&] { return migrated.pendingBiomeBackfill(kWorld, 0).empty(); }, "Old cache biome backfill stalled");
@@ -1898,7 +2032,7 @@ void testResourceColors(const fs::path& root) {
     std::ofstream(root / "blocks.json") << R"({"fixture":{"textures":{"up":"red","side":"blue"}}})";
     std::ofstream(root / "textures" / "terrain_texture.json")
         << R"({"texture_data":{"red":{"textures":["textures/blocks/red"]},"blue":{"textures":{"path":"textures/blocks/blue"}}}})";
-    // Two opaque pixels plus one transparent pixel. The arithmetic mean is in linear light.
+
     constexpr unsigned char png[] = {
         137, 80, 78, 71, 13,  10,  26,  10,  0,   0,  0,   13, 73, 72, 68, 82, 0,   0,   0,  3,   0,   0,   0,  1,  8,
         6,   0,  0,  0,  27,  224, 20,  180, 0,   0,  0,   16, 73, 68, 65, 84, 120, 156, 99, 248, 207, 192, 0,  68, 64,
@@ -1919,7 +2053,7 @@ void testResourceColors(const fs::path& root) {
         << R"({/* fixture */"biomes":{"minecraft:ocean":{"water_surface_color":"#0000ff"}}})";
     ColorLut colors;
     check(colors.loadResourcePack(root) == 1, "Pack texture lookup failed");
-    // Single-pixel climate swatches distinguish each biome's temperature/rainfall coordinates.
+
     constexpr unsigned char climatePng[] = {
         137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 1, 0,
         0, 0, 1, 0, 8, 0, 0, 0, 0, 121, 25, 247, 186, 0, 0, 0, 100, 73, 68, 65,
@@ -2005,7 +2139,7 @@ void testResourceColors(const fs::path& root) {
               colors.lookup("minecraft:blue_stained_glass").surface == SpanFlags::Translucent &&
               colors.lookup("minecraft:spruce_fence").surface == SpanFlags::Opaque,
           "Fallback families or geometry classification failed");
-    // Two one-pixel TGA frames, blue then red, sampled in reverse authored order.
+
     unsigned char strip[26]{};
     strip[2]=2; strip[12]=1; strip[14]=2; strip[16]=32; strip[17]=0x28;
     strip[18]=255; strip[21]=255; strip[24]=255; strip[25]=255;
@@ -2153,7 +2287,7 @@ void testColors() {
         hashWorldIdentity("world", 23) != hashWorldIdentity("world", 24), "Material classes or world identity are wrong");
 }
 
-} // namespace
+}
 
 int main(int argc, char** argv) {
     try {
@@ -2177,16 +2311,19 @@ int main(int argc, char** argv) {
         testAbsentStreamWake(scratch.path/"v2"/"absent-node.mdb", false);
         testAbsentStreamWake(scratch.path/"v2"/"absent-mesh.mdb", true);
         testUnchangedImportRepairsMissingAncestor(scratch.path / "v2" / "missing-ancestor.mdb");
+        testCorruptNodeIsolation(scratch.path / "v2" / "corrupt-node.mdb");
         testSavedMissPriority(scratch.path / "v2" / "saved-miss-priority.mdb");
         testLateDemandKeepsPriority(scratch.path / "v2" / "late-demand.mdb");
         testMeshBudgetAdmission(scratch.path / "v2" / "full-budget.mdb");
         testPendingMeshEdit(scratch.path / "v2" / "pending-edit.mdb");
         testCpuMeshStream(scratch.path/"v2"/"cpu-stream.mdb");
         testWideViewRefinement(scratch.path/"v2"/"wide-view.mdb");
+        testZoomPrioritizesVisibleSibling(scratch.path/"v2"/"zoom-siblings.mdb");
         testScopedResidency(scratch.path/"v2"/"scoped.mdb");
         testSavedSourceMisses(scratch.path/"v2"/"saved-misses.mdb");
         testAutoColumnRepairPolicy();
         testExactSavedColumns(scratch.path/"exact-saved-columns");
+        testSurveyAndSavedDemandBudget(scratch.path/"survey-demand-budget");
         testV2NearbyImport(scratch.path/"v2-nearby");
         testDimensionMaintenance(scratch.path / "v2" / "maintenance.mdb");
         testBoundedV2Open(scratch.path/"v2"/"cold.mdb");

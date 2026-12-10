@@ -8,7 +8,7 @@
 #include <thread>
 
 namespace horizon::lod_storage::detail {
-// Flush dirty commits even when a player stops moving. Remapping requires exclusive access.
+
 class DeferredSync {
 public:
     DeferredSync(MDB_env* env, std::shared_mutex& mapping) : env_(env), mapping_(mapping),

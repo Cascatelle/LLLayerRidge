@@ -22,9 +22,9 @@ block.10004 = minecraft:tall_grass:half=upper
 block.10036 = campfire:lit=true
 block.10255 = example
 block.10256 = overflow
-#else
+
 block.10009 = wheat
-#endif""")
+
         self.assertEqual(rules, {("wheat", "Any"): 2, ("poppy", "Any"): 2,
                                  ("tall_grass", "Lower"): 3, ("tall_grass", "Upper"): 4,
                                  ("campfire", "Lit"): 36, ("example", "Any"): 255})
@@ -115,8 +115,8 @@ class PhotonPackTests(unittest.TestCase):
         self.assertLess(sample.index("if (!hbActive()) return false"), sample.index("if (direct)"))
         self.assertIn("extent.y-1-pixel.y", sample)
         self.assertIn("extended ? 7 : 5", sample)
-        # The history projection belongs to Photon. It takes previous FOV and eye,
-        # independently of the current jitter or raw export guard.
+
+
         self.assertIn("hbProjection(gbufferPreviousProjection", self.shader(self.dual, "include/misc/lod_mod_support.glsl"))
         for name in ("program/c4_taa_exposure.fsh", "include/utility/space_conversion.glsl"):
             self.assertEqual(self.shader(self.dual, name), self.shader(self.native, name))
@@ -152,7 +152,7 @@ class PhotonPackTests(unittest.TestCase):
         path = "include/lighting/diffuse_lighting.glsl"
         native = self.shader(self.native, path)
         adapted = self.shader(self.adapted, path)
-        # All opt-in blocks are unnested. Programs without the d4 macro see the exact upstream function.
+
         stripped = re.sub(r"^#ifdef HORIZON_DEFERRED_SSS\n.*?^#endif\n", "", adapted, flags=re.M | re.S)
         self.assertEqual(stripped, native)
         self.assertIn("horizonVegetation ? sss_depth :", adapted)
@@ -174,7 +174,7 @@ class PhotonPackTests(unittest.TestCase):
 
     def test_virtual_translucency_ownership(self):
         shader = self.shader(self.dual, "program/horizon_translucent.glsl").split("void main() {")[1]
-        # All early exits must preserve native color and leave the virtual water G-buffer empty.
+
         ordered = [
             "fragment_color = native;", "gbuffer_data = vec4(0);",
             "texelFetch(depthtex1,pixel,0).r < 1.0", "float depth0 = texelFetch(depthtex0,pixel,0).r;",

@@ -1,11 +1,5 @@
-/.xmake/
-/build/
-/bin/
-/.vs/
-/compile_commands.json
-__pycache__/
+build/
+.xmake/
 *.pdb
-*.ilk
-*.wpix
-*.db-wal
-*.db-shm
+*.obj
+*.log

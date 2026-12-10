@@ -84,15 +84,14 @@ LodTile readTile(const Statement& statement) {
         }
         return tile;
     } catch (const std::runtime_error& e) {
-        // A valid current payload carries its own checked version. Preserve data
-        // advertised by a newer writer when this reader cannot decode it.
+
         if (advertisedVersion > kTileFormatVersion) throw UnsupportedPayload(e.what());
         throw BadPayload(e.what());
     }
 
 }
 
-} // namespace
+}
 
 struct TileDatabase::Impl {
     Impl(const std::filesystem::path& path, DatabaseMode mode)
@@ -113,7 +112,7 @@ struct TileDatabase::Impl {
                 "uncompressed_bytes INTEGER NOT NULL, payload BLOB NOT NULL,"
                 "PRIMARY KEY (world_hash, dimension, lod, tile_x, tile_z)) WITHOUT ROWID");
             Transaction upgrade(db.get());
-            // Capture pre-1.0 cache keys exactly once, without touching their terrain.
+
             sqlExec(db.get(), "CREATE TABLE IF NOT EXISTS biome_backfill AS SELECT world_hash,dimension,tile_x,tile_z "
                 "FROM tiles WHERE lod=0; CREATE UNIQUE INDEX IF NOT EXISTS pending_biomes "
                 "ON biome_backfill(world_hash,dimension,tile_x,tile_z)");
@@ -127,7 +126,7 @@ struct TileDatabase::Impl {
             const auto previous = version.integer(0);
             version.run();
             if (previous < 12) {
-                // Backfill block-state metadata and surfaces omitted by earlier mesh formats.
+
                 sqlExec(db.get(), "INSERT OR IGNORE INTO biome_backfill "
                     "SELECT world_hash,dimension,tile_x,tile_z FROM tiles WHERE lod=0");
             }
@@ -290,7 +289,7 @@ std::vector<TileDatabase::SurfaceDetail> TileDatabase::backfillSurfaceDetails(st
                         return !span.shape && lod::isFenceGate(tile.materialPalette.at(span.materialId));
                     });
                 }
-                // Earlier readers discarded crops entirely. Their supporting farmland survives in the old tile.
+
                 needsShapeImport |= std::ranges::find(tile.materialPalette,"minecraft:farmland") != tile.materialPalette.end();
                 needsShapeImport |= std::ranges::any_of(tile.spans,[&](const auto& span) {
                     const auto& name=tile.materialPalette.at(span.materialId);
@@ -299,8 +298,8 @@ std::vector<TileDatabase::SurfaceDetail> TileDatabase::backfillSurfaceDetails(st
                 });
                 if (needsShapeImport) { bindDetailKey(shapes,key); shapes.run(); shapes.reset(); }
             }
-            catch (const BadPayload&) { /* The normal tile read repairs this row on demand. */ }
-            catch (const UnsupportedPayload&) { /* Keep newer payloads intact. */ }
+            catch (const BadPayload&) {  }
+            catch (const UnsupportedPayload&) {  }
         }
         read.reset();
         auto& beam = beacon ? addBeacon : removeBeacon;
@@ -319,9 +318,6 @@ std::vector<TileDatabase::SurfaceDetail> TileDatabase::backfillSurfaceDetails(st
     return entries;
 }
 
-// Old generation receipts predate validation of surface skylight. Reuse the
-// healthy chunk bits. The next generation request resamples suspect chunks
-// through Bedrock, so this migration never guesses lighting inside buildings.
 std::vector<TileDatabase::GeneratedCoverage> TileDatabase::backfillGeneratedSky(std::uint64_t world, unsigned limit) {
     std::lock_guard lock(impl_->mutex);
     auto* db = impl_->db.get();
@@ -445,7 +441,7 @@ std::optional<LodTile> TileDatabase::readRecoverableTile(TileKey key, bool& dama
     std::lock_guard lock(impl_->mutex);
     auto* db = impl_->db.get();
     Transaction transaction(db);
-    // Verify the same key under the write transaction. A concurrent repair wins.
+
     try {
         const auto sql = std::string("SELECT ") + kPayloadColumns +
             " FROM tiles WHERE world_hash=? AND dimension=? AND lod=? AND tile_x=? AND tile_z=?";
@@ -722,4 +718,4 @@ void AsyncTileStore::flush() {
     }
 }
 
-} // namespace horizon::lod_storage
+}

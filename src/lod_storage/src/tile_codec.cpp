@@ -78,7 +78,7 @@ void checkZstd(std::size_t result) {
     }
 }
 
-} // namespace
+}
 
 EncodedTile TileCodec::encode(const lod::LodTile& tile) {
     require(tile.spans.size() <= (kMaxTileBytes - 8192) / kSpanBytes, "Cached tile has too many spans");
@@ -176,4 +176,4 @@ lod::LodTile TileCodec::decode(Bytes payload, std::size_t uncompressedBytes) {
     return tile;
 }
 
-} // namespace horizon::lod_storage
+}

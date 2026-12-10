@@ -51,4 +51,4 @@ class MeshPageCache {
     mutable std::shared_ptr<Impl> impl_;
 };
 
-} // namespace horizon::lod_storage
+}

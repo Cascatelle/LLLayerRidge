@@ -34,4 +34,4 @@ struct QualityOptions {
     bool operator==(const QualityOptions&) const = default;
 };
 
-} // namespace horizon::render::v2
+}

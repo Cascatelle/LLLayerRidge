@@ -5,7 +5,6 @@
 
 namespace horizon::lod::detail {
 
-// Bits 0..3 are the NW, NE, SW, SE quarters of the narrow stair tread.
 template <class FindStair>
 unsigned stairVoxels(int x, int y, int z, unsigned shape, const FindStair& findStair) {
     constexpr std::array<int,4> dx{1,-1,0,0}, dz{0,0,1,-1};
@@ -25,4 +24,4 @@ unsigned stairVoxels(int x, int y, int z, unsigned shape, const FindStair& findS
     return (shape & 4) ? tread | 0xf0u : 0xfu | (tread << 4);
 }
 
-} // namespace horizon::lod::detail
+}

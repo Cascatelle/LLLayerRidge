@@ -39,7 +39,6 @@ Enum readMode(const Json& json, const char* key, Enum fallback, const std::array
     return static_cast<Enum>(entry - names.begin());
 }
 
-// Keep the original keys editable in existing configs: false/true mean the first two levels.
 template<class Enum, std::size_t N>
 Enum readLegacyQuality(const Json& json, const char* key, Enum fallback, const std::array<const char*, N>& names) {
     const auto it = json.find(key);
@@ -68,7 +67,7 @@ void writeConfigAtomically(const std::filesystem::path& path, const Json& json) 
     if (const auto parent = path.parent_path(); !parent.empty()) {
         std::filesystem::create_directories(parent);
     }
-    // 临时文件放在同一目录，完整写入后才原子替换原配置。
+
     static std::atomic<std::uint64_t> nextTemporary{0};
     auto temporary = path;
     temporary += L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." +
@@ -89,7 +88,7 @@ void writeConfigAtomically(const std::filesystem::path& path, const Json& json) 
     }
 }
 
-} // namespace
+}
 
 Config::Config()
     : hotkeyVk(VK_F8), reloadConfigHotkeyVk(VK_F10), toggleLodHotkeyVk(VK_F9),
@@ -107,7 +106,7 @@ render::v2::V2PassOptions passSettings(const Config& config, render::v2::V2PassO
     const auto detail = config.lodSubdividePxSq;
     pass.blockDetailDistance = detail >= 48.0F ? 0.0F : detail >= ui::detailLevels[1].first ? 256.0F :
                                detail >= ui::detailLevels[2].first ? 384.0F : 512.0F;
-    // 缺页仍优先加载；移动触发细化时不能在细页到齐前撤掉已有地表。
+
     pass.waitForFineCoverage = false;
     pass.debugLegacyProjectedError = config.debugLegacyProjectedError;
     pass.traceSelectedKeys = config.traceLodStreaming;
@@ -203,10 +202,16 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
         ? "allowCompatibilityFallback" : "allowLegacyComposite", config.allowLegacyComposite);
     config.lodHiZ = json.value("lodHiZ", config.lodHiZ);
     config.allowArkeComposite = json.value("allowArkeComposite", config.allowArkeComposite);
-    // 旧版本自动写入 false；不能把那个默认值迁移成主动启用实验。
+
     config.debugLegacyProjectedError = json.value("debugLegacyProjectedError", false);
     config.debugDisableCachedPrefetch = json.value("debugDisableCachedPrefetch", false);
     config.debugDisableDemandImport = json.value("debugDisableDemandImport", false);
+    config.hudDetails = json.value("hudDetails", config.hudDetails);
+    config.hudLoading = json.value("hudLoading", config.hudLoading);
+    config.hudTiming = json.value("hudTiming", config.hudTiming);
+    config.hudMemory = json.value("hudMemory", config.hudMemory);
+    config.hudRender = json.value("hudRender", config.hudRender);
+    config.hudSlowRefresh = json.value("hudSlowRefresh", config.hudSlowRefresh);
     config.panelEnglish = json.value("panelLanguage", std::string{"zh-CN"}) == "en-US";
     config.loadingHudPosition = static_cast<ui::LoadingHudPosition>(std::min(
         readUnsigned(json, "loadingHudPosition", static_cast<unsigned>(config.loadingHudPosition)),
@@ -237,8 +242,6 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
         readUnsigned(json, "maxSampledSubChunksPerCapture", probe::kSubChunkCapacity), probe::kSubChunkCapacity));
     config.autoCaptureOnceAfterFrames = readUnsigned(json, "autoCaptureOnceAfterFrames", 0);
 
-    // Older releases wrote the resolved thresholds even when the player used a stock preset.
-    // Only migrate a complete matching preset. Explicit custom combinations keep their values.
     if (!json.contains("lodDetailPresetVersion") && json.contains("lodRadiusChunks") &&
         json.contains("lodSubdividePxSq") && json.contains("lodCoarsenPxSq")) {
         constexpr std::array<ui::ThresholdPair, 4> oldThresholds{{{16, 9}, {4, 2.25F}, {2, 1.25F}, {0.5F, 0.32F}}};
@@ -260,7 +263,7 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
         }
     }
     if (!json.contains("lodMicroDetail")) {
-        // Preserve a saved pre-Ultra Low preset; all other old configurations default to micro-detail on.
+
         auto legacy = panelSettings(config);
         legacy.quality.microDetail = false;
         q.microDetail = ui::qualityPreset(legacy) != ui::QualityPreset::Low;
@@ -300,6 +303,12 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
     json["debugLegacyProjectedError"] = config.debugLegacyProjectedError;
     json["debugDisableCachedPrefetch"] = config.debugDisableCachedPrefetch;
     json["debugDisableDemandImport"] = config.debugDisableDemandImport;
+    json["hudDetails"] = config.hudDetails;
+    json["hudLoading"] = config.hudLoading;
+    json["hudTiming"] = config.hudTiming;
+    json["hudMemory"] = config.hudMemory;
+    json["hudRender"] = config.hudRender;
+    json["hudSlowRefresh"] = config.hudSlowRefresh;
     json["panelLanguage"] = config.panelEnglish ? "en-US" : "zh-CN";
     json["loadingHudPosition"] = static_cast<unsigned>(config.loadingHudPosition);
     json["lodSubdividePxSq"] = config.lodSubdividePxSq;
@@ -322,4 +331,4 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
     return config;
 }
 
-} // namespace horizon::mc::v26_60_9
+}

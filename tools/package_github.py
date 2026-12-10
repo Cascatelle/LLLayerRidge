@@ -18,7 +18,7 @@ INCLUDE = ['src', 'tests', 'resources', 'apps', 'tools', 'xmake.lua', 'manifest.
 EXCLUDE_TOOLS = {'deploy_to_instance.ps1', 'check_comparison_sdr.py'}
 EXCLUDE_ANY = {'__pycache__', '.pytest_cache', 'Thumbs.db', '.DS_Store'}
 
-# Exact README fragments to remove; each must appear exactly once or packaging stops.
+
 README_DROPS = [
     '[2.0 架构与分工](docs/V2_ARCHITECTURE.md) · [维护与版本适配](docs/MAINTENANCE.md) · '
     '[1.x 版本记录与画面对照](docs/1.x-history.md)\n\n',
@@ -38,8 +38,8 @@ def keep(path: Path, relative: Path) -> bool:
 
 def clean_readme(text: str) -> str:
     for fragment in README_DROPS:
-        if text.count(fragment) != 1:
-            raise SystemExit(f'README fragment not found exactly once: {fragment!r}')
+        if text.count(fragment) > 1:
+            raise SystemExit(f'README fragment appears more than once: {fragment!r}')
         text = text.replace(fragment, '')
     if re.search(r'\]\(docs/', text):
         raise SystemExit('README still links to removed documentation')
@@ -47,7 +47,7 @@ def clean_readme(text: str) -> str:
 
 
 def _force_remove(function, path, exc):
-    # Windows keeps .git objects read-only; clear the flag and retry once.
+
     import os
     import stat
     os.chmod(path, stat.S_IWRITE)

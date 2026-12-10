@@ -70,14 +70,14 @@ class AdapterTests(unittest.TestCase):
     def test_runtime_dispatch_preserves_option_and_native_body(self):
         src = """#ifdef EXTRA
 float light(float a, float b){
-#else
+
 float light(float a){
-#endif
-#ifdef VOXY
+
+
     return a * 0.25;
-#else
+
     return a;
-#endif
+
 }
 """
         s = variants.runtime_variants(src, ("VOXY",))

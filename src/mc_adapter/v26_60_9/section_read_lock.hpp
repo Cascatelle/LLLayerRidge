@@ -4,8 +4,7 @@
 #include <thread>
 
 namespace horizon::mc::v26_60_9 {
-// The 26.60.9 SpinLockImpl only exports blocking lock(). Use its uncontended
-// acquisition and re-entry rules, leaving a section for the next scan on contention.
+
 class SectionReadLock {
 public:
     explicit SectionReadLock(SpinLockImpl& lock) : lock_(lock) {
@@ -30,4 +29,4 @@ private:
     SpinLockImpl& lock_;
     bool owns_{};
 };
-} // namespace horizon::mc::v26_60_9
+}

@@ -109,10 +109,10 @@ struct PresentSample {
     bool captureEligible{};
 };
 
-} // namespace
+}
 
 struct D3d12TopologyProbe::Impl {
-    // The same gate serializes metadata, capture state and deferred installation. No origin call holds it.
+
     inline static std::mutex gate;
     inline static Impl* observer{};
     inline static std::atomic<int> phase{Idle};
@@ -182,7 +182,7 @@ struct D3d12TopologyProbe::Impl {
                     }
                     return result;
                 } else {
-                    // A wrapper can call a second hooked implementation of the same method.
+
                     auto& depth = When == Timing::Factory ? factoryDepth : callDepth;
                     if (depth != 0) return origin(self, args...);
                     struct CallScope {
@@ -288,7 +288,7 @@ struct D3d12TopologyProbe::Impl {
 
     void attach(const HookPlanEntry& entry, void* detour, OriginSlot& origin, bool suspend) {
         auto& hook = status.at(entry.name);
-        // Reserve the tracking entry before the inline hook can expose the detour.
+
         installed.push_back({entry.target, detour, &origin.occupied});
         const auto result = ops.hook(entry.target, detour, &origin.function, suspend);
         if (result != 0) {
@@ -316,7 +316,7 @@ struct D3d12TopologyProbe::Impl {
         try {
             if (onError) onError(message);
         } catch (...) {
-            // Keep the writer alive when the host logger fails.
+
         }
     }
 
@@ -746,7 +746,7 @@ struct D3d12TopologyProbe::Impl {
             const auto it = active->recordings.find(ptr);
             std::shared_ptr<const List> list;
             if (it != active->recordings.end()) {
-                // Submitted lists are immutable until Reset, even when we missed Close.
+
                 it->second.submitted = true;
                 list = it->second.list;
             }
@@ -822,7 +822,7 @@ struct D3d12TopologyProbe::Impl {
             listHooks(entries, list.Get());
             install(entries, true);
             if (active) {
-                // The returned list is already open. This captures its first recording.
+
                 const auto at = site(caller);
                 if (auto* record = active->recording(address(list.Get()), at)) {
                     auto opened = std::make_shared<List>();
@@ -869,7 +869,7 @@ struct D3d12TopologyProbe::Impl {
             ++metadataEvictions;
             return;
         }
-        // Successful top-level creation replaces metadata for a reused COM address.
+
         std::erase_if(swapAliases, [ptr](const auto& alias) { return alias.second == ptr; });
         auto& swap = swaps.insert_or_assign(ptr, TrackedSwapChain{}).first->second;
         swap.info.ptr = ptr;
@@ -981,7 +981,7 @@ struct D3d12TopologyProbe::Impl {
         if (sample.captureEligible && swap->chain3) {
             if (swap->chain3 == chain) sample.bufferIndex = swap->chain3->GetCurrentBackBufferIndex();
             else {
-                // A wrapper can return a separate COM tear-off. Pin it for this call.
+
                 ComPtr<IDXGISwapChain3> current;
                 if (SUCCEEDED(chain->QueryInterface(IID_PPV_ARGS(&current)))) sample.bufferIndex = current->GetCurrentBackBufferIndex();
             }
@@ -1042,7 +1042,7 @@ struct D3d12TopologyProbe::Impl {
             phase.store(RecordingFrame2, std::memory_order_release);
         } else {
             active->frames[1].end = at;
-            // Gather metadata before detaching the whole capture. Even allocation failures leave a usable capture.
+
             try {
                 snapshotSwaps();
                 active->hooks = status;
@@ -1206,13 +1206,13 @@ struct D3d12TopologyProbe::Impl {
         queueHooks(entries, queue.Get());
         listHooks(entries, list.Get());
         resourceHooks(entries, resource.Get());
-        // Populate the status map even if no real swap chain has arrived.
+
         for (const auto* name : {"Present", "Present1", "GetBuffer", "ResizeBuffers", "ResizeBuffers1"}) status.try_emplace(name);
         if (FAILED(deviceResult)) {
             status.try_emplace("SetName");
             failedHook("SetName", "headless_device_unavailable", static_cast<int>(deviceResult));
         }
-        // All temporary COM objects are released before the caller installs the plan.
+
         return entries;
     }
 };
@@ -1247,13 +1247,13 @@ bool D3d12TopologyProbe::stop() noexcept {
     }
     state.wake.notify_one();
     if (state.worker.joinable()) state.worker.join();
-    // Never pause threads from inside the observer lock.
+
     const auto detach = [](void* context) {
         auto& st = *static_cast<Impl*>(context);
         for (auto i = st.installed.size(); i != 0; --i) {
             const auto& hook = st.installed[i - 1];
             if (st.ops.unhook(hook.target, hook.detour, st.ops.detachWhenIdle == nullptr)) {
-                // An in-flight detour may still have to read its forwarding address.
+
                 *hook.occupied = false;
                 st.installed.erase(st.installed.begin() + static_cast<std::ptrdiff_t>(i - 1));
             }
@@ -1330,4 +1330,4 @@ std::string D3d12TopologyProbe::diagnostics() const {
     return out;
 }
 
-} // namespace horizon::rd::probe
+}

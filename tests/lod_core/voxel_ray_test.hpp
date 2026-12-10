@@ -24,7 +24,7 @@ inline void testVoxelRay() {
     set(2, 2, 4, kUnknownMaterialId);
     set(4, 2, 4, 1);
     set(5, 2, 2, kUnknownMaterialId);
-    set(1, 0, 0, 1); // Touched at a corner only by the diagonal ray below.
+    set(1, 0, 0, 1);
     set(3, 3, 0, 1);
     const SubChunkSnapshot* sections[]{&section};
     const auto node = ingestSections({}, sections, 1);
@@ -74,8 +74,6 @@ inline void testVoxelRay() {
               raycastVoxelNode(air, {{0, 0, 0}, {0, 0, 0}}).status == Status::Miss,
           "Voxel ray: reject parallel max boundary, corner-only contact and zero direction");
 
-    // Put the ingested leaf in octant 1 of a negative parent; its isolated stone
-    // becomes a partial occupied representative in a cell two world blocks wide.
     auto child = node;
     child.key.x = -1;
     std::array<const VoxelNode*, 8> children{};
@@ -87,4 +85,4 @@ inline void testVoxelRay() {
           "Voxel ray: actual downsampled node at negative origin uses scaled world coordinates");
 }
 
-} // namespace horizon::tests
+}

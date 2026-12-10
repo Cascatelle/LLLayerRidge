@@ -20,11 +20,11 @@ vec4 horizonSurface(ivec2 pixel, out float axialScale, out vec2 exportTexel) {
     exportTexel = vec2(0.0);
     ivec2 extent = textureSize(colortex15, 0);
     vec2 center = vec2(pixel) + 0.5;
-#if defined TAA && defined TAAU
+
     center -= 0.5 * vec2(extent) * taa_offset;
-#elif defined TAA
+
     center -= 0.33 * vec2(extent) * taa_offset;
-#endif
+
     vec2 uv = center / (taau_render_scale * vec2(extent));
     if (extent.x >= 4) {
         vec4 clipX = texelFetch(colortex15, ivec2(1, 0), 0);
@@ -66,7 +66,7 @@ float horizonDepth(float scene, float distanceZ) {
 }
 """
 
-# Probe actual axial depth, which stays valid beyond the native far plane.
+
 RAY_GLSL = """
 bool horizonRaySample(vec3 p, out vec2 uv, out float gap, out bool dry) {
     gap = -1.0;
@@ -92,7 +92,7 @@ bool horizonRaySample(vec3 p, out vec2 uv, out float gap, out bool dry) {
 """
 
 REFLECTION_GLSL = """
-#define HORIZON_WATER_REFLECTIONS
+
 vec4 horizonReflectedScene(vec3 origin, vec3 worldDir) {
     if (worldDir.y <= 0.0) return vec4(0.0);
     vec3 dir = mat3(gbufferModelView) * worldDir;
@@ -223,7 +223,7 @@ vec3 horizonZoomEdge(ivec2 pixel, vec3 center) {
 """
 
 BORDER_FOG_GLSL = """
-#ifdef BORDER_FOG
+
 float horizonBorderFog(vec3 scenePos, vec3 worldDir) {
     vec4 header = texelFetch(colortex15, ivec2(0), 0);
     if (header.r <= 1.0 || any(notEqual(header.gba, vec3(0.0))))
@@ -232,17 +232,17 @@ float horizonBorderFog(vec3 scenePos, vec3 worldDir) {
     // 近景和远景共用帧头半径，不能按像素归属切换雾曲线。
     float distanceXZ = length((scenePos - gbufferModelViewInverse[3].xyz).xz);
     float fog = exp2(-2.4 * distanceXZ * distanceXZ / (header.r * header.r));
-#if defined WORLD_OVERWORLD || defined WORLD_END
+
     fog = mix(fog, 1.0, 0.75 * dampen(linear_step(0.0, 0.2, worldDir.y)));
-#endif
+
     return fog;
 }
-#endif
+
 """
 
 
-# These native depth snapshots are both available only after translucents.
-# Deferred uses solid depth alone (depthtex0 is its atmosphere LUT).
+
+
 LAYER_GLSL = """
 struct HorizonLayers {
     float frontZ; // 0 means use Photon's native front, including sky
@@ -293,21 +293,21 @@ def replace_one(source, before, after):
 
 def patch_shader(name, source, *, legacy_materials=False):
     if name == "include/lighting/diffuse_lighting.glsl":
-        # Only d4 opts into the extra argument. Every other program keeps Photon's signature.
+
         source = replace_one(source, "    float ambient_sss,\n    float sss_depth,", """    float ambient_sss,
     float sss_depth,
-#ifdef HORIZON_DEFERRED_SSS
+
     bool horizonVegetation,
-#endif""")
+
         source = replace_one(source, "                   mix(sss_depth, 0.0, shadow_distance_fade),", """#ifdef HORIZON_DEFERRED_SSS
                    horizonVegetation ? sss_depth :
-#endif
+
                    mix(sss_depth, 0.0, shadow_distance_fade),""")
-        # In VPS Photon adds SSS outside the shadow product. Fade its direct-light
-        # contribution continuously to zero at the same contact-shadow cutoff.
+
+
         return replace_one(source, "    lighting += diffuse * shadows + bounced + sss;", """#ifdef HORIZON_DEFERRED_SSS
     if (horizonVegetation) sss *= smoothstep(0.45, 1.0, shadows.x);
-#endif
+
     lighting += diffuse * shadows + bounced + sss;""")
     if name == "include/buffers.glsl":
         source = replace_one(source, "colortex15Format = R32F;", "colortex15Format = RGBA32F;")
@@ -315,17 +315,17 @@ def patch_shader(name, source, *, legacy_materials=False):
         return replace_one(source, "colortex15Clear = false;", f"""colortex15Clear = true;
 const vec4 colortex15ClearColor = vec4(0.125, {green}, 0.5, 0.0);""")
     if name == "include/misc/distant_water.glsl":
-        # Horizon's surface already includes the Bedrock fluid height offset.
+
         source = replace_one(source, "position_world - vec3(0.0, rcp(8.0), 0.0)", "position_world")
         source = replace_one(source, "    mat3 new_tbn = get_tbn_matrix(normal);", """    mat3 new_tbn = get_tbn_matrix(normal);
     vec4 reflected = vec4(0.0);
-#if defined HORIZON_WATER_REFLECTIONS && defined ENVIRONMENT_REFLECTIONS
+
     if (position_screen.z < 0.0) {
         reflected = horizonReflectedScene(position_view, reflect(direction_world, normal));
         reflected.rgb *= fresnel_dielectric(clamp01(dot(normal, -direction_world)), water_material.f0.x);
         position_screen.z = view_to_screen_space(gbufferProjection, position_view, true).z;
     }
-#endif""")
+
         source = replace_one(source, "        += get_specular_reflections(", "        += mix(get_specular_reflections(")
         source = replace_one(source, "               true\n           )", "               true\n           ), reflected.rgb, reflected.a)")
         return replace_one(source, "(1.0 - light_levels.y) + brightness_control * light_levels.y",
@@ -335,12 +335,12 @@ const vec4 colortex15ClearColor = vec4(0.125, {green}, 0.5, 0.0);""")
                            """#ifdef HORIZON_WATER_REFLECTIONS
     vec3 hit_pos = vec3(0.0);
     bool hit = screen_pos.z < 1.0 && raymarch_depth_buffer(
-#else
+
     vec3 hit_pos;
     bool hit = raymarch_depth_buffer(
-#endif""")
+
     if name == "program/gbuffers_all_translucent.fsh":
-        # The native water mesh can extend past the native opaque bed at a chunk boundary.
+
         fetch = GLSL
         source = replace_one(source, "void main() {", "#define HORIZON_TERRAIN_INPUT\n" + fetch + "\nvoid main() {")
         source = replace_one(source, "    vec3 scene_back_pos = view_to_scene_space(view_back_pos);", """    bool horizonBed = false;
@@ -350,14 +350,14 @@ const vec4 colortex15ClearColor = vec4(0.125, {green}, 0.5, 0.0);""")
         if (horizonBed) view_back_pos *= bedZ / max(-view_back_pos.z, 0.00001);
     }
     vec3 scene_back_pos = view_to_scene_space(view_back_pos);""")
-        # Keep Photon's native tangent frame unless the water meets an exported bed.
+
         return replace_one(source, "#ifdef LOD_MOD_ACTIVE\n            mat3 tbn_fixed = tbn;\n            if (normal.y > 0.99) {", """#if defined(LOD_MOD_ACTIVE) || defined(HORIZON_TERRAIN_INPUT)
             mat3 tbn_fixed = tbn;
-#ifdef LOD_MOD_ACTIVE
+
             if (normal.y > 0.99) {
-#else
+
             if (horizonBed && normal.y > 0.99) {
-#endif""")
+
     anchor = "void main() {"
     if name == "program/c4_taa_exposure.fsh":
         anchor = "vec3 get_closest_fragment("
@@ -374,18 +374,18 @@ const vec4 colortex15ClearColor = vec4(0.125, {green}, 0.5, 0.0);""")
         source = replace_one(source, "uniform sampler2D depthtex0;",
                              "uniform sampler2D depthtex0;\nuniform sampler2D depthtex1;")
     if name == "program/c4_taa_exposure.fsh":
-        # Keep native silhouette dilation; use the winning center layer when
-        # it is distant water over a native bed or there is no native sample.
+
+
         source = replace_one(source, "    vec3 closest_scene = view_to_scene_space(closest_view);", """    bool horizonCurrentFrame = false;
     float horizonDepthTag = 0.0;
     ivec2 horizonColorTexel = texel;
-#if defined TAAU
+
     // 与原版 TAAU 取当前帧的中心位置一致，且不采到未绘制的低分辨率视口外。
     vec2 horizonExtent = vec2(textureSize(colortex0, 0));
     vec2 horizonPos = uv * taau_render_scale + 0.5 * taa_offset;
     ivec2 horizonLast = max(ivec2(0), ivec2(ceil(horizonExtent * taau_render_scale - 0.5)) - 1);
     horizonColorTexel = clamp(ivec2(floor(horizonPos * horizonExtent)), ivec2(0), horizonLast);
-#endif
+
     if (!is_lod) {
         float axialScale;
         vec4 surface = horizonSurface(horizonColorTexel, axialScale);
@@ -493,7 +493,7 @@ const vec4 colortex15ClearColor = vec4(0.125, {green}, 0.5, 0.0);""")
         if (exportedFog && hb.solidZ > 0.0) depth1 = horizonDepth(1.0, hb.solidZ);
     }
     vec4 gbuffer_data_0 =""")
-        # Keep Photon's projected fog endpoints; only exported front surfaces supply skylight.
+
         skylight = "    float skylight = unpack_unorm_2x8(gbuffer_data_0.w).y;"
         return replace_one(source, skylight, skylight + """
     if (exportedFog && hb.frontZ > 0.0)
@@ -556,7 +556,7 @@ const vec4 colortex15ClearColor = vec4(0.125, {green}, 0.5, 0.0);""")
             ao = hbVisible ? 1.0 - 0.58 * float(uint(max(hb.z, 0.0)) >> 16) / 255.0 : 1.0;""")
         return source
     if name == "program/c1_blend_layers.fsh":
-        # Decide ownership using the native transparent and solid depths before injecting LOD depth.
+
         source = replace_one(source, "    float front_depth = texelFetch(depthtex0, texel, 0).x;\n    float back_depth = texelFetch(depthtex1, texel, 0).x;", """    float axialScale;
     vec4 surface = horizonSurface(texel, axialScale);
     float nativeFront = texelFetch(depthtex0, texel, 0).x;
@@ -599,7 +599,7 @@ const vec4 colortex15ClearColor = vec4(0.125, {green}, 0.5, 0.0);""")
         back_position_view = horizonAtZ(screen_to_view_space(vec3(uv, 0.5), true), hb.solidZ);
     vec3 back_position_world
         = view_to_scene_space(back_position_view)""")
-        # c0 已使用远景深度，保留 c1 原版大气／体积光混合，不按像素归属跳过。
+
         return replace_one(source, "        border_fog(front_position_scene, direction_world)",
                            "        horizonBorderFog(front_position_scene, direction_world)")
     raise ValueError("Unsupported shader " + name)
@@ -644,7 +644,7 @@ def build_variant(original, output, *, mode="voxy", legacy_materials=False):
                         target.writestr(entry, changes.pop(entry.filename) if entry.filename in changes else source.read(entry))
                 for name,data in changes.items():
                     target.writestr(name,data)
-            # On Windows rename will also refuse a racing output file.
+
             os.rename(filename, output)
         finally:
             Path(filename).unlink(missing_ok=True)

@@ -15,9 +15,9 @@ struct EncodedTile {
 class TileCodec {
 public:
     [[nodiscard]] static EncodedTile encode(const lod::LodTile& tile);
-    // Invalid frames, unsupported formats and inconsistent tile fields throw.
+
     [[nodiscard]] static lod::LodTile decode(
         std::span<const std::uint8_t> payload, std::size_t uncompressedBytes);
 };
 
-} // namespace horizon::lod_storage
+}

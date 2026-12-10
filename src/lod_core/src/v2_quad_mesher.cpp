@@ -14,36 +14,34 @@ namespace horizon::lod::v2 {
 namespace {
 
 constexpr std::array<std::array<int, 3>, 6> kFaceNormal{{
-    {-1, 0, 0}, // NegX
-    { 1, 0, 0}, // PosX
-    { 0,-1, 0}, // NegY
-    { 0, 1, 0}, // PosY
-    { 0, 0,-1}, // NegZ
-    { 0, 0, 1}, // PosZ
+    {-1, 0, 0},
+    { 1, 0, 0},
+    { 0,-1, 0},
+    { 0, 1, 0},
+    { 0, 0,-1},
+    { 0, 0, 1},
 }};
 
-// Tangent +U and bitangent +V for each face such that cross_RH(U, V) == +Normal.
 constexpr std::array<std::array<int, 3>, 6> kFaceU{{
-    {0, 0, 1}, // NegX: +Z
-    {0, 1, 0}, // PosX: +Y
-    {1, 0, 0}, // NegY: +X
-    {0, 0, 1}, // PosY: +Z
-    {0, 1, 0}, // NegZ: +Y
-    {1, 0, 0}, // PosZ: +X
+    {0, 0, 1},
+    {0, 1, 0},
+    {1, 0, 0},
+    {0, 0, 1},
+    {0, 1, 0},
+    {1, 0, 0},
 }};
 
 constexpr std::array<std::array<int, 3>, 6> kFaceV{{
-    {0, 1, 0}, // NegX: +Y
-    {0, 0, 1}, // PosX: +Z
-    {0, 0, 1}, // NegY: +Z
-    {1, 0, 0}, // PosY: +X
-    {1, 0, 0}, // NegZ: +X
-    {0, 1, 0}, // PosZ: +Y
+    {0, 1, 0},
+    {0, 0, 1},
+    {0, 0, 1},
+    {1, 0, 0},
+    {1, 0, 0},
+    {0, 1, 0},
 }};
 
 constexpr std::array<int, 6> kFaceAxis{0, 0, 1, 1, 2, 2};
 constexpr std::array<bool, 6> kFacePositive{false, true, false, true, false, true};
-
 
 bool isCutoutMaterial(std::string_view name, const MaterialStyle& style) noexcept {
     if (style.surface == SpanFlags::Water || style.surface == SpanFlags::Translucent) return false;
@@ -85,7 +83,6 @@ bool stairModel(std::string_view name, unsigned shape) noexcept {
     return name.ends_with("_stairs") && (isStairShape(shape) || hasStairCorner(shape));
 }
 
-// Snapshots predating block states still carry the material name.
 std::uint8_t defaultShape(std::string_view name) noexcept {
     if (const auto shape = staticModelShape(name)) return shape;
     if (const auto shape = fenceShape(name)) return shape;
@@ -157,7 +154,7 @@ CompiledModel compileModel(const BlockModel& model, QuadStyleTable& styles, std:
         GpuQuadStyle style{};
         style.channelAndFlags = static_cast<unsigned>(channel) | (flags << 8);
         style.boxMinMax = style.textureTintRgb = 0;
-        // Rectangular grid order for the vertex shader. A mirrored bone reverses winding.
+
         std::array<unsigned,4> order{0,3,1,2};
         const auto& p = face.corners;
         int orientation{};
@@ -208,7 +205,7 @@ std::uint32_t boxForShape(std::string_view name, std::uint8_t shape, bool& nonFu
         }
         return packBoxSixteenths(0, 0, 0, 16, 16, 16);
     }
-    // Lower/upper slabs or snow layers (encoded in eighths: low 4 bits = top, high 4 bits = bottom).
+
     if (shape <= 0x7F && !isGateShape(shape)) {
         const auto bottomEighths = static_cast<std::uint8_t>((shape >> 4U) & 7U);
         const auto topEighths = static_cast<std::uint8_t>(shape & 15U);
@@ -225,7 +222,7 @@ std::uint32_t boxForShape(std::string_view name, std::uint8_t shape, bool& nonFu
     }
     if (isGateShape(shape)) {
         nonFull = true;
-        return packBoxSixteenths(0, 0, 0, 16, 16, 16); // compound parts supply the actual bounds
+        return packBoxSixteenths(0, 0, 0, 16, 16, 16);
     }
     if (isPaneShape(shape)) {
         nonFull = true;
@@ -375,8 +372,6 @@ SampledVoxel classifyVoxel(const VoxelNodeView& node, const Cell& cell, const Co
     return out;
 }
 
-// Packed nodes classify each distinct voxel once. Decode the frequently sampled center
-// into compact indices, and access the six neighbors directly for boundary and AO samples.
 struct MeshSamples {
     std::array<std::vector<SampledVoxel>, 7> classified;
     std::vector<std::uint16_t> indices;
@@ -437,11 +432,22 @@ struct MeshSamples {
             }
         }
         if (node.packed && node.packed->bits) {
+
+            const auto paletteCount = classified[0].size();
             indices.resize(kNodeVoxelCount);
+            bool anyInvalid = false;
             for (unsigned i = 0; i < indices.size(); ++i) {
-                const auto index = node.packed->paletteIndex(i);
-                if (index >= classified[0].size()) throw std::out_of_range("Invalid voxel palette index");
+                auto index = node.packed->paletteIndex(i);
+                if (index >= paletteCount) {
+                    index = paletteCount;
+                    anyInvalid = true;
+                }
                 indices[i] = static_cast<std::uint16_t>(index);
+            }
+            if (anyInvalid) {
+                SampledVoxel unknownSlot{};
+                unknownSlot.boundary = BoundaryState::Unsampled;
+                classified[0].push_back(unknownSlot);
             }
         }
     }
@@ -452,24 +458,31 @@ struct MeshSamples {
 
     SampledVoxel rawNeighbor(std::size_t face, unsigned i) const {
         const auto& view = *node.neighbors[face];
-        if (view.packed) return classified[face + 1].at(view.packed->paletteIndex(i));
+        if (view.packed) {
+            const auto index = view.packed->paletteIndex(i);
+            if (index >= classified[face + 1].size()) {
+                static const SampledVoxel unknown = [] {
+                    SampledVoxel value{};
+                    value.boundary = BoundaryState::Unsampled;
+                    return value;
+                }();
+                return unknown;
+            }
+            return classified[face + 1][index];
+        }
         if (!view.knownEmpty && !view.voxels.empty()) return classifyVoxel(view, view.voxels[i], colors);
         SampledVoxel air{};
         air.owner = &view;
         return air;
     }
 
-    // Saved subchunks carry block states but can have no light layer. Work in mesh-local
-    // storage so older recorded nodes benefit without touching the player's world/cache.
     void restoreLight() {
         if (node.key.lod >= 4) return;
         const int step = 1 << node.key.lod;
         constexpr int strides[]{1,1024,32};
         const auto needsLight = [&](unsigned slot, unsigned i, const SampledVoxel& source) {
             if (source.blockLight < source.emission) return true;
-            // Importers retain emission at the source even when propagation is missing.
-            // Check this lamp's open neighbors so a native-lit portion of a mixed page
-            // cannot suppress a different saved lamp's reconstruction.
+
             for (unsigned face=0;face<6;++face) {
                 const int stride=strides[face/2], axis=(i/stride)&31, dir=(face&1)?1:-1;
                 unsigned nextSlot=slot;
@@ -554,7 +567,7 @@ SampledVoxel sampleAt(const VoxelNodeView& node, int x, int y, int z, const Mesh
         z >= 0 && z < static_cast<int>(kNodeSize)) {
         return center[voxelIndex(x,y,z)];
     }
-    // Single-axis neighbor lookup across the 6 node boundaries.
+
     const int ox = (x < 0) ? -1 : (x >= static_cast<int>(kNodeSize) ? 1 : 0);
     const int oy = (y < 0) ? -1 : (y >= static_cast<int>(kNodeSize) ? 1 : 0);
     const int oz = (z < 0) ? -1 : (z >= static_cast<int>(kNodeSize) ? 1 : 0);
@@ -572,13 +585,12 @@ SampledVoxel sampleAt(const VoxelNodeView& node, int x, int y, int z, const Mesh
         out.boundary = state;
         return center.lit(out,face+1,voxelIndex((x+32)&31,(y+32)&31,(z+32)&31));
     }
-    // Diagonal edge/corner outside node: treat as air for AO so boundary faces stay bright.
+
     SampledVoxel out{};
     out.boundary = BoundaryState::KnownAir;
     return out;
 }
 
-// Assemble a post and non-overlapping arms. Each piece uses the normal compact quad format.
 void emitConnections(const VoxelNodeView& node, const MeshSamples& center, const SampledVoxel& cur,
                      int x, int y, int z, std::uint16_t base, QuadStyleTable& styles,
                      std::vector<CompactQuad>& quads, bool emitUnknown) {
@@ -674,7 +686,7 @@ std::array<std::uint8_t,4> cornerOcclusion(const Solid& solid) {
     const bool uPos = solid( 1, 0);
     const bool vNeg = solid( 0,-1);
     const bool vPos = solid( 0, 1);
-    // Corner order matches VSMain: c0=(0,0), c1=(1,0), c2=(0,1), c3=(1,1) in (u, v).
+
     return {
         vertexAo(uNeg, vNeg, solid(-1, -1)),
         vertexAo(uPos, vNeg, solid( 1, -1)),
@@ -713,7 +725,7 @@ struct MaskEntry {
     bool operator==(const MaskEntry&) const = default;
 };
 
-} // namespace
+}
 
 std::size_t QuadStyleTable::StyleKeyHash::operator()(StyleView k) const noexcept {
     std::size_t h = std::hash<std::string_view>{}(k.material);
@@ -745,7 +757,7 @@ bool QuadStyleTable::RawStyleEqual::operator()(const GpuQuadStyle& a, const GpuQ
 }
 
 QuadStyleTable::QuadStyleTable() {
-    // 0 保留给不透明白色兜底样式。
+
     entries_.push_back(GpuQuadStyle{});
     rawIndex_.emplace(entries_.front(), 0);
 }
@@ -818,7 +830,8 @@ std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view
     if (shape >= kTorchShape && shape <= kTorchShape+4) flags |= kStyleFlagTorchUv;
 
     GpuQuadStyle gpu{};
-    gpu.faceTextures = tinted.faces;
+
+    gpu.faceTextures = horizontalPillarFaces(shape, tinted.faces);
     if (isPaneShape(shape)) {
         gpu.faceTextures.fill(tinted.faces[4]);
         gpu.faceTextures[2] = gpu.faceTextures[3] = tinted.faces[1];
@@ -826,7 +839,7 @@ std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view
     if (tinted.bakedFaces < 0 && crossedPlant(material)) {
         flags |= kStyleFlagCrossedPlant;
         if (isGrassPlant(material)) flags |= kStyleFlagGrass;
-        // Bedrock stores plant halves in down/up. The side slot can hold a sunflower head.
+
         unsigned half = (shape == 0xc1 || shape == kSeagrassShape) ? 3u : 2u;
         if (shape == kUpperSeagrassShape) half = 4u;
         gpu.faceTextures[4] = gpu.faceTextures[5] = tinted.faces[half];
@@ -883,7 +896,7 @@ std::uint16_t QuadStyleTable::topCornerStyle(std::uint16_t base, const std::arra
         return tintedStyle(base, tints.front());
     auto style = entries_[base];
     style.channelAndFlags |= kStyleFlagTopCornerTints << 8U;
-    // Top-only: slot 3 stays the face texture (including tint mask), and textureTintRgb retains the Photon ID.
+
     for (unsigned i=0; i<4; ++i) style.faceTextures[i == 3 ? 4 : i] = tints[i] & 0xffffffu;
     return internRaw(style);
 }
@@ -893,7 +906,7 @@ unsigned clusterOfQuad(CompactQuad quad) noexcept {
     const auto q = unpackQuad(quad);
     return (q.x >= 16 ? 1U : 0U) | (q.y >= 16 ? 2U : 0U) | (q.z >= 16 ? 4U : 0U);
 }
-} // namespace
+}
 
 bool rebuildOctantClusters(NodeQuadMesh& mesh) {
     mesh.octantQuadStarts = {};
@@ -905,7 +918,7 @@ bool rebuildOctantClusters(NodeQuadMesh& mesh) {
         for (unsigned oct = 0; oct < 8; ++oct) {
             starts[oct] = static_cast<std::uint32_t>(index);
             while (index < quads.size() && clusterOfQuad(quads[index]) == oct) ++index;
-            // 只接受已经按簇排好的页面；否则区间会切错，宁可重建缓存。
+
             if (index < quads.size() && clusterOfQuad(quads[index]) < oct) return false;
         }
         starts[8] = static_cast<std::uint32_t>(quads.size());
@@ -943,7 +956,7 @@ void remapQuadStyles(NodeQuadMesh& mesh, std::span<const GpuQuadStyle> localStyl
         }
     }
     mesh.residentStyleIds = std::move(palette);
-    // 解析全部样式后才改写网格，失败时保留原始 ID。
+
     for (auto& channel : mesh.channels) {
         for (auto& quad : channel) quad.hi = (quad.hi & ~styleMask) | (remap[localId(quad)] << 4U);
     }
@@ -1031,7 +1044,6 @@ std::array<ExpandedQuadVertex, 6> expandQuadVerticesCpu(
         corners[ci].blockLight = static_cast<float>(uq.blockLight) / 15.0F;
     }
 
-    // Flip quad diagonal when AO anisotropy prefers (0,3) over (1,2).
     const bool flip = (uq.cornerAo[0] + uq.cornerAo[3]) < (uq.cornerAo[1] + uq.cornerAo[2]);
     const std::array<std::size_t, 6> order = flip
         ? std::array<std::size_t, 6>{0, 1, 3, 0, 3, 2}
@@ -1143,11 +1155,11 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
             hi = {std::max(hi[0],end), std::max(hi[1],y+1), std::max(hi[2],z+1)};
         }
     }
-    // Adjacent top faces evaluate their shared world-space corners with the same footprint.
+
     enum TintSource { Water, Grass, Foliage };
     constexpr std::array tintMaterials{"minecraft:water", "minecraft:short_grass", "minecraft:oak_leaves"};
     std::array<std::map<std::string_view,std::array<float,3>>,3> biomeTints;
-    // Corner and 3x3 cell footprints have different origins, and therefore separate cache keys.
+
     std::map<std::array<int,5>,std::uint32_t> sampledTints;
     const auto averageTint = [&](TintSource source, bool corner, int x, int y, int z, std::uint32_t fallback) {
         const std::array<int,5> key{source,corner,x,y,z};
@@ -1185,7 +1197,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
     const auto tintSurface = [&](MaskEntry& entry, TintSource source, int x, int y, int z) {
         const auto base = styles.entries()[entry.styleId].textureTintRgb & 0xffffffu;
         const auto corner = [&](int cx,int cz) { return averageTint(source,true,cx,y,cz,base); };
-        // +Y quad U points along Z, V along X.
+
         const std::array tints{corner(x,z),corner(x,z+1),corner(x+1,z),corner(x+1,z+1)};
         entry.styleId = styles.topCornerStyle(entry.styleId,tints);
         if (!std::ranges::all_of(tints,[&](auto value){return value == tints[0];})) entry.mergeable = false;
@@ -1204,15 +1216,14 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
         if (fresh) {
             auto style = styles.entries()[base];
             for (unsigned face : {0u,1u,4u,5u}) style.faceTextures[face] = colors.snowyGrassFace();
-            // Flat-color fallback mixes snow with the exposed dirt at the foot of the block.
+
             const auto snow = colors.lookup("minecraft:snow").sideLinear;
             for (unsigned c=0; c<3; ++c) style.sideColor[c] = 0.65F*snow[c] + 0.35F*style.sideColor[c];
             it->second = styles.internRaw(style);
         }
         return it->second;
     };
-    // Follow the centre column into the actual finer samples. Only known air above
-    // observed water may lower its surface. Three levels bound the lookups per mesh.
+
     const auto waterStyle = [&](std::uint16_t base, int x, int y, int z) {
         if (!node.key.lod || !options.finerNode) return base;
         const int scale = 1 << node.key.lod;
@@ -1243,7 +1254,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
         style.channelAndFlags |= inset << 20U;
         return styles.internRaw(style);
     };
-    // Water has no corner AO. Use those eight bits for the liquid column thickness in blocks.
+
     const auto waterColumn = [&](int x, int y, int z) {
         int cells = 1;
         const int scale = 1 << node.key.lod;
@@ -1304,7 +1315,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                         const auto biome = cur.mainBiomeId < node.biomePalette.size()
                             ? std::string_view{node.biomePalette[cur.mainBiomeId]} : std::string_view{"minecraft:plains"};
                         auto shape = cur.mainShape;
-                        // Older snapshots omitted the upper bit for tall flowers.
+
                         if (isTallFlower(material) && shape == 0) {
                             const auto below = sampleAt(node, x, y - 1, z, center);
                             shape = below.hasMain && below.owner->materialPalette[below.mainMaterialId] == material ? 0xc1 : 0xc0;
@@ -1318,7 +1329,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                         q.styleId = shape == cur.mainShape ? cur.styleId : styles.intern(material, biome, shape, colors);
                         if (blendBiomes && (isGrassPlant(material) || isReeds(material)))
                             q.styleId = tintCell(q.styleId,Grass,x,y,z);
-                        // Upper sprites share their lower half's bright tip at the join.
+
                         q.aux = (shape == 0xc1 || shape == kUpperSeagrassShape) ? 1 : 0;
                         auto& blades = mesh.channels[static_cast<std::size_t>(MaterialChannel::Cutout)];
                         for (auto face : {FaceDir::NegZ, FaceDir::PosZ}) {
@@ -1344,9 +1355,12 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                         mesh.uncertainOctants |= static_cast<std::uint8_t>(1u << oct);
                     }
                     if (adjUnobserved) {
-                        // 未采到的邻区不能证明这个网格能完整接住父页。
+
                         mesh.hasUnobservedBoundary = true;
-                        if (!cur.mainStair && !connected && !compoundBoxShape(cur.mainShape) &&
+
+                        const bool coarseWaterTop = node.key.lod && cur.mainWater &&
+                            f == static_cast<std::size_t>(FaceDir::PosY);
+                        if (!coarseWaterTop && !cur.mainStair && !connected && !compoundBoxShape(cur.mainShape) &&
                             touchesBoundary(cur.mainBox,f) && !options.emitUnobservedBoundaries) continue;
                     }
 
@@ -1355,7 +1369,6 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                     const auto faceBlock = adj.boundary == BoundaryState::KnownAir || !adj.mainOpaqueFull
                         ? std::max(cur.blockLight, adj.blockLight) : cur.blockLight;
 
-                    // 1) Main layer face emission.
                     if (cur.hasMain && !plant && !cur.model && (cur.visibleFaces & (1u << f))) {
                         const auto& matName = node.materialPalette[cur.mainMaterialId];
                         auto ch = cur.mainWater ? MaterialChannel::Water : cur.mainCutout ? MaterialChannel::Cutout :
@@ -1373,14 +1386,13 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                             const bool adjHasWater = adj.mainWater || adj.hasExtraWater;
                             emit = !adj.mainOpaqueFull && !adjHasWater;
                         } else {
-                            // Translucent: suppress identical adjacent translucent faces (e.g. stained glass wall).
+
                             const bool sameAdj = adj.mainTranslucent && adj.owner &&
                                 adj.mainMaterialId < adj.owner->materialPalette.size() &&
                                 adj.owner->materialPalette[adj.mainMaterialId] == matName;
                             emit = !adj.mainOpaqueFull && !sameAdj;
                         }
 
-                        // A neighboring block only hides faces that actually reach its cell.
                         if (!touchesBoundary(cur.mainBox,f) && ch != MaterialChannel::Water) emit = true;
                         const bool sameCluster = !node.key.lod || (pos[axis] >> 4) == ((pos[axis]+n[axis]) >> 4);
                         if (emit && sameCluster && !cur.partial && !adj.partial && !cur.hasExtraWater &&
@@ -1414,7 +1426,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                             const unsigned mask = stairMask(x, y, z, cur.mainShape);
                             const unsigned adjacentMask = adj.mainStair ? stairMask(x+n[0], y+n[1], z+n[2], adj.mainShape)
                                 : (adj.mainOpaqueFull || (adjUnobserved && !options.emitUnobservedBoundaries) ? 255u : 0u);
-                            // Bits are ordered X, Z, Y. Cull contact faces on both sides of a block boundary.
+
                             const unsigned axisBit = n[0] ? 1u : n[1] ? 4u : 2u;
                             const bool positive = n[0] + n[1] + n[2] > 0;
                             UnpackedQuad q{};
@@ -1429,7 +1441,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                                 const bool boundary = ((half & axisBit) != 0) == positive;
                                 if (!(mask & (1u << half)) || ((boundary ? adjacentMask : mask) & (1u << (half ^ axisBit))))
                                     continue;
-                                // Occlude at half-block resolution so the riser shades the tread below it.
+
                                 q.cornerAo = cornerOcclusion([&](int du, int dv) {
                                     const int sx = int(half & 1) + n[0] + du*kFaceU[f][0] + dv*kFaceV[f][0];
                                     const int sy = int((half >> 2) & 1) + n[1] + du*kFaceU[f][1] + dv*kFaceV[f][1];
@@ -1482,7 +1494,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                             if (ch == MaterialChannel::Water && f == static_cast<std::size_t>(FaceDir::PosY)) {
                                 entry.cornerAo = waterColumn(x, y, z);
                                 if (blendBiomes) tintSurface(entry,Water,x,y,z);
-                                // Standard Bedrock water top sits ~2/16 below full block top.
+
                                 entry.aux = ((cur.mainShape & 0xF0U) == 0xF0U)
                                     ? static_cast<std::uint8_t>(std::min<unsigned>(14U, 2U + 2U * (cur.mainShape & 7U)))
                                     : std::uint8_t{2};
@@ -1496,7 +1508,6 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                         }
                     }
 
-                    // 2) Waterlogged extra layer emission (emits in Water channel independently of main layer).
                     if (cur.hasExtraWater && (!adjUnobserved || options.emitUnobservedBoundaries)) {
                         const bool adjHasWater = adj.mainWater || adj.hasExtraWater;
                         if (!adj.mainOpaqueFull && !adjHasWater) {
@@ -1523,9 +1534,8 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                 }
             }
 
-            // Greedy 2D merge per channel on the (u, v) slice.
             for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
-                if (!used[ch]) continue; // Every emitted entry is cleared below.
+                if (!used[ch]) continue;
                 auto& mask = masks[ch];
                 for (int v = lo[vAxis]; v < hi[vAxis]; ++v) {
                     for (int u = lo[uAxis]; u < hi[uAxis];) {
@@ -1537,7 +1547,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                         int width = 1;
                         int height = 1;
                         if (base.mergeable) {
-                            // Coarse clusters can retire independently at the node midplanes.
+
                             const int half = kNodeSize / 2;
                             const bool partialHeight = !touchesBoundary(styles.entries()[base.styleId].boxMinMax,2) ||
                                                        !touchesBoundary(styles.entries()[base.styleId].boxMinMax,3);
@@ -1592,7 +1602,6 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
         }
     }
 
-    // 地下整块可以包含多种岩石或光照；调色板条数不能代表覆盖是否完整。
     const auto provenSolid = [](const SampledVoxel& cell) { return cell.provenFullSolid; };
     if (!mesh.hasGeometry() && node.key.lod == 0 && node.packed &&
         !center.classified[0].empty() &&
@@ -1631,7 +1640,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                     lo[axis] = std::min(lo[axis], vertex.localPos[axis]);
                     hi[axis] = std::max(hi[axis], vertex.localPos[axis]);
                 }
-                // 分界面上的面属于两侧，不能因换级错误撤掉。
+
                 for (unsigned oct = 0; oct < 8; ++oct) {
                     bool overlaps = true;
                     for (unsigned axis = 0; axis < 3; ++axis)
@@ -1640,7 +1649,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                 }
             }
         }
-        // Greedy rectangles stop at octant boundaries, so their origin identifies the owner.
+
         for (auto& channel : mesh.channels) {
             std::ranges::stable_sort(channel, [](CompactQuad a, CompactQuad b) {
                 return clusterOfQuad(a) < clusterOfQuad(b);
@@ -1677,28 +1686,26 @@ JointV2FixtureScene makeJointV2FixtureScene(const ColorLut& colors, std::uint64_
         return n;
     };
 
-    // Node 0: (0, -1, 0) -> world Y = [-32, -1], X = [0, 31], Z = [0, 31]
-    // Negative-Y bedrock/stone foundation with a hollow lit cave cavity and stone pillar reaching y=-1 (cross-node into (0,0,0)).
     auto negY = makeEmptyNode(0, -1, 0);
     for (int y = 0; y < 32; ++y) {
         for (int z = 0; z < 32; ++z) {
             for (int x = 0; x < 32; ++x) {
                 auto& cell = negY.voxels[voxelIndex(x, y, z)];
-                // Solid stone base from y=-16..-1 (local y=16..31)
+
                 if (y >= 16) {
-                    cell.materialId = 1; // stone
+                    cell.materialId = 1;
                     cell.skyLight = 0;
                     cell.blockLight = 0;
                 }
-                // Hollow cave carved inside negative Y: local x=6..25, y=18..27, z=0..24 (open toward -Z so camera sees inside!)
+
                 if (x >= 6 && x <= 25 && y >= 18 && y <= 27 && z <= 24) {
-                    cell.materialId = 0; // air cavity
+                    cell.materialId = 0;
                     cell.skyLight = (z <= 4) ? 12 : 4;
                     cell.blockLight = (x >= 13 && x <= 18 && z >= 10 && z <= 15) ? 14 : 8;
                 }
-                // Underground water pool inside cave floor (local y=17, x=10..21, z=4..16)
+
                 if (x >= 10 && x <= 21 && y == 17 && z >= 4 && z <= 16) {
-                    cell.materialId = 3; // water
+                    cell.materialId = 3;
                     cell.skyLight = 6;
                     cell.blockLight = 10;
                 }
@@ -1706,49 +1713,46 @@ JointV2FixtureScene makeJointV2FixtureScene(const ColorLut& colors, std::uint64_
         }
     }
 
-    // Node 1: (0, 0, 0) -> world Y = [0, 31], X = [0, 31], Z = [0, 31]
-    // Cross-node stone continuity at y=0 and x=31, grass terrace, stepped lake with waterlogged fence,
-    // oak tree with leaf canopy (Cutout), stained glass beacon window (Translucent), slabs & snow layers.
     auto mainNode = makeEmptyNode(0, 0, 0);
     for (int z = 0; z < 32; ++z) {
         for (int x = 0; x < 32; ++x) {
-            // Base stone y=0..3 continuous with negY (0,-1,0) and eastNode (1,0,0)
+
             for (int y = 0; y <= 3; ++y) {
                 auto& c = mainNode.voxels[voxelIndex(x, y, z)];
                 c.materialId = 1;
                 c.skyLight = 15;
             }
-            // Grass top at y=4 except water basin x=2..14, z=4..16
+
             if (x >= 2 && x <= 14 && z >= 4 && z <= 16) {
                 auto& w = mainNode.voxels[voxelIndex(x, 4, z)];
-                w.materialId = 3; // water
+                w.materialId = 3;
                 w.skyLight = 15;
-                // Waterlogged oak fence post inside the pond at (6, 4, 8)
+
                 if (x == 6 && z == 8) {
-                    w.materialId = 7; // oak_fence
+                    w.materialId = 7;
                     w.shape = fenceShape("minecraft:oak_fence");
-                    w.extraMaterialId = 3; // water
+                    w.extraMaterialId = 3;
                 }
             } else {
                 auto& g = mainNode.voxels[voxelIndex(x, 4, z)];
-                g.materialId = 2; // grass_block
+                g.materialId = 2;
                 g.skyLight = 15;
             }
         }
     }
-    // Cross-node solid stone wall extending flush to x=31 (seam with node (1,0,0)), y=4..11, z=10..22
+
     for (int y = 4; y <= 11; ++y) {
         for (int z = 10; z <= 22; ++z) {
             for (int x = 24; x < 32; ++x) {
                 auto& c = mainNode.voxels[voxelIndex(x, y, z)];
-                c.materialId = 1; // stone
+                c.materialId = 1;
                 c.skyLight = 15;
             }
         }
     }
-    // Oak tree at (18, 5..12, 14) with leaf canopy (Cutout)
+
     for (int y = 5; y <= 9; ++y) {
-        mainNode.voxels[voxelIndex(18, y, 14)].materialId = 5; // oak_log
+        mainNode.voxels[voxelIndex(18, y, 14)].materialId = 5;
     }
     for (int y = 9; y <= 12; ++y) {
         const int r = (y == 12) ? 1 : 2;
@@ -1756,35 +1760,33 @@ JointV2FixtureScene makeJointV2FixtureScene(const ColorLut& colors, std::uint64_
             for (int dx = -r; dx <= r; ++dx) {
                 auto& leaf = mainNode.voxels[voxelIndex(18 + dx, y, 14 + dz)];
                 if (leaf.materialId == 0) {
-                    leaf.materialId = 4; // oak_leaves
+                    leaf.materialId = 4;
                     leaf.skyLight = 15;
                 }
             }
         }
     }
-    // Stained glass screen (Translucent) at x=10..15, y=5..9, z=20
+
     for (int y = 5; y <= 9; ++y) {
         for (int x = 10; x <= 15; ++x) {
             auto& gl = mainNode.voxels[voxelIndex(x, y, 20)];
-            gl.materialId = 8; // blue_stained_glass
+            gl.materialId = 8;
             gl.skyLight = 15;
         }
     }
-    // Non-full slabs (lower slab) & snow layers on terrace
+
     for (int x = 16; x <= 22; ++x) {
         auto& slab = mainNode.voxels[voxelIndex(x, 5, 6)];
-        slab.materialId = 6; // oak_slab
-        slab.shape = 0x04;   // lower half slab
+        slab.materialId = 6;
+        slab.shape = 0x04;
         slab.skyLight = 15;
 
         auto& snow = mainNode.voxels[voxelIndex(x, 5, 8)];
-        snow.materialId = 9; // snow_layer
-        snow.shape = 0x02;   // 2/8 height snow
+        snow.materialId = 9;
+        snow.shape = 0x02;
         snow.skyLight = 15;
     }
 
-    // Node 2: (1, 0, 0) -> world X = [32, 63], Y = [0, 31], Z = [0, 31]
-    // Continuation of cross-node solid stone wall at x=0..7, y=0..11, z=10..22 + grass terrace.
     auto eastNode = makeEmptyNode(1, 0, 0);
     for (int z = 0; z < 32; ++z) {
         for (int x = 0; x < 16; ++x) {
@@ -1805,7 +1807,6 @@ JointV2FixtureScene makeJointV2FixtureScene(const ColorLut& colors, std::uint64_
         }
     }
 
-    // Wire cross-node neighbor states.
     negY.neighborState[static_cast<std::size_t>(FaceDir::PosY)] = BoundaryState::Occupied;
     mainNode.neighborState[static_cast<std::size_t>(FaceDir::NegY)] = BoundaryState::Occupied;
     mainNode.neighborState[static_cast<std::size_t>(FaceDir::PosX)] = BoundaryState::Occupied;
@@ -1833,4 +1834,4 @@ JointV2FixtureScene makeJointV2FixtureScene(const ColorLut& colors, std::uint64_
     return scene;
 }
 
-} // namespace horizon::lod::v2
+}

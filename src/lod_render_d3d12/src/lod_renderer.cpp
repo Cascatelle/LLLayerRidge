@@ -229,8 +229,7 @@ ComPtr<ID3D12PipelineState> makePipeline(ID3D12Device* device, ID3D12RootSignatu
         desc.RTVFormats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
         desc.BlendState.IndependentBlendEnable = TRUE;
         desc.BlendState.RenderTarget[1] = target;
-        // RT0 adds weighted premultiplied colors. RT1 combines reflection (max)
-        // and coverage (one minus the product of transmittances). RT2 is reverse-Z.
+
         target.DestBlend = target.DestBlendAlpha = D3D12_BLEND_ONE;
         auto& coverage = desc.BlendState.RenderTarget[1];
         coverage.BlendOp = D3D12_BLEND_OP_MAX;
@@ -420,7 +419,7 @@ std::array<UINT, 2> viewportExtent(const D3D12_VIEWPORT& viewport) {
     return {static_cast<UINT>(viewport.Width), static_cast<UINT>(viewport.Height)};
 }
 
-} // namespace
+}
 
 struct LodRendererD3D12::Impl {
     struct DeferredObject {
@@ -475,7 +474,7 @@ struct LodRendererD3D12::Impl {
         if (!count) return nullptr;
         auto slot=std::ranges::find_if(queries,[](const auto& s){return !s.fence;});
         if (slot==queries.end()) {
-            if (queries.size()>=8) return nullptr; // Leave the GPU in flight without waiting.
+            if (queries.size()>=8) return nullptr;
             slot=queries.insert(queries.end(),RegionQuerySlot{});
         }
         if (slot->capacity<count) {
@@ -565,7 +564,7 @@ struct LodRendererD3D12::Impl {
     }
 
     ID3D12PipelineState* compositeFor(DXGI_FORMAT format, DXGI_FORMAT dsv, UINT samples, UINT quality) {
-        const auto key = std::tuple{format, dsv, samples, quality}; // A known DSV format selects the HW-depth shader.
+        const auto key = std::tuple{format, dsv, samples, quality};
         if (const auto found = compositePipelines.find(key); found != compositePipelines.end()) {
             return found->second.Get();
         }
@@ -739,7 +738,7 @@ void LodRendererD3D12::uploadTile(ID3D12GraphicsCommandList* list, const lod::Ti
     }
     auto& uploaded = impl.tiles.insert_or_assign(key, std::move(tile)).first->second;
     impl.latestSubmission = submissionFence;
-    // A buffer in COMMON is promoted to COPY_DEST on its first copy.
+
     list->CopyBufferRegion(uploaded.buffer.Get(), 0, staging.Get(), 0, buffer.Width);
     const auto barrier = transition(uploaded.buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST,
         D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_INDEX_BUFFER |
@@ -880,9 +879,7 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
             std::isfinite(view.outputRadianceScale) && view.outputRadianceScale >= 0.0F ? view.outputRadianceScale : 1.0F;
     }
     const auto viewProjection = storeMatrix(DirectX::XMMatrixMultiply(loadMatrix(view.view), lodProjection));
-    // Row vectors: each clip coordinate is a dot product with a matrix column.
-    // D3D requires -w<=x,y<=w and 0<=z<=w. In reverse-Z, z bounds the far
-    // side and w-z the near side. The inequalities themselves do not reverse.
+
     std::array<std::array<float, 4>, 6> clipPlanes{};
     for (std::size_t row = 0; row < 4; ++row) {
         const auto* p = viewProjection.data() + row * 4;
@@ -932,9 +929,7 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
     }
     impl.visible = draws.size();
     std::ranges::sort(draws, std::greater<>{}, &Draw::distance);
-    // Draw the nearest opaque tiles as occluders. Query a parent covering up to
-    // 4x4 far tiles against this frame's depth, then predicate both material passes.
-    // All query decisions use the current camera; no prior-frame visibility can create a hole.
+
     const auto prime = std::min<std::size_t>(48,draws.size()/3);
     std::vector<QueryBounds> boxes;
     if (!exporting && view.enableTerrainOcclusion && draws.size()>=48) {
@@ -963,7 +958,7 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
             const auto& p=clipPlanes[5];
             float nearest=p[3];
             for (int j=0;j<3;++j) nearest+=p[j]*(p[j]>=0?r.bounds.low[j]:r.bounds.high[j]);
-            if (nearest<=.001f) continue; // A box clipped by the near plane can lose its front face.
+            if (nearest<=.001f) continue;
             r.index=int(boxes.size()); boxes.push_back(r.bounds);
         }
         for (auto& d : draws) if (d.region>=0) d.region=regions[d.region].index;
@@ -992,7 +987,6 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
     list->RSSetScissorRects(1, &lodScissor);
     list->OMSetRenderTargets(1, &rtv, TRUE, &dsv);
 
-
     list->ClearRenderTargetView(rtv, clear.data(), 0, nullptr);
     list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0F, 0, 0, nullptr);
     list->SetGraphicsRootSignature(impl.geometryRoot.Get());
@@ -1005,7 +999,7 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
     list->SetPipelineState(exporting ? packPipeline.Get() : geometryPsos.opaque.Get());
     D3D12_GPU_VIRTUAL_ADDRESS boundAtlas{};
     const auto bindAtlas = [&](const GpuTile& tile) {
-        // Untextured manual/demo meshes never read the SRV, but it must still be bound.
+
         const auto address = (tile.atlas ? tile.atlas : tile.buffer)->GetGPUVirtualAddress();
         if (address != boundAtlas) {
             list->SetGraphicsRootShaderResourceView(2, address);
@@ -1049,7 +1043,7 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
         drawPart(list, draw.tile->opaque, draw.constantsForTile);
     }
     if (exporting) {
-        // Resolve translucent solids first, then add the nearest water without losing its bed.
+
         for (const auto& draw : draws) {
             bindAtlas(*draw.tile);
             drawPart(list, draw.tile->water, draw.constantsForTile);
@@ -1134,4 +1128,4 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
     }
 }
 
-} // namespace horizon::render
+}

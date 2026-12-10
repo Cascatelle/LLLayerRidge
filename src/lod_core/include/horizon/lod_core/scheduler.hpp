@@ -39,8 +39,6 @@ public:
     explicit LodScheduler(SchedulerSettings settings = {});
     [[nodiscard]] bool wantsSplit(double errorPx, bool previouslySplit) const noexcept;
 
-    // Roots form a disjoint, already balanced cut. Query functions see one residency snapshot.
-    // Cache resident ancestors of visible tiles so that they remain available for fallback.
     [[nodiscard]] TileSelection select(std::span<const TileKey> roots,
                                        const ScreenError& error, const LookupState& state);
 
@@ -49,4 +47,4 @@ private:
     std::unordered_set<TileKey> splitIntent_;
 };
 
-} // namespace horizon::lod
+}

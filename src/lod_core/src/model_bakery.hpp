@@ -17,7 +17,7 @@ struct ImageView {
 enum class BakeMode { Opaque, Cutout, Blend };
 struct BakeVertex {
     std::array<float, 3> position;
-    std::array<float, 2> uv; // Normalized texture coordinates, top-left origin.
+    std::array<float, 2> uv;
 };
 struct BakePolygon {
     std::array<BakeVertex, 4> vertices{};
@@ -37,4 +37,4 @@ struct BakedModel {
 };
 
 BakedModel bakeSixFaces(std::span<const BakePolygon> polygons);
-} // namespace horizon::lod::detail
+}

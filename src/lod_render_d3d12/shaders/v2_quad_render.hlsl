@@ -42,7 +42,7 @@ cbuffer FrameConstants : register(b1) {
     uint renderFlags;
     float4 skyLightColor;
     float4 sunriseColor;
-    float4 cameraPhase; // camera world position modulo 1024 blocks
+    float4 cameraPhase;
 };
 
 StructuredBuffer<GpuNodeRecord> nodes : register(t0);
@@ -194,30 +194,27 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
 
     VSOutput output;
     output.relativePosition = local + node.originRelAndScale.xyz;
-    // Node origins are integral. Wrap the origin before interpolation, never the individual corners.
+
     float3 origin = round(node.originRelAndScale.xyz + cameraPhase.xyz);
     output.worldPhase = local + (origin - 1024.0 * floor(origin / 1024.0));
     output.position = mul(float4(output.relativePosition, 1.0), viewProjection);
     output.normal = model ? modelNormal : !plant ? kFaceNormal[face] : head ? float3(-1, 0, 0) :
         float3(face == 5u ? -0.70710678 : 0.70710678, 0, 0.70710678);
-    // Single-sided cube foliage is planar. All four vertices agree on the
-    // signed distance to its face, so reject the back before pixel shading.
-    // Authored models keep the rasterizer's exact, per-triangle winding test.
+
     if (channelIndex == 1u && !model && (styleFlags & 1024u) && viewProjection[3][3] == 0.0 &&
         dot(output.normal, output.relativePosition) > 0.0)
         output.position = float4(0, 0, -1, 1);
     output.light = float2(float(skyLight), float(blockLight)) / 15.0;
     if ((styleFlags & 16u) != 0u) output.light.y = max(output.light.y, float((styleFlags >> 12u) & 15u) / 15.0);
     output.voxelPosition = model ? float3(modelUv,0) : plant ? float3(cu, 1.0 - cv, 0) : local;
-    if ((styleFlags & 262144u) != 0u) output.voxelPosition = local / scale; // Baked silhouette tiles per voxel.
+    if ((styleFlags & 262144u) != 0u) output.voxelPosition = local / scale;
     if ((styleFlags & 131072u) != 0u) {
-        // The wall offset moves the torch within its voxel, but not within the authored sprite.
+
         float3 torchUv = local / scale - cell - bMin;
         output.voxelPosition = torchUv + float3(7.0 / 16.0, 0, 7.0 / 16.0);
     }
     output.faceTexture = style.faceTextures[model ? 5u : face];
-    // Water uses a separate signed payload. For solids the high interpolator byte
-    // is free, including for models whose tint word is occupied by packed UVs.
+
     uint materialId = (model ? style.faceTextures[4] : style.textureTintRgb) >> 24u;
     output.styleFlags = styleFlags | (materialId << 24u);
     output.ao = (styleFlags & 1u) != 0u ? float((hi >> 20u) & 255u) : float(cornerAo) / 3.0;
@@ -259,15 +256,12 @@ float4 filteredFace(uint face, float2 uv, float2 dx, float2 dy, float footprint)
     return sampleFace(face, uv, dx, dy, aniso4Wrap);
 }
 
-// A packed Arke pixel holds one surface and one depth. Ordered coverage keeps
-// the background color and depth in uncovered pixels, including the native sky.
 float coverageThreshold(float2 position) {
     static const uint bayer[16] = {0,8,2,10, 12,4,14,6, 3,11,1,9, 15,7,13,5};
     uint2 xy = uint2(position) & 3u;
     return (float(bayer[4u*xy.y + xy.x]) + 0.5) / 16.0;
 }
 
-// Periodic, band-limited value noise. Integer periods divide the 1024-block world phase.
 float terrainHash(int2 cell, uint period) {
     uint2 xy = uint2(cell) & (period - 1u);
     uint h = xy.x * 1597334677u ^ xy.y * 3812015801u;
@@ -291,6 +285,11 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent, bool 
                 abs(n.x) > 0.5 ? float2(n.x > 0.0 ? -p.z : p.z, -p.y) :
                                   float2(n.z > 0.0 ? p.x : -p.x, -p.y);
     if ((input.styleFlags & (32u | 512u)) != 0u) uv = p.xy;
+
+    uint turn = (input.faceTexture >> 29u) & 3u;
+    if (turn == 1u) uv = float2(uv.y, 1.0 - uv.x);
+    else if (turn == 2u) uv = float2(1.0 - uv.x, 1.0 - uv.y);
+    else if (turn == 3u) uv = float2(1.0 - uv.y, uv.x);
     uint face = input.faceTexture & 65535u;
     if (face != 0u) {
         float2 dx = ddx(uv), dy = ddy(uv);
@@ -317,24 +316,21 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent, bool 
         bool maskedTint = (input.faceTexture & (1u << 17u)) != 0u;
         albedo.rgb = tex.rgb * lerp(1.0, input.color.rgb, maskedTint ? tex.a : 1.0);
         if ((input.faceTexture & (1u << 16u)) != 0u && (input.styleFlags & 1u) == 0u) {
-            // Bedrock multiplies vegetation sprites and the (possibly masked) biome tint in sRGB.
+
             float3 tint = lerp(1.0, toSrgb(input.color.rgb), maskedTint ? tex.a : 1.0);
             albedo.rgb = fromSrgb(toSrgb(tex.rgb) * tint);
         }
         if (isCutout) {
-            // Ease the grass cutoff with mip size while leaving gaps between distant blades.
+
             const bool grass = (input.styleFlags & 256u) != 0u;
             const float alphaRef = grass ? lerp(0.45, 0.25, saturate((mip - 1.0) / 3.0)) : 0.35;
-            // The paired leaf atlas marks transparent foliage. Preserve its filtered
-            // coverage at a distance even when a whole sprite occupies one pixel.
-            // Offset consecutive leaf planes so gaps don't line up through the whole canopy.
+
             uint plane = uint(max(0.0, floor(dot(abs(n), p) + 0.01)));
             float2 phase = float2(plane & 3u, (plane >> 2u) & 3u);
             float ref = dense != 0u ? lerp(alphaRef, coverageThreshold(input.position.xy + phase), smoothstep(1.0, 3.0, mip)) : alphaRef;
             clip(tex.a - ref);
         }
-        // Textured glass has authored opacity (including opaque borders). The
-        // material's flat-color alpha is only the fallback for a missing atlas face.
+
         if (isTranslucent && ((input.faceTexture & (1u << 19u)) != 0u)) {
             albedo.a = tex.a;
         } else if (isTranslucent || ((input.faceTexture & (1u << 19u)) != 0u)) {
@@ -374,7 +370,7 @@ float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent
         (sky + sunTintWeight * sun * step(0.0, sunDir.y));
     float rain = saturate(fogEndPadding.w);
     if ((renderFlags & 8u) != 0u && (skyLightColor.a > 0 || sunriseColor.a > 0)) {
-        // Keep the engine's daylight intensity; use the measured sky for its chromaticity.
+
         float3 skyTint = skyLightColor.rgb / max(dot(skyLightColor.rgb, float3(0.2126,0.7152,0.0722)), 0.04);
         sky *= lerp(1.0, clamp(skyTint, 0.60, 1.45), 0.32 * skyLightColor.a);
         float twilight = (1.0 - smoothstep(0.03, 0.48, abs(sunDir.y))) * (1.0 - rain);
@@ -390,27 +386,28 @@ float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent
     float classicNight = fogEndPadding.z > 0.0 ? night : 0.0;
     float classicDay = fogEndPadding.z > 0.0 ? (1.0 - night) * sunAndSkyLight.w : 0.0;
     if (!isWater) daylight *= 1.0 - 0.14 * classicDay;
-    // Classic cutout foliage transmits skylight on shaded faces of the canopy.
+
     if ((input.styleFlags & 2048u) != 0u)
-        dirShade = lerp(dirShade, 1.0, 0.45 * classicDay * input.light.x);
+        dirShade = lerp(dirShade, 1.0, 0.12 * classicDay * input.light.x);
     float lamp = input.light.y > 0.0 ? pow(input.light.y, lerp(2.4,1.5,classicNight)) : 0.0;
     float3 blockLight = lamp * lerp(float3(0.92,0.68,0.43),float3(1.02,0.87,0.66),classicNight);
     if (!isWater) blockLight *= 1.0 + 0.24 * classicNight * (1.0 - input.light.y * input.light.y);
     float3 moonTint = lerp(1.0, float3(0.82,0.92,1.38), night);
-    // Match Classic's SDR night light on sky-lit terrain. Keep block light,
-    // underground ambient and the deferred renderer on their own light curves.
+
     float skyGain = fogEndPadding.z > 0.0 ? 1.0 + 2.0 * night * input.light.x : 1.0;
-    // Match the host's scene-referred HDR illumination before its tone mapping. Keep
-    // the menu's radiance multiplier downstream and keep the exposure gain off local lamps.
+
     float irradiance = (renderFlags & 8u) != 0u && skyLightColor.a > 0
         ? lerp(1.45, 6.0, night) : 1.0;
     float3 skyLight = daylight * moonTint * skyGain * irradiance;
     float3 direct = lerp(max(skyLight,blockLight),skyLight + blockLight * (1.0 - saturate(skyLight)),classicNight);
-    float3 lighting = dirShade * (moonTint * fogEndPadding.y * skyGain * lerp(1.0, irradiance, input.light.x) + direct);
+    float3 ambient = moonTint * fogEndPadding.y * skyGain * lerp(1.0, irradiance, input.light.x);
+
+    float3 lighting = dirShade * (ambient + direct) + (1.0 - saturate(dirShade)) * ambient * 0.6;
     if (!isWater) lighting *= 1.0 - aoStrength * input.ao;
     float3 surface = albedo.rgb * lighting;
-    // The Classic lightmap modulates display-space color. On open ground its
-    // midnight/noon ratio is linear in the user's brightness setting.
+
+    if (!isWater) surface = max(surface, sky * albedo.rgb * 0.5 * (1.0 - saturate(aoStrength * input.ao)));
+
     float3 moonlightRatio = lerp(float3(0.167,0.167,0.283),float3(0.468,0.468,0.710),displayBrightness);
     if (classicNight > 0.0 && !isWater) {
         float3 noonSky = (sky + float3(0.33,0.30,0.25) * ((input.styleFlags & 32u) != 0u ? 1.0 : saturate(n.y))) * 0.86;
@@ -424,8 +421,24 @@ float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent
     if ((input.styleFlags & 16u) != 0u)
         surface = max(surface, albedo.rgb * (float((input.styleFlags >> 12u) & 15u) / 15.0));
 
-    float fogRange = terrainFogRange(length(input.relativePosition), fogColorStart.w, fogEndPadding.x, (renderFlags & 16u) != 0u);
+    float distanceBlocks = length(input.relativePosition);
+    float fogRange = terrainFogRange(distanceBlocks, fogColorStart.w, fogEndPadding.x, (renderFlags & 16u) != 0u);
     float fog = terrainFogOpacity(fogRange);
+
+    const float cheapWaterStartBlocks = 2200.0;
+    const float cheapWaterFullBlocks = 3000.0;
+    float cheapWaterWeight = 0.0;
+    float4 cheapWater = 0.0;
+    if (isWater && n.y > 0.5 && distanceBlocks > cheapWaterStartBlocks) {
+        cheapWaterWeight = smoothstep(cheapWaterStartBlocks, cheapWaterFullBlocks, distanceBlocks);
+        float2 worldCell = floor(input.worldPhase.xz / 32.0);
+        float noise = frac(dot(worldCell, float2(0.06711056, 0.00583715))) - 0.5;
+        float3 baseTint = fogEndPadding.z > 0.0 ? float3(0.18, 0.68, 0.52) : float3(0.62, 0.82, 0.92);
+        float3 rgb = lerp(surface * baseTint * (1.0 + 0.07 * noise), fogColorStart.rgb, fog);
+        float alpha = max(albedo.a, 0.58);
+        cheapWater = float4(rgb * alpha, alpha);
+
+    }
     if (isWater && (renderFlags & 2u) == 0u) {
         float3 eye = -input.relativePosition / max(length(input.relativePosition), 0.001);
         float3 waterNormal = n;
@@ -441,29 +454,26 @@ float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent
         }
         float cosine = saturate(dot(waterNormal, eye));
         float fresnel = 0.02 + 0.98 * pow(1.0 - cosine, 5.0);
-        // The biome value is a tint. At grazing angles the longer optical path
-        // hides the bed; blending a fixed alpha over the sky bleaches deep water.
+
         surface *= (input.faceTexture & 65535u) != 0u ? float3(1.45, 0.75, 1.10) : float3(0.52, 0.27, 0.40);
         surface *= lerp(1.0, float3(1.22,1.03,1.24), night);
         float thickness = max(1.0, input.ao);
-        // Snell's law bounds the length of the light path beneath a flat water
-        // surface. Even at a grazing view the refracted ray can reach submerged leaves.
+
         float refractedCosine = sqrt(1.0 - (1.0 - cosine*cosine) * (1.0 / (1.333 * 1.333)));
-        // Even one source block has a colored surface. A shallow pond
-        // must not expose the dry bed, while deeper water retains seabed detail.
+
         bool classicWater = fogEndPadding.z > 0.0;
         float opticalDepth = classicWater ? 0.21 * thickness + 1.30 * exp2(-0.36 * (thickness - 1.0)) : 0.10 * thickness;
         float transmission = pow(max(0.001, 1.0 - albedo.a), opticalDepth / refractedCosine);
         albedo.a = 1.0 - transmission;
-        // Classic blends into its more saturated native water at the near range.
+
         float farWater = fogEndPadding.z > 0 ? smoothstep(0.8, 1.8,
             length(input.relativePosition.xz) / fogEndPadding.z) : 1.0;
         if (classicWater) {
             float3 tint = lerp(float3(0.13,0.98,0.68),float3(0.20,0.98,0.70),farWater);
             surface *= tint * lerp(1.0,1.35,night);
-            // The reference night water retains a small red component even away from lamp light.
+
             surface.r += classicNight * 0.005 * surface.b;
-            // Keep local lamps visible through the biome tint at night.
+
             surface += night * albedo.rgb * dirShade * blockLight * (1.0 - tint);
             float3 waterGain = moonlightRatio / float3(0.3175,0.3175,0.4965);
             if (waterGain.b > 1.0) waterGain.b = lerp(1.0,waterGain.b,0.7);
@@ -486,22 +496,21 @@ float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent
     float3 rgb = lerp(surface, fogColorStart.rgb, fog);
 #ifdef WRITE_SUN_MASK
     if (!isWater && !isTranslucent) {
-        // Derive the direct share from this material's lighting before compositing.
-        // Preserve the hemisphere, block light, emission floor and fog radiance.
+
         float3 sunPart = input.light.x * sunAndSkyLight.w * sunTintWeight * sun *
             lerp(1.0, float3(0.48,0.51,0.70), rain) * (1.0 - 0.14 * classicDay) * moonTint * skyGain * irradiance;
         float3 removable = min(sunPart, max(skyLight - blockLight, 0.0)) * albedo.rgb *
             dirShade * (1.0 - aoStrength * input.ao) * (1.0 - classicNight) * (1.0 - fog);
         float emission = (input.styleFlags & 16u) != 0u ? float((input.styleFlags >> 12u) & 15u) / 15.0 : 0.0;
         float3 share = min(removable, max(rgb - albedo.rgb * emission, 0.0)) / max(rgb, 1e-5);
-        // A black albedo channel contributes no radiance to protect.
+
         share = select(rgb > 1e-5, share, 1.0);
         float fraction = saturate(min(share.r, min(share.g, share.b)));
-        // Code 1 still casts shadows even if this receiver has no direct sun.
+
         sunMask = (1.0 + 254.0 * min(0.42, fraction)) / 255.0;
     }
 #endif
-    return float4(rgb * albedo.a, albedo.a);
+    return lerp(float4(rgb * albedo.a, albedo.a), cheapWater, cheapWaterWeight);
 }
 
 struct TerrainOutput {
@@ -543,9 +552,8 @@ TranslucentOutput PSTranslucent(VSOutput input) {
     return o;
 }
 
-// ArkeShaderpack RGBA32F export ABI (matches docs/ARKE_SHADERPACK.md & lod_opaque.hlsl bit-for-bit).
 void clipShaderpackRadius(float2 relativeXZ) {
-    // A coarse page can span thousands of blocks past the streamable disk.
+
     if (shaderpackRadius > 0.0) clip(shaderpackRadius * shaderpackRadius - dot(relativeXZ, relativeXZ));
 }
 
@@ -570,11 +578,11 @@ float4 packShaderpackSurface(VSOutput input, bool isCutout, bool alphaPass) {
                     (isCutout || ((input.styleFlags & 2u) != 0u) || ((input.faceTexture & (1u << 18u)) != 0u)) ? 1u : 0u;
     if ((renderFlags & 256u) != 0u) material = input.styleFlags >> 24u;
     uint coverage = uint(round(saturate(albedo.a) * 255.0));
-    // Default strength exports the original AO byte. Only the blue word's high byte is scaled.
+
     uint occlusion = uint(round(saturate(input.ao * (aoStrength / 0.58)) * 255.0));
     uint surface = material | (coverage << 8u) | (occlusion << 16u);
     if (dual) {
-        // A: mask, AO, flags (bit 0 = cutout). B: mask, alpha, flags (bit 1 = water).
+
         surface = water ? 1u | (coverage << 8u) | (2u << 16u) :
                   isTranslucent ? material | (coverage << 8u) :
                   material | (occlusion << 8u) | (uint(isCutout) << 16u);
@@ -601,7 +609,6 @@ float4 PSShaderpackCutout(VSOutput input, bool front : SV_IsFrontFace) : SV_Targ
     return packShaderpackSurface(input, true, true);
 }
 
-// Only blue is written (D3D12_COLOR_WRITE_ENABLE_BLUE) so the submerged bed's R/G/A survive.
 float4 PSShaderpackWater(VSOutput input) : SV_Target0 {
     clipShaderpackRadius(input.relativePosition.xz);
     float3 tint = saturate(toSrgb(input.color.rgb));
@@ -609,16 +616,16 @@ float4 PSShaderpackWater(VSOutput input) : SV_Target0 {
     uint tint10 = rgb.x | (rgb.y << 3u) | (rgb.z << 7u);
     uint distance = uint(clamp(round(2.0 * input.viewDepth), 1.0, 16383.0));
     uint word = (distance << 10u) | tint10;
-    // Nearby samples have enough fractional precision to carry skylight alongside full tint.
+
     uint bins = 1u << min(5u, 23u - uint(firstbithigh(word)));
     if (bins < 8u) {
-        // Far depths leave too few fractional bits. Use one low tint bit per channel for surface sky.
+
         uint3 coarse = uint3(round(tint * float3(3.0, 7.0, 3.0)));
         uint sky = uint(round(saturate(input.light.x) * 7.0));
         word = (distance << 10u) | (coarse.x << 1u) | (coarse.y << 4u) | (coarse.z << 8u)
             | (sky & 1u) | ((sky & 2u) << 2u) | ((sky & 4u) << 5u);
     }
-    // Limit fractions to [0, 0.5) so older readers may round or truncate the packed word.
+
     float fraction = bins >= 8u ? (1.0 + round(saturate(input.light.x) * float(bins / 2u - 2u))) / float(bins) : 0.0;
     return float4(0.0, 0.0, -(float(word) + fraction), 0.0);
 }

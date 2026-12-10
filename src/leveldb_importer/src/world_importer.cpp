@@ -90,11 +90,10 @@ private:
     std::vector<LodTile> tiles_;
 };
 
-} // namespace
+}
 
 void applyOfflineSky(std::span<SubChunkSnapshot> snapshots, std::int32_t dimension, const ColorLut& colors) {
-    // Bedrock's saved block palette is sufficient to recover source light before
-    // the first client visit. Store it before coarser nodes take their light maximum.
+
     for (auto& section : snapshots) {
         std::vector<std::uint8_t> levels;
         for (std::size_t i = 0; i < section.materialPalette.size(); ++i)
@@ -111,7 +110,7 @@ void applyOfflineSky(std::span<SubChunkSnapshot> snapshots, std::int32_t dimensi
     std::array<bool, kSectionColumnCount> open{};
     std::size_t openColumns{};
     std::optional<std::pair<std::int32_t, std::int32_t>> previousChunk;
-    // The SQLite scan orders the sections of each chunk from top to bottom.
+
     for (auto& snapshot : snapshots) {
         const auto chunk = std::pair{snapshot.chunkX, snapshot.chunkZ};
         if (previousChunk != chunk) {
@@ -210,8 +209,7 @@ void ingestStagedSubChunks(sqlite3* raw, TileDatabase* tiles, const ImportOption
         }
         read.reset();
         if (snapshots.empty()) return result;
-        // A successfully read saved column omits all-air sections. Never infer
-        // air for an unvisited column or one containing an unreadable record.
+
         const auto complete = opts.sectionRange ? static_cast<std::uint8_t>(decodedChunks & ~incompleteChunks) : 0;
         if (opts.streamSections) {
             std::size_t missing{};
@@ -224,8 +222,7 @@ void ingestStagedSubChunks(sqlite3* raw, TileDatabase* tiles, const ImportOption
                 }
             }
             if (missing) {
-                // SQL already supplies (x,z,y descending). Merge missing air sections into that
-                // order without sorting or repeatedly moving the large snapshot arrays.
+
                 auto next = snapshots.begin();
                 std::vector<SubChunkSnapshot> ordered;
                 const auto [low, high] = *opts.sectionRange;
@@ -256,8 +253,7 @@ void ingestStagedSubChunks(sqlite3* raw, TileDatabase* tiles, const ImportOption
         result.tile = ingestTile(current,snapshots,epoch,revision,colors,opts.sectionRange,nullptr,complete);
         return result;
     };
-    // Decode ahead of the writer, in a bounded window. The front future always belongs
-    // to the nearest remaining tile, independent of worker timing.
+
     struct Reader {
         decltype(openSql(stagingPath, SQLITE_OPEN_READONLY)) db;
         Statement blocks, biomes;
@@ -351,7 +347,7 @@ void buildParents(TileDatabase& tiles, std::uint64_t worldHash, std::int32_t dim
     }
 }
 
-} // namespace
+}
 
 void validateWorldOutputPath(const fs::path& worldDir, const fs::path& output) {
     if (worldDir.empty() || output.empty()) {
@@ -537,4 +533,4 @@ ImportStats importVoxelWorld(ImportOptions opts,std::stop_token stop) {
     stats.elapsedMs=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
     return stats;
 }
-} // namespace horizon::leveldb_importer
+}

@@ -1,4 +1,4 @@
-/* RENDERTARGETS: 21 */
+
 @HB_SETTINGS@#include "/include/horizon/format.glsl"
 uniform int frameCounter;
 uniform mat4 gbufferModelViewInverse, gbufferProjection;

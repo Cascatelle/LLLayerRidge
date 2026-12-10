@@ -79,7 +79,7 @@ float viewSpaceZ(float2 ndc, float depth, float4x4 inverseProjection) {
 float4 encodeOutput(float4 color) {
     color.rgb *= outputRadianceScale;
     if ((depthFlags & OutputHdr10) != 0u && color.a > 0.0) {
-        // scRGB (80 nit reference white) to Rec.2020 / ST.2084.
+
         float3 linear709 = max(color.rgb / color.a, 0.0);
         float3 linear2020 = mul(float3x3(0.627404,0.329283,0.043313,
             0.069097,0.919540,0.011363, 0.016391,0.088013,0.895596), linear709);
@@ -102,13 +102,11 @@ float4 terrainColor(int2 pixel, float depth, out bool layered) {
         return float4(rgb * mask.a, mask.a) + center * (1.0 - mask.a);
     }
     if (center.a < 0.995 || (depthFlags & DisableDetailSharpen) != 0u) return center;
-    // Retain one-pixel stone and grass detail after mip filtering. Never borrow
-    // contrast from the sky, an object at another depth, or a water silhouette.
+
     const float3 luma = float3(0.2126, 0.7152, 0.0722);
     float value = dot(center.rgb,luma);
     float strength = smoothstep(0.012,0.08,value);
-    // Moonlit stone lies below the daylight threshold in linear color. Preserve
-    // its texture while fading the filter to zero in complete darkness.
+
     float moonlight = 1.0 - smoothstep(0.05, 0.24, skyLightScale);
     if (classicFogDistance > 0.0 && (depthFlags & ShadedFogBand) == 0u) strength *= 1.0 - moonlight;
     else strength = max(strength, moonlight * smoothstep(0.00045, 0.0028, value));
@@ -129,8 +127,7 @@ float4 terrainColor(int2 pixel, float depth, out bool layered) {
 
 #ifdef V2_SUN_SHADOWS
 float sunOcclusion(float3 receiver, int2 pixel) {
-    // Project the origin and direction once. This uses the same jittered, handed
-    // Reverse-Z projection as the LOD raster pass, including an off-centre frustum.
+
     float4 clip = mul(float4(receiver, 1), lodProjection);
     float footprint = max(0.05, 2.0 * abs(clip.w) * max(
         rcp(viewport.z * abs(lodProjection[0][0])), rcp(viewport.w * abs(lodProjection[1][1]))));
@@ -141,7 +138,7 @@ float sunOcclusion(float3 receiver, int2 pixel) {
     float reach = max(0.55, footprint);
     bool ultra = (shadowFlags & 1u) != 0u;
     if (ultra) {
-        // Fixed pixel phase avoids temporal shimmer while breaking up march bands.
+
         float noise = frac(52.9829189 * frac(dot(float2(pixel), float2(0.06711056, 0.00583715))));
         reach *= lerp(0.7, 1.3, noise);
     }
@@ -156,7 +153,7 @@ float sunOcclusion(float3 receiver, int2 pixel) {
         int2 at = int2(uv * viewport.zw);
         float depth = lodDepth.Load(int3(at, 0));
         if (depth > ndc.z && any(at != pixel)) {
-            // Standard and off-centre perspective both reconstruct axial Z independently of XY.
+
             float axial = abs((depth * inverseLodProjection[2][2] + inverseLodProjection[3][2]) /
                               (depth * inverseLodProjection[2][3] + inverseLodProjection[3][3]));
             if ((shadowFlags & 2u) != 0u) {
@@ -179,13 +176,13 @@ float sunOcclusion(float3 receiver, int2 pixel) {
         reach = ultra ? reach * 1.24 + 0.48 : shadowSteps == 6 ? reach * 1.75 + 0.65 : reach * 1.28 + 0.38;
         if (ultra && reach > 192.0) break;
     }
-    // A single thin silhouette gets a softer shadow than a supported depth interval.
+
     return lerp(strongest, supported, 0.35);
 }
 
 float4 shadowTerrain(float4 color, int2 pixel, float3 pos, bool layered) {
     [branch] if (shadowSteps == 0 || layered || color.a < 0.995) return color;
-    // Water writes zero to sunMask even over an opaque seabed.
+
     float share = (255.0 * sunMask.Load(int3(pixel, 0)) - 1.0) / 254.0;
     [branch] if (share <= 0) return color;
     float fog = terrainFogRange(length(pos), fogColorStart.w, fogEnd, terrainRadius > 0.0);
@@ -203,7 +200,7 @@ bool insideTerrainRadius(float3 pos) {
 }
 
 float classicCoverage(float3 viewPosition) {
-    // Hold the foreground at native depth, then crossfade before the final fogged samples.
+
     float fraction = length(viewPosition) / classicFogDistance;
     if ((depthFlags & ShadedFogBand) != 0u) return smoothstep(0.38, 0.68, fraction);
     return smoothstep(0.72, 0.97, fraction);
@@ -235,8 +232,7 @@ float4 PSMain(float4 position : SV_Position) : SV_Target0 {
             depthPixel = min(int2(local / viewport.zw * float2(width, height)), int2(width, height) - 1);
         }
         float scene = sceneDepth.Load(int3(depthPixel, 0));
-        // 本帧原版已写入的最远深度也属于原版。实时覆盖必须与硬件深度路径一致，
-        // 不能把清屏值附近的一整段 D24 深度当成天空。
+
         if ((depthFlags & ClearDepthOnly) != 0u) {
             background = scene == sceneClearValue;
         } else {
@@ -247,8 +243,7 @@ float4 PSMain(float4 position : SV_Position) : SV_Target0 {
             float zLod = abs(viewPosition.z);
             float zScene = viewSpaceZ(ndc, scene, inverseSceneProjection);
             if ((depthFlags & ClearDepthOnly) != 0u) {
-                // Deferred jitter can shift a sloped native surface within one pixel.
-                // Keep the allowance bounded so nearer objects still own their depth.
+
                 float tolerance = (depthFlags & ShadedFogBand) != 0u
                     ? clamp(fwidth(zScene), 0.125, 0.5) : 0.125;
                 if (classicFogDistance <= 0.0 || zLod - min(tolerance,viewEpsilon) > zScene) discard;
@@ -318,8 +313,7 @@ HwDepthOut PSMainHwDepth(float4 position : SV_Position) {
             return output;
         }
         if (remainder) {
-            // Over clear samples both passes must sum to the original premultiplied
-            // LOD contribution, including partial water and glass coverage.
+
             output.color *= (1.0 - coverage) / (1.0 - output.color.a * coverage);
             output.depth = asfloat(asuint(1.0f) - 1u);
             return output;

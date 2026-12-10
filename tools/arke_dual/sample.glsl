@@ -30,8 +30,7 @@ bool hbLayers(ivec2 pixel, out vec4 bed, out vec4 front) {
     mat3 toWorld = mat3(gbufferModelViewInverse);
     vec2 jitter = hbJitter();
     vec3 eyeDelta = extended ? cameraPosition - texelFetch(colortex17,ivec2(6,0),0).xyz : vec3(0);
-    // Compare projected basis vectors in pixels. This includes FOV, lens shift,
-    // roll and the jitter actually rasterized; a stale clock cannot unlock direct fetch.
+
     vec3 expectedX = toWorld * vec3(gbufferProjection[0][0],gbufferProjection[1][0],gbufferProjection[2][0]-jitter.x);
     vec3 expectedY = toWorld * vec3(gbufferProjection[0][1],gbufferProjection[1][1],gbufferProjection[2][1]-jitter.y);
     bool direct = extended && abs(raster.x - @HB_SCALE@) < 1e-6 &&

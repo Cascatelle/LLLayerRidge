@@ -12,7 +12,6 @@ namespace horizon::lod::detail {
 inline constexpr std::size_t kSurfaceCount = 3;
 using SurfaceSpans = std::array<std::vector<HeightSpan>, kSurfaceCount>;
 
-// Opaque, water, translucent, in that order.
 inline std::size_t surfaceIndex(std::uint8_t flags) {
     switch (static_cast<SpanFlags>(flags)) {
     case SpanFlags::Opaque: return 0;
@@ -46,7 +45,7 @@ inline void appendColumn(LodTile& tile, std::size_t column, const SurfaceSpans& 
     if (tile.spans.size() > std::numeric_limits<std::uint32_t>::max()) {
         throw std::length_error("Too many spans for LodTile offsets");
     }
-    // Each individual surface is already ordered by height.
+
     if (populated > 1) {
         std::ranges::sort(std::span{tile.spans}.subspan(first), [](const HeightSpan& a, const HeightSpan& b) {
             return std::tie(a.y0, a.y1, a.flags) < std::tie(b.y0, b.y1, b.flags);
@@ -88,4 +87,4 @@ inline std::int64_t floorDiv(std::int64_t value, std::int64_t divisor) noexcept 
     return value / divisor - (value % divisor < 0 ? 1 : 0);
 }
 
-} // namespace horizon::lod::detail
+}

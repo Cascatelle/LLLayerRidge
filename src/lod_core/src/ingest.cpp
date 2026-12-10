@@ -37,7 +37,7 @@ void appendBlock(detail::SurfaceSpans& spans, MappedMaterial material, std::int1
         y, static_cast<std::int16_t>(y + 1), material.id, biome, sky, block, flags, material.shape});
 }
 
-} // namespace
+}
 
 TileKey lod0KeyForChunk(std::uint64_t worldHash, std::int32_t dimension,
                        std::int32_t chunkX, std::int32_t chunkZ) noexcept {
@@ -73,7 +73,7 @@ LodTile ingestTile(TileKey key, std::span<const SubChunkSnapshot> snapshots,
             sectionRange->first = std::min(sectionRange->first, y);
             sectionRange->last = std::max(sectionRange->last, y);
         } else if (y < sectionRange->first || y > sectionRange->last) {
-            // Discard stale samples outside the requested dimension's vertical window.
+
             continue;
         }
         const auto x = static_cast<std::size_t>(snapshot.chunkX - static_cast<std::int64_t>(key.tileX) * 2);
@@ -148,7 +148,7 @@ LodTile ingestTile(TileKey key, std::span<const SubChunkSnapshot> snapshots,
             const auto localX = x % kSectionSize;
             const auto localZ = z % kSectionSize;
             if (previous) {
-                // Preserve unobserved blocks, including vertical sections outside the live update.
+
                 for (auto span : previous->columnSpans(column)) {
                     const int end = span.y1;
                     while (span.y0 < end) {
@@ -166,8 +166,7 @@ LodTile ingestTile(TileKey key, std::span<const SubChunkSnapshot> snapshots,
                         for (; span.y0 < next; ++span.y0) {
                             const auto index = SubChunkSnapshot::blockIndex(localX,
                                 static_cast<std::size_t>(span.y0 - sectionY * 16), localZ);
-                            // An unknown block can have an opaque or overlay surface. Its old
-                            // geometry stays in place until both layers can be sampled.
+
                             if (snapshot.mainLayer[index] == kUnknownMaterialId ||
                                 (snapshot.extraLayer && (*snapshot.extraLayer)[index] == kUnknownMaterialId)) {
                                 span.y1 = static_cast<std::int16_t>(span.y0 + 1);
@@ -230,4 +229,4 @@ LodTile ingestTile(TileKey key, std::span<const SubChunkSnapshot> snapshots,
     return tile;
 }
 
-} // namespace horizon::lod
+}

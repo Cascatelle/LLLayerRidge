@@ -70,14 +70,14 @@ def specialize(source, flags):
 
 
 def functions(source):
-    # Keep offsets into the real source even across block comments.
+
     masked = _COMMENTS.sub(lambda m: re.sub(r"[^\n]", " ", m[0]), source)
     result = {}
     for match in _FUNCTION.finditer(masked):
         start = match.end()
-        # Pinned shaders use preprocessor alternatives for both the signature
-        # and inner opening braces. Counting braces from mutually exclusive arms
-        # would finish a body early (or splice a neighboring function).
+
+
+
         if re.match(r"\s*#else[^\n]*\n\s*\w+\s+" + match[2] + r"\s*\(", source[start:]):
             continue
         end_signature = re.match(r"[ \t]*\n[ \t]*#endif[^\n]*\n", source[start:])
@@ -93,7 +93,7 @@ def functions(source):
         body = source[start:end]
         directives = re.findall(r"(?m)^[ \t]*#\s*(if(?:n?def)?|endif)\b", body)
         if end is None or sum(-1 if d == "endif" else 1 for d in directives):
-            # Mutually exclusive opening braces in DepthOfField and DiffuseSpatialFilter.
+
             closing = re.search(r"(?m)^" + re.escape(match[1]) + r"\}[ \t]*(?:\n|$)", masked[start:])
             if not closing:
                 raise ValueError("Unmatched shader function " + match[2])
@@ -111,7 +111,7 @@ def runtime_variants(source, names):
     edits = []
     for signature, spans in enabled.items():
         if signature not in original:
-            continue  # New helper used exclusively by the LOD variant.
+            continue
         old_spans = original[signature]
         if len(old_spans) != len(spans):
             raise ValueError("Ambiguous LOD function overload: " + str(signature))

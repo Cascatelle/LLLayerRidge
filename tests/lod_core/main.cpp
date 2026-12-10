@@ -88,7 +88,7 @@ void testPhotonMaterials() {
     for (auto name : {"portal","nether_portal"}) verify(name,62);
     for (auto name : {"campfire","soul_campfire","lit_campfire","lit_soul_campfire"}) verify(name,30,kExtinguishedCampfireShape);
     for (auto name : {"furnace","blast_furnace","smoker","redstone_lamp","redstone_ore","deepslate_redstone_ore"}) verify(name,0);
-    verify("copper_bulb",27); // Photon has a distinct non-emitting copper rule.
+    verify("copper_bulb",27);
     verify("unlit_redstone_torch",0);
     for (auto name : {"snow","snow_layer","snow_block","powder_snow"}) verify(name,80);
     for (auto name : {"stone","grass","grass_block","water","unlisted_solid"}) verify(name,0);
@@ -103,11 +103,11 @@ void testIngest() {
     for (std::int16_t y = -4; y <= 0; ++y) {
         sections.push_back(airSection(-1, -1, y));
     }
-    sections[0].mainLayer[SubChunkSnapshot::blockIndex(0, 0, 0)] = 1;  // -64
-    sections[2].mainLayer[SubChunkSnapshot::blockIndex(0, 15, 0)] = 1; // -17
-    sections[3].mainLayer[SubChunkSnapshot::blockIndex(0, 0, 0)] = 1;  // -16
-    sections[3].mainLayer[SubChunkSnapshot::blockIndex(0, 15, 0)] = 1; // -1
-    sections[4].mainLayer[SubChunkSnapshot::blockIndex(0, 0, 0)] = 1;  // 0
+    sections[0].mainLayer[SubChunkSnapshot::blockIndex(0, 0, 0)] = 1;
+    sections[2].mainLayer[SubChunkSnapshot::blockIndex(0, 15, 0)] = 1;
+    sections[3].mainLayer[SubChunkSnapshot::blockIndex(0, 0, 0)] = 1;
+    sections[3].mainLayer[SubChunkSnapshot::blockIndex(0, 15, 0)] = 1;
+    sections[4].mainLayer[SubChunkSnapshot::blockIndex(0, 0, 0)] = 1;
     sections[3].extraLayer.emplace();
     (*sections[3].extraLayer)[SubChunkSnapshot::blockIndex(0, 15, 0)] = 2;
     sections[4].extraLayer.emplace();
@@ -244,8 +244,7 @@ void testCameraRelative() {
 
 void testSoftwareBakery() {
     using namespace horizon::lod::detail;
-    // Each row is a top-left, top-right, bottom-right, bottom-left face in the
-    // renderer's texture space. Corner bits encode positive X, Y, Z.
+
     constexpr unsigned corners[6][4] = {{2, 6, 4, 0}, {7, 3, 1, 5}, {4, 5, 1, 0},
                                         {2, 3, 7, 6}, {3, 2, 0, 1}, {6, 7, 5, 4}};
     constexpr std::array<std::uint8_t, 16> markers{17, 33,  79,  255, 251, 53, 109, 255,
@@ -270,7 +269,7 @@ void testSoftwareBakery() {
                   "Orthographic UVs and unlit corner markers must match all six shader orientations");
         }
     }
-    // From +Z: opaque blue core, two half-transparent layers, then an occluded layer.
+
     std::array<std::uint8_t, 4> red{255, 0, 0, 128}, green{0, 255, 0, 128}, blue{0, 0, 255, 255};
     auto plane = [&](float z, const auto& pixel, BakeMode mode) {
         auto p = cube[5];
@@ -376,7 +375,7 @@ void testPackBakeryLods() {
         return Json{{"minecraft:material_instances", mat}, {"minecraft:geometry", name}};
     };
     block("high", component("geo.high"));
-    // A real pack can also have an RP blocks.json declaration for the same BP block.
+
     jsonFile(rp / "blocks.json", {{"qa:high", {{"textures", "marks"}}}});
     jsonFile(rp / "models" / "pack.json", {{"minecraft:geometry", Json::array({high})}});
     const std::array behaviors{bp};
@@ -388,7 +387,7 @@ void testPackBakeryLods() {
     check(highStyle.bakedFaces == 63 && highStyle.sealsCell() && highStyle.sideLinear == highStyle.topLinear &&
               highStyle.sideLinear[0] > .44f && highStyle.sideLinear[0] < .47f,
           "Mean albedo and coverage survive high-poly collapse");
-    // Force atlas exhaustion through the same allocator contract.
+
     unsigned directCalls{};
     std::array<std::uint8_t, 4> rgb{180, 40, 10, 255};
     ColorLut::Emissions emissions;
@@ -424,7 +423,6 @@ void testPackBakeryLods() {
     glass["minecraft:material_instances"]["*"] = {{"texture", "glass"}, {"render_method", "blend"}};
     block("glass", glass);
 
-    // Four vertices facing +Z; an additional triangle on +Y. V starts at the bottom in poly_mesh.
     const Json indices = Json::parse("[[[0,0,0],[1,0,1],[2,0,2],[3,0,3]],[[4,1,0],[5,1,1],[6,1,2]]]");
     Json poly = {
         {"positions", {{-8, 16, 0}, {8, 16, 0}, {8, 0, 0}, {-8, 0, 0}, {-8, 8, -8}, {8, 8, -8}, {8, 8, 8}}},
@@ -439,7 +437,7 @@ void testPackBakeryLods() {
     poly["normalized_uvs"] = false;
     poly["uvs"] = {{0, 16}, {16, 16}, {16, 0}, {0, 0}};
     geos.push_back(polyGeometry("geo.pixels", poly));
-    // The compact list form shares position, normal and UV indices.
+
     poly["positions"].erase(poly["positions"].begin() + 4, poly["positions"].end());
     poly["normals"] = Json::array({{0, 0, 1}, {0, 0, 1}, {0, 0, 1}, {0, 0, 1}});
     poly["polys"] = "quad_list";
@@ -539,7 +537,7 @@ void testPackBlockModels() {
         ~Cleanup() { std::error_code ec; fs::remove_all(dir,ec); }
     } cleanup{root};
     std::ofstream(rp/"textures"/"terrain_texture.json") << R"({"texture_data":{"test":{"textures":"textures/blocks/信号🌲"}}})";
-    // Two top-origin TGA texels. The first atlas half must remain red through the last mip.
+
     const std::array<unsigned char,26> image{0,0,2,0,0,0,0,0,0,0,0,0,2,0,1,0,32,40,0,0,255,255,255,0,0,64};
     std::ofstream(rp/"textures"/"blocks"/u8"信号🌲.tga",std::ios::binary).write(reinterpret_cast<const char*>(image.data()),image.size());
     std::ofstream(rp/"models"/"blocks"/"signal.geo.json") << R"({
@@ -602,7 +600,7 @@ void testPackBlockModels() {
     OwnedVoxelNode page;
     page.materialPalette.push_back("qa:signal");
     page.voxels.resize(kNodeVoxelCount);
-    page.voxels[voxelIndex(2,4,3)].materialId = 1; // Existing cache, no shape byte.
+    page.voxels[voxelIndex(2,4,3)].materialId = 1;
     QuadStyleTable styles;
     const auto pageMesh = buildNodeQuadMesh(page.view(),colors,styles);
     for (const auto& style : styles.entries().subspan(1))
@@ -624,8 +622,6 @@ void testPackBlockModels() {
     }
     check(pageMesh.channels[unsigned(MaterialChannel::Opaque)].empty(),"No solid proxy may cover a mixed-material model");
 
-    // No engine light samples on either page. The source is in the adjacent page,
-    // and its light must reach only the exposed side of an opaque partition.
     OwnedVoxelNode room, lamps;
     room.materialPalette.push_back("minecraft:stone");
     lamps.materialPalette.push_back("qa:signal");
@@ -647,7 +643,6 @@ void testPackBlockModels() {
     }
     check(toward==11 && away==0, "Saved emitters must light across page boundaries and respect opaque walls");
 
-    // A plant can reuse the same cutout pixels as a leaf without changing at distance.
     std::ofstream(rp/"blocks.json") << R"({"oak_leaves":{"textures":"leaf"},"fern":{"textures":"plain"},
         "waterlily":{"textures":"waterlily"},"ladder":{"textures":"plain"},
         "campfire":{"textures":{"down":"log","side":"plain","up":"plain"}},
@@ -770,7 +765,7 @@ void testStairsAndFences() {
     {
         auto plants = airSection(0,0);
         plants.materialPalette.insert(plants.materialPalette.end(), {"minecraft:chorus_plant","minecraft:chorus_flower","minecraft:reeds"});
-        plants.materialShapes = {0,0,0,0x4a,kDeadChorusFlower,kReedsShape}; // east and up
+        plants.materialShapes = {0,0,0,0x4a,kDeadChorusFlower,kReedsShape};
         for (unsigned i=0; i<3; ++i) plants.mainLayer[SubChunkSnapshot::blockIndex(2+i*3,2,2)] = static_cast<std::uint16_t>(3+i);
         auto stem = colors.lookup("minecraft:chorus_plant"), flower = colors.lookup("minecraft:chorus_flower"), reed = colors.lookup("minecraft:reeds");
         stem.faces.fill(11); flower.faces.fill(12); flower.faces[1]=13; reed.faces.fill(14 | kFaceCutout);
@@ -1103,7 +1098,7 @@ void testStairsAndFences() {
         check(edgeColor(left,32)==edgeColor(right,0) && edgeColor(left,29)!=edgeColor(right,3),
               "Ocean and shore must share a continuous tint at the tile edge");
     }
-    // A source and a shallow stream meet across a tile boundary below world zero.
+
     auto leftSection = airSection(1,0,-1), rightSection = airSection(2,0,-1);
     rightSection.materialShapes = {0,0,waterShape(6)};
     for (int z=3; z<7; ++z) {
@@ -1234,7 +1229,7 @@ void testFrameProbe() {
             }
         }
         check(!id.empty(), "capture request accepted");
-        monitor.stop(); // The worker must write an accepted capture before returning from stop().
+        monitor.stop();
         std::ifstream input(dir / (id + "_cpu.json"));
         nlohmann::json json;
         input >> json;
@@ -1273,7 +1268,7 @@ void testFrameProbe() {
     check(!monitor.fileTriggerPending(), "render side can acknowledge the file trigger");
     monitor.stop();
     monitor.start();
-    // Let the worker enter its indefinite wait so the next records exercise eviction without polling contention.
+
     std::this_thread::sleep_for(10ms);
 
     probe::ModEnvironmentSnapshot environment;
@@ -1360,7 +1355,7 @@ void testBiomeAppearance() {
     ColorLut colors;
     colors.loadResourcePack(root);
     const auto grassOnly = colors.meshFingerprint();
-    // One archive entry, same coordinate-labelled PNG. Foliage must be read independently of grass.
+
     const auto archives = root/"__brarchive/textures";
     fs::create_directories(archives);
     {
@@ -1514,7 +1509,7 @@ void testGroundCover() {
         page.materialPalette={"minecraft:air","minecraft:grass_block",id};
         page.voxels.resize(kNodeVoxelCount);
         page.voxels[voxelIndex(4,2,4)].materialId=1;
-        page.voxels[voxelIndex(4,3,4)].materialId=2; // Old recording without a shape byte.
+        page.voxels[voxelIndex(4,3,4)].materialId=2;
         QuadStyleTable styles;
         const auto mesh=buildNodeQuadMesh(page.view(),ColorLut{},styles);
         check(std::ranges::any_of(mesh.channels[0],[](auto q){return unpackQuad(q).face==FaceDir::PosY;}),
@@ -1567,6 +1562,35 @@ void testExposedCoarseSurfaces() {
 
 void testWaterHeightAcrossLods() {
     using namespace horizon::lod::v2;
+    {
+        VoxelNode leaf;
+        leaf.materialPalette = {"minecraft:air", "minecraft:stone", "minecraft:water"};
+        leaf.palette = {{.materialId = 0}, {.materialId = 1}, {.materialId = 2}, {}};
+        leaf.bits = 2;
+        leaf.words.assign(kNodeVoxelCount / 32, 0);
+        const auto set = [&](unsigned x, unsigned y, unsigned z, unsigned id) {
+            const auto i = voxelIndex(x,y,z);
+            leaf.words[i / 32] |= std::uint64_t{id} << (2 * (i % 32));
+        };
+        for (unsigned z = 0; z < 2; ++z) for (unsigned x = 0; x < 4; ++x)
+            set(x,0,z,1);
+        set(0,1,0,2); set(1,1,0,2);
+        set(2,1,0,2); set(3,1,0,1);
+        for (unsigned x = 0; x < 4; ++x) for (unsigned z = 0; z < 2; ++z)
+            for (unsigned y = 2; y < 4; ++y) set(x,y,z,3);
+        auto const parent = downsample(parentKey(leaf.key), std::array<VoxelNode const*,8>{&leaf}, 1);
+        check(parent.materialPalette.at(parent.at(0,0,0).materialId) == "minecraft:water",
+              "A sampled upper water patch must survive coarse reduction above its bed");
+        check(parent.materialPalette.at(parent.at(1,0,0).materialId) == "minecraft:stone",
+              "Coarse water must not replace an exposed shore");
+        QuadStyleTable styles;
+        const auto mesh = buildNodeQuadMesh(parent, {}, ColorLut{}, styles);
+        const auto& water = mesh.channels[static_cast<unsigned>(MaterialChannel::Water)];
+        check(std::ranges::any_of(water, [](auto q) { return unpackQuad(q).face == FaceDir::PosY; }),
+              "A coarse water patch under unsampled space must retain its top");
+        check(mesh.hasUnobservedBoundary && mesh.uncertainOctants,
+              "Approximated water must not mark unknown coverage complete");
+    }
     std::array<VoxelNode, 4> pages;
     auto& leaf = pages[0];
     leaf.materialPalette.push_back("minecraft:water");
@@ -1703,8 +1727,7 @@ void testDecorativeBoxes() {
         check(((style.channelAndFlags >> 20) & 15) == s.light && !isFullBlockShape(shape),
               "Decoration must retain its own emission level and non-full coverage");
     }
-    // Coarsening a sparse attachment must preserve both the substrate and the shape
-    // of a freestanding representative (including a state not derivable from its ID).
+
     auto section = airSection(0,0);
     section.materialPalette.insert(section.materialPalette.end(),{"minecraft:waterlily","minecraft:ladder"});
     section.materialShapes = {0,0,0,kLilyPadShape,ladderShape("east",0)};
@@ -1844,15 +1867,15 @@ void testCoarseContactFacesRestored() {
     constexpr auto lower = std::uint8_t{0x04};
     constexpr auto upper = std::uint8_t{0x48};
     setStone(2, 2, 2, lower);
-    setStone(3, 2, 2, lower); // 对照原来的相接半砖网格。
+    setStone(3, 2, 2, lower);
     setStone(2, 2, 6, 0);
-    setStone(3, 2, 6, lower); // Half-covered cliff: retain the full-height wall.
+    setStone(3, 2, 6, lower);
     setStone(2, 2, 10, lower);
-    setStone(2, 3, 10, lower); // A gap remains; the facing horizontal faces are not touching.
+    setStone(2, 3, 10, lower);
     setStone(2, 2, 13, upper);
-    setStone(2, 3, 13, lower); // Upper + lower slab touch at the cell plane.
+    setStone(2, 3, 13, lower);
     setStone(15, 2, 2, lower);
-    setStone(16, 2, 2, lower); // Across a child octant: no new culling.
+    setStone(16, 2, 2, lower);
     setStone(2, 2, 17, lower);
     setStone(3, 2, 17, lower);
     node.voxels[voxelIndex(3, 2, 17)].extraMaterialId = 2;
@@ -1892,7 +1915,6 @@ void testCoarseContactFacesRestored() {
     check(hasFace(fine, opaque, 2, 2, 2, FaceDir::PosX) && hasFace(fine, opaque, 3, 2, 2, FaceDir::NegX),
           "leaf meshing is unchanged");
 
-    // The live path uses palette-compressed cells, including the incomplete-coverage bit.
     VoxelNode packed;
     packed.key = coarse.key;
     packed.materialPalette.push_back("minecraft:stone");
@@ -1913,8 +1935,6 @@ void testCoarseContactFacesRestored() {
           hasFace(compressed, opaque, 2, 2, 6, FaceDir::PosX) && hasFace(compressed, opaque, 3, 2, 6, FaceDir::NegX),
           "packed coarse slabs retain contact faces with or without partial coverage");
 
-    // 面八分区遗漏会让粗页谎称没有覆盖（重复绘制），误标则让它挡住细页（露空）。
-    // 这里只用整数格坐标推导“该面所在子区”，与生产端按扩展顶点算出的掩码独立。
     const auto minimumOctant = [](const NodeQuadMesh& mesh) {
         unsigned mask = 0;
         for (const auto& channel : mesh.channels) {
@@ -1930,7 +1950,7 @@ void testCoarseContactFacesRestored() {
           "A coarse page must mark every octant that its own quads occupy");
     check(coarse.faceOctants != 0xff, "Local coarse geometry must not claim the whole node");
     check(fine.faceOctants == 0, "Leaf pages carry no sub-octant coverage");
-    // 逐簇绘制的前提：每个四边形恰好落在一个簇里，区间首尾相接、覆盖整个通道。
+
     for (std::size_t channel = 0; channel < coarse.channels.size(); ++channel) {
         const auto& starts = coarse.octantQuadStarts[channel];
         check(starts[0] == 0 && starts[8] == coarse.channels[channel].size(),
@@ -1949,7 +1969,7 @@ void testCoarseContactFacesRestored() {
     check(leafQuads == 0, "叶页不参与簇划分");
 }
 
-} // namespace
+}
 
 static void testLayerCoverageAndWaterDepth() {
     using namespace horizon::lod::v2;

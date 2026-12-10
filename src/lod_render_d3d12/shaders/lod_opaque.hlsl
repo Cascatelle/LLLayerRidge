@@ -43,19 +43,18 @@ VertexOutput VSMain(VertexInput input) {
     uint packed = uint(input.positionAndLight.w);
     local.y += float((packed >> 9u) & 7u) / 8.0 + float((packed >> 12u) & 1u) / 16.0;
     local.xz += float2((input.faceTexture >> 20u) & 15u, (input.faceTexture >> 24u) & 15u) / 16.0;
-    // Negative markers store real block coordinates for details on a coarse tile.
+
     if (input.normal.w >= 0.0) local.xz *= originAndScale.w;
     const bool modelUv = (input.faceTexture & (1u << 31)) != 0;
-    // Tile origins align to whole blocks. Preserve the pack texel size at every LOD.
+
     output.voxelPosition = modelUv ? float3(input.color.rg,0.0) : local;
-    // A shifted crossed sprite still covers one full texture period.
+
     if (!modelUv && abs(input.normal.x) > 0.5 && abs(input.normal.z) > 0.5)
         output.voxelPosition.x = floor(local.x);
     output.relativePosition = local + originAndScale.xyz;
     output.position = mul(float4(output.relativePosition, 1.0), viewProjection);
     output.detailClip = 1.0;
-    // Bedrock's distant chunk mesh omits wheat, even through a spyglass. The model's
-    // unused blue channel identifies its 16-block section within the LOD0 tile.
+
     if (modelUv && input.color.b < 3.5 / 255.0) {
         uint section = (uint)round(input.color.b * 255.0);
         float3 center = float3(8u + 16u*(section & 1u), local.y, 8u + 16u*(section >> 1u)) + originAndScale.xyz;
@@ -63,15 +62,13 @@ VertexOutput VSMain(VertexInput input) {
     }
     const bool beam = input.normal.w < -0.75;
     if (beam) {
-        // Once the half-block halo is subpixel, keep it about one pixel wide.
-        // The same projection drives the spyglass so zoom restores the true width.
+
         float spread = max(1.0, 2.4 * beamPixelScale * abs(output.position.w));
         float2 offset = frac(local.xz) - 0.5;
         output.relativePosition.xz += offset * (spread - 1.0);
         output.position = mul(float4(output.relativePosition, 1.0), viewProjection);
     }
-    // A filtered grating drawn over its own water occupies the same voxel face.
-    // Resolve that depth tie in reverse Z without moving the underlying water.
+
     if ((input.faceTexture & (1u << 19u)) && !modelUv && output.position.z > 0.0)
         output.position.z *= 1.000002;
     output.normal = input.normal.xyz;
@@ -100,7 +97,6 @@ float3 toSrgb(float3 value) {
     return select(value <= 0.0031308, value * 12.92, 1.055 * pow(value, 1.0 / 2.4) - 0.055);
 }
 
-// Each atlas face has two header words followed by all five mip levels.
 static const uint faceStride = 343u;
 float4 faceTexel(uint face, int2 pixel, uint level) {
     uint width = 16u >> level;
@@ -159,15 +155,14 @@ float4 sampleAlbedo(VertexOutput input) {
     uint turns = input.faceTexture >> 29u;
     if (turns & 1u) uv = float2(uv.y, -uv.x);
     if (turns & 2u) uv = -uv;
-    // Derivatives before wrapping keep the filter stable at block and greedy-quad boundaries.
+
     float2 dx = ddx(uv) * 16.0, dy = ddy(uv) * 16.0;
     float2 major = dot(dx,dx) > dot(dy,dy) ? dx : dy;
     float footprint = max(1.0, length(major));
     float minor = max(1.0, abs(dx.x * dy.y - dx.y * dy.x) / footprint);
     uint taps = uint(clamp(ceil(footprint / minor), 1.0, 4.0));
     float mip = clamp(log2(max(minor, footprint / float(taps))), 0.0, 4.0);
-    // Keep a fractional mip of headroom for stone grain on minifying terrain;
-    // the anisotropic footprint and trilinear transition still filter grazing surfaces.
+
     bool blendTexture = (input.faceTexture & (1u << 19u)) != 0u;
     bool cutout = (input.faceTexture & (1u << 18u)) != 0u;
     if (!input.isWater && !modelUv && !blendTexture && !cutout) mip = max(0.0, mip - 0.72 * smoothstep(1.3,3.5,footprint));
@@ -175,7 +170,7 @@ float4 sampleAlbedo(VertexOutput input) {
     if (face != 0u) {
         const uint header = (face - 1u) * faceStride * 4u;
         const uint dense = cutout ? faceAtlas.Load(header + 4u) : 0u;
-        // The native Fancy renderer still shows leaf holes at 9 chunks and is solid at 10.
+
         float denseWeight = dense ? smoothstep(144.0, 160.0, length(input.relativePosition)) : 0.0;
         uint denseOffset = dense ? dense - face : 0u;
         uint second = face;
@@ -207,7 +202,7 @@ float4 sampleAlbedo(VertexOutput input) {
         texel /= float(taps);
         bool maskedTint = (input.faceTexture & (1u << 17u)) != 0u;
         albedo.rgb = texel.rgb * lerp(1.0, input.color.rgb, maskedTint ? texel.a : 1.0);
-        // Alpha follows the same pixel footprint and animation frame as the visible face.
+
         if (cutout) clip(texel.a - (dense ? 0.45 : 0.35));
         if (input.faceTexture & (1u << 19u)) albedo.a *= texel.a;
     }
@@ -215,7 +210,6 @@ float4 sampleAlbedo(VertexOutput input) {
     return albedo;
 }
 
-// Exact integer fields fit the 24-bit significand of an RGBA32F surface.
 float4 PSShaderpack(VertexOutput input) : SV_Target0 {
     float4 albedo = sampleAlbedo(input);
     if (input.isWater) discard;
@@ -233,7 +227,6 @@ float4 PSShaderpack(VertexOutput input) : SV_Target0 {
         (uint(round(saturate(input.occlusion) * 255.0)) << 16), input.viewDepth);
 }
 
-// Only blue is written. The bottom's color, lighting and distance survive the water pass.
 float4 PSShaderpackWater(VertexOutput input) : SV_Target0 {
     if (!input.isWater) discard;
     float3 tint = saturate(toSrgb(input.color.rgb));
@@ -254,7 +247,7 @@ TerrainOutput PSMain(VertexOutput input) {
                       max(input.normal.y, 0.0) + max(-input.normal.y, 0.0) * 0.55;
     float hemi = 0.5 + 0.5 * input.normal.y;
     float3 sky = lerp(float3(0.48,0.52,0.60), float3(0.60,0.64,0.70), hemi);
-    // Crossed sprites receive the same skylight on both sides of a blade.
+
     if (crossedPlant) { direction = 1.0; sky = float3(0.60,0.64,0.70); sun = saturate(sunDirection.y); }
     float3 daylight = input.light.x * sunAndSkyLight.w *
         (sky + float3(0.33,0.30,0.25) * sun * step(0.0, sunDirection.y));
@@ -268,14 +261,13 @@ TerrainOutput PSMain(VertexOutput input) {
     float3 blockLight = lamp * lerp(float3(0.92,0.68,0.43),float3(1.02,0.87,0.66),classicNight);
     if (!input.isWater) blockLight *= 1.0 + 0.24 * classicNight * (1.0 - input.light.y * input.light.y);
     float3 moonTint = lerp(1.0, float3(0.82,0.92,1.38), night);
-    // Match Classic's SDR night light on sky-lit terrain. Keep block light,
-    // underground ambient and the deferred renderer on their own light curves.
+
     float skyGain = fogEndPadding.z > 0.0 ? 1.0 + 2.0 * night * input.light.x : 1.0;
     skyGain = lerp(skyGain,1.0,classicNight * saturate(input.submerged / 7.0));
     float3 skyLight = daylight * moonTint * skyGain;
     float3 direct = lerp(max(skyLight,blockLight),skyLight + blockLight * (1.0 - saturate(skyLight)),classicNight);
     float3 lighting = direction * (moonTint * fogEndPadding.y * skyGain + direct);
-    if (input.occlusion < 0.0) lighting = 1.0; // Unlit beacon beam.
+    if (input.occlusion < 0.0) lighting = 1.0;
     else if (!input.isWater) lighting *= 1.0 - 0.58 * input.occlusion;
     float fogRange = saturate((length(input.relativePosition) - fogColorStart.w) /
                          max(fogEndPadding.x - fogColorStart.w, 0.001));
@@ -283,8 +275,7 @@ TerrainOutput PSMain(VertexOutput input) {
     float cosine = saturate(dot(input.normal, -input.relativePosition / max(length(input.relativePosition),0.001)));
     float fresnel = input.isWater ? 0.02 + 0.98 * pow(1.0 - cosine, 5.0) : 0.0;
     float3 surface = albedo.rgb * lighting;
-    // The Classic lightmap modulates display-space color. On open ground its
-    // midnight/noon ratio is linear in the user's brightness setting.
+
     float3 moonlightRatio = lerp(float3(0.167,0.167,0.283),float3(0.468,0.468,0.710),displayBrightness);
     if (classicNight > 0.0 && !input.isWater && input.occlusion >= 0.0) {
         float3 noonSky = (sky + float3(0.33,0.30,0.25) * (crossedPlant ? 1.0 : saturate(input.normal.y))) * 0.86;
@@ -298,29 +289,26 @@ TerrainOutput PSMain(VertexOutput input) {
     float3 weatherFog = fogColorStart.rgb;
     if (input.submerged) surface *= exp2(-float3(0.50 + 0.12 * classicDay,0.22,0.08) * input.submerged);
     if (input.isWater) {
-        // The biome value is a tint. At grazing angles the longer optical path
-        // hides the bed; blending a fixed alpha over the sky bleaches deep water.
+
         surface *= face != 0u ? float3(1.45, 0.75, 1.10) : float3(0.52, 0.27, 0.40);
         surface *= lerp(1.0, float3(1.22,1.03,1.24), night);
         float thickness = input.occlusion > 0.0 ? input.occlusion : 8.0;
-        // Snell's law bounds the length of the light path beneath a flat water
-        // surface. Even at a grazing view the refracted ray can reach submerged leaves.
+
         float refractedCosine = sqrt(1.0 - (1.0 - cosine*cosine) * (1.0 / (1.333 * 1.333)));
-        // Even one source block has a colored surface. A shallow pond
-        // must not expose the dry bed, while deeper water retains seabed detail.
+
         bool classicWater = fogEndPadding.z > 0.0;
         float opticalDepth = classicWater ? 0.21 * thickness + 1.30 * exp2(-0.36 * (thickness - 1.0)) : 0.10 * thickness;
         float transmission = pow(max(0.001, 1.0 - albedo.a), opticalDepth / refractedCosine);
         albedo.a = 1.0 - transmission;
-        // Classic blends into its more saturated native water at the near range.
+
         float farWater = fogEndPadding.z > 0 ? smoothstep(0.8, 1.8,
             length(input.relativePosition.xz) / fogEndPadding.z) : 1.0;
         if (classicWater) {
             float3 tint = lerp(float3(0.13,0.98,0.68),float3(0.20,0.98,0.70),farWater);
             surface *= tint * lerp(1.0,1.35,night);
-            // The reference night water retains a small red component even away from lamp light.
+
             surface.r += classicNight * 0.005 * surface.b;
-            // Keep local lamps visible through the biome tint at night.
+
             surface += night * albedo.rgb * direction * blockLight * (1.0 - tint);
             float3 waterGain = moonlightRatio / float3(0.3175,0.3175,0.4965);
             if (waterGain.b > 1.0) waterGain.b = lerp(1.0,waterGain.b,0.7);
@@ -335,7 +323,7 @@ TerrainOutput PSMain(VertexOutput input) {
         surface = lerp(surface, weatherFog,
                        1.0 - (1.0 - aerial) * exp2(-0.36 * fogRange));
     }
-    // Preserve emission along a distant beacon while terrain takes full fog.
+
     if (input.occlusion < 0.0) fog *= 0.55;
     float3 rgb = lerp(surface, weatherFog, fog);
     TerrainOutput output;
@@ -348,7 +336,6 @@ float4 PSOpaque(VertexOutput input) : SV_Target0 {
     return PSMain(input).color;
 }
 
-// Collect all translucent fragments in front of opaque terrain, independent of mesh order.
 struct TransparentOutput {
     float4 accumulation : SV_Target0;
     float4 coverage : SV_Target1;

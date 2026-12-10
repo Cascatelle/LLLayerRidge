@@ -1,5 +1,4 @@
-// Host simulation: run the bridge's registered callbacks on real COM objects.
-// No driver draw/submit work is timed, and no process code or vtables are patched.
+
 #pragma once
 
 namespace recording_stress {
@@ -54,7 +53,7 @@ inline void run(unsigned workers, unsigned iterations) {
     }, {}, {});
     bridge.setActive(true);
     ComPtr<Device> device;
-    // Resolve the host method addresses before the bridge observes device creation.
+
     check(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)), "stress device");
     ComPtr<ID3D12CommandAllocator> allocator;
     check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)), "stress allocator");
@@ -98,7 +97,7 @@ inline void run(unsigned workers, unsigned iterations) {
     for (auto& list : lists) {
         check(callback<&Device::CreateCommandList>(observed.Get(),12)(observed.Get(),0,D3D12_COMMAND_LIST_TYPE_DIRECT,
             allocator.Get(),nullptr,IID_PPV_ARGS(&list)), "observe list");
-        // Give each real object a separate recording lifetime on the shared allocator.
+
         check(list->Close(),"close stress list");
     }
     const auto draw = callback<&List::DrawIndexedInstanced>(seed.Get(),13);
@@ -134,4 +133,4 @@ inline void run(unsigned workers, unsigned iterations) {
     require(!stoppedWhileActive && bridge.stop() && callbacks.empty(), "Stop must wait for the active host call");
     std::cout << "P2 hooks " << workers << " " << ms << '\n';
 }
-} // namespace recording_stress
+}

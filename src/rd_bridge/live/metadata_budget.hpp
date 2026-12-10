@@ -5,8 +5,6 @@
 
 namespace horizon::rd::live {
 
-// Reclaim a batch under pressure, so a stream of temporary descriptors does
-// not turn every creation into a scan of the entire table.
 template<class Map, class CanEvict, class OnErase>
 bool makeMetadataRoom(Map& table, std::size_t limit, CanEvict canEvict, OnErase onErase) {
     if (table.size() < limit) return true;
@@ -24,4 +22,4 @@ bool makeMetadataRoom(Map& table, std::size_t limit, CanEvict canEvict, OnErase 
     return true;
 }
 
-} // namespace horizon::rd::live
+}

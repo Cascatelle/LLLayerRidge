@@ -193,7 +193,7 @@ void testCompositeSunConstants() {
     check(!c.shadowSteps && c.sunDirInView[3] == 0, "no sun below the horizon or in Nether/End");
 }
 
-} // namespace
+}
 
 int main() {
     try {

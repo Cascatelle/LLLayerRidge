@@ -1,9 +1,9 @@
 uniform mat4 gbufferProjection,gbufferProjectionInverse;
 #include "/include/horizon/layers.glsl"
 #ifdef HB_TRANSLUCENT
-/* RENDERTARGETS: 3,4,5 */
+
 #else
-/* RENDERTARGETS: 0,1,2,19,20 */
+
 layout(location=3) out float hbBackDepth;
 layout(location=4) out float hbFrontDepth;
 #endif

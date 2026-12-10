@@ -42,7 +42,7 @@ bool waterSourcesCurrent(const lod_storage::NodeStore& store, std::span<const lo
         return batch.stamp(source.key).value_or(0) == source.stamp;
     });
 }
-} // namespace
+}
 
 VoxelStream::MeshWorkers::MeshWorkers(std::shared_ptr<lod_storage::NodeStore> store, const WorldSessionConfig& config,
                                       const lod::ColorLut& colors, std::function<void()> wake)
@@ -100,6 +100,16 @@ void VoxelStream::MeshWorkers::discardQueuedOutside(const std::set<Key>& roots) 
     });
 }
 
+void VoxelStream::MeshWorkers::returnQueuedJobs(std::set<Key>& waiting) {
+    std::lock_guard lock{mutex_};
+
+    for (const auto& job : jobs_) {
+        waiting.insert(job.key);
+        inFlight.erase(job.key);
+    }
+    jobs_.clear();
+}
+
 void VoxelStream::MeshWorkers::collect() {
     std::deque<Result> results;
     {
@@ -138,9 +148,10 @@ void VoxelStream::MeshWorkers::run(std::stop_token stop) {
                     }
                 }
                 result.read = Clock::now() - readStart;
-                if (!result.page) {
+                const auto* node = result.page ? nullptr : batch.decode(job.key);
+                result.corrupt = !result.page && !node;
+                if (node) {
                     const auto meshStart = Clock::now();
-                    const auto* node = batch.decode(job.key);
                     NodeNeighbors halo;
                     if (!node->knownEmpty) {
                         for (unsigned i = 0; i < halo.faces.size(); ++i) {
@@ -174,7 +185,7 @@ void VoxelStream::MeshWorkers::run(std::stop_token stop) {
                     result.page = std::make_shared<lod_storage::MeshPage>(std::move(page));
                     result.mesh = Clock::now() - meshStart;
                 }
-                result.bytes = sizeof(lod_storage::MeshPage) + result.page->mesh.totalQuads() * sizeof(CompactQuad)
+                if (result.page) result.bytes = sizeof(lod_storage::MeshPage) + result.page->mesh.totalQuads() * sizeof(CompactQuad)
                     + result.page->styles.size() * sizeof(GpuQuadStyle) + result.page->waterSources.size() * sizeof(lod_storage::MeshSource);
             }
         } catch (...) {
@@ -224,4 +235,4 @@ void VoxelStream::MeshWorkers::writeCache(std::stop_token stop) {
     }
 }
 
-} // namespace horizon::lod_engine
+}

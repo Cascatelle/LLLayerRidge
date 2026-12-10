@@ -2,7 +2,7 @@ uniform mat4 gbufferModelViewInverse,gbufferProjection,gbufferProjectionInverse;
 uniform vec3 cameraPosition;
 uniform sampler2D depthtex0,depthtex1;
 #include "/include/horizon/layers.glsl"
-/* RENDERTARGETS: 19,20 */
+
 layout(location=0) out float opaqueDepth;
 layout(location=1) out float frontDepth;
 void main() {

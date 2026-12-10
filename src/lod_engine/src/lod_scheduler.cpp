@@ -38,7 +38,7 @@ bool insideVanilla(const lod::TileKey& key, const Camera& camera, const LoadedCh
     return true;
 }
 
-} // namespace
+}
 
 std::vector<lod::TileKey> LodScheduler::initialCover(const Camera& camera,
         std::span<const lod::TileKey> selected, const TileKeys& available) const {
@@ -75,12 +75,10 @@ std::vector<lod::TileKey> LodScheduler::select(const Camera& camera, std::uint64
     const auto radius = static_cast<double>(std::clamp(radiusChunks, 16U, 256U)) * 16.0;
     const double vanilla = std::isfinite(camera.vanillaRenderDistanceBlocks) ?
         std::max(0.0F, camera.vanillaRenderDistanceBlocks) : 0.0F;
-    // The native color buffer supplies detail in the overlap. Retain continuous
-    // depth there without forcing block-resolution meshes across a huge native radius.
+
     const auto refineDistance = (camera.continuousSurface ? std::min(vanilla, 256.0) : vanilla) + 32.0;
     const auto nearEdge = std::clamp(std::min(refineDistance, 288.0), radius / 16.0, radius * 0.65);
-    // A coarse cell should cover at most 1/256 of the picture height. The clip-space
-    // projection spans two units vertically. The existing tile budget still caps this cut.
+
     const auto focal = std::clamp(camera.verticalProjectionScale, 0.0F, 32.0F);
     const double forwardLength = std::hypot(camera.forwardX, camera.forwardZ);
     const bool directionalZoom = focal > 3.0F;
@@ -96,7 +94,7 @@ std::vector<lod::TileKey> LodScheduler::select(const Camera& camera, std::uint64
         const auto z = (key.tileZ + 0.5) * size - camera.z;
         const double halfY = (double(camera.maxY) - camera.minY) * 0.5;
         const double y = camera.minY + halfY - camera.y;
-        // Test the positive support point of the tile's vertical prism against each frustum plane.
+
         const auto intersects = [&](double nx, double ny, double nz) {
             return nx*x + ny*y + nz*z + (std::abs(nx)+std::abs(nz))*size*0.5 + std::abs(ny)*halfY >= 0;
         };
@@ -107,9 +105,10 @@ std::vector<lod::TileKey> LodScheduler::select(const Camera& camera, std::uint64
             intersects(h*fx+upX,h*fy+upY,h*fz+upZ) && intersects(h*fx-upX,h*fy-upY,h*fz-upZ);
     };
 
-    const auto visit = [&](auto&& self, lod::TileKey key) -> bool {
-        if (distanceToTile(key, camera) >= radius) return false;
-        if (!camera.continuousSurface && key.lod == 0 && insideVanilla(key, camera, loaded)) return true;
+    struct Coverage { bool missing{}, native{}; };
+    const auto visit = [&](auto&& self, lod::TileKey key) -> Coverage {
+        if (distanceToTile(key, camera) >= radius) return {};
+        if (!camera.continuousSurface && key.lod == 0 && insideVanilla(key, camera, loaded)) return {.native = true};
         const bool exists = available.contains(key);
         const auto ideal = std::ldexp(radius, static_cast<int>(key.lod) - 5);
         const auto inner = nearEdge + (ideal - radius / 16.0) * (radius - nearEdge) / (radius * 15.0 / 16.0);
@@ -121,20 +120,25 @@ std::vector<lod::TileKey> LodScheduler::select(const Camera& camera, std::uint64
         const bool refine = key.lod > 0 && (!exists || distanceToTile(key,camera,true) < refineDistance ||
             distanceToTile(key, camera) < std::max({inner, detailDistance, featureRange}));
         if (refine) {
-            bool anyChildCovered = false;
+            const auto firstChild = result.size();
+            Coverage coverage;
             for (int z = 0; z < 2; ++z) {
                 for (int x = 0; x < 2; ++x) {
                     auto child = key;
                     --child.lod;
                     child.tileX = key.tileX * 2 + x;
                     child.tileZ = key.tileZ * 2 + z;
-                    if (self(self, child)) anyChildCovered = true;
+                    const auto childCoverage = self(self, child);
+                    coverage.missing |= childCoverage.missing;
+                    coverage.native |= childCoverage.native;
                 }
             }
-            if (anyChildCovered) return true;
+
+            if (!coverage.missing || !exists || coverage.native) return coverage;
+            result.resize(firstChild);
         }
         if (exists) result.push_back(key);
-        return exists;
+        return {.missing = !exists};
     };
 
     const auto rootSize = static_cast<double>(lod::tileBlockSize(kCoarsestLod));
@@ -153,7 +157,7 @@ std::vector<lod::TileKey> LodScheduler::select(const Camera& camera, std::uint64
         return priority(a) < priority(b);
     };
     if (result.size() > limit) {
-        // Use the available parents to keep coverage before evicting by distance.
+
         TileKeys cut(result.begin(), result.end());
         for (std::uint8_t level = 1; level <= kCoarsestLod && cut.size() > limit; ++level) {
             std::unordered_map<lod::TileKey, std::vector<lod::TileKey>> groups;
@@ -166,7 +170,7 @@ std::vector<lod::TileKey> LodScheduler::select(const Camera& camera, std::uint64
             }
             std::vector<lod::TileKey> parents;
             for (const auto& [parent, children] : groups) {
-                // Do not refill vanilla-suppressed or unexplored holes when enforcing the budget.
+
                 int covered = 0;
                 for (const auto& child : children) covered += 1 << (2 * child.lod);
                 if (covered == (1 << (2 * level))) parents.push_back(parent);
@@ -184,8 +188,7 @@ std::vector<lod::TileKey> LodScheduler::select(const Camera& camera, std::uint64
     }
     std::ranges::sort(result, closer);
     if (result.size() > limit) result.resize(limit);
-    // Balance mixed edges when the cache and budget can represent a complete
-    // replacement. A missing child must never punch a new hole in the cut.
+
     TileKeys cut(result.begin(),result.end());
     const auto childrenOf = [](lod::TileKey parent) {
         std::array<lod::TileKey,4> children;
@@ -229,4 +232,4 @@ std::vector<lod::TileKey> LodScheduler::select(const Camera& camera, std::uint64
     return result;
 }
 
-} // namespace horizon::lod_engine
+}

@@ -11,7 +11,7 @@ import zipfile
 SOURCE_SHA256 = "717d0b7211bef3894a35b2f9632a318b3661c9f1fceed9003d35c86d0dbcc433"
 BUFFER = "shaders/Lib/Programs/Composite/Soild_FS.glsl"
 FINAL = "shaders/Lib/Programs/Final_FS.glsl"
-# Arke reads the directives as metadata even inside comments.
+
 MARKER = """/* 3LR terrain input metadata
 const int colortex15Format = RGBA32F;
 const bool colortex15Clear = true;
@@ -46,9 +46,9 @@ vec3 horizonOpaque(vec3 background, ivec2 p){
     // 末端颜色已消除抖动；只在当前前景深度为空时替换天空。
     vec2 uv = (vec2(p) + 0.5) / vec2(extent);
     ivec2 nativePixel = p;
-#ifdef TAA
+
     nativePixel = clamp(ivec2(floor((uv + 0.5 * taaJitter) * vec2(extent))), ivec2(0), extent - 1);
-#endif
+
     if (texelFetch(depthtex0, p, 0).x != 1.0 || texelFetch(depthtex0, nativePixel, 0).x != 1.0)
         return background;
 
@@ -138,7 +138,7 @@ def build_legacy(source, output):
                 raise ValueError("Missing marked input declaration")
             if b"horizonOpaque(color, texelCoord)" not in derivative.read(FINAL):
                 raise ValueError("Missing presentation-stage terrain consumer")
-        # Exclusive publication: do not overwrite a pack created by another run.
+
         os.link(temp, output)
     finally:
         temp.unlink(missing_ok=True)

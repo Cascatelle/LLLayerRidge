@@ -4,8 +4,6 @@
 
 namespace horizon::render::v2 {
 
-// Row-vector Translate(currentEye - previousEye) * previousViewProjection.
-// Subtract in double precision before converting large world coordinates to float.
 inline Matrix4 historyProjection(Matrix4 previous, const std::array<double,3>& currentEye,
                                  const std::array<double,3>& previousEye) {
     for (unsigned col = 0; col < 4; ++col)
@@ -14,4 +12,4 @@ inline Matrix4 historyProjection(Matrix4 previous, const std::array<double,3>& c
     return previous;
 }
 
-} // namespace horizon::render::v2
+}

@@ -9,7 +9,6 @@
 
 namespace horizon::lod_storage {
 
-// One open handle per cache file. Reads and writes on this handle are thread safe.
 class NodeStore {
     struct DecodedCache;
   public:
@@ -20,9 +19,9 @@ class NodeStore {
     ~NodeStore();
     NodeStore(const NodeStore&) = delete;
     NodeStore& operator=(const NodeStore&) = delete;
+
     [[nodiscard]] std::optional<VoxelNode> get(NodeKey key) const;
 
-    // 自持压缩快照，查网格缓存时不占用读事务。单线程使用，节点指针由批次持有。
     class ReadBatch {
       public:
         ReadBatch(ReadBatch&&) noexcept = default;
@@ -36,6 +35,7 @@ class NodeStore {
             std::optional<std::vector<std::uint8_t>> compressed;
             mutable std::optional<std::uint64_t> stamp;
             std::shared_ptr<const VoxelNode> node;
+            bool corrupt{};
         };
         ReadBatch() = default;
         std::shared_ptr<DecodedCache> cache_;
@@ -49,7 +49,7 @@ class NodeStore {
     struct DimensionSummary {
         std::uint64_t fileBytes{}, leaves{}, nodes{};
     };
-    // Counts are scoped to the dimension; fileBytes is the shared world node database.
+
     [[nodiscard]] DimensionSummary summary(std::uint64_t world, int dimension) const;
     void rebuildCoarseLevels(std::uint64_t world, int dimension);
     void clearDimension(std::uint64_t world, int dimension);
@@ -62,9 +62,8 @@ class NodeStore {
     std::uint64_t identify(const CacheIdentity& identity, std::uint64_t defaultWorld);
     void backupTo(const std::filesystem::path& newFile) const;
     [[nodiscard]] bool generated(std::uint64_t world, int dim, int chunkX, int chunkZ) const;
-    // All leaves, affected ancestors and generated-column markers commit atomically.
-    // Only sections with data participate. Returned keys can invalidate resident meshes.
-    using BoundaryMasks = std::map<NodeKey,std::uint16_t>; // W/E/D/U/N/S, then four horizontal corners.
+
+    using BoundaryMasks = std::map<NodeKey,std::uint16_t>;
     void flush();
     std::vector<NodeKey> ingest(std::uint64_t world, int dim, std::span<const lod::SubChunkSnapshot* const> sections,
                                 std::span<const std::array<int, 2>> generatedColumns = {},
@@ -75,4 +74,4 @@ class NodeStore {
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace horizon::lod_storage
+}

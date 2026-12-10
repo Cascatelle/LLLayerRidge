@@ -4,14 +4,14 @@
     "name": "3LR Pause Settings",
     "description": "Adds native 3LR settings to the in-world pause menu.",
     "uuid": "eec2b280-7c87-4f77-9c88-82a33f5387ed",
-    "version": [1, 0, 0],
+    "version": [1, 0, 3],
     "min_engine_version": [1, 26, 60]
   },
   "modules": [
     {
       "type": "resources",
       "uuid": "aee8a166-4f86-4995-95ac-28931845f6d3",
-      "version": [1, 0, 0]
+      "version": [1, 0, 3]
     }
   ]
 }

@@ -20,4 +20,4 @@ std::map<std::string, PackBlock> bakePackBlocks(std::span<const std::filesystem:
                                                 std::span<const std::filesystem::path> behaviors,
                                                 const ModelSource& source, const StoreBaked& store,
                                                 const ResolveModel& resolve, ColorLut::Emissions& emissions);
-} // namespace horizon::lod::detail
+}

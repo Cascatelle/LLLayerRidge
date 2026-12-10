@@ -17,8 +17,6 @@ public:
     LodRendererD3D12(const LodRendererD3D12&) = delete;
     LodRendererD3D12& operator=(const LodRendererD3D12&) = delete;
 
-    // Record, execute and signal in order on one direct queue. Fence values are monotonic.
-    // Wait for the last submission before destroying this renderer.
     void uploadTile(ID3D12GraphicsCommandList* list, const lod::TileKey& key, const lod::TileMesh& mesh,
                     std::uint64_t submissionFence);
     void removeTile(const lod::TileKey& key);
@@ -29,9 +27,6 @@ public:
     bool releaseWorldResources(std::uint64_t completedFence) noexcept;
     void collectCompleted(std::uint64_t completedFence);
 
-    // Host RTV is in RENDER_TARGET. Input depth is in PIXEL_SHADER_RESOURCE for an SRV
-    // or DEPTH_WRITE for a Standard-Z hardware DSV. Report completed fences before reusing SRV slots.
-    // A pass-owned list or a host rebinding callback is required. The caller submits the list.
     void recordLodPass(ID3D12GraphicsCommandList* list, const FrameViewContext& view,
                        const HostFrameAttachments& attachments);
 
@@ -40,4 +35,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace horizon::render
+}

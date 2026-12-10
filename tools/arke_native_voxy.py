@@ -35,8 +35,8 @@ def move_resources(source):
 
 
 def custom_ids(properties):
-    # Modern branch first in both pinned files. BSL's general materials intentionally
-    # share one ID; its Voxy shader interprets customId / 100.
+
+
     names = {}
     for row in re.finditer(r"(?m)^block\.(\d+)\s*=\s*([^\n]*)", properties.replace("\\\n", " ")):
         for name in row[2].split():
@@ -47,7 +47,7 @@ def custom_ids(properties):
                        EMISSIVE="glowstone", SNOW="snow_block")
     specific = {9:"sandstone",27:"copper_block",28:"lightning_rod",32:"sea_lantern",
                 38:"redstone_torch",40:"magma_block",43:"soul_torch",62:"nether_portal"}
-    # BSL leaves lightning rods in the same regular-material class as the copper block.
+
     names.setdefault("lightning_rod", names["copper_block"])
     lines = ["uint hbCustomId(uint id) {", "    switch (id) {"]
     for id_, name in sorted({**specific, **{81+i:c+"_stained_glass" for i,c in enumerate(colors)}}.items()):
@@ -59,9 +59,9 @@ def custom_ids(properties):
 
 
 def bindings_for_program(native, targets):
-    # Iris normally injects the uniform list in voxy.json into these fragments.
-    # Use the pack's own GLSL declarations for their types, including option uniforms.
-    types = {"cloudHeight":"float"}  # Complementary declares an initializer.
+
+
+    types = {"cloudHeight":"float"}
     for name, shader in native.items():
         if name.startswith(("lib/", "program/")) and name.endswith(".glsl"):
             for typ, variables in UNIFORMS.findall(shader):
@@ -87,7 +87,7 @@ def native_fragment(native, kind, water):
     tag = "translucent" if water else "opaque"
     shader = native[f"program/voxy_{tag}.glsl"]
     shader = re.sub(r"(?m)^mat4 gbuffer\w+ = vx\w+;\n", "", shader)
-    # Pass the exported smooth normal and direct view position to the native material function.
+
     start = shader.index("switch (uint(parameters.face)")
     end = shader.index("}", shader.index("normal = -normal;", start)) + 1
     shader = shader[:start] + "normal = parameters.normal;" + shader[end:]
@@ -112,7 +112,7 @@ def native_fragment(native, kind, water):
             line = "\n#ifdef MCBL_SS\n    "+line+"\n#endif\n"
         copy.append(line)
     if kind == "bsl" and water:
-        # deferred1 un-premultiplies colortex16 before blending it over the opaque scene.
+
         blend = "gbufferData0.rgb *= gbufferData0.a;"
         shader = once(shader,"vlAlbedo = sqrt(albedo.rgb);", """vec4 fog = GetWaterFog(vec3(0,0,parameters.thickness), albedo.rgb);
             albedo.rgb = mix(albedo.rgb, fog.rgb, fog.a);
@@ -138,8 +138,8 @@ def native_fragment(native, kind, water):
 
 
 def post_program(source):
-    # Keep nested DH/option arms intact when specializing '#elif defined VOXY'.
-    # Express elif as nested ifs for runtime_variants' binary conditional parser.
+
+
     lines, nesting = [], []
     for line in source.splitlines(True):
         m = re.match(r"^(\s*)#\s*(if|ifdef|ifndef|elif|endif)\b(.*)",line)
@@ -194,8 +194,8 @@ def adapt(native, kind):
     for water, tag in ((False,"opaque"),(True,"translucent")):
         changes[PREFIX+tag+".glsl"] = native_fragment(files, kind, water)
     if kind == "complementary":
-        # The native fog pass uses renderDistance even for sky/LOD pixels. Using the
-        # five-chunk host far plane here erases the entire exported opaque surface.
+
+
         common = "lib/common.glsl"
         changes[common] = once(files[common],"float renderDistance = far;",
             "#ifdef HB_NATIVE_POST\nfloat renderDistance = hbActive() ? max(far,hbRadius()) : far;\n#else\nfloat renderDistance = far;\n#endif")
@@ -212,14 +212,14 @@ def adapt(native, kind):
                 header += "/*\n"+FORMATS+"*/\n"
             if include in ("opaque","translucent"):
                 header += "#define VOXY\n"
-                # Use the original dimension and material switches.
+
                 prologue = files[f"{dim}/voxy_{include}.glsl"].split("#include")[0]
                 header += prologue
                 if include == "translucent":
                     header += "#define HB_TRANSLUCENT\n"
             changes[f"{dim}/{slot}.vsh"] = VERTEX
             changes[f"{dim}/{slot}.fsh"] = header+f'#include "/{PREFIX}{include}.glsl"\n'
-    # Native deferred lighting, AO, clouds and reflection resolve consume the virtual depths.
+
     stages = ("deferred","deferred1") if kind == "bsl" else ("deferred1",)
     for stage in stages:
         n = f"program/{stage}.glsl"
@@ -228,8 +228,8 @@ def adapt(native, kind):
         s = s.replace("float vxNear = 16.0;", "float vxNear = 1.0;").replace("float vxFar = 48000.0;","float vxFar = max(2.0,hbRadius());")
         s = s.replace("float farLod = 16*20, nearLod = 4;", "float farLod = max(2.0,hbRadius()), nearLod = 1.0;")
         if kind == "complementary":
-            # Arke reads the last enabled target declaration at compile time. The
-            # stock half of runtime_variants must not drop Voxy's two history outputs.
+
+
             s = re.sub(r"/\*\s*(?:DRAWBUFFERS|RENDERTARGETS)\s*:[^*]+\*/","",s)
             s += "\n"+asset("complementary_targets.glsl")
         changes[PREFIX+stage+".glsl"] = s

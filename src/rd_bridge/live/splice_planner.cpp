@@ -53,19 +53,20 @@ bool swapColor(const SubmissionSummary& sub, const Attachment& a) {
 std::optional<D3D12_RESOURCE_STATES> stateAt(
     const SubmissionSummary& sub, std::size_t before, const Attachment& a, D3D12_RESOURCE_STATES fallback) {
     while (before != 0) {
-        if (const auto* list = sub.lists[--before]) {
-            const auto found = list->endStates.find(a.identity);
-            if (found != list->endStates.end()) return found->second;
-        }
+        const auto* list = sub.lists[--before];
+        if (!list || !list->complete) return std::nullopt;
+        const auto found = list->endStates.find(a.identity);
+        if (found != list->endStates.end()) return found->second;
     }
     return fallback;
 }
 
-std::optional<SplicePlan> makePlan(const SubmissionSummary& sub, std::size_t before, RenderMode mode,
+std::optional<SplicePlan> makePlan(const SubmissionSummary& sub, std::size_t before, std::size_t completePrefix, RenderMode mode,
     const Attachment& color, const Attachment& depth, bool hardware, D3D12_RESOURCE_STATES defaultDepth,
     std::shared_ptr<const CameraState> depthCamera) {
-    if (before == 0 || (sub.lists[before - 1] && sub.lists[before - 1]->suspendsRenderPass) ||
-        (before < sub.lists.size() && sub.lists[before] && sub.lists[before]->resumesRenderPass)) return {};
+    if (before == 0 || before > completePrefix ||
+        sub.lists[before - 1]->suspendsRenderPass || (before < sub.lists.size() &&
+        (!sub.lists[before] || !sub.lists[before]->complete || sub.lists[before]->resumesRenderPass))) return {};
     const auto colorState = stateAt(sub, before, color, kRenderTarget);
     const auto depthState = stateAt(sub, before, depth, defaultDepth);
     if (colorState != kRenderTarget || !depthState) return {};
@@ -83,7 +84,7 @@ struct ArkeMatch {
     std::optional<SplicePlan> plan;
 };
 
-ArkeMatch arkePlan(const SubmissionSummary& sub, UINT w, UINT h, bool allowComposite, SplicePlannerScratch& scratch) {
+ArkeMatch arkePlan(const SubmissionSummary& sub, std::size_t completePrefix, UINT w, UINT h, bool allowComposite, SplicePlannerScratch& scratch) {
     auto& depthCameras = scratch.depthCameras;
     depthCameras.clear();
     for (std::size_t i = 0; i < sub.lists.size(); ++i) {
@@ -113,7 +114,7 @@ ArkeMatch arkePlan(const SubmissionSummary& sub, UINT w, UINT h, bool allowCompo
         const auto& backBuffer = lastDraw->colors[0];
         if (!hostColor(backBuffer, w, h) || backBuffer.samples != 1 || !swapColor(sub, backBuffer)) continue;
         const auto depthCamera = depthCameras.find(depth->identity);
-        auto plan = makePlan(sub, i + 1, RenderMode::ArkeShaderpack, backBuffer, *depth, false, kDepthWrite,
+        auto plan = makePlan(sub, i + 1, completePrefix, RenderMode::ArkeShaderpack, backBuffer, *depth, false, kDepthWrite,
                              depthCamera == depthCameras.end() ? nullptr : depthCamera->second);
         if (!plan) continue;
         const auto& trans = list->shaderpackTranslucent;
@@ -127,7 +128,7 @@ ArkeMatch arkePlan(const SubmissionSummary& sub, UINT w, UINT h, bool allowCompo
             input->format == DXGI_FORMAT_R32G32B32A32_FLOAT && input->viewFormat == input->format &&
             input->samples == 1 && input->shaderReadable && !list->resumesRenderPass &&
             (i == 0 || !sub.lists[i-1] || !sub.lists[i-1]->suspendsRenderPass)) {
-            plan->insertBeforeIndex = i; // Produce this frame before Arke consumes its marked input.
+            plan->insertBeforeIndex = i;
             plan->colorTarget = *input;
             plan->outputSrgbEncode = false;
             return {true, std::move(plan)};
@@ -144,7 +145,7 @@ ArkeMatch arkePlan(const SubmissionSummary& sub, UINT w, UINT h, bool allowCompo
     return {};
 }
 
-std::optional<SplicePlan> deferredPlan(const SubmissionSummary& sub, UINT w, UINT h, SplicePlannerScratch& scratch) {
+std::optional<SplicePlan> deferredPlan(const SubmissionSummary& sub, std::size_t completePrefix, UINT w, UINT h, SplicePlannerScratch& scratch) {
     auto& gbufferDepths = scratch.gbufferDepths;
     gbufferDepths.clear();
     const Attachment* color{};
@@ -158,8 +159,7 @@ std::optional<SplicePlan> deferredPlan(const SubmissionSummary& sub, UINT w, UIN
                 if (pass.clearDepth) gbufferDepths.erase(pass.depth.identity);
                 if (!pass.draws) continue;
                 const auto rw = pass.depth.width, rh = pass.depth.height;
-                // Deferred passes precede upscaling. Match their internal
-                // extent and allow the few pixels of alignment used by TAA.
+
                 const bool sceneSize = rw <= w && rh <= h && rw >= (w+3)/4 && rh >= (h+3)/4 &&
                     std::abs(static_cast<double>(rw)*h-static_cast<double>(rh)*w) <= 16.0*std::max(w,h);
                 if (sceneSize && !pass.depth.depthReadOnly && srvDepth(pass.depth, rw, rh) &&
@@ -172,7 +172,7 @@ std::optional<SplicePlan> deferredPlan(const SubmissionSummary& sub, UINT w, UIN
                     if (skyEnd || !hdr(pass.colors[0],gbuffer->second->depth.width,gbuffer->second->depth.height)) continue;
                     color = &pass.colors[0];
                     depthPass = gbuffer->second;
-                    if (auto candidate = makePlan(sub, i + 1, RenderMode::VanillaDeferredHdr,
+                    if (auto candidate = makePlan(sub, i + 1, completePrefix, RenderMode::VanillaDeferredHdr,
                             *color, depthPass->depth, false, kDepthWrite, depthPass->camera)) fallback = candidate;
                 } else if (color && pass.colors[0].identity == color->identity && !pass.hasDepthBinding) {
                     skyDraw = true;
@@ -188,16 +188,13 @@ std::optional<SplicePlan> deferredPlan(const SubmissionSummary& sub, UINT w, UIN
         }
     }
     if (skyEnd) {
-        if (auto plan = makePlan(sub, *skyEnd, RenderMode::VanillaDeferredHdr, *color, depthPass->depth, false,
+        if (auto plan = makePlan(sub, *skyEnd, completePrefix, RenderMode::VanillaDeferredHdr, *color, depthPass->depth, false,
                                  kDepthWrite, depthPass->camera)) return plan;
     }
     return fallback;
 }
 
-// The DXR world has a rasterized primary-visibility depth prepass. Its D32 depth
-// survives ray dispatch, bloom and the scene resolve. The later D24 surface is
-// for the fullscreen resolve and UI, and must never be used for world occlusion.
-std::optional<SplicePlan> rayTracedPlan(const SubmissionSummary& sub, UINT w, UINT h) {
+std::optional<SplicePlan> rayTracedPlan(const SubmissionSummary& sub, std::size_t completePrefix, UINT w, UINT h) {
     const PassSummary* world{};
     std::uint64_t clearedDepth{};
     std::uint64_t resolvedColor{};
@@ -234,9 +231,9 @@ std::optional<SplicePlan> rayTracedPlan(const SubmissionSummary& sub, UINT w, UI
             if (hdrResolved && hostColor(color, w, h) && color.identity != resolvedColor &&
                 fullSize(depth, w, h) && depth.viewFormat == DXGI_FORMAT_D24_UNORM_S8_UINT &&
                 (!color.swapChainIndex || swapColor(sub, color))) {
-                // Require the scene resolve to occupy its own list, before the HUD.
+
                 if (sub.lists[i]->passes.size() != 1) return {};
-                return makePlan(sub, i + 1, RenderMode::VanillaRayTracedComposite, color,
+                return makePlan(sub, i + 1, completePrefix, RenderMode::VanillaRayTracedComposite, color,
                     world->depth, false, kDepthWrite, world->camera);
             }
         }
@@ -244,7 +241,7 @@ std::optional<SplicePlan> rayTracedPlan(const SubmissionSummary& sub, UINT w, UI
     return {};
 }
 
-std::optional<SplicePlan> classicPlan(const SubmissionSummary& sub, UINT w, UINT h, SplicePlannerScratch& scratch) {
+std::optional<SplicePlan> classicPlan(const SubmissionSummary& sub, std::size_t completePrefix, UINT w, UINT h, SplicePlannerScratch& scratch) {
     auto& scenes = scratch.scenes;
     auto& sceneStart = scratch.sceneStart;
     scenes.clear();
@@ -258,12 +255,11 @@ std::optional<SplicePlan> classicPlan(const SubmissionSummary& sub, UINT w, UINT
                 if (*pass.clearDepth >= 1.0F - 1e-6F) {
                     for (const auto& [key, scene] : scenes) {
                         if (key.first != depth.identity || scene.lastList == i) continue;
-                        // A sky-only frame can have just one to three scene draws. Its two
-                        // depth clears still bracket a full-size world pass before the hand.
+
                         if (scene.count < 4 && sceneStart.find(depth.identity) == sceneStart.end()) continue;
                         const bool hardware = !srvDepth(*scene.depth, w, h);
                         if (hardware || srvDepth(*scene.depth, w, h)) {
-                            if (auto plan = makePlan(sub, i, RenderMode::VanillaClassicDx12,
+                            if (auto plan = makePlan(sub, i, completePrefix, RenderMode::VanillaClassicDx12,
                                     *scene.color, *scene.depth, hardware, kDepthWrite, scene.camera)) return plan;
                         }
                     }
@@ -285,32 +281,37 @@ std::optional<SplicePlan> classicPlan(const SubmissionSummary& sub, UINT w, UINT
     return {};
 }
 
-} // namespace
+}
 
 std::optional<SplicePlan> planSplice(const SubmissionSummary& sub, UINT swapW, UINT swapH, bool allowLegacyComposite,
                                      bool allowArkeComposite, bool rayTraced, SplicePlannerScratch* reusable) {
     SplicePlannerScratch local;
     auto& scratch = reusable ? *reusable : local;
-    if (!swapW || !swapH || std::ranges::any_of(sub.lists, [](const auto* list) {
-            return list && !list->complete;
-        })) return {};
+    if (!swapW || !swapH) return {};
     bool possibleArke = false, possibleDeferred = false;
-    for (const auto* list : sub.lists) if (list) {
+
+    auto completePrefix = sub.lists.size();
+    for (std::size_t i = 0; i < sub.lists.size(); ++i) {
+        const auto* list = sub.lists[i];
+        if (!list || !list->complete) completePrefix = std::min(completePrefix, i);
+        if (!list) continue;
         for (const auto& pass : list->passes) {
             possibleArke |= pass.depth.name == AttachmentName::Depthtex0;
             possibleDeferred |= pass.draws && pass.colorCount >= 2;
         }
     }
     if (possibleArke) {
-        auto arke = arkePlan(sub, swapW, swapH, allowArkeComposite, scratch);
+
+        if (completePrefix != sub.lists.size()) return {};
+        auto arke = arkePlan(sub, completePrefix, swapW, swapH, allowArkeComposite, scratch);
         if (arke.recognized) return std::move(arke.plan);
     }
     if (!allowLegacyComposite) return {};
-    if (rayTraced) return rayTracedPlan(sub, swapW, swapH);
+    if (rayTraced) return rayTracedPlan(sub, completePrefix, swapW, swapH);
     if (possibleDeferred) {
-        if (auto plan = deferredPlan(sub, swapW, swapH, scratch)) return plan;
+        if (auto plan = deferredPlan(sub, completePrefix, swapW, swapH, scratch)) return plan;
     }
-    return classicPlan(sub, swapW, swapH, scratch);
+    return classicPlan(sub, completePrefix, swapW, swapH, scratch);
 }
 
-} // namespace horizon::rd::live
+}

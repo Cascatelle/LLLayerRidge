@@ -6,13 +6,11 @@
 
 namespace horizon::lod::detail {
 
-// Bedrock 1.26.60 vanilla biome climate and client appearance. Names sharing
-// a climate include legacy Bedrock save IDs and their modern equivalents.
 struct BiomeClimate {
     std::string_view names;
     float temperature, downfall;
-    std::array<unsigned,3> fallback; // sRGB grass, foliage and dry foliage
-    std::array<std::string_view,3> maps; // Empty for a fixed client color.
+    std::array<unsigned,3> fallback;
+    std::array<std::string_view,3> maps;
     bool shadedGrass{};
 };
 inline constexpr BiomeClimate biomeClimates[] = {
@@ -99,7 +97,7 @@ inline std::size_t biomeClimateIndex(std::string_view name) {
         return result;
     }();
     const auto it = indices.find(name);
-    return it == indices.end() ? 0 : it->second; // Unknown biome uses plains.
+    return it == indices.end() ? 0 : it->second;
 }
 
-} // namespace horizon::lod::detail
+}

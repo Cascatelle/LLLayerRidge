@@ -262,7 +262,7 @@ inline Bytes uniform(std::uint8_t version, std::int8_t y, std::string_view name,
 }
 
 inline Bytes layered() {
-    Bytes data{8, 2, 6}; // 3 bits per index, 10 entries per word. Palette 1 is used at one asymmetric coordinate.
+    Bytes data{8, 2, 6};
     constexpr auto special = (1U << 8) | (3U << 4) | 2U;
     for (unsigned word = 0; word < 410; ++word) {
         little(data, word == special / 10 ? (1U << (3 * (special % 10))) : 0U);
@@ -303,17 +303,17 @@ inline void writeWorld(const fs::path& world, bool incompleteWalTail = true) {
         return key;
     };
     Bytes modern(512);
-    modern.push_back(2); // 1-bit palette. Sample at x=1,z=3,y=8 selects cherry.
+    modern.push_back(2);
     for (unsigned n=0; n<128; ++n) little(modern, std::uint32_t{n == 9 ? 1U << 24 : 0U});
     little(modern,std::uint32_t{2}); little(modern,std::uint32_t{6}); little(modern,std::uint32_t{192});
     modern.push_back(255); modern.push_back(255);
     Bytes legacy(768,1); legacy[512+3*16+1] = 21;
     saveTable(db / "000003.ldb", {
         internal(biomeKey(-1,1,43), 1, modern),
-        internal(biomeKey(2,2,43,1), 1, Bytes(513, 32)), // Truncated 16-bit section, no 2D backup.
-        internal(biomeKey(1,1,43), 1, Bytes(513,255)), // damaged modern, use valid 2D
+        internal(biomeKey(2,2,43,1), 1, Bytes(513, 32)),
+        internal(biomeKey(1,1,43), 1, Bytes(513,255)),
         internal(biomeKey(1,1,45), 1, legacy),
-        // Large non-terrain structure data shares a compressed block with terrain.
+
         internal(Bytes{'s','t','r'}, 2, Bytes(9*1024*1024,0)),
         internal(chunkKey(-1, 1, -4), 4, uniform(9, -4, "minecraft:deepslate")),
         internal(chunkKey(-1, 1, -3), 5, layered()),
@@ -328,8 +328,8 @@ inline void writeWorld(const fs::path& world, bool incompleteWalTail = true) {
         internal(chunkKey(1, 1, -1), 3, uniform(9, -1, "minecraft:sand"))
     }, 1, 2);
     Bytes manifest;
-    Bytes edit{2, 10, 9, 8}; // Current WAL 10, previous WAL 8.
-    newFile(edit, 2, 99);    // This file is removed by the next edit.
+    Bytes edit{2, 10, 9, 8};
+    newFile(edit, 2, 99);
     newFile(edit, 3, fs::file_size(db / "000003.ldb"));
     logRecord(manifest, edit);
     edit = {6, 0, 2};
@@ -344,7 +344,7 @@ inline void writeWorld(const fs::path& world, bool incompleteWalTail = true) {
     Bytes previousLog;
     logRecord(previousLog, previous);
     save(db / "000008.log", previousLog);
-    save(db / "000009.log", {0xff}); // Obsolete WAL file is not opened.
+    save(db / "000009.log", {0xff});
     Bytes batch;
     little(batch, std::uint64_t{20});
     little(batch, std::uint32_t{4});
@@ -355,8 +355,8 @@ inline void writeWorld(const fs::path& world, bool incompleteWalTail = true) {
     walPut(batch, chunkKey(1, 1, -1), uniform(9, -1, "minecraft:grass_block"));
     Bytes wal;
     logRecord(wal, batch);
-    if (incompleteWalTail) wal.push_back(0xff); // Interrupted trailing record may be ignored.
+    if (incompleteWalTail) wal.push_back(0xff);
     save(db / "000010.log", wal);
 }
 
-} // namespace horizon::tests
+}

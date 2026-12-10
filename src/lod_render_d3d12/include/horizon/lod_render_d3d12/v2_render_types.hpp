@@ -28,7 +28,7 @@ struct BudgetFeedback {
     std::uint64_t localBudgetBytes{};
     std::uint64_t localUsageBytes{};
     std::uint64_t poolTargetBytes{};
-    float errorScale{1.0F}; // > 1.0 relaxes distant subdivision under VRAM pressure
+    float errorScale{1.0F};
     bool simulated{};
     bool underPressure{};
 };
@@ -53,11 +53,11 @@ struct GpuFrameStats {
     std::int64_t worldEpoch{}, depthCameraQpc{}, latestCameraQpc{};
     std::array<double, 3> cameraPosition{};
     std::optional<std::array<std::uint32_t, 2>> selectedKeyFingerprint;
-    // dimension, LOD, x, y, z in the current world.
+
     std::optional<std::array<std::int32_t, 5>> watchedNode;
     bool watchedResident{}, watchedSelected{};
-    std::uint8_t watchedSkipReason{}; // Matches the GPU cull diagnostic codes.
-    std::array<std::uint8_t, 5> watchedChildMasks{}; // Required, ready, resident, selected direct, selected deeper.
+    std::uint8_t watchedSkipReason{};
+    std::array<std::uint8_t, 5> watchedChildMasks{};
 };
 
 struct PageMissRequest {
@@ -74,11 +74,11 @@ struct V2PassOptions {
     bool enableLodSelection{true};
     float subdividePxSq{4.0F};
     float coarsenPxSq{2.25F};
-    float maxRadiusBlocks{65536.0F}; // Up to 4096 chunks
+    float maxRadiusBlocks{65536.0F};
     bool useHostDepthForHiZ{true};
     bool compositeToHost{true};
-    float blockDetailDistance{}; // Target distance for block-sized terrain detail at the default pixel tolerance.
-    bool debugLegacyReady{}; // Standalone viewer comparison with historical captures only.
+    float blockDetailDistance{};
+    bool debugLegacyReady{};
     bool debugLegacyProjectedError{};
     bool waitForFineCoverage{};
     bool traceSelectedKeys{};
@@ -87,4 +87,4 @@ struct V2PassOptions {
     QualityOptions quality{};
 };
 
-} // namespace horizon::render::v2
+}

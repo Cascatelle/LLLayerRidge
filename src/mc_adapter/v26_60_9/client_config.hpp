@@ -19,7 +19,7 @@ struct Config {
     Config();
 
     int hotkeyVk;
-    bool enableSubChunkProbe = false; // Continuous sampling is diagnostic only.
+    bool enableSubChunkProbe = false;
     bool enableM0CaptureHotkey = false;
     bool traceNativeTerrainBuild = false;
     bool enablePixTrigger = true;
@@ -40,6 +40,9 @@ struct Config {
     bool debugLegacyProjectedError{};
     bool debugDisableCachedPrefetch{};
     bool debugDisableDemandImport{};
+    bool hudDetails{};
+    bool hudLoading{true}, hudTiming{true}, hudMemory{true}, hudRender{true};
+    bool hudSlowRefresh{};
     bool panelEnglish{};
     ui::LoadingHudPosition loadingHudPosition{ui::LoadingHudPosition::UpperLeft};
     float lodSubdividePxSq = ui::detailLevels[1].first;
@@ -47,7 +50,7 @@ struct Config {
     unsigned lodRadiusChunks = 128;
     int reloadConfigHotkeyVk;
     int toggleLodHotkeyVk;
-    std::string pocMode = "off"; // "off", "occlusion_ring", "sqlite_preview"
+    std::string pocMode = "off";
     std::string pocWorldDbPath;
     float lodNear = 1.0F;
     float lodFar = 8192.0F;
@@ -66,4 +69,4 @@ nlohmann::json panelChanges(const ui::PanelSettings& before, const ui::PanelSett
 Config loadConfig(const std::filesystem::path& path, bool reload = false);
 void saveLodSettings(const std::filesystem::path& path, const nlohmann::json& changes);
 
-} // namespace horizon::mc::v26_60_9
+}

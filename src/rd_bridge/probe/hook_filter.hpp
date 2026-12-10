@@ -28,4 +28,4 @@ bool observeHook(Predicate attachment, const Args&... args) noexcept {
     }
     return true;
 }
-} // namespace horizon::rd::probe
+}

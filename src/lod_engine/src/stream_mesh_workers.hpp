@@ -17,7 +17,7 @@ struct VoxelStream::MeshWorkers {
         Key key;
         std::shared_ptr<const lod_storage::MeshPage> page;
         std::size_t bytes{};
-        bool cacheHit{};
+        bool cacheHit{}, corrupt{};
         Clock::duration read{}, mesh{};
         Clock::time_point requested;
         std::exception_ptr error;
@@ -35,6 +35,7 @@ struct VoxelStream::MeshWorkers {
     [[nodiscard]] std::size_t jobSlots() const noexcept { return capacity_ - inFlight.size() - completed.size(); }
     void collect();
     void discardQueuedOutside(const std::set<Key>& roots);
+    void returnQueuedJobs(std::set<Key>& waiting);
 
     std::set<Key> inFlight;
     std::map<Key, Result> completed;
@@ -66,4 +67,4 @@ private:
     std::vector<std::jthread> threads_;
 };
 
-} // namespace horizon::lod_engine
+}

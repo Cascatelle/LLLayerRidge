@@ -1,4 +1,4 @@
-/* RENDERTARGETS: 1,19,20 */
+
 #include "/include/global.glsl"
 uniform sampler2D colortex1;
 uniform sampler2D depthtex1;

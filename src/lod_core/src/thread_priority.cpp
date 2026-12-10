@@ -12,4 +12,4 @@ void setCurrentThreadBelowNormal() noexcept {
 #endif
 }
 
-} // namespace horizon
+}

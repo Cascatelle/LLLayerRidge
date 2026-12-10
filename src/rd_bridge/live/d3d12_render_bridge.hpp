@@ -21,8 +21,8 @@ namespace horizon::rd::live {
 
 struct V2NodeUpdate {
     lod::v2::NodeKey key{};
-    std::optional<lod::v2::NodeQuadMesh> mesh; // std::nullopt = remove resident node
-    // Worker pages can be shared with the disk writer until the GPU upload is staged.
+    std::optional<lod::v2::NodeQuadMesh> mesh;
+
     std::shared_ptr<const lod::v2::NodeQuadMesh> page;
     std::vector<std::uint32_t> palette;
     const lod::v2::NodeQuadMesh* data() const noexcept { return page ? page.get() : mesh ? &*mesh : nullptr; }
@@ -44,7 +44,7 @@ struct CameraState {
     std::uint32_t animationTick{};
     float rain{}, rainTarget{}, savedRain{};
     float displayBrightness{0.5F};
-    // Linear RGB; alpha indicates a valid sky sample or the host sunrise blend.
+
     std::array<float, 4> skyLightColor{}, sunriseColor{};
 };
 
@@ -87,7 +87,7 @@ public:
     void setWorldEpoch(std::int64_t epoch) noexcept;
     void publishCamera(const CameraState& camera);
     void suspendDrawing() noexcept;
-    // CPU producers may pass a stop token to wait for queue space. Stale epochs are rejected.
+
     [[nodiscard]] bool enqueueTile(std::int64_t epoch, const lod::TileKey& key, lod::TileMesh mesh,
                                   std::stop_token stop = {});
     [[nodiscard]] bool tryEnqueueTile(std::int64_t epoch, const lod::TileKey& key, lod::TileMesh mesh);
@@ -95,7 +95,6 @@ public:
     [[nodiscard]] bool enqueueTileUpdates(std::int64_t epoch, std::vector<lod::TileUpdate> changes);
     [[nodiscard]] std::size_t uploadedTileCount() const noexcept;
 
-    // --- LLLayerRidge 2.0 (v2) game-thread queue & GPU feedback interface ---
     void setV2Enabled(bool enabled) noexcept;
     [[nodiscard]] bool v2Enabled() const noexcept;
     void setV2StyleTable(lod::v2::QuadStyleTable table);
@@ -104,23 +103,28 @@ public:
     void setV2TextureAtlas(std::shared_ptr<const lod::FaceTextureAtlas> atlas);
     void setV2PassOptions(render::v2::V2PassOptions options);
     [[nodiscard]] render::v2::V2PassOptions v2PassOptions() const;
-    // 网格工作线程交付已生成的页；空指针退役该页，回压时返回 false。
+
     [[nodiscard]] bool deliverV2Mesh(std::int64_t epoch, lod::v2::NodeKey key,
                                      std::shared_ptr<const lod::v2::NodeQuadMesh> mesh,
                                      std::span<const lod::v2::GpuQuadStyle> styles);
-    // Production feedback getter matching WorldSessionConfig::nodeRequests.
-    // Drains epoch-matched GPU page-miss requests and expands them into prioritized missing child NodeKeys.
+
     [[nodiscard]] std::vector<lod::v2::NodeKey> takeV2RequestedChildren(std::int64_t epoch);
-    // Thread-safe node upload/removal/batch queue consumed on the D3D12 render thread. Stale epochs are rejected.
+
     [[nodiscard]] bool tryEnqueueV2Node(std::int64_t epoch, lod::v2::NodeQuadMesh mesh);
     [[nodiscard]] bool removeV2Node(std::int64_t epoch, const lod::v2::NodeKey& key);
     void clearV2Nodes(std::int64_t epoch);
-    // Epoch-filtered GPU page-miss requests (sorted by descending screen-space priority) & telemetry.
+
     [[nodiscard]] std::vector<render::v2::PageMissRequest> takeV2PageRequests();
     [[nodiscard]] render::v2::GpuFrameStats v2FrameStats() const noexcept;
     [[nodiscard]] render::v2::MegaBufferStats v2MegaBufferStats() const noexcept;
     [[nodiscard]] render::v2::BudgetFeedback v2Budget() const noexcept;
     [[nodiscard]] std::size_t uploadedV2NodeCount() const noexcept;
+
+    struct HudUploadStats {
+        std::uint64_t fence{}, bytes{}, cpuMicros{};
+        std::size_t accepted{}, retried{}, pending{}, feedback{};
+    };
+    [[nodiscard]] HudUploadStats hudUploadStats() const noexcept;
 
     [[nodiscard]] bool usingVanillaPipeline() const noexcept;
     [[nodiscard]] std::int64_t takeReuploadEpoch() noexcept;
@@ -134,4 +138,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace horizon::rd::live
+}

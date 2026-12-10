@@ -16,7 +16,7 @@ SPLIT = "bool activeHeader = (p.x / 32) % 2 == 0;"
 MARK = "vec4(1.0, 0.0, 1.0, 0.0)"
 
 
-# Compare successive sixteenths in a forward projection (near 1, far 8192).
+
 DEPTH_RAMP = """float probeDepth(int x) {
     const float distance[6] = float[6](256, 1024, 2048, 4096, 6000, 8191);
     float z = distance[x / 2] + float(x % 2) / 16.0;
@@ -33,9 +33,9 @@ def fragment(targets, inputs, body, helpers=""):
 
 
 def stages(slots, live):
-    # 14 is an independent R32F control even if none of the high slots work.
-    # Values above FP16 range, asymmetric across channels and adjacent pixels,
-    # also catch clamping, aliases, stale clears and reads of pixel zero.
+
+
+
     samples = {14: "vec4(p.y == 0 && p.x < 12 ? probeDepth(p.x) : 70000.25 + float(p.x % 2), 0.0, 0.0, 1.0)"}
     for n in slots:
         r = f"{70000 + 8 * n}.25 + float(p.x % 2)"
@@ -53,7 +53,7 @@ def stages(slots, live):
     value7 = value1;""")
     predicates = []
     for n, v in samples.items():
-        # R32F only promises the red component. Verify the full vector on raw slots 17 and 18.
+
         swizzle = "rgba" if n in (17, 18) else "r"
         predicates.append(f"texelFetch(colortex{n}, p, 0).{swizzle} == ({v}).{swizzle}")
     check = fragment([12], ["colortex7", "colortex1", "colortex5", "colortex11", *[f"colortex{n}" for n in samples]], """
@@ -67,8 +67,8 @@ def stages(slots, live):
     vec3 ok = sky ? vec3(0, int(writeSky), 1) : vec3(0, any(notEqual(orig, vec4(0))) ? 1.0 : 0.5, 0);
     value12 = vec4(mask.b != 1.0 ? vec3(1,0,1) : !textures ? vec3(1,1,0) : !same ? (texelFetch(colortex7, p, 0) == expected ? vec3(1,0,0) : vec3(1,0.5,0)) : ok, 1);
 """, DEPTH_RAMP)
-    # Reduce the entire pre-HUD image on the GPU. A screenshot histogram alone
-    # misses the G-buffer pixels behind the crosshair, hand UI and hotbar.
+
+
     rows = fragment([5], ["colortex12"], """
     value5 = vec4(0.0);
     if (p.x != 0) return;
@@ -118,8 +118,8 @@ def build_probe(original, output, slots, live=False, flip="auto"):
     programs = stages(slots, live)
     with ZipFile(original) as source:
         [root] = [n[:-len("world0/deferred.fsh")] for n in source.namelist() if n.endswith("shaders/world0/deferred.fsh")]
-        # Preserve Photon's native geometry passes, textures and uniforms. Only this disposable pack
-        # replaces the fullscreen programs. Verify against the pinned Photon 1.4 layout before writing.
+
+
         for name in ["program/d0_sky_map.fsh", "program/d4_deferred_shading.fsh", "include/buffers.glsl"]:
             source.getinfo(root + name)
         with ZipFile(output, "x", compression=ZIP_DEFLATED) as target:
@@ -129,15 +129,15 @@ def build_probe(original, output, slots, live=False, flip="auto"):
                     continue
                 data = source.read(entry)
                 if name == "shaders.properties":
-                    # Photon uses a half-resolution AO history in slot 14. Every MRT in
-                    # the probe's first pass must instead have the same full resolution.
+
+
                     data = re.sub(rb"(?m)^size\.buffer\.colortex(7|14)\s*=.*$", rb"size.buffer.colortex\1 = 1.0 1.0", data)
                     if flip != "auto":
                         data += f"\nflip.deferred1.colortex1={flip}\n".encode()
                 target.writestr(entry, data)
             for world in ("world0", "world-1", "world1"):
-                # Arke starts the deferred chain at "deferred". Re-slot Photon's original
-                # sky-map program after the probe write to test ordering with the real pass.
+
+
                 for ext in ("vsh", "fsh"):
                     target.writestr(f"{root}{world}/deferred2.{ext}", source.read(f"{root}{world}/deferred.{ext}"))
                 for stage, code in programs.items():

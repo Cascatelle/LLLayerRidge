@@ -22,8 +22,7 @@ using ActiveSpans = std::array<std::optional<HeightSpan>, 4>;
 
 std::optional<HeightSpan> chooseSpan(const ActiveSpans& active, const std::vector<std::string>& palette,
                                      bool rejectSparse) {
-    // Homogeneous terrain has the same material, shape and biome in each
-    // participating column. Only its light needs combining in that case.
+
     const HeightSpan* first = nullptr;
     unsigned count = 0;
     bool unanimous = true;
@@ -133,7 +132,7 @@ void enforceBudget(detail::SurfaceSpans& surfaces, std::size_t budget) {
         std::size_t bestIndex = 0;
         for (std::size_t surface = 0; surface < surfaces.size(); ++surface) {
             const auto& spans = surfaces[surface];
-            // Keep the highest surface of each class, including its material and light.
+
             for (std::size_t i = 0; i + 1 < spans.size(); ++i) {
                 const int thickness = spans[i].y1 - spans[i].y0;
                 const bool below = i && spans[i-1].y1 == spans[i].y0;
@@ -162,7 +161,7 @@ void enforceBudget(detail::SurfaceSpans& surfaces, std::size_t budget) {
     }
 }
 
-} // namespace
+}
 
 bool LodTile::hasBeacon() const {
     const auto it = std::ranges::find(materialPalette,"minecraft:beacon");
@@ -267,7 +266,7 @@ LodTile downsampleTile(TileKey parentKey, const std::array<const LodTile*, 4>& c
                     const auto source = (fineZ + column / 2) * kTileCols + fineX + column % 2;
                     complete = complete && child->coverage[source] != ColumnCoverage::Unknown;
                     for (auto span : child->columnSpans(source)) {
-                        // A narrow railing must never turn into a solid two-block-wide voxel.
+
                         if (!span.shape) span.shape = palettes[childIndex].defaultShapes.at(span.materialId);
                         if (isDecorBoxShape(span.shape) || span.shape == kAddonModelShape || (span.shape & 0xfe) == kAnvilShape || isBambooShape(span.shape) || span.shape == kBeaconShape ||
                             (span.shape >= kChainShape && span.shape <= kHangingLanternShape)) continue;
@@ -289,8 +288,7 @@ LodTile downsampleTile(TileKey parentKey, const std::array<const LodTile*, 4>& c
                         endpoints.push_back({span.y1, false, column, surface, span});
                     }
                 }
-                // Preserve silhouettes in the first reduction. On subsequent reductions
-                // a lone occupied child among four observed cells must not grow indefinitely.
+
                 sweepColumn(parent.materialPalette, endpoints, surfaces, complete && parent.key.lod > 1);
                 enforceBudget(surfaces, options.maxSpansPerColumn);
             }
@@ -300,4 +298,4 @@ LodTile downsampleTile(TileKey parentKey, const std::array<const LodTile*, 4>& c
     return parent;
 }
 
-} // namespace horizon::lod
+}

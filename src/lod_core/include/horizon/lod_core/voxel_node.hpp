@@ -31,13 +31,12 @@ enum class Coverage : std::uint8_t { Unsampled, KnownAir, Occupied, NotResident 
 struct Voxel {
     std::uint16_t materialId{kUnknownMaterialId}, biomeId{}, extraMaterialId{};
     std::uint8_t shape{}, extraShape{}, skyLight{}, blockLight{};
-    // Partial coarse cells retain the observed surface without declaring all descendants known.
+
     bool partial{};
     [[nodiscard]] Coverage coverage() const noexcept;
     bool operator==(const Voxel&) const = default;
 };
 
-// The palette indices of all cells share one bit width. A uniform node uses no index words.
 struct VoxelNode {
     NodeKey key{};
     std::uint64_t revision{};
@@ -58,7 +57,6 @@ struct VoxelNode {
     [[nodiscard]] const Voxel& at(unsigned x, unsigned y, unsigned z) const;
 };
 
-// Face order W/E/D/U/N/S. Null + absent = unobserved, null + present = awaiting I/O.
 struct NodeNeighbors {
     std::array<const VoxelNode*, 6> faces{};
     std::uint8_t presentMask{};
@@ -67,7 +65,7 @@ struct NodeNeighbors {
 
 struct VoxelRead {
     Coverage state{};
-    const VoxelNode* node{}; // Owns the material and biome IDs in value.
+    const VoxelNode* node{};
     Voxel value{};
 };
 
@@ -75,8 +73,8 @@ struct VoxelRead {
 [[nodiscard]] VoxelNode ingestSections(NodeKey key, std::span<const SubChunkSnapshot* const> sections,
                                        std::uint64_t revision, const VoxelNode* previous = nullptr,
                                        bool fillUnsampledOnly = false);
-// With a previous parent, supplied children replace their octants and other octants retain their contents.
+
 [[nodiscard]] VoxelNode downsample(NodeKey parent, const std::array<const VoxelNode*, 8>& children,
                                    std::uint64_t revision, const VoxelNode* previous = nullptr);
 
-} // namespace horizon::lod::v2
+}

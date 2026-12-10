@@ -43,7 +43,7 @@ def dual_sources():
     }.items()}
 
 
-# Only program property keys move; stage-scoped texture declarations, option values and paths do not.
+
 _PROPERTY = re.compile(
     r"^([ \t]*(?:#[ \t]*)?(?:flip|scale|blend|program)\.(?:world-?\d+/)?)"
     r"(deferred|composite)(\d*)((?:_\w+)?(?:\.[\w.]+)?[ \t]*=)", re.MULTILINE)

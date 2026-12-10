@@ -229,8 +229,7 @@ struct GeometryBaker {
                     }
                 }
             }
-            // Use geometric normals for culling. Authored normals disambiguate winding.
-            // Triangulate separately so a folded quad has two accurate facing tests.
+
             for (unsigned i = 1; i + 1 < count; ++i) {
                 auto tri = p;
                 tri.count = 3;
@@ -381,7 +380,7 @@ bool changesVisual(const Json& components) {
             return true;
     return false;
 }
-} // namespace
+}
 
 std::map<std::string, PackBlock> bakePackBlocks(std::span<const fs::path> resources,
                                                 std::span<const fs::path> behaviors, const ModelSource& source,
@@ -404,8 +403,7 @@ std::map<std::string, PackBlock> bakePackBlocks(std::span<const fs::path> resour
         const auto components = block.find("components");
         if (components == block.end() || !components->is_object())
             continue;
-        // The default shape can be baked even when its rotations vary.
-        // A state-dependent lamp needs its actual state before it can be marked emissive.
+
         const auto emitted = components->find("minecraft:light_emission");
         const bool dynamicLight = block.contains("permutations") &&
             std::ranges::any_of(block["permutations"], [](const auto& p) {
@@ -517,4 +515,4 @@ std::map<std::string, PackBlock> bakePackBlocks(std::span<const fs::path> resour
     }
     return result;
 }
-} // namespace horizon::lod::detail
+}

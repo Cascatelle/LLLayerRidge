@@ -31,11 +31,10 @@ class CacheLease {
     void *handle_{};
 };
 
-// Returns the hash embedded in tile payloads, which survives copying a save.
 std::uint64_t identifyCache(const std::filesystem::path &, const CacheIdentity &, std::uint64_t defaultWorld);
 std::vector<CacheEntry> listCaches(const std::filesystem::path &root);
 bool canReuse(const CacheEntry &source, const CacheEntry &target);
 void copyCache(const std::filesystem::path &root, const std::string &source, const std::string &target);
 void deleteCache(const std::filesystem::path &root, const std::string &file);
 
-} // namespace horizon::lod_storage
+}

@@ -11,18 +11,16 @@
 
 namespace horizon::lod {
 
-// Five mip levels per 16x16 face, stored largest first, with sRGB bytes and linear alpha.
 struct FaceTextureAtlas {
     static constexpr unsigned width = 16;
     static constexpr unsigned texelsPerFace = 341;
     std::vector<std::array<std::uint32_t, texelsPerFace>> faces;
-    // One-based first frame -> sequence length, ticks per frame, and interpolation bit.
+
     std::map<std::uint32_t, std::uint32_t> animations;
-    // One-based first frame -> first opaque leaf frame, in the same playback order.
+
     std::map<std::uint32_t, std::uint32_t> distantLeaves;
 };
 
-// Low 16 bits contain a one-based atlas index. Zero selects the flat color.
 inline constexpr std::uint32_t kFaceTint = 1u << 16;
 inline constexpr std::uint32_t kFaceTintMask = 1u << 17;
 inline constexpr std::uint32_t kFaceCutout = 1u << 18;
@@ -31,7 +29,7 @@ inline constexpr std::uint32_t kFaceAnimated = 1u << 28;
 inline constexpr std::uint32_t kFaceModelUv = 1u << 31;
 
 struct BlockModelFace {
-    std::array<std::array<std::int16_t,3>,4> corners; // Block-local sixteenths, including the rotated pivot.
+    std::array<std::array<std::int16_t,3>,4> corners;
     std::array<std::int8_t,3> normal;
     std::uint32_t texture{};
     bool doubleSided{};
@@ -39,7 +37,6 @@ struct BlockModelFace {
 };
 using BlockModel = std::vector<BlockModelFace>;
 
-// Templates use normalized sprite UVs. Resolve the current pack's atlas index at draw time.
 struct NativeBlockModels {
     std::map<unsigned,BlockModel> models;
     std::array<std::uint8_t,256> stairOccupancy{};
@@ -52,15 +49,14 @@ struct MaterialStyle {
     std::array<float, 3> sideLinear{};
     SpanFlags surface{SpanFlags::Opaque};
     float alpha{1.0F};
-    std::array<std::uint32_t, 6> faces{}; // -X, +X, -Y, +Y, -Z, +Z.
+    std::array<std::uint32_t, 6> faces{};
     std::array<float, 3> textureTint{1, 1, 1};
-    // Negative for ordinary materials. Coverage is independent of atlas capacity.
+
     std::int8_t bakedFaces{-1};
     bool bakedOpaqueBoundary{};
     [[nodiscard]] bool sealsCell() const noexcept { return bakedFaces < 0 || bakedOpaqueBoundary; }
 };
 
-// Return selected, locally installed world/global resource-pack folders in overlay order.
 std::vector<std::filesystem::path> activeWorldResourcePacks(const std::filesystem::path& world);
 std::vector<std::filesystem::path> activeGlobalResourcePacks(const std::filesystem::path& common);
 std::vector<std::filesystem::path> activeWorldBehaviorPacks(const std::filesystem::path& world);
@@ -79,7 +75,7 @@ public:
     [[nodiscard]] std::uint8_t emission(std::string_view material, std::uint8_t shape = 0) const noexcept;
     [[nodiscard]] MaterialStyle tinted(std::string_view material, std::string_view biome) const;
     [[nodiscard]] std::uint64_t meshFingerprint() const;
-    // Returns the number of block definitions with usable texture samples.
+
     std::size_t loadResourcePack(const std::filesystem::path& root,
                                  std::span<const std::filesystem::path> overlays = {},
                                  std::span<const std::filesystem::path> behaviors = {}, bool transparentLeaves = true);
@@ -103,7 +99,7 @@ private:
     std::map<std::string, std::uint32_t, std::less<>> waterColors_;
     std::vector<std::array<std::uint32_t,3>> biomeColors_;
     std::uint32_t snowyGrassFace_{};
-    std::uint32_t lilyPadTint_{0x208030}; // Vanilla terrain atlas tint for waterlily.
+    std::uint32_t lilyPadTint_{0x208030};
     std::array<std::uint32_t,8> wheatFaces_{};
     Table defaults_;
     Table overrides_;
@@ -112,4 +108,4 @@ private:
     MaterialStyle fallback_;
 };
 
-} // namespace horizon::lod
+}

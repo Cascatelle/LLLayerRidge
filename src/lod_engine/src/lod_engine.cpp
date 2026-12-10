@@ -90,8 +90,6 @@ struct GeneratedColumn {
     bool prepareRequestedColumn;
 };
 
-// A decorated server column can precede the native lighting pass. Propagate its
-// sampled native emission through adjacent transparent voxels, including section seams.
 void lightGeneratedColumn(std::vector<lod::SubChunkSnapshot>& sections, const lod::ColorLut& colors) {
     constexpr int sectionSize = lod::kSectionBlockCount;
     std::array<std::vector<int>,16> levels;
@@ -128,7 +126,6 @@ void lightGeneratedColumn(std::vector<lod::SubChunkSnapshot>& sections, const lo
     }
 }
 
-// Repair only missing outdoor light on an observed path from the ceiling.
 void repairMissingSurfaceSky(std::span<lod::SubChunkSnapshot> sections, int ceiling) {
     std::array<std::uint8_t,lod::kSectionColumnCount> daylight;
     daylight.fill(15);
@@ -265,8 +262,7 @@ bool backfillShapes(lod::LodTile& cached, const lod::LodTile& imported) {
             }
             if (span.y0 < span.y1) spans.push_back(span);
         }
-        // Earlier caches skipped thin surfaces and vegetation. Only restore missing intervals
-        // backed by the current save; an existing live block takes precedence.
+
         if (hasNewSurfaces) {
             for (auto source : imported.columnSpans(col)) {
                 const auto& name = imported.materialPalette[source.materialId];
@@ -383,7 +379,7 @@ struct Session {
     bool sampleNodeCount() {
         const auto now = Clock::now();
         if (now < nextNodeCount) return false;
-        // 诊断数值不参与流送；低频采样，避免每批开启 LMDB 读事务。
+
         nodeCount = nodes->count();
         dimensionSummary = nodes->summary(config.worldHash, config.dimension);
         nextNodeCount = now + 1s;
@@ -544,8 +540,7 @@ struct Session {
             for (const auto& [key,mask] : generated) generatedCoverage.masks[key] |= mask;
         }
         for (const auto& tile : pyramid) {
-            // A live rebuild or import can commit this column. A disk-only
-            // backfill leaves its dirty key set until the live data is written.
+
             if (!tile.key.lod && !dirty.contains(tile.key)) {
                 if (auto entry = pendingCommits.extract(tile.key); entry)
                     for (const auto& receipt : entry.mapped().receipts) ++*receipt;
@@ -609,7 +604,7 @@ struct Session {
             }
             return false;
         };
-        // 提交回执释放预生成的在途名额，不能排在普通编辑之后。
+
         const bool more = collect(true) || collect(false);
         if (processed.empty()) return false;
         lod_storage::NodeStore::BoundaryMasks boundaries;
@@ -671,7 +666,7 @@ struct Session {
         pending.receipts.push_back(std::move(column.committed));
         pending.mask |= bit;
         if (column.prepareRequestedColumn) pending.requestedMask |= bit;
-        // Even if newer live revisions superseded every section, its receipt needs a transaction.
+
         dirty[key] = Clock::now();
     }
 
@@ -680,7 +675,7 @@ struct Session {
             importThread.request_stop();
             importThread.join();
         }
-        // The producer has exited. Any completed tiles remain queued for merging.
+
         scanned.clear();
         surveyed.clear();
         retryAfter = {};
@@ -718,7 +713,7 @@ struct Session {
                 stream->restoreSavedSourceMisses(*camera, demandRetryAfterFailure);
                 demandRetryAfterFailure.clear();
             }
-            // 存档快照可能早于当前宿主加载状态；已加载或已排队采样的列不再申请补列。
+
             std::erase_if(missing, [&](const auto& column) {
                 const ChunkCoord chunk{column.first, column.second};
                 return loaded.contains(chunk) || columns.contains(chunk);
@@ -731,11 +726,11 @@ struct Session {
         if (!demandBootstrap) demandBootstrap = now + 50ms;
         if (!importThread.joinable() && now < *demandBootstrap && stream->hasPendingWork() &&
             !stream->hasSavedSourceDetailMiss()) {
-            // Mesh worker 首批查询异步完成；冷启动先给真实缺页一个短窗口。
+
             return true;
         }
         if (now < nextDemandImport) return false;
-        // Keep demand queued while the active reader finishes its survey.
+
         if (importThread.joinable()) return false;
         std::vector<lod::v2::NodeKey> directLeaves;
         auto keys = stream->takeSavedSourceMisses(*camera, config.savedColumnsWithoutRecords ? &directLeaves : nullptr);
@@ -756,34 +751,32 @@ struct Session {
         options.sectionRange = config.sectionRange;
         options.centerChunkX = static_cast<int>(cx);
         options.centerChunkZ = static_cast<int>(cz);
-        // 粗页横跨的列数可达百万；只取相机附近的代表列，整区仍由后台扫描补齐。
-        const auto collectColumns = [&](std::span<const lod::v2::NodeKey> candidates, int maxReach) {
-          for (int reach = 0; reach <= maxReach && options.exactColumns.size() < maxColumns; ++reach) {
-            for (const auto key : candidates) {
-                const auto width = std::int64_t{2} << key.lod;
-                const auto x0 = std::max(minX, key.x * width), x1 = std::min(maxX, (std::int64_t{key.x} + 1) * width - 1);
-                const auto z0 = std::max(minZ, key.z * width), z1 = std::min(maxZ, (std::int64_t{key.z} + 1) * width - 1);
-                if (x0 > x1 || z0 > z1) continue;
-                const auto x = std::clamp(cx, x0, x1), z = std::clamp(cz, z0, z1);
-                for (auto px = std::max(x0, x - reach); px <= std::min(x1, x + reach); ++px) {
-                    for (auto pz = std::max(z0, z - reach); pz <= std::min(z1, z + reach); ++pz) {
-                        if (options.exactColumns.size() == maxColumns) break;
-                        const auto column = std::pair{static_cast<int>(px), static_cast<int>(pz)};
-                        if (std::ranges::find(options.exactColumns, column) == options.exactColumns.end())
-                            options.exactColumns.push_back(column);
-                    }
+
+        std::set<lod::v2::NodeKey> direct(directLeaves.begin(), directLeaves.end());
+        std::stable_partition(keys.begin(), keys.end(), [&](const auto key) { return direct.contains(key); });
+        std::vector<lod::v2::NodeKey> admitted, waiting;
+        for (const auto key : keys) {
+            const auto width = std::int64_t{2} << key.lod;
+            const auto x0 = std::max(minX, key.x * width), x1 = std::min(maxX, (std::int64_t{key.x} + 1) * width - 1);
+            const auto z0 = std::max(minZ, key.z * width), z1 = std::min(maxZ, (std::int64_t{key.z} + 1) * width - 1);
+            if (x0 > x1 || z0 > z1) { waiting.push_back(key); continue; }
+            const auto x = std::clamp(cx, x0, x1), z = std::clamp(cz, z0, z1);
+
+            const int reach = key.lod == 0 ? 1 : 2;
+            std::vector<std::pair<int, int>> fresh;
+            for (auto px = std::max(x0, x - reach); px <= std::min(x1, x + reach); ++px) {
+                for (auto pz = std::max(z0, z - reach); pz <= std::min(z1, z + reach); ++pz) {
+                    const auto column = std::pair{static_cast<int>(px), static_cast<int>(pz)};
+                    if (std::ranges::find(options.exactColumns, column) == options.exactColumns.end()) fresh.push_back(column);
                 }
             }
-          }
-        };
-        // 细页每轴只跨两列；先读其完整范围，避免粗页代表列耗尽补读预算。
-        collectColumns(directLeaves, 1);
-        collectColumns(keys, 2);
-        if (options.exactColumns.empty()) {
-            // 相机在页范围外时可能无可读列；请求归还后由后续反馈重新排队。
-            stream->restoreSavedSourceMisses(*camera, keys);
-            return false;
+            if (fresh.size() > maxColumns - options.exactColumns.size()) { waiting.push_back(key); continue; }
+            options.exactColumns.insert(options.exactColumns.end(), fresh.begin(), fresh.end());
+            admitted.push_back(key);
         }
+        stream->restoreSavedSourceMisses(*camera, waiting);
+        if (options.exactColumns.empty()) return false;
+        std::erase_if(directLeaves, [&](auto key) { return std::ranges::find(admitted, key) == admitted.end(); });
         options.streamSections = [this](std::vector<lod::SubChunkSnapshot>&& sections, std::stop_token stop) {
             std::unique_lock lock(importMutex);
             if (importSpace.wait(lock, stop, [&] { return incomingSections.size() < 4; }))
@@ -796,8 +789,10 @@ struct Session {
             try {
                 if (setup) setup();
                 auto stats = leveldb_importer::importBedrockWorld(options, stop);
-                if (!stop.stop_requested() && !leaves.empty()) {
-                    // 代表列的补读结果不等于直接细页请求的缺列证据。
+                if (!stop.stop_requested() && stats.levelDb.incompleteWalTails) {
+                    demandRetryAfterFailure = std::move(retry);
+                } else if (!stop.stop_requested() && !leaves.empty()) {
+
                     std::erase_if(stats.exactColumnsWithoutRecords, [&](const auto& column) {
                         const auto floorHalf = [](std::int64_t v) { return (v - (v < 0)) / 2; };
                         return std::ranges::none_of(leaves, [&](const auto& leaf) {
@@ -807,7 +802,7 @@ struct Session {
                     demandColumnsWithoutRecords = std::move(stats.exactColumnsWithoutRecords);
                 }
             } catch (const std::exception& e) {
-                // 活跃存档轮换时交给普通扫描重试；失败不记录成缺列，也不吞掉请求。
+
                 if (!stop.stop_requested()) {
                     demandRetryAfterFailure = std::move(retry);
                     if (config.log) config.log(std::format("saved demand read deferred: {}", e.what()));
@@ -820,7 +815,7 @@ struct Session {
 
     void startImport(const LodEngine::ErrorCallback& error, const LodEngine::ImportThreadSetup& setup) {
         if (!importEligible || !camera) return;
-        // Even cell widths keep every LOD0 tile wholly inside one survey cell.
+
         const int stride = static_cast<int>(config.lodRadiusChunks / 2) & ~1;
         const int reach = (static_cast<int>(config.lodRadiusChunks) + stride - 1) / stride;
         const ChunkCoord sector{static_cast<int>(std::floor(camera->x / (16 * stride))),
@@ -863,15 +858,14 @@ struct Session {
             scanned.insert(sector);
             return;
         }
-        // Only a cold camera footprint needs a small first pass. Already cached scenes
-        // can publish immediately while their regular survey runs in the background.
+
         bool prioritizeCenter = !nodes && available.empty();
         if (!nodes && !prioritizeCenter && scanned.empty()) {
             const auto nearKey = lod::lod0KeyForChunk(config.worldHash,config.dimension,options.centerChunkX,options.centerChunkZ);
             prioritizeCenter = !available.contains(nearKey);
         }
         if (nodes && !surveyed.contains(sector)) {
-            // A first survey at an ultra-long radius can take much longer than the nearby terrain.
+
             const lod::v2::NodeKey eyeLeaf{config.worldHash, config.dimension, 0,
                 static_cast<int>(std::floor(camera->x / 32)), static_cast<int>(std::floor(camera->y / 32)),
                 static_cast<int>(std::floor(camera->z / 32))};
@@ -932,9 +926,12 @@ struct Session {
                         nearbyFailed = first.failedSubChunks;
                         if (config.log) config.log(std::format("nearby ready tiles={} elapsedMs={}", delivered.size(),
                             std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-started).count()));
-                        options.skipTile = [prior=std::move(options.skipTile), delivered=std::move(delivered)](const lod::TileKey& key) {
-                            return delivered.contains(key) || prior(key);
-                        };
+
+                        if (!first.failedSubChunks && !first.skippedSubChunks && !first.levelDb.incompleteWalTails) {
+                            options.skipTile = [prior=std::move(options.skipTile), delivered=std::move(delivered)](const lod::TileKey& key) {
+                                return delivered.contains(key) || prior(key);
+                            };
+                        }
                         prioritizeCenter = false;
                     }
                     const auto result = leveldb_importer::importBedrockWorld(options, stop);
@@ -944,12 +941,13 @@ struct Session {
                             stop.stop_requested() ? "cancelled" : "finished", result.decodedSubChunks + nearbyDecoded,
                             result.failedSubChunks + nearbyFailed,
                             std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count()));
-                    importSuccess = !stop.stop_requested();
+                    importSuccess = !stop.stop_requested() && !result.failedSubChunks && !result.skippedSubChunks &&
+                                    !result.levelDb.incompleteWalTails;
                     break;
                 } catch (const std::exception& e) {
                     if (attempt == 2 && !stop.stop_requested() && error) error(e.what());
                 }
-                // An active save can rotate a MANIFEST or WAL underneath the read-only scanner.
+
                 std::condition_variable_any timer;
                 std::mutex mutex;
                 std::unique_lock lock(mutex);
@@ -1009,8 +1007,7 @@ struct Session {
             } else if (available.contains(tile.key)) {
                 auto previous = readCachedTile(tile.key);
                 if (!previous || (!legacyBiomes.contains(tile.key) && !previous->hasMissingColumns())) continue;
-                // Preserve live geometry and any already sampled biome. Old spans
-                // that cross vertically changing biomes pick the exposed top's tint.
+
                 bool changed = backfillColumns(*previous, tile);
                 changed |= backfillShapes(*previous, tile);
                 for (std::size_t col=0; col<lod::kTileColumnCount; ++col) {
@@ -1039,8 +1036,7 @@ struct Session {
                 }
                 migrated.push_back(tile.key);
             } else if (dirty.contains(tile.key)) {
-                // The live queue and offline scanner meet before either has published
-                // this tile. Keep every loaded edit and fill untouched sections from disk.
+
                 batch.push_back(sampleLiveTile(tile.key, &tile));
                 dirty.erase(tile.key);
             } else {
@@ -1090,7 +1086,7 @@ struct Session {
             std::ranges::reverse(previews);
         }
         recompute = false;
-        // Adjacent uploads in this batch share their decoded tile and border samples.
+
         std::unordered_map<lod::TileKey,lod::LodTile> decoded;
         const auto readTile = [&](const lod::TileKey& key) -> const lod::LodTile* {
             if (!available.contains(key)) return nullptr;
@@ -1105,8 +1101,7 @@ struct Session {
             std::vector<lod::TileUpdate> changes;
             changes.reserve(remove.size() + upload.size());
             for (const auto& key : remove) changes.push_back({key, std::nullopt});
-            // Database reads stay on the owner thread. A bounded group shares
-            // immutable border tiles until all of its mesh jobs have joined.
+
             for (std::size_t offset = 0; offset < upload.size();) {
                 if (decoded.size() > 40) decoded.clear();
                 const auto count = std::min<std::size_t>(4, upload.size() - offset);
@@ -1133,7 +1128,7 @@ struct Session {
                 if (!change.mesh || !change.key.lod) continue;
                 const auto found = overlaysUnder.find(change.key);
                 if (found == overlaysUnder.end()) continue;
-                // Reading a damaged leaf can remove it from the spatial index.
+
                 const auto leaves = found->second;
                 for (const auto& leaf : leaves) {
                     if (decoded.size() > 40) decoded.clear();
@@ -1201,8 +1196,7 @@ struct Session {
                 previews.pop_back();
             }
         }
-        // Mesh independent additions together. Parent/child substitutions below
-        // remain atomic, including when a saturated renderer asks us to retry.
+
         if (active.size() < config.maxActiveGpuTiles && uploaded < 32) {
             TileKeys occupied;
             for (auto key : active) {
@@ -1246,9 +1240,7 @@ struct Session {
                 }
             }
             if (previousParent) {
-                // An intermediate coarse child is safe only when its entire area belongs
-                // to the new cut. Partial islands and vanilla-suppressed holes go straight
-                // to the selected descendants in the same remove/upload transaction.
+
                 std::array<std::vector<lod::TileKey>,4> groups;
                 for (const auto& target : ordered) {
                     if (!containsTile(*previousParent, target)) continue;
@@ -1319,9 +1311,9 @@ struct Session {
     Clock::time_point retryAfter{}, nextDemandImport{};
     std::optional<Clock::time_point> demandBootstrap;
     bool demandImport{};
-    // 补读线程写入；引擎线程只在 join 后读取或清理。
+
     decltype(leveldb_importer::ImportStats::exactColumnsWithoutRecords) demandColumnsWithoutRecords;
-    // 补读线程写入，只在 join 后由引擎线程归还；避免一次失败永久吞掉缺页请求。
+
     std::vector<lod::v2::NodeKey> demandRetryAfterFailure;
     std::mutex importMutex;
     std::condition_variable_any importSpace;
@@ -1337,7 +1329,7 @@ struct Session {
     Clock::time_point nextNodeCount = Clock::time_point::min();
 };
 
-} // namespace
+}
 
 struct LodEngine::Impl {
     using Queue = std::list<std::pair<SectionKey, Sample>>;
@@ -1426,15 +1418,14 @@ struct LodEngine::Impl {
                             session->remember(std::move(sample));
                     }
                     session->importThread.request_stop();
-                    // Keep snapshots accepted before leaving, then finish writes on this thread.
+
                     while (!session->dirty.empty()) session->generate(true);
                     session.reset();
                     stored = imported = active = loadedCount = scanned = 0;
                     epoch = 0;
                 }
                 if (cacheWork) (*cacheWork)();
-                // An accepted open owns all subsequent snapshots, including a leave
-                // between the producer's enqueue and this worker's first wake.
+
                 const bool hasAcceptedSamples = config && (std::ranges::any_of(work, [&](const auto& entry) {
                     return entry.second.epoch == config->worldEpoch;
                 }) || std::ranges::any_of(columns, [&](const auto& col) { return col.epoch == config->worldEpoch; }));
@@ -1507,12 +1498,11 @@ struct LodEngine::Impl {
                     const bool clear = dimensionWork->second == CacheAction::ClearDimension;
                     auto result = CacheState::Failed;
                     try {
-                        // Settle accepted column receipts before the transaction. No old import batch may
-                        // recreate a cleared marker or override a newer live sample afterwards.
+
                         while (!session->dirty.empty()) session->generate(true);
                         if (clear) {
                             session->resetSurvey();
-                            session->incomingSections.clear(); // producer joined by resetSurvey
+                            session->incomingSections.clear();
                             session->demandRetryAfterFailure.clear();
                         }
                         session->stream->invalidateDimension(clear);
@@ -1554,7 +1544,7 @@ struct LodEngine::Impl {
                 const bool moreGenerated = session->generate();
                 session->mergeImport();
                 if (session->stream) {
-                    // 已排队的存档工作不依赖游戏 tick 或下一帧相机事件。
+
                     {
                         std::lock_guard lock(session->importMutex);
                         streamReady = moreGenerated || !session->incomingSections.empty();
@@ -1655,7 +1645,7 @@ struct LodEngine::Impl {
     std::optional<WorldSessionConfig> open;
     std::optional<std::packaged_task<void()>> maintenance;
     std::optional<std::pair<std::int64_t, CacheAction>> nextDimensionWork;
-    std::mutex cacheStatusMutex; // only protects this small published snapshot
+    std::mutex cacheStatusMutex;
     CacheStatus cache;
     std::int64_t cacheEpoch{};
     fs::path desiredPath;
@@ -1736,8 +1726,7 @@ bool LodEngine::requestCacheMaintenance(std::int64_t epoch, CacheAction action) 
 
 void LodEngine::closeWorld() noexcept {
     impl_->desiredEpoch = 0;
-    // A producer rechecks desiredEpoch while holding its shard. Once witnessed
-    // empty after cancellation, that shard cannot receive a new sample for this open.
+
     std::unique_lock control(impl_->mutex, std::try_to_lock);
     if (control && impl_->desiredEpoch == 0 && impl_->open && impl_->generated.empty() &&
         std::ranges::all_of(impl_->shards, [](auto& shard) {
@@ -1876,4 +1865,4 @@ std::uint64_t hashWorldIdentity(std::string_view levelId, std::uint64_t seed) no
     return hash;
 }
 
-} // namespace horizon::lod_engine
+}

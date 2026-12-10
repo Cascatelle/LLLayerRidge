@@ -254,12 +254,12 @@ std::optional<MeshPage> decode(const MeshPageKey& key, Bytes bytes) {
             out.push_back(quad);
         }
     }
-    // 簇区间不入盘：由已排序的四边形重建；顺序不对（旧格式）时宁可判定缓存失效。
+
     if (!lod::v2::rebuildOctantClusters(mesh))
         return {};
     return page;
 }
-} // namespace
+}
 
 struct MeshPageCache::Impl {
     Environment env{nullptr, mdb_env_close};
@@ -294,7 +294,6 @@ std::shared_ptr<MeshPageCache::Impl> MeshPageCache::open(bool create) const {
     if (!exists && !create) return {};
     if (exists && std::filesystem::file_size(data) < 8192) return {};
 
-    // 同一进程共享句柄，避免重复打开 LMDB 环境释放文件锁。
     static std::mutex registryMutex;
     static std::map<std::filesystem::path, std::weak_ptr<Impl>> registry;
     std::lock_guard registryLock(registryMutex);
@@ -393,4 +392,4 @@ bool MeshPageCache::putBatch(std::span<const Write> pages) const noexcept {
     }
 }
 
-} // namespace horizon::lod_storage
+}

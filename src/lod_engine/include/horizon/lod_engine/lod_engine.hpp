@@ -13,21 +13,16 @@
 
 namespace horizon::lod_engine {
 
-/**
- * @brief Immutable description of one world session.
- * @details The engine copies this value when a session starts, so later caller changes have no effect until the
- * next open.
- */
 struct WorldSessionConfig {
-    std::int64_t worldEpoch{};               ///< Monotonic id; every callback carries it back.
-    std::uint64_t worldHash{};               ///< Cache namespace identity.
+    std::int64_t worldEpoch{};
+    std::uint64_t worldHash{};
     std::int32_t dimension{};
     std::filesystem::path dbPath;
-    std::optional<std::filesystem::path> singleplayerWorldDir; ///< Enables saved-data reads when set.
+    std::optional<std::filesystem::path> singleplayerWorldDir;
     unsigned lodRadiusChunks{128};
     bool enableSingleplayerPreImport{true};
     std::size_t maxActiveGpuTiles{1536};
-    std::optional<lod::SectionRange> sectionRange; ///< Vertical bounds in sections; absent means infer from camera.
+    std::optional<lod::SectionRange> sectionRange;
     std::filesystem::path vanillaPackDir;
     std::function<void(std::string_view)> log{};
     std::filesystem::path clientDataDir;
@@ -35,39 +30,29 @@ struct WorldSessionConfig {
     bool transparentLeaves{true};
     std::shared_ptr<const lod::NativeBlockModels> nativeModels;
 
-    /**
-     * @brief Delivers a meshed node on a worker thread.
-     * @details A null node retires the key. Returning false applies backpressure and the delivery is retried.
-     */
     using NodeOutput = std::function<bool(std::int64_t, lod::v2::NodeKey, const lod::v2::VoxelNode*,
                                           const lod::v2::NodeNeighbors&, const lod::ColorLut&)>;
     NodeOutput nodeOutput;
-    /// Same contract as NodeOutput, for an already built page.
+
     using MeshOutput = std::function<bool(std::int64_t, lod::v2::NodeKey, const lod::v2::NodeQuadMesh*,
                                           std::span<const lod::v2::GpuQuadStyle>, const lod::ColorLut&)>;
     MeshOutput meshOutput;
 
     bool cacheCoarseMeshes{true};
     bool traceLodStreaming{};
-    std::optional<std::array<std::int32_t, 5>> watchedLodNode; ///< dimension, lod, x, y, z. Fixed per session.
+    std::optional<std::array<std::int32_t, 5>> watchedLodNode;
     unsigned meshWorkers{2};
     bool enableSavedDemandImport{true};
 
-    /**
-     * @brief Reports columns whose exact saved-data read found no record.
-     * @details Invoked on the engine thread after the read thread joined. Evidence only: it is not a host
-     * generation request, and it never proves the column was never generated.
-     */
     std::function<void(std::int64_t, std::int32_t, std::span<const std::pair<std::int32_t, std::int32_t>>)>
         savedColumnsWithoutRecords;
 
-    // Restart live capture of already loaded sections after a committed dimension clear.
     std::function<void(std::int64_t)> dimensionCleared;
-    bool prefetchCachedChildren{}; ///< Allows preparing fine pages before GPU feedback.
-    /// Returns the children the renderer wants next; called on the engine thread.
+    bool prefetchCachedChildren{};
+
     std::function<std::vector<lod::v2::NodeKey>(std::int64_t)> nodeRequests;
     std::size_t nodeStreamBudgetBytes{256u << 20};
-    // Queued consumers retain the worker page while the cache writer shares its geometry.
+
     using SharedMeshOutput = std::function<bool(std::int64_t, lod::v2::NodeKey,
         std::shared_ptr<const lod::v2::NodeQuadMesh>, std::span<const lod::v2::GpuQuadStyle>, const lod::ColorLut&)>;
     SharedMeshOutput sharedMeshOutput;
@@ -80,7 +65,6 @@ struct WorldSessionConfig {
 
 };
 
-/// Counters for one session. Zero epoch means no session.
 struct EngineStats {
     std::int64_t worldEpoch{};
     std::uint64_t storedTiles{}, importedTiles{}, droppedSnapshots{};
@@ -97,13 +81,12 @@ struct CacheStatus {
     bool operator==(const CacheStatus&) const = default;
 };
 
-/// Owns one background session thread. All public members are thread-safe and never block on the worker.
 class LodEngine {
 public:
-    /// @brief Applies one batch to the visible cut. @return false asks the worker to retry later.
+
     using TileOutputCallback = std::function<bool(std::int64_t, std::vector<lod::TileUpdate>)>;
     using ErrorCallback = std::function<void(std::string_view)>;
-    /// @brief Runs on the import thread before opening the saved data, for host lock handover.
+
     using ImportThreadSetup = std::function<void()>;
 
     explicit LodEngine(TileOutputCallback output, ErrorCallback onError = {}, ImportThreadSetup importSetup = {});
@@ -111,8 +94,6 @@ public:
     LodEngine(const LodEngine&) = delete;
     LodEngine& operator=(const LodEngine&) = delete;
 
-    /// @{
-    /// @brief Producer entry points. They never wait for the worker; false means "retry on a later frame".
     [[nodiscard]] bool openWorld(const WorldSessionConfig& config);
     [[nodiscard]] bool setNodeStreamBudget(std::int64_t epoch, std::size_t bytes);
     [[nodiscard]] bool setRadius(std::int64_t epoch, unsigned chunks);
@@ -120,7 +101,6 @@ public:
     [[nodiscard]] bool updateLoadedChunks(std::int64_t epoch, LoadedChunks&& loaded);
     [[nodiscard]] bool submitSubChunk(std::int64_t epoch, std::int32_t dimension, std::uint64_t revision,
                                       lod::SubChunkSnapshot&& snapshot);
-    /// @}
 
     [[nodiscard]] bool requestCacheMaintenance(std::int64_t epoch, CacheAction action);
     [[nodiscard]] CacheStatus cacheStatus(std::int64_t epoch) const;
@@ -132,13 +112,6 @@ public:
     [[nodiscard]] bool wasGenerated(std::int64_t epoch, int dimension, ChunkCoord chunk) const;
     std::future<void> manageCache(std::filesystem::path target, bool reuse, std::function<void()> operation);
 
-    /**
-     * @brief Submits one authoritative server column.
-     * @param committed Advances only after the column's LOD transaction commits; it is a cache receipt, not
-     * a pixel or save-file proof.
-     * @param estimateSky Lights the column offline because the host has no finished light yet.
-     * @param prepareRequestedColumn Prioritises this column's LOD<=2 pages for the given single-column job.
-     */
     [[nodiscard]] bool submitGeneratedColumn(std::int64_t epoch, int dimension, std::uint64_t revision,
                                              std::vector<lod::SubChunkSnapshot>& sections,
                                              std::shared_ptr<std::atomic_uint> committed, bool estimateSky = false,
@@ -151,7 +124,6 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-/// FNV-1a identity used for cache namespaces.
 [[nodiscard]] std::uint64_t hashWorldIdentity(std::string_view levelId, std::uint64_t seed) noexcept;
 
-} // namespace horizon::lod_engine
+}
