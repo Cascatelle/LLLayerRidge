@@ -329,9 +329,10 @@ struct NodeStore::Impl {
         check(mdb_env_create(&handle));
         env.reset(handle);
         check(mdb_env_set_maxdbs(handle, 2));
-        const auto used = std::filesystem::exists(file) ? std::filesystem::file_size(file) : 0;
-        const auto mapsize = readOnly ? std::max<std::size_t>(used, 1u << 20) : (used + (64u << 20));
-        check(mdb_env_set_mapsize(handle, mapsize));
+        if (!readOnly) {
+            const auto used = std::filesystem::exists(file) ? std::filesystem::file_size(file) : 0;
+            check(mdb_env_set_mapsize(handle, used + (64u << 20)));
+        }
         dataFile = file;
         const auto path = file.u8string();
         const unsigned envFlags = readOnly
@@ -343,6 +344,7 @@ struct NodeStore::Impl {
             check(mdb_dbi_open(t.get(), "nodes", 0, &nodes));
             check(mdb_dbi_open(t.get(), "generated", 0, &columns));
             sessionStart = mdb_txn_id(t.get());
+            check(mdb_txn_commit(t.release()));
         } else {
             auto t = begin(handle, 0);
             check(mdb_dbi_open(t.get(), "nodes", MDB_CREATE, &nodes));
