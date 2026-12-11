@@ -6,6 +6,7 @@
 #include "zstd_context.hpp"
 #include <bit>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <list>
@@ -13,6 +14,7 @@
 #include <random>
 #include <set>
 #include <shared_mutex>
+#include <thread>
 
 namespace horizon::lod_storage {
 using namespace lod::v2;
@@ -272,6 +274,7 @@ struct NodeStore::Impl {
     std::shared_ptr<DecodedCache> decoded = std::make_shared<DecodedCache>();
     std::optional<detail::DeferredSync> sync;
     std::filesystem::path dataFile;
+    bool readOnly{};
     std::uint64_t summaryTxn{};
     std::map<std::pair<std::uint64_t, int>, DimensionSummary> summaries; // guarded by writer
     void observeTransaction(std::uint64_t revision) {
@@ -302,43 +305,64 @@ struct NodeStore::Impl {
             }
         }
     }
-    explicit Impl(std::filesystem::path file) {
-        if (file == ":memory:") {
-            std::random_device random;
-            for (;;) {
-                auto directory =
-                    std::filesystem::temp_directory_path() / ("LLLayerRidge-v2-" + std::to_string(random()));
-                if (std::filesystem::create_directory(directory)) {
-                    temp.path = std::move(directory);
-                    break;
+    explicit Impl(std::filesystem::path file, bool readOnlyValue) : readOnly(readOnlyValue) {
+        if (readOnly) {
+            if (file == ":memory:" || !std::filesystem::is_regular_file(file))
+                throw std::runtime_error("Read-only NodeStore requires an existing regular file");
+        } else {
+            if (file == ":memory:") {
+                std::random_device random;
+                for (;;) {
+                    auto directory =
+                        std::filesystem::temp_directory_path() / ("LLLayerRidge-v2-" + std::to_string(random()));
+                    if (std::filesystem::create_directory(directory)) {
+                        temp.path = std::move(directory);
+                        break;
+                    }
                 }
+                file = temp.path / "session.mdb";
             }
-            file = temp.path / "session.mdb";
+            if (!file.parent_path().empty())
+                std::filesystem::create_directories(file.parent_path());
         }
-        if (!file.parent_path().empty())
-            std::filesystem::create_directories(file.parent_path());
         MDB_env* handle{};
         check(mdb_env_create(&handle));
         env.reset(handle);
         check(mdb_env_set_maxdbs(handle, 2));
         const auto used = std::filesystem::exists(file) ? std::filesystem::file_size(file) : 0;
-        check(mdb_env_set_mapsize(handle, used + (64u << 20)));
+        const auto mapsize = readOnly ? std::max<std::size_t>(used, 1u << 20) : (used + (64u << 20));
+        check(mdb_env_set_mapsize(handle, mapsize));
         dataFile = file;
         const auto path = file.u8string();
-        check(mdb_env_open(handle, reinterpret_cast<const char*>(path.c_str()), MDB_NOSUBDIR | MDB_NOTLS | MDB_NOSYNC | MDB_NOMETASYNC, 0664));
-        auto t = begin(handle, 0);
-        check(mdb_dbi_open(t.get(), "nodes", MDB_CREATE, &nodes));
-        check(mdb_dbi_open(t.get(), "generated", MDB_CREATE, &columns));
-        check(mdb_txn_commit(t.release()));
-        auto snapshot = begin(handle, MDB_RDONLY);
-        sync.emplace(handle,mapping);
-        sessionStart = mdb_txn_id(snapshot.get());
+        const unsigned envFlags = readOnly
+            ? (MDB_RDONLY | MDB_NOSUBDIR | MDB_NOTLS)
+            : (MDB_NOSUBDIR | MDB_NOTLS | MDB_NOSYNC | MDB_NOMETASYNC);
+        check(mdb_env_open(handle, reinterpret_cast<const char*>(path.c_str()), envFlags, 0664));
+        if (readOnly) {
+            auto t = begin(handle, MDB_RDONLY);
+            check(mdb_dbi_open(t.get(), "nodes", 0, &nodes));
+            check(mdb_dbi_open(t.get(), "generated", 0, &columns));
+            sessionStart = mdb_txn_id(t.get());
+        } else {
+            auto t = begin(handle, 0);
+            check(mdb_dbi_open(t.get(), "nodes", MDB_CREATE, &nodes));
+            check(mdb_dbi_open(t.get(), "generated", MDB_CREATE, &columns));
+            check(mdb_txn_commit(t.release()));
+            auto snapshot = begin(handle, MDB_RDONLY);
+            sync.emplace(handle,mapping);
+            sessionStart = mdb_txn_id(snapshot.get());
+        }
     }
 };
-NodeStore::NodeStore(const std::filesystem::path& file) : impl_(std::make_unique<Impl>(file)) {
+NodeStore::NodeStore(const std::filesystem::path& file, bool readOnly)
+    : impl_(std::make_unique<Impl>(file, readOnly)) {
 }
 NodeStore::~NodeStore() = default;
-void NodeStore::flush() { impl_->sync->flush(); }
+bool NodeStore::isReadOnly() const noexcept { return impl_->readOnly; }
+void NodeStore::flush() {
+    if (impl_->readOnly) return;
+    impl_->sync->flush();
+}
 std::optional<NodeKey> NodeStore::firstLeaf(int dimension,std::optional<std::uint64_t> world) const {
     std::shared_lock lock(impl_->mapping);
     auto t=begin(impl_->env.get(),MDB_RDONLY);
@@ -364,18 +388,30 @@ std::optional<NodeKey> NodeStore::firstLeaf(int dimension,std::optional<std::uin
     Cursor c(bytes.subspan(prefix.size()));
     return NodeKey{*world,dimension,0,c.le<std::int32_t>(),c.le<std::int32_t>(),c.le<std::int32_t>()};
 }
-std::shared_ptr<NodeStore> NodeStore::openShared(const std::filesystem::path& file) {
+std::shared_ptr<NodeStore> NodeStore::openShared(const std::filesystem::path& file, bool readOnly) {
     if (file == ":memory:")
-        return std::make_shared<NodeStore>(file);
+        return std::make_shared<NodeStore>(file, readOnly);
     // LMDB requires all users of a file in this process to share its environment.
     static std::mutex mutex;
     static std::map<std::filesystem::path, std::weak_ptr<NodeStore>> handles;
     const auto path = std::filesystem::weakly_canonical(std::filesystem::absolute(file));
-    std::lock_guard lock(mutex);
-    std::erase_if(handles, [](const auto& entry) { return entry.second.expired(); });
-    if (auto existing = handles[path].lock())
-        return existing;
-    auto db = std::make_shared<NodeStore>(path);
+    std::unique_lock lock(mutex);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+    for (;;) {
+        std::erase_if(handles, [](const auto& entry) { return entry.second.expired(); });
+        auto existing = handles[path].lock();
+        if (!existing)
+            break;
+        if (!existing->isReadOnly() || readOnly)
+            return existing;
+        existing.reset();
+        if (std::chrono::steady_clock::now() >= deadline)
+            throw std::runtime_error("Timed out waiting for read-only NodeStore handle to close");
+        lock.unlock();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        lock.lock();
+    }
+    auto db = std::make_shared<NodeStore>(path, readOnly);
     handles[path] = db;
     return db;
 }
@@ -407,6 +443,10 @@ std::optional<CacheIdentity> NodeStore::identity(std::uint64_t& world) const {
     return readIdentity(t.get(), impl_->columns, world);
 }
 std::uint64_t NodeStore::identify(const CacheIdentity& identity, std::uint64_t world) {
+    if (impl_->readOnly) {
+        (void)this->identity(world);
+        return world;
+    }
     std::lock_guard writer(impl_->writer);
     std::shared_lock lock(impl_->mapping);
     auto t = begin(impl_->env.get(), 0);
@@ -539,6 +579,7 @@ NodeStore::DimensionSummary NodeStore::summary(std::uint64_t world, int dim) con
 }
 
 void NodeStore::rebuildCoarseLevels(std::uint64_t world, int dim) {
+    if (impl_->readOnly) return;
     std::lock_guard writer(impl_->writer);
     auto counts = impl_->write([&](MDB_txn* txn) {
         DimensionSummary result;
@@ -573,6 +614,7 @@ void NodeStore::rebuildCoarseLevels(std::uint64_t world, int dim) {
 }
 
 void NodeStore::clearDimension(std::uint64_t world, int dim) {
+    if (impl_->readOnly) return;
     std::lock_guard writer(impl_->writer);
     impl_->write([&](MDB_txn* txn) {
         for (auto db : {impl_->nodes, impl_->columns})
@@ -586,6 +628,7 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
                                        std::span<const lod::SubChunkSnapshot* const> sections,
                                        std::span<const std::array<int, 2>> generatedColumns,
                                        std::span<const std::uint64_t> sourceRevisions, bool fromDisk, BoundaryMasks* boundaries) {
+    if (impl_->readOnly) return {};
     BoundaryMasks masks;
     if (!sourceRevisions.empty() && sourceRevisions.size() != sections.size())
         throw std::invalid_argument("Expected one source revision per section");

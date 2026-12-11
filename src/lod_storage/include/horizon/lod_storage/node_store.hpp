@@ -15,11 +15,12 @@ class NodeStore {
   public:
     using NodeKey = lod::v2::NodeKey;
     using VoxelNode = lod::v2::VoxelNode;
-    explicit NodeStore(const std::filesystem::path& file);
-    static std::shared_ptr<NodeStore> openShared(const std::filesystem::path& file);
+    explicit NodeStore(const std::filesystem::path& file, bool readOnly = false);
+    static std::shared_ptr<NodeStore> openShared(const std::filesystem::path& file, bool readOnly = false);
     ~NodeStore();
     NodeStore(const NodeStore&) = delete;
     NodeStore& operator=(const NodeStore&) = delete;
+    [[nodiscard]] bool isReadOnly() const noexcept;
     [[nodiscard]] std::optional<VoxelNode> get(NodeKey key) const;
 
     // 自持压缩快照，查网格缓存时不占用读事务。单线程使用，节点指针由批次持有。
