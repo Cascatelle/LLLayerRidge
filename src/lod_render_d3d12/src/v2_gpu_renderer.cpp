@@ -57,7 +57,8 @@ constexpr UINT kAtlasPageCount = 32; // Full one-based 16-bit face ID range.
 constexpr UINT kAtlasPageSlices = 2048;
 constexpr UINT kMaxDescriptorsPerFrame = 192;
 constexpr UINT kTotalSrvHeapSize = kFrameRingCount * kMaxDescriptorsPerFrame;
-constexpr UINT kMaxIndirectPerChannel = 65536;
+constexpr UINT kInitialIndirectPerChannel = 65536;
+constexpr UINT kMaxIndirectPerChannel = 262144;
 constexpr UINT kMaxPageMissRequests = 512;
 constexpr UINT kTimestampCount = 5; // start, after Hi-Z/uploads, cull, geometry and composite
 
@@ -993,7 +994,7 @@ struct V2GpuRenderer::Impl {
     void initGpuBuffers() {
         for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
             argBuffers[ch] = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
-                                        sizeof(GpuIndirectDrawArgs) * kMaxIndirectPerChannel * (ch == 0 ? 5 : 1),
+                                        sizeof(GpuIndirectDrawArgs) * indirectCapacity * (ch == 0 ? 5 : 1),
                                         D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             argStates[ch] = D3D12_RESOURCE_STATE_COMMON;
         }
@@ -1007,6 +1008,25 @@ struct V2GpuRenderer::Impl {
         cullStatsBuffer = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT, sizeof(GpuCullStats),
                                      D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         cullStatsState = D3D12_RESOURCE_STATE_COMMON;
+    }
+
+    void ensureIndirectCapacity(UINT needed, std::uint64_t fence) {
+        if (needed <= indirectCapacity || indirectCapacity == kMaxIndirectPerChannel) return;
+        UINT capacity = indirectCapacity;
+        while (capacity < needed && capacity < kMaxIndirectPerChannel)
+            capacity = std::min(capacity * 2, kMaxIndirectPerChannel);
+
+        decltype(argBuffers) replacements;
+        for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
+            replacements[ch] = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
+                                          sizeof(GpuIndirectDrawArgs) * capacity * (ch == 0 ? 5 : 1),
+                                          D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true);
+            if (!replacements[ch]) return;
+        }
+        for (auto& buffer : argBuffers) deferredResources.push_back({std::move(buffer), fence});
+        argBuffers = std::move(replacements);
+        argStates.fill(D3D12_RESOURCE_STATE_COMMON);
+        indirectCapacity = capacity;
     }
 
     void coalesceFreeList() {
@@ -1700,6 +1720,8 @@ struct V2GpuRenderer::Impl {
                 (parentOctantMask << 16U) | (static_cast<std::uint32_t>(node.faceOctants) << 24U);
             r.hierarchy[2] = parentSlot;
         }
+        ensureIndirectCapacity(*std::ranges::max_element(maxChannelDraws), fence);
+        for (auto& draws : maxChannelDraws) draws = std::min(draws, indirectCapacity);
         // Only clustered parents need ranges. Leaves and camera motion do not add table traffic.
         if (clusters.empty()) clusters.emplace_back();
         uploadTable(list, fence, clusterBuffer, clusterCapacity, clusters.data(),
@@ -2150,7 +2172,7 @@ struct V2GpuRenderer::Impl {
             runHiZ ? surfaces.hiZMips : 0U,
         };
         cullCb.limits = {
-            kMaxIndirectPerChannel,
+            indirectCapacity,
             kMaxPageMissRequests,
             static_cast<std::uint32_t>(worldEpoch & 0xFFFFFFFFLL),
             options.enableLodSelection ? 1U : 0U,
@@ -2228,7 +2250,7 @@ struct V2GpuRenderer::Impl {
             D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
             u.Format = DXGI_FORMAT_UNKNOWN;
             u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-            u.Buffer.NumElements = kMaxIndirectPerChannel * (ch == 0 ? 5 : 1);
+            u.Buffer.NumElements = indirectCapacity * (ch == 0 ? 5 : 1);
             u.Buffer.StructureByteStride = sizeof(GpuIndirectDrawArgs);
             device->CreateUnorderedAccessView(argBuffers[ch].Get(), nullptr, &u, cpuHandle(selUavIdx + static_cast<UINT>(ch)));
         }
@@ -2415,7 +2437,7 @@ struct V2GpuRenderer::Impl {
                 const UINT range = ranges[bucket];
                 const UINT counter = range == 0 ? ch : range + 3;
                 list->ExecuteIndirect(commandSig.Get(), maxChannelDraws[ch], argBuffers[ch].Get(),
-                    UINT64(range) * sizeof(GpuIndirectDrawArgs) * kMaxIndirectPerChannel,
+                    UINT64(range) * sizeof(GpuIndirectDrawArgs) * indirectCapacity,
                     drawCountsBuffer.Get(), counter * sizeof(UINT));
             }
         };
@@ -2479,7 +2501,7 @@ struct V2GpuRenderer::Impl {
                     if (ch == 0 && maxChannelDraws[0] && cullCb.lodParams[3] > 0) {
                         list->SetPipelineState(getShaderpackPso(3, rightHanded));
                         list->ExecuteIndirect(commandSig.Get(), maxChannelDraws[0], argBuffers[0].Get(),
-                            sizeof(GpuIndirectDrawArgs) * kMaxIndirectPerChannel, drawCountsBuffer.Get(), 4 * sizeof(UINT));
+                            sizeof(GpuIndirectDrawArgs) * indirectCapacity, drawCountsBuffer.Get(), 4 * sizeof(UINT));
                     }
                     if (ch == 0) preserveOpaque();
                 }
@@ -2877,6 +2899,7 @@ struct V2GpuRenderer::Impl {
     ComPtr<ID3D12Resource> indexBuffer;
     UINT indexCapacity{}, requiredQuads{1};
 
+    UINT indirectCapacity{kInitialIndirectPerChannel};
     std::array<ComPtr<ID3D12Resource>, kChannelCount> argBuffers;
     std::array<D3D12_RESOURCE_STATES, kChannelCount> argStates{};
     ComPtr<ID3D12Resource> drawCountsBuffer, pageRequestsBuffer, cullStatsBuffer;
