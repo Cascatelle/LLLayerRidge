@@ -1580,18 +1580,10 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         session.nativeModels = bakeNativeBlockModels(region,BlockPos{static_cast<int>(std::floor(view.cameraPos[0])),
             static_cast<int>(std::floor(view.cameraPos[1])),static_cast<int>(std::floor(view.cameraPos[2]))},session.log, static_cast<bool>(session.sharedMeshOutput));
         if (!engine_->openWorld(session)) {
-            if (isReplay && usingRecordedCache && candidateCacheKey.has_value()) {
-                failedReplayCache_ = std::move(candidateCacheKey);
-                deferredOpenEpoch_ = 0;
-                retryOpenAt_ = {};
-                if (auto* logger = workerLogger_) {
-                    logger->warn("LLLayerRidge Playback replay cache failed to open, falling back to :memory:");
-                }
-            } else {
-                deferredOpenEpoch_ = newEpoch;
-                deferredOpenDimension_ = dim;
-                retryOpenAt_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
-            }
+            // Worker contention is transient; actual open failures arrive via failedWorldEpoch.
+            deferredOpenEpoch_ = newEpoch;
+            deferredOpenDimension_ = dim;
+            retryOpenAt_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
             camera.inLevel = false;
             return;
         }

@@ -9,7 +9,7 @@
 
 namespace horizon::lod_storage {
 
-// One open handle per cache file. Reads and writes on this handle are thread safe.
+// Shared handles use one LMDB environment per cache file. Reads and writes are thread safe.
 class NodeStore {
     struct DecodedCache;
   public:
@@ -73,7 +73,9 @@ class NodeStore {
 
   private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    NodeStore(std::shared_ptr<Impl> impl, bool readOnly);
+    std::shared_ptr<Impl> impl_;
+    bool readOnly_{false};
 };
 
 } // namespace horizon::lod_storage

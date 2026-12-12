@@ -357,12 +357,15 @@ struct NodeStore::Impl {
     }
 };
 NodeStore::NodeStore(const std::filesystem::path& file, bool readOnly)
-    : impl_(std::make_unique<Impl>(file, readOnly)) {
+    : NodeStore(std::make_shared<Impl>(file, readOnly), readOnly) {
+}
+NodeStore::NodeStore(std::shared_ptr<Impl> impl, bool readOnly)
+    : impl_(std::move(impl)), readOnly_(readOnly) {
 }
 NodeStore::~NodeStore() = default;
-bool NodeStore::isReadOnly() const noexcept { return impl_->readOnly; }
+bool NodeStore::isReadOnly() const noexcept { return readOnly_ || impl_->readOnly; }
 void NodeStore::flush() {
-    if (impl_->readOnly) return;
+    if (isReadOnly()) return;
     impl_->sync->flush();
 }
 std::optional<NodeKey> NodeStore::firstLeaf(int dimension,std::optional<std::uint64_t> world) const {
@@ -404,7 +407,12 @@ std::shared_ptr<NodeStore> NodeStore::openShared(const std::filesystem::path& fi
         auto existing = handles[path].lock();
         if (!existing)
             break;
-        if (!existing->isReadOnly() || readOnly)
+        if (!existing->isReadOnly() && readOnly) {
+            // Keep the registered handle alive even if this view outlives the writer.
+            std::shared_ptr<Impl> impl(existing, existing->impl_.get());
+            return std::shared_ptr<NodeStore>(new NodeStore(std::move(impl), true));
+        }
+        if (existing->isReadOnly() == readOnly)
             return existing;
         existing.reset();
         if (std::chrono::steady_clock::now() >= deadline)
@@ -445,7 +453,7 @@ std::optional<CacheIdentity> NodeStore::identity(std::uint64_t& world) const {
     return readIdentity(t.get(), impl_->columns, world);
 }
 std::uint64_t NodeStore::identify(const CacheIdentity& identity, std::uint64_t world) {
-    if (impl_->readOnly) {
+    if (isReadOnly()) {
         (void)this->identity(world);
         return world;
     }
@@ -581,7 +589,7 @@ NodeStore::DimensionSummary NodeStore::summary(std::uint64_t world, int dim) con
 }
 
 void NodeStore::rebuildCoarseLevels(std::uint64_t world, int dim) {
-    if (impl_->readOnly) return;
+    if (isReadOnly()) return;
     std::lock_guard writer(impl_->writer);
     auto counts = impl_->write([&](MDB_txn* txn) {
         DimensionSummary result;
@@ -616,7 +624,7 @@ void NodeStore::rebuildCoarseLevels(std::uint64_t world, int dim) {
 }
 
 void NodeStore::clearDimension(std::uint64_t world, int dim) {
-    if (impl_->readOnly) return;
+    if (isReadOnly()) return;
     std::lock_guard writer(impl_->writer);
     impl_->write([&](MDB_txn* txn) {
         for (auto db : {impl_->nodes, impl_->columns})
@@ -630,7 +638,7 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
                                        std::span<const lod::SubChunkSnapshot* const> sections,
                                        std::span<const std::array<int, 2>> generatedColumns,
                                        std::span<const std::uint64_t> sourceRevisions, bool fromDisk, BoundaryMasks* boundaries) {
-    if (impl_->readOnly) return {};
+    if (isReadOnly()) return {};
     BoundaryMasks masks;
     if (!sourceRevisions.empty() && sourceRevisions.size() != sections.size())
         throw std::invalid_argument("Expected one source revision per section");

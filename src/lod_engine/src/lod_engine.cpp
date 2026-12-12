@@ -398,6 +398,7 @@ struct Session {
     }
 
     void remember(Sample sample) {
+        if (config.readOnly) return;
         auto& snapshot = *sample.snapshot;
         const ChunkCoord coord{snapshot.chunkX, snapshot.chunkZ};
         auto found = columns.find(coord);
@@ -666,6 +667,7 @@ struct Session {
     std::unordered_map<lod::TileKey, PendingCommit, lod::TileKeyHash> pendingCommits;
 
     void rememberGenerated(GeneratedColumn& column) {
+        if (config.readOnly) return;
         const auto& first = column.sections.front();
         const auto key = lod::lod0KeyForChunk(config.worldHash, config.dimension, first.chunkX, first.chunkZ);
         const auto bit = columnBit({first.chunkX,first.chunkZ});
@@ -1442,6 +1444,12 @@ struct LodEngine::Impl {
                     epoch = 0;
                 }
                 if (cacheWork) (*cacheWork)();
+                if (config && config->readOnly) {
+                    // A same-epoch reopen can inherit the writer's last drained batch.
+                    work.clear();
+                    columns.clear();
+                    dimensionWork.reset();
+                }
                 // An accepted open owns all subsequent snapshots, including a leave
                 // between the producer's enqueue and this worker's first wake.
                 const bool hasAcceptedSamples = config && (std::ranges::any_of(work, [&](const auto& entry) {
@@ -1767,7 +1775,7 @@ bool LodEngine::submitSubChunk(std::int64_t epoch, std::int32_t dimension, std::
         auto& shard = impl_->shards[(start + i) % impl_->shards.size()];
         std::unique_lock lock(shard.mutex, std::try_to_lock);
         if (!lock) continue;
-        if (impl_->desiredEpoch != epoch) return false;
+        if (impl_->desiredEpoch != epoch || impl_->readOnly) return false;
         if (const auto found = shard.index.find(key); found != shard.index.end()) {
             auto& previous = found->second->second;
             if (revision >= previous.revision)

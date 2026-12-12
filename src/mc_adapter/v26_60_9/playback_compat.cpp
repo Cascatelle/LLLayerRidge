@@ -25,6 +25,19 @@ constexpr std::uint32_t kWorldCacheMagic = 0x334C5243u; // "3LRC"
 constexpr std::uint32_t kWorldCacheVersion = 1u;
 constexpr std::size_t kWorldCacheHeaderSize = 24u;
 
+struct ScopedModuleRef {
+    HMODULE mod{};
+
+    ScopedModuleRef() noexcept {
+        if (!GetModuleHandleExW(0, L"playback.dll", &mod)) mod = nullptr;
+    }
+    ~ScopedModuleRef() noexcept {
+        if (mod) FreeLibrary(mod);
+    }
+    ScopedModuleRef(const ScopedModuleRef&) = delete;
+    ScopedModuleRef& operator=(const ScopedModuleRef&) = delete;
+};
+
 enum PlaybackStateFlags : std::uint32_t {
     RECORDING = 1u << 0,
     RECORDING_PAUSED = 1u << 1,
@@ -191,7 +204,8 @@ void PlaybackCompat::onResetCallback(void* userData) noexcept {
 
 Snapshot PlaybackCompat::poll() noexcept {
     try {
-        if (api_ && GetModuleHandleW(L"playback.dll") == nullptr) {
+        const ScopedModuleRef module;
+        if (api_ && !module.mod) {
             resetDetached();
         }
         const auto* api = static_cast<const PlaybackApiV1*>(api_);
@@ -200,7 +214,7 @@ Snapshot PlaybackCompat::poll() noexcept {
             if (!hasTriedAttach_ || (now - lastAttachAttempt_) >= std::chrono::seconds(1)) {
                 hasTriedAttach_ = true;
                 lastAttachAttempt_ = now;
-                if (HMODULE mod = GetModuleHandleW(L"playback.dll")) {
+                if (HMODULE mod = module.mod) {
                     using AcquireApiFn = PlaybackApiV1 const* (*)(std::uint32_t);
                     auto acquire = reinterpret_cast<AcquireApiFn>(GetProcAddress(mod, "playback_acquire_api"));
                     if (acquire) {
@@ -311,7 +325,8 @@ bool PlaybackCompat::recordWorldCache(
             lastSent_.reset();
             return false;
         }
-        if (!api_ || GetModuleHandleW(L"playback.dll") == nullptr) {
+        const ScopedModuleRef module;
+        if (!api_ || !module.mod) {
             if (api_) {
                 resetDetached();
             }
@@ -369,7 +384,8 @@ bool PlaybackCompat::recordWorldCache(
 void PlaybackCompat::shutdown() noexcept {
     try {
         const auto* api = static_cast<const PlaybackApiV1*>(api_);
-        if (api && channelHandle_ != 0 && GetModuleHandleW(L"playback.dll") != nullptr) {
+        const ScopedModuleRef module;
+        if (api && channelHandle_ != 0 && module.mod) {
             api->unregisterChannel(channelHandle_);
         }
     } catch (...) {

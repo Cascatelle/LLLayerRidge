@@ -827,6 +827,31 @@ void testVoxelLibrary(const fs::path& root) {
     std::cout << "PASS v2 cache panel list, snapshot copy, identity, lease and deletion\n";
 }
 
+void testSharedReadOnlyNodeStore(const fs::path& file) {
+    const std::uint64_t world = 42;
+    auto rw = NodeStore::openShared(file);
+    auto ro = NodeStore::openShared(file, true);
+    check(ro->isReadOnly() && !rw->isReadOnly(), "Shared NodeStore lost per-handle access mode");
+    SubChunkSnapshot stone;
+    stone.materialPalette.push_back("minecraft:stone");
+    stone.mainLayer.fill(1);
+    const std::array<const SubChunkSnapshot*, 1> sections{&stone};
+    check(ro->ingest(world, 0, sections).empty() && rw->count() == 0, "Shared RO ingest wrote nodes");
+    ro->identify({"Other", "save/other", 1, 1}, world);
+    std::uint64_t payload{};
+    check(!rw->identity(payload), "Shared RO identify wrote metadata");
+    const auto written = rw->ingest(world, 0, sections);
+    check(!written.empty(), "Shared RW handle stopped accepting writes");
+    ro->clearDimension(world, 0);
+    const auto reads = rw->readStats().pointReads;
+    check(ro->get(written.front()).has_value(), "Shared RO handle lost RW data");
+    check(rw->readStats().pointReads == reads + 1, "Shared handles used different environments");
+    rw.reset();
+    rw = NodeStore::openShared(file);
+    check(rw->readStats().pointReads == reads + 1, "RO view lost the registered environment");
+    std::cout << "PASS shared NodeStore read-only view and writable handle lifetime\n";
+}
+
 void testReadOnlyNodeStore(const fs::path& file) {
     const std::uint64_t world = 42;
     const CacheIdentity expectedId{"ReadOnlyWorld", "save/ro", 998877, 1};
@@ -912,6 +937,7 @@ int main(int argc,char** argv) {
         testDimensionMaintenance(scratch.path / "v2" / "maintenance.mdb");
         testVoxelLibrary(scratch.path/"v2-library");
         testReadOnlyNodeStore(scratch.path / "v2" / "readonly.mdb");
+        testSharedReadOnlyNodeStore(scratch.path / "v2" / "shared-readonly.mdb");
         if (argc==5) {
             ImportOptions opts;
             opts.worldDir=fs::path(argv[1]); opts.outDb=scratch.path/"v2"/"real.mdb";
