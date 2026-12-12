@@ -13,7 +13,6 @@ struct RecordedWorldCache {
     std::uint64_t worldHash{};
     std::int32_t dimension{};
     std::string fileName;
-    std::string fullPath;
 
     bool operator==(const RecordedWorldCache&) const = default;
 };
@@ -49,6 +48,7 @@ public:
 private:
     static void onRecordCallback(void* userData, const void* rawRecord) noexcept;
     static void onResetCallback(void* userData) noexcept;
+    void resetDetached() noexcept;
 
     const void* api_{};
     std::uint32_t channelHandle_{};

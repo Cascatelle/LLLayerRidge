@@ -434,9 +434,17 @@ private:
     bool liveTransparentLeaves_{true};
     playback_compat::PlaybackCompat playbackCompat_;
     std::atomic_bool liveReadOnly_{false};
+    struct FailedReplayCacheKey {
+        std::uint64_t overrideGeneration{};
+        std::uint64_t worldHash{};
+        std::string fileName;
+        bool operator==(const FailedReplayCacheKey&) const = default;
+    };
     bool liveReplayMode_{false};
     bool liveReplayUsingRecordedCache_{false};
     std::uint64_t liveReplayCacheGen_{0};
+    std::optional<FailedReplayCacheKey> liveReplayCacheKey_;
+    std::optional<FailedReplayCacheKey> failedReplayCache_;
     std::uint64_t liveSeekGen_{0};
     std::uint64_t liveWorldHash_{0};
     std::filesystem::path liveDbPath_;
@@ -1313,6 +1321,7 @@ void HorizonMod::closeLiveWorld() noexcept {
     liveReplayMode_ = false;
     liveReplayUsingRecordedCache_ = false;
     liveReplayCacheGen_ = 0;
+    liveReplayCacheKey_.reset();
     liveSeekGen_ = 0;
     liveWorldHash_ = 0;
     liveDbPath_.clear();
@@ -1322,6 +1331,7 @@ void HorizonMod::closeLiveWorld() noexcept {
 void HorizonMod::onLeaveGame(ClientLevel& level) noexcept {
     observe([&] {
         leavingWorld_.store(static_cast<const ILevel&>(level).mControlBlock);
+        failedReplayCache_.reset();
         closeLiveWorld();
         const auto epoch = probe_->advanceWorldEpoch();
         renderBridge_->setWorldEpoch(epoch);
@@ -1358,7 +1368,9 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
     }
     auto& region = dimension->getBlockSourceFromMainChunkSource();
     const bool failedSession = liveEpoch_ && engine_->stats().failedWorldEpoch == liveEpoch_.load();
-    if (failedSession && liveLevel_ == &level && liveDimension_ == dim) {
+    if (failedSession && liveReplayMode_ && liveReplayUsingRecordedCache_ && liveReplayCacheKey_.has_value()) {
+        failedReplayCache_ = liveReplayCacheKey_;
+    } else if (failedSession && liveLevel_ == &level && liveDimension_ == dim) {
         const auto now = std::chrono::steady_clock::now();
         if (now < nextEngineRetry_) { camera.inLevel = false; return; }
         nextEngineRetry_ = now + std::chrono::seconds(5);
@@ -1368,6 +1380,9 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         renderer.mClientInstance.getOptions().getTransparentLeaves());
     const auto levelId = level.getLevelId();
     const bool isReplay = pb.replayActive || levelId.starts_with("__playback_replay_world__");
+    if (!isReplay) {
+        failedReplayCache_.reset();
+    }
     const bool replayChanged = liveReplayMode_ != isReplay ||
         (isReplay && liveReplayCacheGen_ != pb.overrideGeneration) ||
         (isReplay && !liveReplayUsingRecordedCache_ && liveSeekGen_ != pb.seekGeneration);
@@ -1392,23 +1407,48 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
 
         std::string savePath;
         bool usingRecordedCache = false;
+        std::optional<FailedReplayCacheKey> candidateCacheKey;
         if (isReplay) {
+            const auto isSafeCacheFileName = [](std::string_view name) noexcept {
+                if (name.size() <= 4 || name.find('\0') != std::string_view::npos) {
+                    return false;
+                }
+                if (name == "." || name == ".." || name.find("..") != std::string_view::npos) {
+                    return false;
+                }
+                if (name.find('/') != std::string_view::npos ||
+                    name.find('\\') != std::string_view::npos ||
+                    name.find(':') != std::string_view::npos) {
+                    return false;
+                }
+                const auto ext = name.substr(name.size() - 4);
+                const auto lower = [](char c) noexcept {
+                    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+                };
+                return ext[0] == '.' && lower(ext[1]) == 'm' && lower(ext[2]) == 'd' && lower(ext[3]) == 'b';
+            };
             std::filesystem::path resolved;
             if (pb.activeOverride.has_value()) {
-                const auto pathFromUtf8 = [](std::string_view utf8) {
-                    return std::filesystem::path(std::u8string_view{
-                        reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()});
+                candidateCacheKey = FailedReplayCacheKey{
+                    pb.overrideGeneration,
+                    pb.activeOverride->worldHash,
+                    pb.activeOverride->fileName,
                 };
-                if (!pb.activeOverride->fileName.empty()) {
+                if (failedReplayCache_.has_value() && *failedReplayCache_ != *candidateCacheKey) {
+                    failedReplayCache_.reset();
+                }
+                const bool skippedAsFailed = failedReplayCache_.has_value() && *failedReplayCache_ == *candidateCacheKey;
+                if (!skippedAsFailed && isSafeCacheFileName(pb.activeOverride->fileName)) {
+                    const auto pathFromUtf8 = [](std::string_view utf8) {
+                        return std::filesystem::path(std::u8string_view{
+                            reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()});
+                    };
                     const auto cand = worldsDir_ / "v2" / pathFromUtf8(pb.activeOverride->fileName);
                     std::error_code ec;
                     if (std::filesystem::is_regular_file(cand, ec)) resolved = cand;
                 }
-                if (resolved.empty() && !pb.activeOverride->fullPath.empty()) {
-                    const auto cand = pathFromUtf8(pb.activeOverride->fullPath);
-                    std::error_code ec;
-                    if (std::filesystem::is_regular_file(cand, ec)) resolved = cand;
-                }
+            } else {
+                failedReplayCache_.reset();
             }
             if (!resolved.empty()) {
                 session.dbPath = resolved;
@@ -1540,9 +1580,18 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         session.nativeModels = bakeNativeBlockModels(region,BlockPos{static_cast<int>(std::floor(view.cameraPos[0])),
             static_cast<int>(std::floor(view.cameraPos[1])),static_cast<int>(std::floor(view.cameraPos[2]))},session.log, static_cast<bool>(session.sharedMeshOutput));
         if (!engine_->openWorld(session)) {
-            deferredOpenEpoch_ = newEpoch;
-            deferredOpenDimension_ = dim;
-            retryOpenAt_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+            if (isReplay && usingRecordedCache && candidateCacheKey.has_value()) {
+                failedReplayCache_ = std::move(candidateCacheKey);
+                deferredOpenEpoch_ = 0;
+                retryOpenAt_ = {};
+                if (auto* logger = workerLogger_) {
+                    logger->warn("LLLayerRidge Playback replay cache failed to open, falling back to :memory:");
+                }
+            } else {
+                deferredOpenEpoch_ = newEpoch;
+                deferredOpenDimension_ = dim;
+                retryOpenAt_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+            }
             camera.inLevel = false;
             return;
         }
@@ -1557,6 +1606,7 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         liveReplayMode_ = isReplay;
         liveReplayUsingRecordedCache_ = usingRecordedCache;
         liveReplayCacheGen_ = pb.overrideGeneration;
+        liveReplayCacheKey_ = usingRecordedCache ? std::move(candidateCacheKey) : std::nullopt;
         liveSeekGen_ = pb.seekGeneration;
         liveWorldHash_ = session.worldHash;
         liveDbPath_ = session.dbPath;

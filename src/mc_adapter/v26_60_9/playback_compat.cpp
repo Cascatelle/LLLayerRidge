@@ -135,11 +135,21 @@ std::optional<RecordedWorldCache> decodeWorldCache(const std::uint8_t* data, std
     decoded.worldHash = worldHash;
     decoded.dimension = dimension;
     decoded.fileName.assign(reinterpret_cast<const char*>(data + kWorldCacheHeaderSize), fileNameLen);
-    decoded.fullPath.assign(reinterpret_cast<const char*>(data + kWorldCacheHeaderSize + fileNameLen), fullPathLen);
     return decoded;
 }
 
 } // namespace
+
+void PlaybackCompat::resetDetached() noexcept {
+    channelHandle_ = 0;
+    api_ = nullptr;
+    lastSnapshot_ = Snapshot{};
+    lastSent_.reset();
+    activeOverride_.reset();
+    std::scoped_lock lock(callbackMutex_);
+    pendingReset_ = false;
+    pendingOverride_.reset();
+}
 
 PlaybackCompat::~PlaybackCompat() noexcept {
     shutdown();
@@ -181,6 +191,9 @@ void PlaybackCompat::onResetCallback(void* userData) noexcept {
 
 Snapshot PlaybackCompat::poll() noexcept {
     try {
+        if (api_ && GetModuleHandleW(L"playback.dll") == nullptr) {
+            resetDetached();
+        }
         const auto* api = static_cast<const PlaybackApiV1*>(api_);
         if (!api) {
             const auto now = std::chrono::steady_clock::now();
@@ -209,6 +222,7 @@ Snapshot PlaybackCompat::poll() noexcept {
 
         if (!api) {
             lastSnapshot_ = Snapshot{};
+            lastSent_.reset();
             return lastSnapshot_;
         }
 
@@ -229,16 +243,23 @@ Snapshot PlaybackCompat::poll() noexcept {
         st.structSize = sizeof(st);
         if (!api->getState(&st)) {
             lastSnapshot_ = Snapshot{};
+            lastSent_.reset();
             return lastSnapshot_;
         }
 
+        const bool wasReplayActive = lastSnapshot_.replayActive;
         const bool replayActive = (st.flags & REPLAY_ACTIVE) != 0u;
         {
             std::scoped_lock lock(callbackMutex_);
             if (!replayActive) {
-                activeOverride_.reset();
-                pendingReset_ = false;
-                pendingOverride_.reset();
+                if (activeOverride_.has_value()) {
+                    activeOverride_.reset();
+                    ++overrideGeneration_;
+                }
+                if (wasReplayActive) {
+                    pendingReset_ = false;
+                    pendingOverride_.reset();
+                }
             } else if (pendingReset_) {
                 if (activeOverride_.has_value()) {
                     activeOverride_.reset();
@@ -247,8 +268,11 @@ Snapshot PlaybackCompat::poll() noexcept {
                 pendingOverride_.reset();
                 pendingReset_ = false;
             } else if (pendingOverride_.has_value()) {
-                if (activeOverride_ != pendingOverride_) {
-                    activeOverride_ = pendingOverride_;
+                const bool sameTarget = activeOverride_.has_value() &&
+                    activeOverride_->worldHash == pendingOverride_->worldHash &&
+                    activeOverride_->fileName == pendingOverride_->fileName;
+                activeOverride_ = pendingOverride_;
+                if (!sameTarget) {
                     ++overrideGeneration_;
                 }
                 pendingOverride_.reset();
@@ -265,10 +289,14 @@ Snapshot PlaybackCompat::poll() noexcept {
         snapshot.seekGeneration = st.seekGeneration;
         snapshot.overrideGeneration = overrideGeneration_;
         snapshot.activeOverride = activeOverride_;
+        if (!snapshot.available || !snapshot.recording) {
+            lastSent_.reset();
+        }
         lastSnapshot_ = snapshot;
         return lastSnapshot_;
     } catch (...) {
         lastSnapshot_ = Snapshot{};
+        lastSent_.reset();
         return lastSnapshot_;
     }
 }
@@ -283,10 +311,15 @@ bool PlaybackCompat::recordWorldCache(
             lastSent_.reset();
             return false;
         }
+        if (!api_ || GetModuleHandleW(L"playback.dll") == nullptr) {
+            if (api_) {
+                resetDetached();
+            }
+            return false;
+        }
         const auto* api = static_cast<const PlaybackApiV1*>(api_);
         if (lastSnapshot_.recordingPaused ||
             lastSnapshot_.replayActive ||
-            !api ||
             channelHandle_ == 0 ||
             dbPath.empty() ||
             dbPath == ":memory:") {
@@ -297,18 +330,16 @@ bool PlaybackCompat::recordWorldCache(
         cache.worldHash = worldHash;
         cache.dimension = dimension;
         cache.fileName = u8ToString(dbPath.filename().u8string());
-        cache.fullPath = u8ToString(dbPath.u8string());
 
         if (lastSent_.has_value() && *lastSent_ == cache) {
             return false;
         }
 
-        if (cache.fileName.size() > (std::numeric_limits<std::uint16_t>::max)() ||
-            cache.fullPath.size() > (std::numeric_limits<std::uint16_t>::max)()) {
+        if (cache.fileName.size() > (std::numeric_limits<std::uint16_t>::max)()) {
             return false;
         }
 
-        const std::size_t totalSize = kWorldCacheHeaderSize + cache.fileName.size() + cache.fullPath.size();
+        const std::size_t totalSize = kWorldCacheHeaderSize + cache.fileName.size();
         if (totalSize > PLAYBACK_MOD_DATA_MAX_RECORD_SIZE) {
             return false;
         }
@@ -319,16 +350,9 @@ bool PlaybackCompat::recordWorldCache(
         writeLe<std::uint64_t>(buf.data() + 8, cache.worldHash);
         writeLe<std::int32_t>(buf.data() + 16, cache.dimension);
         writeLe<std::uint16_t>(buf.data() + 20, static_cast<std::uint16_t>(cache.fileName.size()));
-        writeLe<std::uint16_t>(buf.data() + 22, static_cast<std::uint16_t>(cache.fullPath.size()));
+        writeLe<std::uint16_t>(buf.data() + 22, 0u);
         if (!cache.fileName.empty()) {
             std::memcpy(buf.data() + kWorldCacheHeaderSize, cache.fileName.data(), cache.fileName.size());
-        }
-        if (!cache.fullPath.empty()) {
-            std::memcpy(
-                buf.data() + kWorldCacheHeaderSize + cache.fileName.size(),
-                cache.fullPath.data(),
-                cache.fullPath.size()
-            );
         }
 
         if (!api->writeRecord(channelHandle_, 0, buf.data(), static_cast<std::uint32_t>(buf.size()))) {
