@@ -1308,8 +1308,9 @@ struct D3d12RenderBridge::Impl {
             present = state->mainPresentCount;
             const auto qpcNow = now();
             { std::lock_guard cameraLock(state->cameraMutex); cam = *state->camera; }
+            const auto maxCamAge = cam.exporting ? (state->frequency * 10) : (state->frequency / 2);
             const bool camFresh = cam.inLevel && cam.worldEpoch == state->worldEpoch &&
-                state->frequency > 0 && (qpcNow - cam.qpc) < (state->frequency / 2);
+                state->frequency > 0 && (qpcNow - cam.qpc) < maxCamAge;
             const bool hasV1Geometry = !state->pending.empty() || state->uploaded > 0;
             const bool hasV2Geometry = state->v2Queue.hasPendingOrResident(state->worldEpoch);
             const bool hasGeometry = hasV1Geometry || hasV2Geometry;
@@ -1362,7 +1363,7 @@ struct D3d12RenderBridge::Impl {
                 // 使用选中深度批次的矩阵，不从提交时正在录制的下一帧重新取样。
                 const auto paired = [&](const std::shared_ptr<const CameraState>& sample) {
                     return sample && sample->inLevel && sample->worldEpoch == cam.worldEpoch &&
-                           sample->qpc <= cam.qpc && cam.qpc - sample->qpc < state->frequency / 2;
+                           sample->qpc <= cam.qpc && cam.qpc - sample->qpc < maxCamAge;
                 };
                 if (packTranslucent) {
                     auto& history = state->voxyCameras;

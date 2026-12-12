@@ -12,6 +12,7 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 #include "horizon/lod_engine/auto_column_repair.hpp"
 #include "pause_menu.hpp"
 #include "loading_hud.hpp"
+#include "playback_compat.hpp"
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/options/IOptionRegistry.h"
 #include "mc/options/GraphicsMode.h"
@@ -339,7 +340,8 @@ private:
     void startPocLoaderIfNeeded(std::int64_t epoch, std::int32_t dimId, const probe::Float3& camera, float renderDistance);
     void stopPocLoader() noexcept;
     void closeLiveWorld() noexcept;
-    void updateLiveWorld(const LevelRenderer& renderer, const probe::ViewSample& view, rd::live::CameraState& camera);
+    void updateLiveWorld(const LevelRenderer& renderer, const probe::ViewSample& view, rd::live::CameraState& camera,
+                         const playback_compat::Snapshot& pb);
     void scanLiveChunks(BlockSource& source, const lod_engine::Camera& camera);
     bool submitSection(const LevelChunk& chunk, const SubChunk& section, std::int64_t epoch, std::int32_t dim, const LightNeighbors& neighbors, bool& contended, SectionReadLock& guard);
     void noteSubmittedSection(const LevelChunk& chunk, short y, std::int64_t epoch, std::uint8_t version);
@@ -430,6 +432,22 @@ private:
     std::atomic<std::int64_t> liveEpoch_{};
     std::atomic<std::int32_t> liveDimension_{};
     bool liveTransparentLeaves_{true};
+    playback_compat::PlaybackCompat playbackCompat_;
+    std::atomic_bool liveReadOnly_{false};
+    struct FailedReplayCacheKey {
+        std::uint64_t overrideGeneration{};
+        std::uint64_t worldHash{};
+        std::string fileName;
+        bool operator==(const FailedReplayCacheKey&) const = default;
+    };
+    bool liveReplayMode_{false};
+    bool liveReplayUsingRecordedCache_{false};
+    std::uint64_t liveReplayCacheGen_{0};
+    std::optional<FailedReplayCacheKey> liveReplayCacheKey_;
+    std::optional<FailedReplayCacheKey> failedReplayCache_;
+    std::uint64_t liveSeekGen_{0};
+    std::uint64_t liveWorldHash_{0};
+    std::filesystem::path liveDbPath_;
     std::atomic_bool showLive_{true};
     std::atomic_uint debugStreamMask_{};
     bool toggleDown_{};
@@ -1101,6 +1119,7 @@ bool HorizonMod::disable() noexcept {
     }
     stopPocLoader();
     closeLiveWorld();
+    playbackCompat_.shutdown();
     delete std::exchange(engine_, nullptr);
     { std::lock_guard target(targetMutex_); acceptingGeneration_ = true; }
     auto& registry = Registry::getInstance();
@@ -1225,7 +1244,9 @@ float HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRender
             cs.qpc = sample.stamp.qpc;
             const bool restricted = mainView.cameraUnderLiquid || hasSpecialFog(player);
             if (restricted) renderBridge_->suspendDrawing();
-            if (engine_) updateLiveWorld(renderer, mainView, cs);
+            const auto pb = playbackCompat_.poll();
+            cs.exporting = pb.exporting;
+            if (engine_) updateLiveWorld(renderer, mainView, cs, pb);
             if (restricted) cs.drawLod = false;
             if (cs.inLevel && cs.drawLod && !restricted && liveEnabled_ && liveDimension_ == 0 &&
                 cs.rain <= 0.001F && cs.rainTarget <= 0.001F) {
@@ -1296,12 +1317,21 @@ void HorizonMod::closeLiveWorld() noexcept {
     ui::publishLoadingHud({});
     { std::lock_guard lock(targetMutex_); generationEpoch_ = 0; generationServer_ = nullptr; generationSavePath_.clear(); generation_.clear(); }
     liveLevel_ = nullptr;
+    liveReadOnly_.store(false, std::memory_order_relaxed);
+    liveReplayMode_ = false;
+    liveReplayUsingRecordedCache_ = false;
+    liveReplayCacheGen_ = 0;
+    liveReplayCacheKey_.reset();
+    liveSeekGen_ = 0;
+    liveWorldHash_ = 0;
+    liveDbPath_.clear();
     if (engine_) engine_->closeWorld();
 }
 
 void HorizonMod::onLeaveGame(ClientLevel& level) noexcept {
     observe([&] {
         leavingWorld_.store(static_cast<const ILevel&>(level).mControlBlock);
+        failedReplayCache_.reset();
         closeLiveWorld();
         const auto epoch = probe_->advanceWorldEpoch();
         renderBridge_->setWorldEpoch(epoch);
@@ -1309,7 +1339,7 @@ void HorizonMod::onLeaveGame(ClientLevel& level) noexcept {
 }
 
 void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::ViewSample& view,
-                                 rd::live::CameraState& camera) {
+                                 rd::live::CameraState& camera, const playback_compat::Snapshot& pb) {
     if (!liveEnabled_) {
         if (liveEpoch_) {
             closeLiveWorld();
@@ -1338,7 +1368,9 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
     }
     auto& region = dimension->getBlockSourceFromMainChunkSource();
     const bool failedSession = liveEpoch_ && engine_->stats().failedWorldEpoch == liveEpoch_.load();
-    if (failedSession && liveLevel_ == &level && liveDimension_ == dim) {
+    if (failedSession && liveReplayMode_ && liveReplayUsingRecordedCache_ && liveReplayCacheKey_.has_value()) {
+        failedReplayCache_ = liveReplayCacheKey_;
+    } else if (failedSession && liveLevel_ == &level && liveDimension_ == dim) {
         const auto now = std::chrono::steady_clock::now();
         if (now < nextEngineRetry_) { camera.inLevel = false; return; }
         nextEngineRetry_ = now + std::chrono::seconds(5);
@@ -1346,14 +1378,22 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
     const bool reusedCache = liveEpoch_ && engine_->cacheReopenEpoch() == liveEpoch_.load();
     const bool transparentLeaves = ui::transparentLeaves(leavesMode_.load(),
         renderer.mClientInstance.getOptions().getTransparentLeaves());
-    if (reusedCache || failedSession || liveLevel_ != &level || liveDimension_ != dim || liveEpoch_ != epoch || liveTransparentLeaves_ != transparentLeaves) {
+    const auto levelId = level.getLevelId();
+    const bool isReplay = pb.replayActive || levelId.starts_with("__playback_replay_world__");
+    if (!isReplay) {
+        failedReplayCache_.reset();
+    }
+    const bool replayChanged = liveReplayMode_ != isReplay ||
+        (isReplay && liveReplayCacheGen_ != pb.overrideGeneration) ||
+        (isReplay && !liveReplayUsingRecordedCache_ && liveSeekGen_ != pb.seekGeneration);
+    if (reusedCache || failedSession || liveLevel_ != &level || liveDimension_ != dim || liveEpoch_ != epoch ||
+        liveTransparentLeaves_ != transparentLeaves || replayChanged) {
         if (deferredOpenEpoch_ == epoch && deferredOpenDimension_ == dim &&
             std::chrono::steady_clock::now() < retryOpenAt_) { camera.inLevel = false; return; }
         const auto oldEpoch = liveEpoch_.load();
         const auto newEpoch = oldEpoch == epoch ? probe_->advanceWorldEpoch() : epoch;
         closeLiveWorld();
         renderBridge_->setWorldEpoch(newEpoch);
-        const auto levelId = level.getLevelId();
         const auto hash = lod_engine::hashWorldIdentity(levelId, level.getLevelSeed64().mValue);
         lod_engine::WorldSessionConfig session;
         // 禁用时加载器可能持有注册表锁；被 join 的流送线程不能再查询注册表。
@@ -1366,57 +1406,124 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         session.transparentLeaves = transparentLeaves;
 
         std::string savePath;
-        if (auto dbStorage = ll::service::getDBStorage()) {
-            savePath = dbStorage->getFullPath().value;
-        }
-        if (savePath.empty()) {
-            if (auto srvLevel = ll::service::getLevel(); srvLevel && srvLevel->hasLevelStorage()) {
-                savePath = srvLevel->getLevelStorage().getFullPath().value;
+        bool usingRecordedCache = false;
+        std::optional<FailedReplayCacheKey> candidateCacheKey;
+        if (isReplay) {
+            const auto isSafeCacheFileName = [](std::string_view name) noexcept {
+                if (name.size() <= 4 || name.find('\0') != std::string_view::npos) {
+                    return false;
+                }
+                if (name == "." || name == ".." || name.find("..") != std::string_view::npos) {
+                    return false;
+                }
+                if (name.find('/') != std::string_view::npos ||
+                    name.find('\\') != std::string_view::npos ||
+                    name.find(':') != std::string_view::npos) {
+                    return false;
+                }
+                const auto ext = name.substr(name.size() - 4);
+                const auto lower = [](char c) noexcept {
+                    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+                };
+                return ext[0] == '.' && lower(ext[1]) == 'm' && lower(ext[2]) == 'd' && lower(ext[3]) == 'b';
+            };
+            std::filesystem::path resolved;
+            if (pb.activeOverride.has_value()) {
+                candidateCacheKey = FailedReplayCacheKey{
+                    pb.overrideGeneration,
+                    pb.activeOverride->worldHash,
+                    pb.activeOverride->fileName,
+                };
+                if (failedReplayCache_.has_value() && *failedReplayCache_ != *candidateCacheKey) {
+                    failedReplayCache_.reset();
+                }
+                const bool skippedAsFailed = failedReplayCache_.has_value() && *failedReplayCache_ == *candidateCacheKey;
+                if (!skippedAsFailed && isSafeCacheFileName(pb.activeOverride->fileName)) {
+                    const auto pathFromUtf8 = [](std::string_view utf8) {
+                        return std::filesystem::path(std::u8string_view{
+                            reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()});
+                    };
+                    const auto cand = worldsDir_ / "v2" / pathFromUtf8(pb.activeOverride->fileName);
+                    std::error_code ec;
+                    if (std::filesystem::is_regular_file(cand, ec)) resolved = cand;
+                }
+            } else {
+                failedReplayCache_.reset();
             }
-        }
-        if (savePath.empty()) {
-            if (auto mc = ll::service::getMinecraft(false)) {
-                if (auto* integrated = mc->getLevel(); integrated && integrated->hasLevelStorage()) {
-                    savePath = integrated->getLevelStorage().getFullPath().value;
+            if (!resolved.empty()) {
+                session.dbPath = resolved;
+                session.worldHash = pb.activeOverride->worldHash;
+                session.dimension = dim;
+                session.readOnly = true;
+                usingRecordedCache = true;
+                if (auto* logger = workerLogger_) {
+                    logger->info("LLLayerRidge Playback replay cache: {} (read-only)", resolved.string());
+                }
+            } else {
+                session.dbPath = std::filesystem::path(":memory:");
+                session.readOnly = false;
+                usingRecordedCache = false;
+                if (auto* logger = workerLogger_) {
+                    logger->info("LLLayerRidge Playback replay cache: :memory:");
                 }
             }
-        }
-        if (savePath.empty()) {
-            const auto server = renderer.mClientInstance.getServerData();
-            if (server.operator->()) {
-                if (auto* integrated = server->getLevel(); integrated && integrated->hasLevelStorage()) {
-                    savePath = integrated->getLevelStorage().getFullPath().value;
+        } else {
+            if (auto dbStorage = ll::service::getDBStorage()) {
+                savePath = dbStorage->getFullPath().value;
+            }
+            if (savePath.empty()) {
+                if (auto srvLevel = ll::service::getLevel(); srvLevel && srvLevel->hasLevelStorage()) {
+                    savePath = srvLevel->getLevelStorage().getFullPath().value;
                 }
             }
+            if (savePath.empty()) {
+                if (auto mc = ll::service::getMinecraft(false)) {
+                    if (auto* integrated = mc->getLevel(); integrated && integrated->hasLevelStorage()) {
+                        savePath = integrated->getLevelStorage().getFullPath().value;
+                    }
+                }
+            }
+            if (savePath.empty()) {
+                const auto server = renderer.mClientInstance.getServerData();
+                if (server.operator->()) {
+                    if (auto* integrated = server->getLevel(); integrated && integrated->hasLevelStorage()) {
+                        savePath = integrated->getLevelStorage().getFullPath().value;
+                    }
+                }
+            }
+            if (savePath.empty() && level.hasLevelStorage()) {
+                savePath = level.getLevelStorage().getFullPath().value;
+            }
+            if (!savePath.empty()) {
+                session.singleplayerWorldDir = std::filesystem::path(std::u8string_view{
+                    reinterpret_cast<const char8_t*>(savePath.data()), savePath.size()});
+            }
+            // A level ID and seed can coincide across cloned saves and unrelated servers.
+            // Legacy caches have no verifiable owner. Keep them intact and build from this source.
+            std::string location;
+            if (session.singleplayerWorldDir) {
+                std::error_code ec;
+                auto folder = std::filesystem::weakly_canonical(*session.singleplayerWorldDir,ec);
+                if (ec) folder = session.singleplayerWorldDir->lexically_normal();
+                if (folder.filename() == L"db") folder = folder.parent_path();
+                auto wide = folder.native();
+                if (!wide.empty()) CharLowerBuffW(wide.data(),static_cast<DWORD>(wide.size()));
+                auto path = std::filesystem::path(wide).generic_u8string();
+                location = "save/" + std::string(path.begin(),path.end());
+            } else if (const auto connection = renderer.mClientInstance.getGameConnectionInfo()) {
+                auto host = *connection->mUnresolvedUrl;
+                if (host.empty()) host = *connection->mHostIpAddress;
+                for (char& ch : host) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+                if (!host.empty() && host != "0.0.0.0" && host != "::")
+                    location = std::format("server/{}/{}",connection->mPort,host);
+            }
+            session.dbPath = location.empty() ? std::filesystem::path(":memory:") :
+                worldsDir_ / "v2" / std::format("{:016x}-{:016x}.mdb",hash,lod_engine::hashWorldIdentity(location,hash));
+            if (!location.empty()) {
+                session.cacheIdentity = horizon::lod_storage::CacheIdentity{*level.getLevelData().mLevelName, location,
+                    static_cast<std::int64_t>(level.getLevelSeed64().mValue), static_cast<int>(level.getLevelData().getGenerator())};
+            }
         }
-        if (savePath.empty() && level.hasLevelStorage()) {
-            savePath = level.getLevelStorage().getFullPath().value;
-        }
-        if (!savePath.empty()) {
-            session.singleplayerWorldDir = std::filesystem::path(std::u8string_view{
-                reinterpret_cast<const char8_t*>(savePath.data()), savePath.size()});
-        }
-        // A level ID and seed can coincide across cloned saves and unrelated servers.
-        // Legacy caches have no verifiable owner. Keep them intact and build from this source.
-        std::string location;
-        if (session.singleplayerWorldDir) {
-            std::error_code ec;
-            auto folder = std::filesystem::weakly_canonical(*session.singleplayerWorldDir,ec);
-            if (ec) folder = session.singleplayerWorldDir->lexically_normal();
-            if (folder.filename() == L"db") folder = folder.parent_path();
-            auto wide = folder.native();
-            if (!wide.empty()) CharLowerBuffW(wide.data(),static_cast<DWORD>(wide.size()));
-            auto path = std::filesystem::path(wide).generic_u8string();
-            location = "save/" + std::string(path.begin(),path.end());
-        } else if (const auto connection = renderer.mClientInstance.getGameConnectionInfo()) {
-            auto host = *connection->mUnresolvedUrl;
-            if (host.empty()) host = *connection->mHostIpAddress;
-            for (char& ch : host) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
-            if (!host.empty() && host != "0.0.0.0" && host != "::")
-                location = std::format("server/{}/{}",connection->mPort,host);
-        }
-        session.dbPath = location.empty() ? std::filesystem::path(":memory:") :
-            worldsDir_ / "v2" / std::format("{:016x}-{:016x}.mdb",hash,lod_engine::hashWorldIdentity(location,hash));
         session.sharedMeshOutput = [bridge = renderBridge_, initialized = false](
             std::int64_t epoch, lod::v2::NodeKey key, std::shared_ptr<const lod::v2::NodeQuadMesh> mesh,
             std::span<const lod::v2::GpuQuadStyle> styles, const lod::ColorLut& colors) mutable {
@@ -1430,10 +1537,6 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         session.nodeRequests = [bridge = renderBridge_](std::int64_t epoch) {
             return bridge->takeV2RequestedChildren(epoch);
         };
-        if (!location.empty()) {
-            session.cacheIdentity = horizon::lod_storage::CacheIdentity{*level.getLevelData().mLevelName, location,
-                static_cast<std::int64_t>(level.getLevelSeed64().mValue), static_cast<int>(level.getLevelData().getGenerator())};
-        }
         if (!session.singleplayerWorldDir) {
             const auto paths = renderer.mClientInstance.getMinecraftGame_DEPRECATED().getFilePathManager();
             const auto& worlds = paths->mWorlds->value;
@@ -1442,8 +1545,8 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         session.vanillaPackDir = worldsDir_.parent_path().parent_path().parent_path().parent_path() /
             "data" / "resource_packs" / "vanilla";
         session.lodRadiusChunks = radius;
-        session.enableSingleplayerPreImport = config_.enableSingleplayerPreImport;
-        session.cacheCoarseMeshes = config_.cacheCoarseMeshes;
+        session.enableSingleplayerPreImport = isReplay ? false : config_.enableSingleplayerPreImport;
+        session.cacheCoarseMeshes = isReplay ? false : config_.cacheCoarseMeshes;
         session.traceLodStreaming = config_.traceLodStreaming;
         session.watchedLodNode = config_.debugWatchedLodNode;
         session.meshWorkers = meshWorkers_.load();
@@ -1458,8 +1561,8 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         };
         const auto debugStream = debugStreamMask_.load();
         session.prefetchCachedChildren = !(debugStream & 1u);
-        session.enableSavedDemandImport = !(debugStream & 2u);
-        if (session.singleplayerWorldDir) {
+        session.enableSavedDemandImport = isReplay ? false : !(debugStream & 2u);
+        if (!isReplay && session.singleplayerWorldDir) {
             session.savedColumnsWithoutRecords = [this](auto epoch, auto dimension, auto columns) {
                 if (!autoRepairEnabled_ || !liveEnabled_ || !showLive_) return;
                 const auto now = std::chrono::steady_clock::now();
@@ -1477,6 +1580,7 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         session.nativeModels = bakeNativeBlockModels(region,BlockPos{static_cast<int>(std::floor(view.cameraPos[0])),
             static_cast<int>(std::floor(view.cameraPos[1])),static_cast<int>(std::floor(view.cameraPos[2]))},session.log, static_cast<bool>(session.sharedMeshOutput));
         if (!engine_->openWorld(session)) {
+            // Worker contention is transient; actual open failures arrive via failedWorldEpoch.
             deferredOpenEpoch_ = newEpoch;
             deferredOpenDimension_ = dim;
             retryOpenAt_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
@@ -1490,6 +1594,14 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         liveTransparentLeaves_ = transparentLeaves;
         liveLevel_ = &level;
         liveEpoch_ = newEpoch;
+        liveReadOnly_.store(session.readOnly, std::memory_order_relaxed);
+        liveReplayMode_ = isReplay;
+        liveReplayUsingRecordedCache_ = usingRecordedCache;
+        liveReplayCacheGen_ = pb.overrideGeneration;
+        liveReplayCacheKey_ = usingRecordedCache ? std::move(candidateCacheKey) : std::nullopt;
+        liveSeekGen_ = pb.seekGeneration;
+        liveWorldHash_ = session.worldHash;
+        liveDbPath_ = session.dbPath;
         const auto server = ll::service::getLevel();
         std::lock_guard target(targetMutex_);
         generationServer_ = session.singleplayerWorldDir && server ? &*server : nullptr;
@@ -1497,6 +1609,13 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         generationEpoch_ = newEpoch;
         generationDimension_ = dim;
         autoRepair_.reset();
+    }
+    if (!isReplay && liveEpoch_ && !liveReadOnly_.load(std::memory_order_relaxed)) {
+        if (playbackCompat_.recordWorldCache(liveWorldHash_, dim, liveDbPath_)) {
+            if (auto* logger = workerLogger_) {
+                logger->info("LLLayerRidge Playback recorded world cache ref: {}", liveDbPath_.string());
+            }
+        }
     }
     {
         std::lock_guard target(targetMutex_);
@@ -1613,6 +1732,7 @@ void HorizonMod::noteSubmittedSection(const LevelChunk& chunk, short y, std::int
 }
 
 void HorizonMod::submitChangedSection(LevelChunk& chunk, short y, std::int64_t epoch, std::int32_t dim, const LightNeighbors& neighbors) {
+    if (liveReadOnly_.load(std::memory_order_relaxed)) return;
     auto* section = chunk.getSubChunk(y);
     if (!section) return;
     bool contended{};
@@ -1643,6 +1763,7 @@ void HorizonMod::deferSection(std::int64_t epoch, const ChunkPos& pos, short y) 
 }
 
 void HorizonMod::retryChangedSections(BlockSource& source, const lod_engine::Camera& camera) {
+    if (liveReadOnly_.load(std::memory_order_relaxed)) return;
     std::array<DeferredSection, 4> work;
     std::size_t count{};
     {
@@ -1699,6 +1820,7 @@ void HorizonMod::onSubChunkLoaded(ClientLevel& level, ChunkSource& source, Level
 }
 
 void HorizonMod::scanLiveChunks(BlockSource& source, const lod_engine::Camera& camera) {
+    if (liveReadOnly_.load(std::memory_order_relaxed)) return;
     const lod_engine::ChunkCoord center{static_cast<int>(std::floor(camera.x / 16)),
         static_cast<int>(std::floor(camera.z / 16))};
     const auto renderDistance = std::isfinite(camera.vanillaRenderDistanceBlocks) ?

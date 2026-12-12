@@ -309,7 +309,7 @@ struct GenerationCoverage {
 
 struct Session {
     Session(WorldSessionConfig configValue, GenerationCoverage& coverage) : config(std::move(configValue)), generatedCoverage(coverage) {
-        if (config.singleplayerWorldDir) {
+        if (!config.readOnly && config.singleplayerWorldDir) {
             auto save = *config.singleplayerWorldDir;
             if (!fs::is_directory(save / "db") && save.filename() == "db") save = save.parent_path();
             config.singleplayerWorldDir = save;
@@ -322,22 +322,29 @@ struct Session {
                 }
             }
         }
-        fs::create_directories(config.dbPath.parent_path().empty() ? fs::path(".") : config.dbPath.parent_path());
-        if (config.cacheIdentity) lease = std::make_unique<lod_storage::CacheLease>(config.dbPath);
-        importEligible = config.enableSingleplayerPreImport && config.singleplayerWorldDir &&
+        if (!config.readOnly) {
+            fs::create_directories(config.dbPath.parent_path().empty() ? fs::path(".") : config.dbPath.parent_path());
+            if (config.cacheIdentity) lease = std::make_unique<lod_storage::CacheLease>(config.dbPath);
+        }
+        importEligible = !config.readOnly && config.enableSingleplayerPreImport && config.singleplayerWorldDir &&
             fs::is_regular_file(*config.singleplayerWorldDir / "db" / "CURRENT");
         if (config.nodeOutput || config.hasMeshOutput()) {
-            if (config.singleplayerWorldDir && fs::is_directory(*config.singleplayerWorldDir)) {
+            if (!config.readOnly && config.singleplayerWorldDir && fs::is_directory(*config.singleplayerWorldDir)) {
                 auto lockFile=config.dbPath;
                 lockFile += "-lock";
                 leveldb_importer::validateWorldOutputPath(*config.singleplayerWorldDir,lockFile);
             }
-            nodes=lod_storage::NodeStore::openShared(config.dbPath);
-            if (config.cacheIdentity) config.worldHash=nodes->identify(*config.cacheIdentity,config.worldHash);
+            nodes=lod_storage::NodeStore::openShared(config.dbPath, config.readOnly);
+            if (config.readOnly) {
+                (void)nodes->identity(config.worldHash);
+            } else if (config.cacheIdentity) {
+                config.worldHash=nodes->identify(*config.cacheIdentity,config.worldHash);
+            }
             stream.emplace(nodes,config);
             if (importEligible && config.enableSavedDemandImport) stream->enableSavedSourceDemand();
             sampleNodeCount();
-            if (config.log) config.log(std::format("v2 LMDB opened: nodes={} radiusChunks={} world={} dimension={}",
+            if (config.log) config.log(std::format("{}: nodes={} radiusChunks={} world={} dimension={}",
+                config.readOnly ? "v2 LMDB opened (read-only)" : "v2 LMDB opened",
                 nodeCount,config.lodRadiusChunks,config.worldHash,config.dimension));
             std::lock_guard lock(coverage.mutex);
             coverage.epoch=config.worldEpoch;
@@ -377,7 +384,7 @@ struct Session {
             importThread.request_stop();
             importThread.join();
         }
-        if (nodes) nodes->flush();
+        if (nodes && !config.readOnly) nodes->flush();
     }
 
     bool sampleNodeCount() {
@@ -391,6 +398,7 @@ struct Session {
     }
 
     void remember(Sample sample) {
+        if (config.readOnly) return;
         auto& snapshot = *sample.snapshot;
         const ChunkCoord coord{snapshot.chunkX, snapshot.chunkZ};
         auto found = columns.find(coord);
@@ -581,6 +589,7 @@ struct Session {
     }
 
     bool generateNodes(bool force) {
+        if (config.readOnly) return false;
         std::vector<const lod::SubChunkSnapshot*> snapshots;
         std::vector<std::uint64_t> revisions;
         std::vector<std::array<int,2>> generated, requestedColumns;
@@ -631,6 +640,7 @@ struct Session {
     }
 
     bool generate(bool force = false) {
+        if (config.readOnly) return false;
         if (nodes) return generateNodes(force);
         const auto now = Clock::now();
         std::vector<lod::LodTile> tiles;
@@ -657,6 +667,7 @@ struct Session {
     std::unordered_map<lod::TileKey, PendingCommit, lod::TileKeyHash> pendingCommits;
 
     void rememberGenerated(GeneratedColumn& column) {
+        if (config.readOnly) return;
         const auto& first = column.sections.front();
         const auto key = lod::lod0KeyForChunk(config.worldHash, config.dimension, first.chunkX, first.chunkZ);
         const auto bit = columnBit({first.chunkX,first.chunkZ});
@@ -1433,6 +1444,12 @@ struct LodEngine::Impl {
                     epoch = 0;
                 }
                 if (cacheWork) (*cacheWork)();
+                if (config && config->readOnly) {
+                    // A same-epoch reopen can inherit the writer's last drained batch.
+                    work.clear();
+                    columns.clear();
+                    dimensionWork.reset();
+                }
                 // An accepted open owns all subsequent snapshots, including a leave
                 // between the producer's enqueue and this worker's first wake.
                 const bool hasAcceptedSamples = config && (std::ranges::any_of(work, [&](const auto& entry) {
@@ -1667,6 +1684,7 @@ struct LodEngine::Impl {
     std::int64_t nextUpload{};
     std::optional<std::pair<std::int64_t, LoadedChunks>> nextLoaded;
     std::atomic<std::int64_t> desiredEpoch{}, epoch{}, failedEpoch{};
+    std::atomic_bool readOnly{};
     std::atomic<std::uint64_t> stored{}, imported{}, dropped{};
     std::atomic<std::size_t> queued{}, active{}, loadedCount{}, scanned{};
     GenerationCoverage coverage;
@@ -1687,6 +1705,7 @@ bool LodEngine::openWorld(const WorldSessionConfig& config) {
     std::unique_lock lock(impl_->mutex, std::try_to_lock);
     if (!lock || (impl_->open && impl_->open->worldEpoch != config.worldEpoch)) return false;
     impl_->open = config;
+    impl_->readOnly = config.readOnly;
     impl_->desiredPath = config.dbPath;
     impl_->reopenEpoch = 0;
     impl_->open->lodRadiusChunks = std::clamp(config.lodRadiusChunks, 16U, 4096U);
@@ -1725,7 +1744,7 @@ CacheStatus LodEngine::cacheStatus(std::int64_t epoch) const {
 
 bool LodEngine::requestCacheMaintenance(std::int64_t epoch, CacheAction action) {
     std::unique_lock queue(impl_->mutex, std::try_to_lock);
-    if (!queue || !epoch || impl_->desiredEpoch != epoch || impl_->nextDimensionWork || impl_->maintenance) return false;
+    if (!queue || !epoch || impl_->desiredEpoch != epoch || impl_->readOnly || impl_->nextDimensionWork || impl_->maintenance) return false;
     std::lock_guard status(impl_->cacheStatusMutex);
     if (impl_->cacheEpoch != epoch || impl_->cache.busy() || !impl_->generated.empty()) return false;
     impl_->cache.state = action == CacheAction::ClearDimension ? CacheState::Clearing : CacheState::Rebuilding;
@@ -1749,14 +1768,14 @@ void LodEngine::closeWorld() noexcept {
 
 bool LodEngine::submitSubChunk(std::int64_t epoch, std::int32_t dimension, std::uint64_t revision,
     lod::SubChunkSnapshot&& snapshot) {
-    if (snapshot.isPlaceholder || epoch <= 0 || impl_->desiredEpoch != epoch) return false;
+    if (snapshot.isPlaceholder || epoch <= 0 || impl_->desiredEpoch != epoch || impl_->readOnly) return false;
     const SectionKey key{epoch, dimension, {snapshot.chunkX, snapshot.chunkZ}, snapshot.sectionY};
     const auto start = SectionKeyHash{}(key);
     for (std::size_t i = 0; i < impl_->shards.size(); ++i) {
         auto& shard = impl_->shards[(start + i) % impl_->shards.size()];
         std::unique_lock lock(shard.mutex, std::try_to_lock);
         if (!lock) continue;
-        if (impl_->desiredEpoch != epoch) return false;
+        if (impl_->desiredEpoch != epoch || impl_->readOnly) return false;
         if (const auto found = shard.index.find(key); found != shard.index.end()) {
             auto& previous = found->second->second;
             if (revision >= previous.revision)
@@ -1780,7 +1799,7 @@ bool LodEngine::submitGeneratedColumn(std::int64_t epoch, int dim, std::uint64_t
         bool prepareRequestedColumn) {
     if (epoch <= 0 || sections.empty() || !committed) return false;
     std::unique_lock lock(impl_->mutex, std::try_to_lock);
-    if (!lock || epoch != impl_->desiredEpoch || impl_->generated.size() >= 32 || cacheStatus(epoch).busy()) return false;
+    if (!lock || epoch != impl_->desiredEpoch || impl_->readOnly || impl_->generated.size() >= 32 || cacheStatus(epoch).busy()) return false;
     impl_->generated.push_back({epoch, dim, revision, std::move(sections), std::move(committed), estimateSky, prepareRequestedColumn});
     impl_->wake.notify_one();
     return true;
