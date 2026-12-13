@@ -1720,6 +1720,12 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         liveReadOnly_.store(session.readOnly, std::memory_order_relaxed);
         liveReplayMode_ = isReplay;
         liveReplayUsingRecordedCache_ = usingRecordedCache;
+        // 打开失败的归因必须来自「尝试」而不是「成功」：坏 .mdb 第一次打开就抛，
+        // 若只在这里按成功结果赋值，failedReplayCache_ 永远不会被写入，
+        // 回放就会每 5 秒重试同一个坏文件、整段没有 LOD 也没有日志。
+        if (usingRecordedCache && candidateCacheKey.has_value()) {
+            liveReplayCacheKey_ = *candidateCacheKey;
+        }
         liveReplayCacheGen_ = pb.overrideGeneration;
         liveReplayCacheKey_ = usingRecordedCache ? std::move(candidateCacheKey) : std::nullopt;
         liveSeekGen_ = pb.seekGeneration;

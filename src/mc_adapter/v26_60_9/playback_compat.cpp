@@ -221,7 +221,7 @@ Snapshot PlaybackCompat::poll() noexcept {
                         const PlaybackApiV1* candidate = acquire(PLAYBACK_API_VERSION);
                         if (candidate &&
                             candidate->structSize >= sizeof(PlaybackApiV1) &&
-                            candidate->apiVersion == PLAYBACK_API_VERSION &&
+                            candidate->apiVersion >= PLAYBACK_API_VERSION &&
                             candidate->getState &&
                             candidate->registerChannel &&
                             candidate->unregisterChannel &&
@@ -382,6 +382,7 @@ bool PlaybackCompat::recordWorldCache(
 }
 
 void PlaybackCompat::shutdown() noexcept {
+    if (!api_) return;
     try {
         const auto* api = static_cast<const PlaybackApiV1*>(api_);
         const ScopedModuleRef module;
