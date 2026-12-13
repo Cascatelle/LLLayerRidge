@@ -437,11 +437,23 @@ struct MeshSamples {
             }
         }
         if (node.packed && node.packed->bits) {
+            // 缓存里可能残留调色板被截短的节点。越界索引按"未采样"处理：
+            // 一次抛异常会把整个 LOD 会话打崩、远景重载，代价远大于一格空白。
+            const auto paletteCount = classified[0].size();
             indices.resize(kNodeVoxelCount);
+            bool anyInvalid = false;
             for (unsigned i = 0; i < indices.size(); ++i) {
-                const auto index = node.packed->paletteIndex(i);
-                if (index >= classified[0].size()) throw std::out_of_range("Invalid voxel palette index");
+                auto index = node.packed->paletteIndex(i);
+                if (index >= paletteCount) {
+                    index = paletteCount;
+                    anyInvalid = true;
+                }
                 indices[i] = static_cast<std::uint16_t>(index);
+            }
+            if (anyInvalid) {
+                SampledVoxel unknownSlot{};
+                unknownSlot.boundary = BoundaryState::Unsampled;
+                classified[0].push_back(unknownSlot);
             }
         }
     }
@@ -452,7 +464,18 @@ struct MeshSamples {
 
     SampledVoxel rawNeighbor(std::size_t face, unsigned i) const {
         const auto& view = *node.neighbors[face];
-        if (view.packed) return classified[face + 1].at(view.packed->paletteIndex(i));
+        if (view.packed) {
+            const auto index = view.packed->paletteIndex(i);
+            if (index >= classified[face + 1].size()) {
+                static const SampledVoxel unknown = [] {
+                    SampledVoxel value{};
+                    value.boundary = BoundaryState::Unsampled;
+                    return value;
+                }();
+                return unknown;
+            }
+            return classified[face + 1][index];
+        }
         if (!view.knownEmpty && !view.voxels.empty()) return classifyVoxel(view, view.voxels[i], colors);
         SampledVoxel air{};
         air.owner = &view;
@@ -818,7 +841,8 @@ std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view
     if (shape >= kTorchShape && shape <= kTorchShape+4) flags |= kStyleFlagTorchUv;
 
     GpuQuadStyle gpu{};
-    gpu.faceTextures = tinted.faces;
+    // 横放原木必须换面：否则顶面显示年轮断面，整根原木看起来是竖着的。
+    gpu.faceTextures = horizontalPillarFaces(shape, tinted.faces);
     if (isPaneShape(shape)) {
         gpu.faceTextures.fill(tinted.faces[4]);
         gpu.faceTextures[2] = gpu.faceTextures[3] = tinted.faces[1];
@@ -1346,7 +1370,10 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                     if (adjUnobserved) {
                         // 未采到的邻区不能证明这个网格能完整接住父页。
                         mesh.hasUnobservedBoundary = true;
-                        if (!cur.mainStair && !connected && !compoundBoxShape(cur.mainShape) &&
+                        // 粗页保留已采样的水顶作为近似；未知邻格仍不能证明覆盖，也不补水侧壁。
+                        const bool coarseWaterTop = node.key.lod && cur.mainWater &&
+                            f == static_cast<std::size_t>(FaceDir::PosY);
+                        if (!coarseWaterTop && !cur.mainStair && !connected && !compoundBoxShape(cur.mainShape) &&
                             touchesBoundary(cur.mainBox,f) && !options.emitUnobservedBoundaries) continue;
                     }
 

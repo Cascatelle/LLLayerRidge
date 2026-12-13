@@ -339,6 +339,10 @@ struct Session {
             sampleNodeCount();
             if (config.log) config.log(std::format("v2 LMDB opened: nodes={} radiusChunks={} world={} dimension={}",
                 nodeCount,config.lodRadiusChunks,config.worldHash,config.dimension));
+            // v2 数据源门禁原来没有日志：缺这条就判断不出远景为什么只剩实时摄取的区块。
+            if (config.log) config.log(std::format("v2 sources: preimport={} demandImport={} save={}",
+                importEligible, config.enableSavedDemandImport,
+                config.singleplayerWorldDir ? config.singleplayerWorldDir->string() : std::string("<none>")));
             std::lock_guard lock(coverage.mutex);
             coverage.epoch=config.worldEpoch;
             coverage.world=config.worldHash;
@@ -756,34 +760,33 @@ struct Session {
         options.sectionRange = config.sectionRange;
         options.centerChunkX = static_cast<int>(cx);
         options.centerChunkZ = static_cast<int>(cz);
-        // 粗页横跨的列数可达百万；只取相机附近的代表列，整区仍由后台扫描补齐。
-        const auto collectColumns = [&](std::span<const lod::v2::NodeKey> candidates, int maxReach) {
-          for (int reach = 0; reach <= maxReach && options.exactColumns.size() < maxColumns; ++reach) {
-            for (const auto key : candidates) {
-                const auto width = std::int64_t{2} << key.lod;
-                const auto x0 = std::max(minX, key.x * width), x1 = std::min(maxX, (std::int64_t{key.x} + 1) * width - 1);
-                const auto z0 = std::max(minZ, key.z * width), z1 = std::min(maxZ, (std::int64_t{key.z} + 1) * width - 1);
-                if (x0 > x1 || z0 > z1) continue;
-                const auto x = std::clamp(cx, x0, x1), z = std::clamp(cz, z0, z1);
-                for (auto px = std::max(x0, x - reach); px <= std::min(x1, x + reach); ++px) {
-                    for (auto pz = std::max(z0, z - reach); pz <= std::min(z1, z + reach); ++pz) {
-                        if (options.exactColumns.size() == maxColumns) break;
-                        const auto column = std::pair{static_cast<int>(px), static_cast<int>(pz)};
-                        if (std::ranges::find(options.exactColumns, column) == options.exactColumns.end())
-                            options.exactColumns.push_back(column);
-                    }
+        // 直接细页先入队。每页的列集合要么完整进入本批，要么留到下一批，
+        // 不能把已经取出的页当成全部读过，也不能反复读同一页的首列。
+        std::set<lod::v2::NodeKey> direct(directLeaves.begin(), directLeaves.end());
+        std::stable_partition(keys.begin(), keys.end(), [&](const auto key) { return direct.contains(key); });
+        std::vector<lod::v2::NodeKey> admitted, waiting;
+        for (const auto key : keys) {
+            const auto width = std::int64_t{2} << key.lod;
+            const auto x0 = std::max(minX, key.x * width), x1 = std::min(maxX, (std::int64_t{key.x} + 1) * width - 1);
+            const auto z0 = std::max(minZ, key.z * width), z1 = std::min(maxZ, (std::int64_t{key.z} + 1) * width - 1);
+            if (x0 > x1 || z0 > z1) { waiting.push_back(key); continue; }
+            const auto x = std::clamp(cx, x0, x1), z = std::clamp(cz, z0, z1);
+            // 粗页仅补相机附近的代表列，其余仍由普通扫描负责。
+            const int reach = key.lod == 0 ? 1 : 2;
+            std::vector<std::pair<int, int>> fresh;
+            for (auto px = std::max(x0, x - reach); px <= std::min(x1, x + reach); ++px) {
+                for (auto pz = std::max(z0, z - reach); pz <= std::min(z1, z + reach); ++pz) {
+                    const auto column = std::pair{static_cast<int>(px), static_cast<int>(pz)};
+                    if (std::ranges::find(options.exactColumns, column) == options.exactColumns.end()) fresh.push_back(column);
                 }
             }
-          }
-        };
-        // 细页每轴只跨两列；先读其完整范围，避免粗页代表列耗尽补读预算。
-        collectColumns(directLeaves, 1);
-        collectColumns(keys, 2);
-        if (options.exactColumns.empty()) {
-            // 相机在页范围外时可能无可读列；请求归还后由后续反馈重新排队。
-            stream->restoreSavedSourceMisses(*camera, keys);
-            return false;
+            if (fresh.size() > maxColumns - options.exactColumns.size()) { waiting.push_back(key); continue; }
+            options.exactColumns.insert(options.exactColumns.end(), fresh.begin(), fresh.end());
+            admitted.push_back(key);
         }
+        stream->restoreSavedSourceMisses(*camera, waiting);
+        if (options.exactColumns.empty()) return false;
+        std::erase_if(directLeaves, [&](auto key) { return std::ranges::find(admitted, key) == admitted.end(); });
         options.streamSections = [this](std::vector<lod::SubChunkSnapshot>&& sections, std::stop_token stop) {
             std::unique_lock lock(importMutex);
             if (importSpace.wait(lock, stop, [&] { return incomingSections.size() < 4; }))
@@ -796,7 +799,9 @@ struct Session {
             try {
                 if (setup) setup();
                 auto stats = leveldb_importer::importBedrockWorld(options, stop);
-                if (!stop.stop_requested() && !leaves.empty()) {
+                if (!stop.stop_requested() && stats.levelDb.incompleteWalTails) {
+                    demandRetryAfterFailure = std::move(retry);
+                } else if (!stop.stop_requested() && !leaves.empty()) {
                     // 代表列的补读结果不等于直接细页请求的缺列证据。
                     std::erase_if(stats.exactColumnsWithoutRecords, [&](const auto& column) {
                         const auto floorHalf = [](std::int64_t v) { return (v - (v < 0)) / 2; };
@@ -932,9 +937,12 @@ struct Session {
                         nearbyFailed = first.failedSubChunks;
                         if (config.log) config.log(std::format("nearby ready tiles={} elapsedMs={}", delivered.size(),
                             std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-started).count()));
-                        options.skipTile = [prior=std::move(options.skipTile), delivered=std::move(delivered)](const lod::TileKey& key) {
-                            return delivered.contains(key) || prior(key);
-                        };
+                        // 批次存在不完整记录时，已交付某个 section 不代表整块 tile 都读完了。
+                        if (!first.failedSubChunks && !first.skippedSubChunks && !first.levelDb.incompleteWalTails) {
+                            options.skipTile = [prior=std::move(options.skipTile), delivered=std::move(delivered)](const lod::TileKey& key) {
+                                return delivered.contains(key) || prior(key);
+                            };
+                        }
                         prioritizeCenter = false;
                     }
                     const auto result = leveldb_importer::importBedrockWorld(options, stop);
@@ -944,7 +952,8 @@ struct Session {
                             stop.stop_requested() ? "cancelled" : "finished", result.decodedSubChunks + nearbyDecoded,
                             result.failedSubChunks + nearbyFailed,
                             std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count()));
-                    importSuccess = !stop.stop_requested();
+                    importSuccess = !stop.stop_requested() && !result.failedSubChunks && !result.skippedSubChunks &&
+                                    !result.levelDb.incompleteWalTails;
                     break;
                 } catch (const std::exception& e) {
                     if (attempt == 2 && !stop.stop_requested() && error) error(e.what());

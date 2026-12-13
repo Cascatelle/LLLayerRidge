@@ -107,9 +107,10 @@ std::vector<lod::TileKey> LodScheduler::select(const Camera& camera, std::uint64
             intersects(h*fx+upX,h*fy+upY,h*fz+upZ) && intersects(h*fx-upX,h*fy-upY,h*fz-upZ);
     };
 
-    const auto visit = [&](auto&& self, lod::TileKey key) -> bool {
-        if (distanceToTile(key, camera) >= radius) return false;
-        if (!camera.continuousSurface && key.lod == 0 && insideVanilla(key, camera, loaded)) return true;
+    struct Coverage { bool missing{}, native{}; };
+    const auto visit = [&](auto&& self, lod::TileKey key) -> Coverage {
+        if (distanceToTile(key, camera) >= radius) return {};
+        if (!camera.continuousSurface && key.lod == 0 && insideVanilla(key, camera, loaded)) return {.native = true};
         const bool exists = available.contains(key);
         const auto ideal = std::ldexp(radius, static_cast<int>(key.lod) - 5);
         const auto inner = nearEdge + (ideal - radius / 16.0) * (radius - nearEdge) / (radius * 15.0 / 16.0);
@@ -121,20 +122,25 @@ std::vector<lod::TileKey> LodScheduler::select(const Camera& camera, std::uint64
         const bool refine = key.lod > 0 && (!exists || distanceToTile(key,camera,true) < refineDistance ||
             distanceToTile(key, camera) < std::max({inner, detailDistance, featureRange}));
         if (refine) {
-            bool anyChildCovered = false;
+            const auto firstChild = result.size();
+            Coverage coverage;
             for (int z = 0; z < 2; ++z) {
                 for (int x = 0; x < 2; ++x) {
                     auto child = key;
                     --child.lod;
                     child.tileX = key.tileX * 2 + x;
                     child.tileZ = key.tileZ * 2 + z;
-                    if (self(self, child)) anyChildCovered = true;
+                    const auto childCoverage = self(self, child);
+                    coverage.missing |= childCoverage.missing;
+                    coverage.native |= childCoverage.native;
                 }
             }
-            if (anyChildCovered) return true;
+            // 父页不能只补一个象限。保留原版接管的区域，否则让父页替代不完整的细化结果。
+            if (!coverage.missing || !exists || coverage.native) return coverage;
+            result.resize(firstChild);
         }
         if (exists) result.push_back(key);
-        return exists;
+        return {.missing = !exists};
     };
 
     const auto rootSize = static_cast<double>(lod::tileBlockSize(kCoarsestLod));

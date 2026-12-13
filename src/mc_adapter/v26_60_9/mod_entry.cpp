@@ -9,7 +9,10 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 #include "mc/world/level/Weather.h"
 #include "mc/world/level/storage/LevelData.h"
 #include "client_config.hpp"
+#include "hud_diagnostics.hpp"
+#include <Psapi.h>
 #include "horizon/lod_engine/auto_column_repair.hpp"
+#include "horizon/lod_storage/node_store.hpp"
 #include "pause_menu.hpp"
 #include "loading_hud.hpp"
 #include "mc/client/game/ClientInstance.h"
@@ -34,6 +37,7 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 #include "mc/deps/input/MouseAction.h"
 #include "ll/api/mod/ModManagerRegistry.h"
 #include "ll/api/mod/NativeMod.h"
+#include "ll/api/Versions.h"
 #include "ll/api/mod/RegisterHelper.h"
 #include "ll/api/service/Bedrock.h"
 #include "mc/client/game/IClientInstance.h"
@@ -82,6 +86,7 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 #include <deque>
 #include <format>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <numbers>
 #include <shared_mutex>
@@ -92,6 +97,63 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 #include <utility>
 
 namespace horizon::mc::v26_60_9 {
+namespace {
+
+struct RecoveredCache {
+    std::filesystem::path file;
+    std::uint64_t world{};
+};
+
+// 缓存路径 = hash(世界名, 种子) 与 hash(存档路径) 的双哈希。换实例目录、改存档目录名或世界名
+// 都会算出新的空缓存，旧文件留在 worlds/v2 里再也读不到，远景就只剩本局实时摄取的区块。
+// 规则：目标文件缺失时按 种子+生成器 找回旧缓存，并沿用它的 world 命名空间（节点 key 挂在
+// world 上）。label/location 至少一项匹配才采用；只有一个候选才破例；否则跳过并记日志。
+std::optional<RecoveredCache> recoverCacheBySeed(const std::filesystem::path& dir,
+                                                 const horizon::lod_storage::CacheIdentity& want,
+                                                 std::uint64_t wantedWorld, int dimension,
+                                                 ll::io::Logger* log) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(dir, ec)) return std::nullopt;
+    struct Hit {
+        std::filesystem::path file;
+        std::uint64_t world{};
+        std::uint64_t leaves{};
+        bool labelled{};
+    };
+    std::vector<Hit> hits;
+    for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto& path = it->path();
+        if (!it->is_regular_file() || path.extension() != ".mdb") continue;
+        try {
+            horizon::lod_storage::NodeStore store(path);
+            std::uint64_t world{};
+            const auto identity = store.identity(world);
+            if (!identity || identity->seed != want.seed || identity->generator != want.generator) continue;
+            if (world == wantedWorld) continue;
+            const auto summary = store.summary(world, dimension);
+            if (summary.leaves == 0) continue;
+            const bool labelled = identity->label == want.label || identity->location == want.location;
+            hits.push_back({path, world, summary.leaves, labelled});
+        } catch (const std::exception& error) {
+            if (log) log->warn("3LR cache probe skipped {}: {}", path.string(), error.what());
+        }
+    }
+    if (hits.empty()) return std::nullopt;
+    const auto labelled = std::ranges::find_if(hits, [](const Hit& hit) { return hit.labelled; });
+    const Hit* pick = labelled != hits.end() ? &*labelled : (hits.size() == 1 ? &hits.front() : nullptr);
+    if (!pick) {
+        if (log) log->warn("3LR cache recovery: {} same-seed caches, none matches name/path; skipped", hits.size());
+        return std::nullopt;
+    }
+    if (log) {
+        log->info("3LR cache recovery: reuse {} (world {:016x}, {} leaves)", pick->file.string(), pick->world,
+                  pick->leaves);
+    }
+    return RecoveredCache{pick->file, pick->world};
+}
+
+}  // namespace
+
 namespace {
 
 namespace probe = rd::probe;
@@ -354,13 +416,14 @@ private:
     lod_engine::LodEngine* engine_{};
     ll::io::Logger* workerLogger_{}; // 启用时取得；由加载器持有，工作线程在禁用回调返回前退出。
     HookRegistrations* hooks_{};
-    Config config_;
+    Config config_; // 启动期配置：控制 hook、探针和实验渲染器的安装。
+    std::atomic<std::shared_ptr<Config const>> runtimeConfig_;
     bool captureEnabled() const noexcept {
         return config_.enableM0CaptureHotkey || config_.enableSubChunkProbe ||
                config_.enableD3d12TopologyProbe || config_.autoCaptureOnceAfterFrames != 0;
     }
     std::filesystem::path configPath_;
-    std::atomic_bool reloadRequested_{}, liveEnabled_{}, panelEnglish_{};
+    std::atomic_bool reloadRequested_{}, liveEnabled_{};
     std::atomic_uint radiusChunks_{128};
     unsigned openedRadius_{};
     std::size_t openedStreamBudget_{};
@@ -379,6 +442,7 @@ private:
     int generationDimension_{};
     lod_engine::AutoColumnRepair autoRepair_; // 由 targetMutex_ 保护。
     std::atomic_bool autoRepairEnabled_{};
+
     std::chrono::steady_clock::time_point nextReload_{};
     void applyRadius(unsigned radius) {
         if (radiusChunks_.exchange(radius) == radius || !engine_) return;
@@ -388,6 +452,7 @@ private:
         refreshScanEpoch_.store(epoch);
     }
     void applyLiveConfig(const Config& config) {
+        auto snapshot = std::make_shared<Config const>(config);
         if (renderBridge_) {
             renderBridge_->updateSettings(bridgeSettings(config));
             renderBridge_->setV2PassOptions(passSettings(config, renderBridge_->v2PassOptions()));
@@ -405,9 +470,8 @@ private:
         {
             std::lock_guard requests(pauseMutex_);
             appliedPanel_ = panelSettings(config);
+            runtimeConfig_.store(std::move(snapshot));
         }
-        panelEnglish_ = config.panelEnglish;
-        loadingHudPosition_ = config.loadingHudPosition;
     }
     std::filesystem::path captureDir_;
     std::filesystem::path triggerFile_;
@@ -459,7 +523,7 @@ private:
     std::optional<PauseRequest> pauseRequest_;
     std::optional<ui::PauseMenuDebugOptions> pauseDebugRequest_;
     bool pauseMenuInstalled_{}, loadingHudInstalled_{};
-    std::atomic<ui::LoadingHudPosition> loadingHudPosition_{ui::LoadingHudPosition::UpperLeft};
+    std::atomic<std::shared_ptr<std::string const>> menuDiagnostics_;
     std::mutex pocMutex_;
     std::int64_t pocStartedEpoch_{};
     std::jthread pocThread_;
@@ -484,6 +548,7 @@ LL_TYPE_INSTANCE_HOOK(RenderLevelHook, ll::memory::HookPriority::High, LevelRend
     const auto& player = mLevelRendererPlayer;
     if (offset <= 0.0F) {
         origin(screen, frame);
+        ui::pollPauseMenuHotkey(mClientInstance);
         return;
     }
     // The biome setting can already be resolved to blocks while shader fog control
@@ -493,10 +558,13 @@ LL_TYPE_INSTANCE_HOOK(RenderLevelHook, ll::memory::HookPriority::High, LevelRend
     const float distanceOffset = setting.mType == FogDistanceSetting::DistanceType::Render ? relative : offset;
     const float baseOffset = player->mBaseFogEnd <= 2.0F ? relative : offset;
     auto& control = *player->mFogControl;
-    ScopedFogOffset start(setting.mStart, distanceOffset), end(setting.mEnd, distanceOffset);
-    ScopedFogOffset baseStart(player->mBaseFogStart, baseOffset), baseEnd(player->mBaseFogEnd, baseOffset);
-    ScopedFogOffset shaderControl(control, glm::vec2(control.y <= 2.0F ? relative : offset));
-    origin(screen, frame);
+    {
+        ScopedFogOffset start(setting.mStart, distanceOffset), end(setting.mEnd, distanceOffset);
+        ScopedFogOffset baseStart(player->mBaseFogStart, baseOffset), baseEnd(player->mBaseFogEnd, baseOffset);
+        ScopedFogOffset shaderControl(control, glm::vec2(control.y <= 2.0F ? relative : offset));
+        origin(screen, frame);
+    }
+    ui::pollPauseMenuHotkey(mClientInstance);
 }
 
 std::atomic_uint terrainBuildTraceCount{};
@@ -770,7 +838,7 @@ bool HorizonMod::enable() noexcept {
                     std::shared_lock lock(self.callbackMutex_, std::try_to_lock);
                     if (!lock || !self.enabled_ || !self.renderBridge_) return std::nullopt;
                     // 全局设置不依赖远景会话；关闭远景后仍可从暂停页重新启用。
-                    const auto debug = self.debugStreamMask_.load();
+                    const auto cfg = self.runtimeConfig_.load();
                     std::lock_guard requests(self.pauseMutex_);
                     auto panel = self.appliedPanel_;
                     panel.enabled = self.liveEnabled_.load();
@@ -779,9 +847,10 @@ bool HorizonMod::enable() noexcept {
                     auto cache = self.engine_->cacheStatus(epoch);
                     if (epoch && self.queuedMaintenanceEpoch_ == epoch) cache.state = self.queuedMaintenanceState_;
                     return ui::PauseMenuSnapshot{panel, self.generation_.progress(), epoch,
-                        {(debug & 4u) != 0, (debug & 1u) != 0, (debug & 2u) != 0},
+                        {cfg->debugLegacyProjectedError, cfg->debugDisableCachedPrefetch, cfg->debugDisableDemandImport,
+                         cfg->hudDetails, cfg->hudLoading, cfg->hudTiming, cfg->hudMemory, cfg->hudRender, cfg->hudSlowRefresh},
                         cache, panel.enabled && self.showLive_ ? self.renderBridge_->matchedRenderMode(epoch) : std::nullopt,
-                        epoch != 0 && self.rejectedMaintenanceEpoch_ == epoch};
+                        epoch != 0 && self.rejectedMaintenanceEpoch_ == epoch, self.menuDiagnostics_.load()};
                 },
                 [](ui::PauseMenuAction action, const ui::PanelSettings& initial, const ui::PanelSettings& draft, std::int64_t epoch) {
                     auto& self = HorizonMod::instance();
@@ -822,6 +891,10 @@ bool HorizonMod::enable() noexcept {
                 std::unique_lock lock(mutex);
                 bool shown = true;
                 unsigned ticks = 0;
+                std::shared_ptr<std::string const> hudDetail;
+                std::shared_ptr<Config const> hudConfig;
+                std::int64_t hudEpoch{};
+                auto lastHudSample = std::chrono::steady_clock::time_point{};
                 while (!stop.stop_requested()) {
                     timer.wait_for(lock, stop, std::chrono::milliseconds(250), [] { return false; });
                     if (stop.stop_requested()) break;
@@ -839,7 +912,10 @@ bool HorizonMod::enable() noexcept {
                             saveLodSettings(configPath_, {
                                 {"debugLegacyProjectedError", debug->debugLegacyProjectedError},
                                 {"debugDisableCachedPrefetch", debug->debugDisableCachedPrefetch},
-                                {"debugDisableDemandImport", debug->debugDisableDemandImport}});
+                                {"debugDisableDemandImport", debug->debugDisableDemandImport},
+                                {"hudDetails", debug->hudDetails}, {"hudLoading", debug->hudLoading},
+                                {"hudTiming", debug->hudTiming}, {"hudMemory", debug->hudMemory},
+                                {"hudRender", debug->hudRender}, {"hudSlowRefresh", debug->hudSlowRefresh}});
                             applyLiveConfig(loadConfig(configPath_, true));
                             logger.info("LLLayerRidge debug applied: legacyError={} disablePrefetch={} disableDemand={}; streaming changes require world re-entry",
                                 debug->debugLegacyProjectedError,
@@ -990,19 +1066,55 @@ bool HorizonMod::enable() noexcept {
                     const auto epoch = liveEpoch_.load();
                     const auto gen = generation_.pipelineProgress();
                     const bool currentGen = gen && epoch != 0 && gen->epoch == epoch;
-                    if (loadingHudInstalled_) {
+                    const bool menuDetail = ui::settingsDiagnosticsVisible();
+                    if (loadingHudInstalled_ || menuDetail) {
                         const bool active = epoch != 0 && liveEnabled_.load() && current;
                         const bool currentStats = active && stats.worldEpoch == epoch;
                         std::optional<std::size_t> drawnNodes;
-                        if (active && currentGen) {
+                        const auto cfg = runtimeConfig_.load();
+                        const bool detail = loadingHudInstalled_ && active && cfg->hudDetails &&
+                            cfg->loadingHudPosition != ui::LoadingHudPosition::Off;
+                        const auto progress = (active || (menuDetail && currentGen)) ? generation_.progress() : ui::GenerationProgress{};
+                        const bool bootstrapping = active && (!currentStats || stats.activeTiles == 0);
+                        if (loadingHudInstalled_ && active && currentGen) {
                             const auto draw = renderBridge_->v2FrameStats();
                             if (draw.worldEpoch == epoch && draw.submissionFence) drawnNodes = draw.drawnNodes;
                         }
-                        ui::publishLoadingHud({loadingHudPosition_.load(), panelEnglish_.load(), active,
-                            active && (!currentStats || stats.activeTiles == 0),
-                            currentStats ? stats.activeTiles : 0, currentStats ? stats.queuedSnapshots : 0,
-                            active ? generation_.progress() : ui::GenerationProgress{}, drawnNodes});
+                        const bool collectDetails = detail || (menuDetail && epoch != 0);
+                        if (!collectDetails) hudDetail.reset();
+                        else if (!hudDetail || hudEpoch != epoch || hudConfig != cfg || now - lastHudSample >=
+                                 std::chrono::milliseconds(cfg->hudSlowRefresh ? 1000 : 250)) {
+                            try {
+                                HudMetrics metrics{.epoch = epoch, .engine = stats, .generation = progress,
+                                                   .bootstrapping = bootstrapping};
+                                if (currentGen) metrics.submittedColumns = gen->submitted;
+                                if (cfg->hudLoading || cfg->hudMemory) metrics.cache = engine_->cacheStatus(epoch);
+                                if (cfg->hudTiming || cfg->hudRender) metrics.gpu = renderBridge_->v2FrameStats();
+                                if (cfg->hudLoading || cfg->hudTiming) metrics.upload = renderBridge_->hudUploadStats();
+                                if (cfg->hudMemory) {
+                                    metrics.pool = renderBridge_->v2MegaBufferStats();
+                                    metrics.budget = renderBridge_->v2Budget();
+                                    PROCESS_MEMORY_COUNTERS_EX memory{};
+                                    if (K32GetProcessMemoryInfo(GetCurrentProcess(),
+                                        reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory))) {
+                                        metrics.processWorkingSet = memory.WorkingSetSize;
+                                        metrics.processPrivate = memory.PrivateUsage;
+                                    }
+                                }
+                                hudDetail = formatHudDetails(*cfg, metrics);
+                                lastHudSample = now;
+                                hudEpoch = epoch;
+                                hudConfig = cfg;
+                            } catch (const std::exception&) { hudDetail.reset(); }
+                        }
+                        if (liveEpoch_.load() == epoch) {
+                            if (menuDetail) menuDiagnostics_.store(hudDetail);
+                            if (loadingHudInstalled_) ui::publishLoadingHud({cfg->loadingHudPosition, cfg->panelEnglish, active,
+                                bootstrapping, currentStats ? stats.activeTiles : 0, currentStats ? stats.queuedSnapshots : 0,
+                                progress, drawnNodes, detail ? hudDetail : nullptr});
+                        }
                     }
+                    if (!menuDetail) menuDiagnostics_.store(nullptr);
                     if (++ticks % 8 == 0) {
                         if (currentGen) {
                             DWORD foreground{};
@@ -1036,9 +1148,9 @@ bool HorizonMod::enable() noexcept {
         }
 
         std::lock_guard lock(environmentMutex_);
-        logger.info("LLLayerRidge " HORIZON_VERSION " | LeviLamina 26.60.9 client | Arke installed={} enabled={} DLL={} version={} | "
+        logger.info("LLLayerRidge " HORIZON_VERSION " | LeviLamina {} client | Arke installed={} enabled={} DLL={} version={} | "
                     "hotkey={} | topologyProbe={} | captures={} | trigger={}",
-                    environment_.arkeInstalled, environment_.arkeEnabled, environment_.arkeDllLoaded,
+                    ll::getLoaderVersion().to_string(), environment_.arkeInstalled, environment_.arkeEnabled, environment_.arkeDllLoaded,
                     environment_.arkeVersion, config_.hotkeyVk == VK_F8 ? "F8" : std::to_string(config_.hotkeyVk),
                     d3d12Probe_ != nullptr, utf8Path(captureDir_), utf8Path(triggerFile_));
         if (d3d12Probe_) {
@@ -1293,6 +1405,7 @@ void HorizonMod::onWillChangeDimension() noexcept {
 
 void HorizonMod::closeLiveWorld() noexcept {
     liveEpoch_ = 0;
+    menuDiagnostics_.store(nullptr);
     ui::publishLoadingHud({});
     { std::lock_guard lock(targetMutex_); generationEpoch_ = 0; generationServer_ = nullptr; generationSavePath_.clear(); generation_.clear(); }
     liveLevel_ = nullptr;
@@ -1433,6 +1546,16 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         if (!location.empty()) {
             session.cacheIdentity = horizon::lod_storage::CacheIdentity{*level.getLevelData().mLevelName, location,
                 static_cast<std::int64_t>(level.getLevelSeed64().mValue), static_cast<int>(level.getLevelData().getGenerator())};
+        }
+        // 目标缓存文件不存在时找回同一世界的旧缓存，并沿用它的 world 命名空间。
+        if (session.cacheIdentity) {
+            std::error_code cacheEc;
+            if (!std::filesystem::is_regular_file(session.dbPath, cacheEc)) {
+                if (auto recovered = recoverCacheBySeed(worldsDir_ / "v2", *session.cacheIdentity, hash, dim, workerLogger_)) {
+                    session.dbPath = std::move(recovered->file);
+                    session.worldHash = recovered->world;
+                }
+            }
         }
         if (!session.singleplayerWorldDir) {
             const auto paths = renderer.mClientInstance.getMinecraftGame_DEPRECATED().getFilePathManager();

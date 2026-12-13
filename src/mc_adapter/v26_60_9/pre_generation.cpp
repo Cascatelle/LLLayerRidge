@@ -1,4 +1,5 @@
 #include "pre_generation.hpp"
+#include "pre_generation_path.hpp"
 #include "section_read_lock.hpp"
 #include "snapshot_adapter.hpp"
 #include "ll/api/mod/NativeMod.h"
@@ -16,19 +17,11 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using State = ui::GenerationState;
 
-// Walk the square rings used by the LOD selector. Each corner belongs to exactly one side.
+// 按 LOD 选择器的方环顺序遍历，每个角点只属于一条边。
 ChunkPos targetAt(ChunkPos center, unsigned index, unsigned firstSide) {
     if (!index) return center;
-    const int r = (static_cast<int>(std::sqrt(index)) + 1) / 2;
-    const int side = 2 * r;
-    const int offset = static_cast<int>(index) - (side - 1) * (side - 1);
-    const int t = offset % side;
-    switch ((offset / side + firstSide) % 4) {
-    case 0: return {center.x - r + t, center.z - r};
-    case 1: return {center.x + r, center.z - r + t};
-    case 2: return {center.x + r - t, center.z + r};
-    default: return {center.x - r, center.z + r - t};
-    }
+    const auto offset = pre_generation_detail::ringOffset(pre_generation_detail::locateOnRing(index), firstSide);
+    return {center.x + offset.x, center.z + offset.z};
 }
 
 Bounds chunkBounds(ChunkPos a, ChunkPos b) {
@@ -113,14 +106,16 @@ std::vector<ChunkPos> PreGeneration::sampleAvailable(Level& server, std::int64_t
     if (!dimension) return {};
     auto& source = dimension->getBlockSourceFromMainChunkSource().mChunkSource;
     // A missing chunk is just a lookup miss. No disk read or world generation is requested.
+    constexpr unsigned kProbesPerScan = 8; // 每次扫描最多探测的区块数。
     std::vector<ChunkPos> candidates;
-    for (unsigned probe = 0; probe < 8; ++probe) {
+    for (unsigned probe = 0; probe < kProbesPerScan; ++probe) {
         if (scanCursor_ >= end) scanCursor_ = start;
         const auto pos = targetAt(scanCenter_, scanCursor_++, side);
         const auto chunk = source.getExistingChunk(pos);
         if (!chunk) continue;
         const auto state = chunk->mLoadState->load();
         if (state != ChunkState::Loaded && state != ChunkState::LightingFinished && state != ChunkState::NeedsLighting) continue;
+        if (candidates.empty()) candidates.reserve(kProbesPerScan);
         candidates.push_back(pos);
     }
     return candidates;
@@ -195,14 +190,11 @@ void PreGeneration::ensureArea(Level& level, ChunkPos pos) {
         area_.reset();
     }
     if (idleTicks_ > 1 && idleTicks_ % 20 != 0) return;
-    areaEnd_ = next_ + 1;
-    ChunkPos previous = pos;
-    for (; areaEnd_ < std::min(active_->total,next_+20); ++areaEnd_) {
-        const auto p = active_->target(areaEnd_);
-        if ((p.x != pos.x && p.z != pos.z) || std::abs(p.x-previous.x)+std::abs(p.z-previous.z) != 1) break;
-        previous = p;
-    }
-    const auto bounds = chunkBounds(pos,previous);
+    constexpr unsigned kMaxTicketColumns = 20; // 单张临时票据最多覆盖的目标列数。
+    const auto run = pre_generation_detail::ticketRun(next_, active_->total, active_->firstSide, kMaxTicketColumns);
+    areaEnd_ = run.end;
+    const ChunkPos last{active_->center.x + run.last.x, active_->center.z + run.last.z};
+    const auto bounds = chunkBounds(pos, last);
     const auto id = mce::UUID::random();
     const auto ticket = manager.addTransientScopedArea(active_->dimension,"LLLayerRidge",id.a,id,bounds);
     if (static_cast<bool>(*ticket.mUuid)) area_ = *ticket.mUuid;

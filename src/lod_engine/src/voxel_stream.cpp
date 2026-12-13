@@ -85,10 +85,14 @@ VoxelStream::Candidate VoxelStream::RankingView::rank(Key key) const {
     const double cellArea = double(1u << (2u * key.lod));
     Candidate candidate{key, false, (dx*dx + dy*dy + dz*dz) / cellArea};
     if (coneScale > 0) {
-        const double x = start[0] + width*0.5 - camera.x, y = start[1] + width*0.5 - camera.y;
-        const double z = start[2] + width*0.5 - camera.z;
+        // 窄视角下按细页本身判定是否入镜；父页仍用于估计整组的细化收益。
+        const bool scoped = camera.verticalProjectionScale > 3.0F;
+        const auto focusOrigin = scoped ? blockOrigin(key) : start;
+        const double focusWidth = scoped ? double(32u << key.lod) : width;
+        const double x = focusOrigin[0] + focusWidth*0.5 - camera.x, y = focusOrigin[1] + focusWidth*0.5 - camera.y;
+        const double z = focusOrigin[2] + focusWidth*0.5 - camera.z;
         const double depth = (x*camera.forwardX + y*camera.forwardY + z*camera.forwardZ) / forward;
-        const double sphere = 0.8660254038 * width;
+        const double sphere = 0.8660254038 * focusWidth;
         const double cone = std::max(0.0, depth + sphere) * coneScale + sphere;
         candidate.outsideView = depth < -sphere || x*x + y*y + z*z - depth*depth > cone*cone;
     }
@@ -144,12 +148,23 @@ VoxelStream::Candidate VoxelStream::rankPending(const RankingView& view, Key key
 
 void VoxelStream::prioritize(Key key, bool committedDemand) {
     queue(key);
-    const auto old = rankingView_ ? std::optional{rankPending(*rankingView_, key)} : std::nullopt;
-    const bool boosted = committedDemand && committedDemand_.size() < 32 && committedDemand_.insert(key).second;
-    if (!requested_.insert(key).second && !boosted) return;
-    // 用旧排序键移除等待项，避免已请求页提权后留下重复项。
+    const bool wasRequested = requested_.contains(key);
+    const bool wasCommitted = committedDemand_.contains(key);
+    const bool boosted = committedDemand && !wasCommitted && committedDemand_.size() < 32;
+    if (wasRequested && !boosted) return;
+    if (!wasRequested) requested_.insert(key);
+    if (boosted) committedDemand_.insert(key);
+    if (!rankingView_ || unranked_.contains(key)) return;
+    // 只计算一次几何排名；提权前后只修改需求标志。
     auto& waiting = resident_.contains(key) ? waitingRefresh_ : waitingMissing_;
-    if (old && waiting.erase(*old)) waiting.insert(rankPending(*rankingView_, key));
+    auto candidate = rankingView_->rank(key);
+    candidate.requested = wasRequested;
+    candidate.committedDemand = wasCommitted;
+    if (auto entry = waiting.extract(candidate)) {
+        entry.value().requested = true;
+        entry.value().committedDemand = wasCommitted || boosted;
+        waiting.insert(std::move(entry));
+    }
 }
 
 void VoxelStream::rankWaiting(const Camera& camera) {
@@ -181,7 +196,7 @@ bool VoxelStream::savedMissBefore(const RankingView& view, Key a, Key b) const {
 }
 
 void VoxelStream::offerSavedMiss(const RankingView& view, Key key) {
-    constexpr std::size_t maxSourceMisses = 64;
+    constexpr std::size_t maxSourceMisses = maxAbsent;
     if (savedSourceMisses_.size() < maxSourceMisses) {
         savedSourceMisses_.insert(key);
     } else if (!savedSourceMisses_.contains(key)) {
@@ -197,9 +212,19 @@ void VoxelStream::offerSavedMiss(const RankingView& view, Key key) {
 
 std::vector<lod::v2::NodeKey> VoxelStream::takeSavedSourceMisses(const Camera& camera, std::vector<Key>* directLeafMisses) {
     const RankingView view(camera);
-    std::vector<Key> keys(savedSourceMisses_.begin(), savedSourceMisses_.end());
+    // 每个缺页只计算一次排名，排序比较不再查需求集合或重算视锥。
+    std::vector<Candidate> ranked;
+    ranked.reserve(savedSourceMisses_.size());
+    for (const auto key : savedSourceMisses_) ranked.push_back(rankPending(view, key));
+    std::ranges::sort(ranked, [](const Candidate& a, const Candidate& b) {
+        const bool aDetail = a.key.lod != kMaxNodeLod, bDetail = b.key.lod != kMaxNodeLod;
+        if (aDetail != bDetail) return aDetail;
+        return CandidateOrder{}(a, b);
+    });
+    std::vector<Key> keys;
+    keys.reserve(ranked.size());
+    for (const auto& candidate : ranked) keys.push_back(candidate.key);
     savedSourceMisses_.clear();
-    std::ranges::sort(keys, [&](Key a, Key b) { return savedMissBefore(view, a, b); });
     if (directLeafMisses) {
         directLeafMisses->clear();
         std::ranges::copy_if(keys, std::back_inserter(*directLeafMisses),
@@ -229,6 +254,7 @@ void VoxelStream::invalidateDimension(bool clear) {
     clearingResidents_ |= clear && !resident_.empty();
     if (clear) {
         absent_.clear();
+        corrupt_.clear();
         retiring_.clear();
     }
     reset();
@@ -241,6 +267,8 @@ void VoxelStream::invalidateDimension(bool clear) {
 
 void VoxelStream::reset() {
     deferred_.clear();
+    for (const auto key : corrupt_) queue(key);
+    corrupt_.clear();
     savedSourceMisses_.clear();
     directLeafRequests_.clear();
     for (const auto key : absent_) queue(key);
@@ -288,7 +316,7 @@ void VoxelStream::changed(std::span<const Key> keys, const Camera* generatedNear
     unsigned requestedBudget = 32;
     for (auto key : keys) {
         // 提交后唤醒缺键请求；槽满时未记录的请求也不能漏掉提交通知。
-        const bool absent = absent_.erase(key) != 0;
+        const bool absent = (absent_.erase(key) | corrupt_.erase(key)) != 0;
         savedSourceMisses_.erase(key);
         if (roots_.contains(rootOf(key))) {
             if (key.lod == kMaxNodeLod || absent || absenceOverflow_) queue(key);
@@ -376,6 +404,7 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         std::erase_if(retiring_, [&](Key key) { return !outside(key); });
         std::erase_if(pending_, outside);
         std::erase_if(absent_, outside);
+        std::erase_if(corrupt_, outside);
         std::erase_if(savedSourceMisses_, outside);
         std::erase_if(deferred_, outside);
         std::erase_if(unranked_, outside);
@@ -387,10 +416,14 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         if (meshWorkers_) meshWorkers_->discardQueuedOutside(roots_);
     }
     const auto now = std::chrono::steady_clock::now();
-    if (priorityChanged(admissionView_, camera)) {
+    const bool scoped = camera.verticalProjectionScale > 3.0F;
+    const bool viewChanged = priorityChanged(admissionView_, camera);
+    if (viewChanged) {
         deferred_.clear();
         admissionView_ = camera;
     }
+    const RankingView view(camera);
+    bool newFocusedDemand = false;
     if (config_.nodeRequests)
         for (auto key : config_.nodeRequests(config_.worldEpoch)) {
             if (key.lod > kMaxNodeLod || !roots_.contains(rootOf(key))) continue;
@@ -400,18 +433,28 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
                 directLeafRequests_.insert(key).second;
             // A resident mesh can still be missing source samples at a shore or chunk edge.
             if (newDirectLeaf && (absent_.contains(key) || resident_.contains(key)))
-                offerSavedMiss(RankingView(camera), key);
+                offerSavedMiss(view, key);
             while (!resident_.contains(key)) {
+                if (corrupt_.contains(key)) {
+                    if (key.lod == kMaxNodeLod) break;
+                    key = parentKey(key);
+                    continue;
+                }
                 if (absent_.contains(key)) {
                     // 首次 GPU 需求可提升已确认的预取缺键，但重复反馈不重开存档补读。
                     if (savedSourceDemand_ && requested_.insert(key).second)
-                        offerSavedMiss(RankingView(camera), key);
-                } else if (!deferred_.contains(key)) prioritize(key);
+                        offerSavedMiss(view, key);
+                } else if (!deferred_.contains(key)) {
+                    newFocusedDemand |= scoped && !requested_.contains(key) && !view.rank(key).outsideView;
+                    prioritize(key);
+                }
                 if (key.lod == kMaxNodeLod) break;
                 key = parentKey(key);
             }
         }
     if (meshWorkers_) {
+        // 放大或新焦点反馈可以让未开工页重排，不必排在旧视角的 FIFO 后面。
+        if ((scoped && viewChanged) || newFocusedDemand) meshWorkers_->returnQueuedJobs(unranked_);
         meshWorkers_->collect();
         for (auto it = meshWorkers_->completed.begin(); it != meshWorkers_->completed.end();) {
             const auto key = it->first;
@@ -454,7 +497,6 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         deferred_.clear();
     }
 
-    const RankingView view(camera);
     // An ancestor covers its descendants at a lower distance in cell units and wins ties.
     const auto evictionPriority = [](const Candidate& a, const Candidate& b) {
         if (a.outsideView != b.outsideView) return !a.outsideView;
@@ -520,11 +562,17 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
                 if (!retire(key)) return false;
                 deferred_.clear();
             }
-            traceWatched(key, "missing");
-            // 唯一能写入负缓存的是已确认的缺键，不包括空节点、错误和上传回压。
-            if (absent_.size() < maxAbsent) absent_.insert(key);
-            else absenceOverflow_ = true;
-            if (savedSourceDemand_ && !resident_.contains(key)) offerSavedMiss(view, key);
+            const bool corrupt = built ? built->corrupt : store_->contains(key);
+            if (corrupt) {
+                if (corrupt_.insert(key).second && config_.log)
+                    config_.log(std::format("LOD cache record unreadable: lod={} x={} y={} z={}", key.lod, key.x, key.y, key.z));
+            } else {
+                traceWatched(key, "missing");
+                // 损坏不是缺键，不能因为坏缓存而要求宿主生成区块。
+                if (absent_.size() < maxAbsent) absent_.insert(key);
+                else absenceOverflow_ = true;
+                if (savedSourceDemand_) offerSavedMiss(view, key);
+            }
         } else {
             const auto size = built ? built->bytes : nodeBytes(*node);
             const auto budget = config_.nodeStreamBudgetBytes;

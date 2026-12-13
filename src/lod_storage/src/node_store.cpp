@@ -191,13 +191,46 @@ std::optional<MDB_val> lookup(MDB_txn* txn, MDB_dbi db, NodeKey key) {
     check(rc);
     return value;
 }
-std::optional<VoxelNode> read(MDB_txn* txn, MDB_dbi db, NodeKey key, std::atomic_uint64_t* bytesRead = nullptr) {
+// 解码失败只说明这一条缓存记录损坏，不吞掉 LMDB 或内存分配错误。
+struct CorruptNode : std::runtime_error { using std::runtime_error::runtime_error; };
+VoxelNode decodeChecked(NodeKey key, MDB_val value) {
+    try {
+        auto node = decodeNode(key, value);
+        // 不能只在「调色板大小不是 2 的幂」时校验：绝大多数节点正好是 1/2/4/8/16 这种 2 的幂，
+        // 旧缓存里被截短的调色板会因此完全跳过校验，越界索引被网格器当成"未采样"补面，
+        // 渲染出来就是竖直薄片 + 只剩一部分的地形。这里一律逐体素校验。
+        if (node.bits) {
+            const auto paletteCount = node.palette.size();
+            for (unsigned i = 0; i < kVoxelCount; ++i)
+                if (node.paletteIndex(i) >= paletteCount)
+                    throw std::runtime_error("Invalid packed voxel palette index");
+        }
+        return node;
+    } catch (const std::runtime_error& e) {
+        throw CorruptNode(e.what());
+    }
+}
+std::optional<VoxelNode> readChecked(MDB_txn* txn, MDB_dbi db, NodeKey key,
+                                     std::atomic_uint64_t* bytesRead = nullptr) {
     const auto value = lookup(txn, db, key);
     if (!value)
         return {};
     if (bytesRead)
         bytesRead->fetch_add(value->mv_size, std::memory_order_relaxed);
-    return decodeNode(key, *value);
+    return decodeChecked(key, *value);
+}
+std::optional<VoxelNode> read(MDB_txn* txn, MDB_dbi db, NodeKey key, std::atomic_uint64_t* bytesRead = nullptr) {
+    return readChecked(txn, db, key, bytesRead);
+}
+// 自动增量写入不得重写坏记录，也不能用缺省内容覆盖原有字节。
+std::optional<VoxelNode> readForIngest(MDB_txn* txn, MDB_dbi db, NodeKey key, bool& corrupt) {
+    corrupt = false;
+    try {
+        return readChecked(txn, db, key);
+    } catch (const CorruptNode&) {
+        corrupt = true;
+        return {};
+    }
 }
 bool exists(MDB_txn* txn, MDB_dbi db, NodeKey key) {
     return lookup(txn, db, key).has_value();
@@ -431,7 +464,11 @@ std::optional<VoxelNode> NodeStore::get(NodeKey key) const {
     std::shared_lock lock(impl_->mapping);
     auto t = begin(impl_->env.get(), MDB_RDONLY);
     impl_->pointReads.fetch_add(1, std::memory_order_relaxed);
-    return read(t.get(), impl_->nodes, key, &impl_->compressedReadBytes);
+    try {
+        return read(t.get(), impl_->nodes, key, &impl_->compressedReadBytes);
+    } catch (const CorruptNode&) {
+        return {};
+    }
 }
 NodeStore::ReadBatch NodeStore::readBatch(std::span<const NodeKey> keys) const {
     ReadBatch batch;
@@ -477,7 +514,7 @@ std::optional<std::uint64_t> NodeStore::ReadBatch::stamp(NodeKey key) const {
 }
 const VoxelNode* NodeStore::ReadBatch::decode(NodeKey key) {
     const auto it = entries_.find(key);
-    if (it == entries_.end() || !it->second.compressed)
+    if (it == entries_.end() || !it->second.compressed || it->second.corrupt)
         return nullptr;
     auto& entry = it->second;
     if (!entry.node) {
@@ -487,7 +524,12 @@ const VoxelNode* NodeStore::ReadBatch::decode(NodeKey key) {
             const auto stripe = (unsigned(key.x)*17u + unsigned(key.y)*7u + unsigned(key.z) + key.lod) % cache_->fills.size();
             std::lock_guard fill(cache_->fills[stripe]);
             if ((entry.node = cache_->find(key,version))) return entry.node.get();
-            entry.node = std::make_shared<VoxelNode>(decodeNode(key,val(*entry.compressed)));
+            try {
+                entry.node = std::make_shared<VoxelNode>(decodeChecked(key, val(*entry.compressed)));
+            } catch (const CorruptNode&) {
+                entry.corrupt = true;
+                return nullptr;
+            }
             cache_->insert({key,version,entry.node});
             decodes_->fetch_add(1,std::memory_order_relaxed);
         }
@@ -597,12 +639,23 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
         const auto revision = mdb_txn_id(txn);
         struct LeafInput {
             std::vector<const lod::SubChunkSnapshot*> updates, fill;
+            std::optional<VoxelNode> previous;
+            bool corrupt{};
         };
         std::map<NodeKey, LeafInput> leaves;
+        std::set<std::array<int, 2>> corruptColumns;
         for (std::size_t i = 0; i < sections.size(); ++i) {
             const auto* s = sections[i];
             if (!s || s->isPlaceholder)
                 continue;
+            const auto key = leafKey(world, dim, *s);
+            auto [leaf, inserted] = leaves.try_emplace(key);
+            auto& input = leaf->second;
+            if (inserted) input.previous = readForIngest(txn, impl_->nodes, key, input.corrupt);
+            if (input.corrupt) {
+                corruptColumns.insert({s->chunkX, s->chunkZ});
+                continue;
+            }
             const NodeKey stamp{world, dim, 1, s->chunkX, s->sectionY, s->chunkZ};
             const auto bytes = keyBytes(stamp);
             auto k = val(bytes);
@@ -614,7 +667,7 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
                 if (prior.le<std::uint64_t>() > impl_->sessionStart &&
                     (fromDisk || prior.le<std::uint64_t>() > seq)) {
                     if (fromDisk)
-                        leaves[leafKey(world, dim, *s)].fill.push_back(s);
+                        input.fill.push_back(s);
                     continue;
                 }
             } else if (rc != MDB_NOTFOUND)
@@ -625,7 +678,7 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
                 appendLe(mark, seq);
                 put(txn, impl_->columns, stamp, mark);
             }
-            leaves[leafKey(world, dim, *s)].updates.push_back(s);
+            input.updates.push_back(s);
         }
         added = {};
         masks.clear();
@@ -634,7 +687,8 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
         std::set<NodeKey> checkedAncestors;
         std::vector<NodeKey> changed;
         for (const auto& [key, batch] : leaves) {
-            auto old = read(txn, impl_->nodes, key);
+            if (batch.corrupt || (batch.updates.empty() && batch.fill.empty())) continue;
+            const auto& old = batch.previous;
             auto node = batch.updates.empty() && old
                             ? *old
                             : ingestSections(key, batch.updates, revision, old ? &*old : nullptr);
@@ -662,7 +716,9 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
         while (!parents.empty()) {
             std::map<NodeKey, unsigned> next;
             for (const auto& [key, dirty] : parents) {
-                auto prior = read(txn, impl_->nodes, key);
+                bool corrupt{};
+                auto prior = readForIngest(txn, impl_->nodes, key, corrupt);
+                if (corrupt) continue;
                 std::array<std::optional<VoxelNode>, 8> owned;
                 std::array<const VoxelNode*, 8> children{};
                 for (int i = 0; i < 8; ++i) {
@@ -677,7 +733,8 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
                         children[i] = &it->second;
                         continue;
                     }
-                    owned[i] = read(txn, impl_->nodes, child);
+                    bool childCorrupt{};
+                    owned[i] = readForIngest(txn, impl_->nodes, child, childCorrupt);
                     if (owned[i])
                         children[i] = &*owned[i];
                 }
@@ -694,7 +751,8 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
             parents = std::move(next);
         }
         for (auto column : generatedColumns)
-            put(txn, impl_->columns, {world, dim, 0, column[0], 0, column[1]}, {1});
+            if (!corruptColumns.contains(column))
+                put(txn, impl_->columns, {world, dim, 0, column[0], 0, column[1]}, {1});
         return changed;
     });
     if (auto it = impl_->summaries.find({world, dim}); it != impl_->summaries.end()) {

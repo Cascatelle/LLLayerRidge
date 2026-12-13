@@ -6,6 +6,7 @@
 #include "mc/deps/core/string/StringHash.h"
 
 #include <array>
+#include <exception>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -29,13 +30,19 @@ std::recursive_mutex hudMutex;
 LoadingHudSnapshot snapshot;
 bool hookInstalled{}, hudEnabled{}, bindingsRegistered{};
 
-bool isLoading(const LoadingHudSnapshot& state) noexcept {
+bool hasDetail(LoadingHudSnapshot const& state) noexcept {
+    return state.detailText && !state.detailText->empty();
+}
+
+bool isVisible(LoadingHudSnapshot const& state) noexcept {
     return state.worldActive && state.position != LoadingHudPosition::Off &&
-           (state.bootstrapping || state.queuedSnapshots != 0 || state.generation.state == GenerationState::Running);
+           (hasDetail(state) || state.bootstrapping || state.queuedSnapshots != 0 ||
+            state.generation.state == GenerationState::Running);
 }
 
 std::string loadingText(const LoadingHudSnapshot& state) {
-    if (!isLoading(state)) return {};
+    if (!isVisible(state)) return {};
+    if (hasDetail(state)) return *state.detailText;
     std::string text = state.english ? "3LR Loading" : "3LR 加载中";
     text += '\n';
     text += state.english ? "Active streamed LOD pages: " : "当前流送活动页: ";
@@ -78,16 +85,16 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRHudInit, ll::memory::HookPriority::Normal, HudScree
                     previous = snapshot;
                 }
                 return cached;
-            } catch (...) { return std::string{}; }
+            } catch (std::exception const&) { return std::string{}; }
         }, always);
         for (const auto placement : placements) {
             bindBool(StringHash(placement.visibleBinding), [ready, pos = placement.position] {
                 std::lock_guard guard(hudMutex);
-                return hudEnabled && *ready && snapshot.position == pos && isLoading(snapshot);
+                return hudEnabled && *ready && snapshot.position == pos && isVisible(snapshot);
             }, always);
         }
         *ready = true;
-    } catch (...) {
+    } catch (std::exception const&) {
         // 原版 HUD 继续运行；部分注册的绑定不会显示。
     }
     return result;

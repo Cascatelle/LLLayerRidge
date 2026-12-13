@@ -75,14 +75,15 @@ std::vector<std::uint16_t> remap(detail::PaletteBuilder& builder, const std::vec
     return ids;
 }
 
-enum class SampleKind { Surface, Other, Plant };
+enum class SampleKind { Surface, Other, Plant, Water };
 
 SampleKind sampleKind(std::string_view name) {
     if (crossedPlant(name) || isGroundCover(name)) return SampleKind::Plant;
     // Thin upper decorations still vote, but must not displace a whole bank or lake
     // merely because they occupy one exposed upper sample.
     if (decorBoxShape(name) || isTorch(name) || isFenceGate(name) || name.ends_with("_wall")) return SampleKind::Other;
-    if (name == "minecraft:air" || isWaterBlock(name) || name == "minecraft:lava" || name == "minecraft:flowing_lava")
+    if (isWaterBlock(name)) return SampleKind::Water;
+    if (name == "minecraft:air" || name == "minecraft:lava" || name == "minecraft:flowing_lava")
         return SampleKind::Other;
     return SampleKind::Surface;
 }
@@ -98,7 +99,7 @@ Voxel representative(const VoxelNode& child, const std::vector<SampleKind>& kind
             return {};
         return value;
     }
-    unsigned occupied{}, nonPlant{}, upperSurface{};
+    unsigned occupied{}, nonPlant{}, upperSurface{}, upperWater{};
     bool incomplete{}, hasAir{};
     std::uint8_t sky{}, light{};
     Voxel air;
@@ -114,13 +115,18 @@ Voxel representative(const VoxelNode& child, const std::vector<SampleKind>& kind
             occupied |= 1u << i;
             const auto kind = kinds.at(v.materialId);
             if (kind != SampleKind::Plant) nonPlant |= 1u << i;
-            if ((i & 2u) && kind == SampleKind::Surface) upperSurface |= 1u << i;
+            if (i & 2u) {
+                if (kind == SampleKind::Surface) upperSurface |= 1u << i;
+                if (kind == SampleKind::Water) upperWater |= 1u << i;
+            }
         }
     }
     if (!occupied && incomplete) return {};
     // An exposed top layer owns the surface. In filled cells count all material votes,
     // using the upper layer only to break ties. Crossed sprites never displace ground.
-    const unsigned candidates = hasAir && upperSurface ? upperSurface : (nonPlant ? nonPlant : occupied);
+    // 先保留上层岸线；成片的上层水不能被下层河床票数盖掉。
+    const unsigned candidates = hasAir && upperSurface ? upperSurface :
+        (!upperSurface && std::popcount(upperWater) >= 2 ? upperWater : (nonPlant ? nonPlant : occupied));
     auto result = air;
     std::pair<int, int> bestScore{};
     for (unsigned remaining = candidates; remaining;) {
@@ -129,7 +135,9 @@ Voxel representative(const VoxelNode& child, const std::vector<SampleKind>& kind
         for (unsigned peers = remaining; peers; peers &= peers - 1) {
             const unsigned j = std::countr_zero(peers);
             const auto& other = child.palette[indices[j]];
-            if (other.materialId == v.materialId && other.extraMaterialId == v.extraMaterialId)
+            // 状态位参与投票：横放原木不能被同材质的竖放票顶掉。
+            if (other.materialId == v.materialId && other.extraMaterialId == v.extraMaterialId &&
+                other.shape == v.shape)
                 matches |= 1u << j;
         }
         constexpr unsigned upperLayerMask = 0xcc;
@@ -148,8 +156,9 @@ NodeKey leafKey(std::uint64_t world, int dimension, const SubChunkSnapshot& sect
     return {world, dimension, 0, half(section.chunkX), half(section.sectionY), half(section.chunkZ)};
 }
 NodeKey parentKey(NodeKey key) {
-    if (key.lod >= kMaxNodeLod)
-        throw std::out_of_range("LOD 9 is a root");
+    // 根层没有父级：返回自身而不是抛异常。任何一处越界上溯都会打断整个
+    // LOD 会话并让远景重载，代价远大于"少升一层"。
+    if (key.lod >= kMaxNodeLod) return key;
     return {key.worldHash, key.dimension, static_cast<std::uint8_t>(key.lod + 1),
             half(key.x),   half(key.y),   half(key.z)};
 }

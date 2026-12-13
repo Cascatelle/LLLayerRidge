@@ -20,6 +20,7 @@ class NodeStore {
     ~NodeStore();
     NodeStore(const NodeStore&) = delete;
     NodeStore& operator=(const NodeStore&) = delete;
+    // A missing or unreadable record produces no node; contains() tests physical key presence.
     [[nodiscard]] std::optional<VoxelNode> get(NodeKey key) const;
 
     // 自持压缩快照，查网格缓存时不占用读事务。单线程使用，节点指针由批次持有。
@@ -36,6 +37,7 @@ class NodeStore {
             std::optional<std::vector<std::uint8_t>> compressed;
             mutable std::optional<std::uint64_t> stamp;
             std::shared_ptr<const VoxelNode> node;
+            bool corrupt{};
         };
         ReadBatch() = default;
         std::shared_ptr<DecodedCache> cache_;

@@ -121,6 +121,12 @@ public:
     [[nodiscard]] render::v2::MegaBufferStats v2MegaBufferStats() const noexcept;
     [[nodiscard]] render::v2::BudgetFeedback v2Budget() const noexcept;
     [[nodiscard]] std::size_t uploadedV2NodeCount() const noexcept;
+    // 内部 HUD 采样快照，不消耗流送反馈。
+    struct HudUploadStats {
+        std::uint64_t fence{}, bytes{}, cpuMicros{};
+        std::size_t accepted{}, retried{}, pending{}, feedback{};
+    };
+    [[nodiscard]] HudUploadStats hudUploadStats() const noexcept;
 
     [[nodiscard]] bool usingVanillaPipeline() const noexcept;
     [[nodiscard]] std::int64_t takeReuploadEpoch() noexcept;

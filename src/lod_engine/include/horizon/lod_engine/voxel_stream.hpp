@@ -93,7 +93,7 @@ class VoxelStream {
     const WorldSessionConfig& config_;
     std::map<Key, std::size_t> resident_; ///< Key to resident bytes.
     std::set<Key> roots_, pending_, retiring_, residentWater_;
-    std::set<Key> deferred_, absent_, savedSourceMisses_;
+    std::set<Key> deferred_, absent_, corrupt_, savedSourceMisses_;
     bool savedSourceDemand_{};
     bool absenceOverflow_{}, singleSlotRefresh_{};
     std::optional<RankingView> rankingView_;

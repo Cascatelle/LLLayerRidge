@@ -207,6 +207,12 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
     config.debugLegacyProjectedError = json.value("debugLegacyProjectedError", false);
     config.debugDisableCachedPrefetch = json.value("debugDisableCachedPrefetch", false);
     config.debugDisableDemandImport = json.value("debugDisableDemandImport", false);
+    config.hudDetails = json.value("hudDetails", config.hudDetails);
+    config.hudLoading = json.value("hudLoading", config.hudLoading);
+    config.hudTiming = json.value("hudTiming", config.hudTiming);
+    config.hudMemory = json.value("hudMemory", config.hudMemory);
+    config.hudRender = json.value("hudRender", config.hudRender);
+    config.hudSlowRefresh = json.value("hudSlowRefresh", config.hudSlowRefresh);
     config.panelEnglish = json.value("panelLanguage", std::string{"zh-CN"}) == "en-US";
     config.loadingHudPosition = static_cast<ui::LoadingHudPosition>(std::min(
         readUnsigned(json, "loadingHudPosition", static_cast<unsigned>(config.loadingHudPosition)),
@@ -300,6 +306,12 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
     json["debugLegacyProjectedError"] = config.debugLegacyProjectedError;
     json["debugDisableCachedPrefetch"] = config.debugDisableCachedPrefetch;
     json["debugDisableDemandImport"] = config.debugDisableDemandImport;
+    json["hudDetails"] = config.hudDetails;
+    json["hudLoading"] = config.hudLoading;
+    json["hudTiming"] = config.hudTiming;
+    json["hudMemory"] = config.hudMemory;
+    json["hudRender"] = config.hudRender;
+    json["hudSlowRefresh"] = config.hudSlowRefresh;
     json["panelLanguage"] = config.panelEnglish ? "en-US" : "zh-CN";
     json["loadingHudPosition"] = static_cast<unsigned>(config.loadingHudPosition);
     json["lodSubdividePxSq"] = config.lodSubdividePxSq;

@@ -119,6 +119,31 @@ inline std::uint8_t pillarShape(std::string_view axis) noexcept {
     return axis == "x" ? 0xe1 : axis == "z" ? 0xe2 : 0;
 }
 
+// 水平原木的贴图面映射：竖轴原木的顶/底面纹理在横放后落到 ±X 或 ±Z。
+struct PillarFaceMap {
+    std::array<unsigned, 6> faces;
+    std::array<unsigned, 6> turns;
+};
+inline constexpr PillarFaceMap kPillarAlongX{{2, 3, 1, 0, 4, 5}, {1, 1, 1, 1, 3, 1}};
+inline constexpr PillarFaceMap kPillarAlongZ{{0, 1, 5, 4, 2, 3}, {1, 3, 0, 2, 2, 0}};
+inline constexpr std::uint8_t kPillarTurnShift = 29;
+inline constexpr std::uint32_t kPillarTurnMask = 3u << kPillarTurnShift;
+inline PillarFaceMap const* horizontalPillarMap(std::uint8_t shape) noexcept {
+    return shape == 0xe1 ? &kPillarAlongX : shape == 0xe2 ? &kPillarAlongZ : nullptr;
+}
+inline std::array<std::uint32_t, 6> horizontalPillarFaces(std::uint8_t shape,
+                                                          std::array<std::uint32_t, 6> const& faces) {
+    auto const* map = horizontalPillarMap(shape);
+    if (!map) return faces;
+    std::array<std::uint32_t, 6> result{};
+    for (unsigned d = 0; d < 6; ++d) {
+        const auto source = faces[map->faces[d]];
+        result[d] = source ? (source & ~kPillarTurnMask) |
+            (static_cast<std::uint32_t>(map->turns[d]) << kPillarTurnShift) : 0u;
+    }
+    return result;
+}
+
 inline bool isSingleFlower(std::string_view name) noexcept {
     if (!name.starts_with("minecraft:")) return false;
     name.remove_prefix(10);

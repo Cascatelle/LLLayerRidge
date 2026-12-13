@@ -40,6 +40,9 @@ struct Config {
     bool debugLegacyProjectedError{};
     bool debugDisableCachedPrefetch{};
     bool debugDisableDemandImport{};
+    bool hudDetails{};
+    bool hudLoading{true}, hudTiming{true}, hudMemory{true}, hudRender{true};
+    bool hudSlowRefresh{};
     bool panelEnglish{};
     ui::LoadingHudPosition loadingHudPosition{ui::LoadingHudPosition::UpperLeft};
     float lodSubdividePxSq = ui::detailLevels[1].first;

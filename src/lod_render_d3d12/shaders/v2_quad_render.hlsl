@@ -291,6 +291,11 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent, bool 
                 abs(n.x) > 0.5 ? float2(n.x > 0.0 ? -p.z : p.z, -p.y) :
                                   float2(n.z > 0.0 ? p.x : -p.x, -p.y);
     if ((input.styleFlags & (32u | 512u)) != 0u) uv = p.xy;
+    // 横放原木的贴图随轴向转 90 度，转数在面纹理字 29..30 位。
+    uint turn = (input.faceTexture >> 29u) & 3u;
+    if (turn == 1u) uv = float2(uv.y, 1.0 - uv.x);
+    else if (turn == 2u) uv = float2(1.0 - uv.x, 1.0 - uv.y);
+    else if (turn == 3u) uv = float2(1.0 - uv.y, uv.x);
     uint face = input.faceTexture & 65535u;
     if (face != 0u) {
         float2 dx = ddx(uv), dy = ddy(uv);
@@ -390,9 +395,10 @@ float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent
     float classicNight = fogEndPadding.z > 0.0 ? night : 0.0;
     float classicDay = fogEndPadding.z > 0.0 ? (1.0 - night) * sunAndSkyLight.w : 0.0;
     if (!isWater) daylight *= 1.0 - 0.14 * classicDay;
-    // Classic cutout foliage transmits skylight on shaded faces of the canopy.
+    // 树叶以前被强行拉向"无阴影"（0.45 权重），结果远景树冠永远是全亮、没有体积。
+    // 现在只保留很弱的透光（0.12），阴影由下面的阴影环境光兜底，不会变死黑。
     if ((input.styleFlags & 2048u) != 0u)
-        dirShade = lerp(dirShade, 1.0, 0.45 * classicDay * input.light.x);
+        dirShade = lerp(dirShade, 1.0, 0.12 * classicDay * input.light.x);
     float lamp = input.light.y > 0.0 ? pow(input.light.y, lerp(2.4,1.5,classicNight)) : 0.0;
     float3 blockLight = lamp * lerp(float3(0.92,0.68,0.43),float3(1.02,0.87,0.66),classicNight);
     if (!isWater) blockLight *= 1.0 + 0.24 * classicNight * (1.0 - input.light.y * input.light.y);
@@ -406,9 +412,16 @@ float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent
         ? lerp(1.45, 6.0, night) : 1.0;
     float3 skyLight = daylight * moonTint * skyGain * irradiance;
     float3 direct = lerp(max(skyLight,blockLight),skyLight + blockLight * (1.0 - saturate(skyLight)),classicNight);
-    float3 lighting = dirShade * (moonTint * fogEndPadding.y * skyGain * lerp(1.0, irradiance, input.light.x) + direct);
+    float3 ambient = moonTint * fogEndPadding.y * skyGain * lerp(1.0, irradiance, input.light.x);
+    // 阴影里不能把环境光和方块光一起乘没：只有直射项吃 dirShade。
+    // 阴影区保留 60% 环境光（通透的阴影），受光像素逐字节不变。
+    float3 lighting = dirShade * (ambient + direct) + (1.0 - saturate(dirShade)) * ambient * 0.6;
     if (!isWater) lighting *= 1.0 - aoStrength * input.ao;
     float3 surface = albedo.rgb * lighting;
+    // 远景缓存里的天空光/方块光可能整格为 0（导入或粗节点没有逐格亮度），
+    // 掠射角再乘上去就是死黑剪影。给一个"天空色 × 反照率"的下限，
+    // 只会抬暗部，不会压低亮部。
+    if (!isWater) surface = max(surface, sky * albedo.rgb * 0.5 * (1.0 - saturate(aoStrength * input.ao)));
     // The Classic lightmap modulates display-space color. On open ground its
     // midnight/noon ratio is linear in the user's brightness setting.
     float3 moonlightRatio = lerp(float3(0.167,0.167,0.283),float3(0.468,0.468,0.710),displayBrightness);
@@ -424,8 +437,26 @@ float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent
     if ((input.styleFlags & 16u) != 0u)
         surface = max(surface, albedo.rgb * (float((input.styleFlags >> 12u) & 15u) / 15.0));
 
-    float fogRange = terrainFogRange(length(input.relativePosition), fogColorStart.w, fogEndPadding.x, (renderFlags & 16u) != 0u);
+    float distanceBlocks = length(input.relativePosition);
+    float fogRange = terrainFogRange(distanceBlocks, fogColorStart.w, fogEndPadding.x, (renderFlags & 16u) != 0u);
     float fog = terrainFogOpacity(fogRange);
+    // 超出近水波纹范围后只保留低频表面，避免计算折射、反光和高光。
+    const float cheapWaterStartBlocks = 2200.0;
+    const float cheapWaterFullBlocks = 3000.0;
+    float cheapWaterWeight = 0.0;
+    float4 cheapWater = 0.0;
+    if (isWater && n.y > 0.5 && distanceBlocks > cheapWaterStartBlocks) {
+        cheapWaterWeight = smoothstep(cheapWaterStartBlocks, cheapWaterFullBlocks, distanceBlocks);
+        float2 worldCell = floor(input.worldPhase.xz / 32.0);
+        float noise = frac(dot(worldCell, float2(0.06711056, 0.00583715))) - 0.5;
+        float3 baseTint = fogEndPadding.z > 0.0 ? float3(0.18, 0.68, 0.52) : float3(0.62, 0.82, 0.92);
+        float3 rgb = lerp(surface * baseTint * (1.0 + 0.07 * noise), fogColorStart.rgb, fog);
+        float alpha = max(albedo.a, 0.58);
+        cheapWater = float4(rgb * alpha, alpha);
+        // 这里以前是"到 3000 格直接 return"，会跳过后面的水体着色尾部
+        // （法线/反射/雾/色调），于是恰好在 3000 格出现一条横贯视距的黑线。
+        // 权重到 1 后 lerp 已经等价于结果，不需要提前返回。
+    }
     if (isWater && (renderFlags & 2u) == 0u) {
         float3 eye = -input.relativePosition / max(length(input.relativePosition), 0.001);
         float3 waterNormal = n;
@@ -501,7 +532,7 @@ float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent
         sunMask = (1.0 + 254.0 * min(0.42, fraction)) / 255.0;
     }
 #endif
-    return float4(rgb * albedo.a, albedo.a);
+    return lerp(float4(rgb * albedo.a, albedo.a), cheapWater, cheapWaterWeight);
 }
 
 struct TerrainOutput {

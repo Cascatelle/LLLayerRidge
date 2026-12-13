@@ -43,6 +43,19 @@
 #include <vector>
 
 namespace horizon::render::v2 {
+
+namespace detail {
+
+// 实页即使已知为空，也按空间键否决同一区域的预测页，不依赖四边形数据。
+[[nodiscard]] bool realNodeBlocksPrediction(lod::v2::NodeKey predicted, lod::v2::NodeKey real) noexcept {
+    if (predicted.worldHash != real.worldHash || predicted.dimension != real.dimension) return false;
+    while (predicted.lod < real.lod) predicted = lod::v2::parentOf(predicted);
+    while (real.lod < predicted.lod) real = lod::v2::parentOf(real);
+    return predicted == real;
+}
+
+} // namespace detail
+
 namespace {
 
 using Microsoft::WRL::ComPtr;
@@ -59,6 +72,8 @@ constexpr UINT kMaxDescriptorsPerFrame = 192;
 constexpr UINT kTotalSrvHeapSize = kFrameRingCount * kMaxDescriptorsPerFrame;
 constexpr UINT kMaxIndirectPerChannel = 65536;
 constexpr UINT kMaxPageMissRequests = 512;
+constexpr UINT kFocusedPageMissRequests = 64;
+constexpr float kScopedProjectionScale = 3.0F;
 constexpr UINT kTimestampCount = 5; // start, after Hi-Z/uploads, cull, geometry and composite
 
 void check(HRESULT hr, std::string_view op) {
@@ -319,9 +334,9 @@ struct GpuCullStats {
     std::array<std::uint32_t, 4> drawnQuads{};
     std::array<std::uint32_t, 10> selectedNodesByLod{};
     std::array<std::uint32_t, 2> selectedKeyFingerprint{};
-    std::uint32_t watchedFlags{}, watchedChildren{};
+    std::uint32_t watchedFlags{}, watchedChildren{}, focusedMissCount{};
 };
-static_assert(sizeof(GpuCullStats) == 112);
+static_assert(sizeof(GpuCullStats) == 116);
 
 struct alignas(256) CullConstants {
     Matrix4 hiZViewProj{};
@@ -334,7 +349,7 @@ struct alignas(256) CullConstants {
     std::uint32_t requestWindowSize{};
     std::uint32_t waitForFineCoverage{};
     std::uint32_t squareTerrainRadius{};
-    std::uint32_t traceSelectedKeys{};
+    std::uint32_t traceSelectedKeys{}, focusedRequestLimit{};
 };
 static_assert(sizeof(CullConstants) == 256);
 
@@ -483,6 +498,7 @@ struct FrameReadbackSlot {
     bool usedOpaqueHistory{};
     bool hasTimestamps{};
     bool traceSelectedKeys{}, retainCaptureStats{};
+    std::uint32_t focusedRequestLimit{};
     std::optional<std::array<std::int32_t, 5>> watchedNode;
 };
 
@@ -868,6 +884,8 @@ struct V2GpuRenderer::Impl {
 
     std::uint32_t exportSerial{};
     float previousExportRadius{};
+    // 首个真实帧的垂直投影作为"正常 FOV"基准，避免猜一个固定视角导致阈值整体偏移。
+    float referenceProjY{};
     std::array<float,4> timingPacket{};
     std::array<float,4> timingCamera{};
     VoxyGuard voxyGuard;
@@ -1055,6 +1073,8 @@ struct V2GpuRenderer::Impl {
             budgetInfo.poolTargetBytes = megaCapacityBytes;
             return false;
         }
+        // 在录制或移交前先保存额外引用；退役队列分配失败不能释放在途资源。
+        deferredResources.push_back({megaBuffer, fence});
         if (megaBufferState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
             const auto b = transition(megaBuffer.Get(), megaBufferState, D3D12_RESOURCE_STATE_COPY_SOURCE);
             list->ResourceBarrier(1, &b);
@@ -1063,7 +1083,6 @@ struct V2GpuRenderer::Impl {
         list->CopyBufferRegion(nextBuf.Get(), 0, megaBuffer.Get(), 0, megaCapacityBytes);
         const auto oldQuads = static_cast<std::uint32_t>(megaCapacityBytes / kQuadBytes);
         const auto newQuads = static_cast<std::uint32_t>(grown / kQuadBytes);
-        deferredResources.push_back({std::move(megaBuffer), fence});
         megaBuffer = std::move(nextBuf);
         megaBufferState = D3D12_RESOURCE_STATE_COPY_DEST;
         megaCapacityBytes = grown;
@@ -1278,6 +1297,8 @@ struct V2GpuRenderer::Impl {
         links.clear();
         ++slotGeneration;
         freeNodeSlots.clear();
+        requestWindowCursor = 0;
+        lastRequestWindowLimit = kMaxPageMissRequests;
         megaStats.residentNodes = 0;
         hasPrevFrameDepth = false;
     }
@@ -1387,12 +1408,15 @@ struct V2GpuRenderer::Impl {
             if (!exportOnly && !surfaces.lodColor) ensureCompositeSurfaces(width, height);
             return;
         }
-        if (surfaces.lodColor) deferredResources.push_back({std::move(surfaces.lodColor), fence});
-        if (surfaces.lodDepth) deferredResources.push_back({std::move(surfaces.lodDepth), fence});
-        if (surfaces.translucentDepth) deferredResources.push_back({std::move(surfaces.translucentDepth), fence});
-        if (surfaces.sunMask) deferredResources.push_back({std::move(surfaces.sunMask), fence});
-        if (surfaces.opaqueHistory) deferredResources.push_back({std::move(surfaces.opaqueHistory), fence});
-        if (surfaces.hiZ) deferredResources.push_back({std::move(surfaces.hiZ), fence});
+        const auto retain = [&](const ComPtr<ID3D12Resource>& surface) {
+            if (surface) deferredResources.push_back({surface, fence});
+        };
+        retain(surfaces.lodColor);
+        retain(surfaces.lodDepth);
+        retain(surfaces.translucentDepth);
+        retain(surfaces.sunMask);
+        retain(surfaces.opaqueHistory);
+        retain(surfaces.hiZ);
         surfaces = {};
         surfaces.width = width;
         surfaces.height = height;
@@ -1559,8 +1583,9 @@ struct V2GpuRenderer::Impl {
                 if (face && face <= count) meta[face - 1][1] = dense;
             uploadTable(list, fence, atlasBuffer, metaCapacity, meta.data(), meta.size() * sizeof(meta[0]),
                         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            for (auto& page : atlasPages)
-                if (page) deferredResources.push_back({std::move(page), fence});
+            for (const auto& page : atlasPages)
+                if (page) deferredResources.push_back({page, fence});
+            atlasPages = {};
             for (UINT first = 0; first < count; first += kAtlasPageSlices) {
                 const UINT slices = std::min(kAtlasPageSlices, count - first);
                 auto& page = atlasPages[first / kAtlasPageSlices];
@@ -1734,8 +1759,16 @@ struct V2GpuRenderer::Impl {
         Matrix4 legacyClip{};
         if (options.debugLegacyProjectedError) legacyClip = storeMatrix(XMMatrixMultiply(
             loadMatrix(view.view), loadMatrix(view.lodProjReverseZ)));
-        const float effSubdivide = options.subdividePxSq * budgetInfo.errorScale;
-        const float effCoarsen = options.coarsenPxSq * budgetInfo.errorScale;
+        // 阈值随视场缩放：拉近（缩小 FOV）时 projY 变大 → 阈值变小 → 更细；
+        // 缩回去时 projY 回到基准 → 阈值恢复 → 细节回落，省下被放大时才需要的面。
+        // 基准取"本机正常视场"（首帧），而不是写死 70°：
+        // 写死会让 FOV 不是 70 的玩家从一开始就被整体放大/缩小阈值，
+        // 实测就是四边形从 566 万涨到 2174 万那种量级的差。
+        if (referenceProjY <= 0.0F) referenceProjY = projY;
+        const float fovRatio = referenceProjY / std::max(projY, 0.05F);
+        const float fovScaleSq = std::clamp(fovRatio * fovRatio, 0.05F, 8.0F);
+        const float effSubdivide = options.subdividePxSq * budgetInfo.errorScale * fovScaleSq;
+        const float effCoarsen = options.coarsenPxSq * budgetInfo.errorScale * fovScaleSq;
         const RecordInputs inputs{view.cameraPosDouble,legacyClip,focalLengthPx,screenErrorScale,effSubdivide,
             effCoarsen,options.blockDetailDistance,options.debugLegacyProjectedError,options.traceSelectedKeys,options.watchedNode};
         if (lastRecordInputs == inputs && !traceCut) return;
@@ -1798,8 +1831,11 @@ struct V2GpuRenderer::Impl {
             const bool refineIncomplete = node.hasUnobservedBoundary && coveredSubtree;
             const bool wasSubdivided = node.wasSubdivided;
             const float thresh = wasSubdivided ? effCoarsen : effSubdivide;
+            // refineIncomplete 只能"跟着阈值走"，不能凌驾于阈值之上：
+            // 以前它无条件强制细分，于是任何带未观测边界的页一旦细化就再也不会回落。
+            const bool refineWanted = refineIncomplete && radialErrPxSq > thresh;
             node.wasSubdivided = options.enableLodSelection && node.key.lod > 0 && node.childMask != 0 &&
-                (noFallback || refineIncomplete || radialErrPxSq > thresh) && coveredSubtree;
+                (noFallback || refineWanted || radialErrPxSq > thresh) && coveredSubtree;
 
             hysteresisChanged |= wasSubdivided != node.wasSubdivided;
             std::uint32_t flags = 1U;
@@ -2157,7 +2193,12 @@ struct V2GpuRenderer::Impl {
         };
         // 每帧轮转缺页配额，持续未满足的节点不能堵住其余节点。
         const auto nodeCount = cullCb.configFlags[0];
-        cullCb.requestWindowSize = std::min(nodeCount, kMaxPageMissRequests);
+        // 保留轮转配额；窄视角可以额外跳过轮转窗口，但总回读预算不变。
+        cullCb.focusedRequestLimit = nodeCount > kMaxPageMissRequests &&
+            std::abs(view.proj[5]) > kScopedProjectionScale ? kFocusedPageMissRequests : 0;
+        frameSlot.focusedRequestLimit = cullCb.focusedRequestLimit;
+        lastRequestWindowLimit = kMaxPageMissRequests - cullCb.focusedRequestLimit;
+        cullCb.requestWindowSize = std::min(nodeCount, lastRequestWindowLimit);
         cullCb.waitForFineCoverage = options.waitForFineCoverage ? 1u : 0u;
         cullCb.squareTerrainRadius = squareTerrainRadius ? 1u : 0u;
         cullCb.traceSelectedKeys = options.traceSelectedKeys ? 1u : 0u;
@@ -2356,7 +2397,7 @@ struct V2GpuRenderer::Impl {
             for (UINT q = 0; q < capacity; ++q)
                 for (UINT corner : order) *indices++ = 4 * q + corner;
             auto buffer = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COPY_DEST);
-            if (indexBuffer) deferredResources.push_back({std::move(indexBuffer), fence});
+            if (indexBuffer) deferredResources.push_back({indexBuffer, fence});
             indexBuffer = std::move(buffer);
             indexCapacity = capacity;
             list->CopyBufferRegion(indexBuffer.Get(), 0, upload.resource, upload.offset, bytes);
@@ -2754,7 +2795,10 @@ struct V2GpuRenderer::Impl {
             parsed.lodSkipped = gpuStats.lodSkipped;
             parsed.hiZCulled = gpuStats.hiZCulled;
             parsed.drawnNodes = gpuStats.drawnNodes;
-            parsed.pageMissCount = gpuStats.pageMissCount;
+            const auto regularLimit = kMaxPageMissRequests - slot.focusedRequestLimit;
+            const auto regularCount = std::min(gpuStats.pageMissCount, regularLimit);
+            const auto focusedCount = std::min(gpuStats.focusedMissCount, slot.focusedRequestLimit);
+            parsed.pageMissCount = regularCount + focusedCount;
             parsed.indirectDraws = gpuStats.indirectDraws;
             parsed.drawnQuads = gpuStats.drawnQuads;
             parsed.selectedNodesByLod = gpuStats.selectedNodesByLod;
@@ -2786,18 +2830,20 @@ struct V2GpuRenderer::Impl {
             }
 
             // Only emit page-miss requests matching the current live worldEpoch (drop stale epochs).
-            if (slot.epoch == worldEpoch && gpuStats.pageMissCount > 0) {
-                const auto reqCount = std::min<std::uint32_t>(gpuStats.pageMissCount, kMaxPageMissRequests);
+            if (slot.epoch == worldEpoch && parsed.pageMissCount > 0) {
                 const auto* raw = static_cast<const GpuPageMissRequest*>(slot.requestsMapped);
-                for (std::uint32_t i = 0; i < reqCount; ++i) {
-                    if (raw[i].nodeSlot < slot.slotKeysSnapshot.size()) {
+                const auto consume = [&](std::uint32_t first, std::uint32_t count) {
+                    for (std::uint32_t i = first; i < first + count; ++i) {
+                        if (raw[i].nodeSlot >= slot.slotKeysSnapshot.size()) continue;
                         float prio{};
                         std::memcpy(&prio, &raw[i].priorityBits, sizeof(float));
                         appendPageMisses(slot.slotKeysSnapshot[raw[i].nodeSlot],
                                         static_cast<std::uint8_t>(raw[i].missingChildMask & 0xFFU), prio,
                                         (raw[i].missingChildMask & 256U) != 0);
                     }
-                }
+                };
+                consume(regularLimit, focusedCount);
+                consume(0, regularCount);
             }
         }
     }
@@ -2902,6 +2948,7 @@ struct V2GpuRenderer::Impl {
     std::array<FrameReadbackSlot, kFrameRingCount> frames;
     UINT nextFrameIndex{};
     std::uint32_t requestWindowCursor{};
+    std::uint32_t lastRequestWindowLimit{kMaxPageMissRequests};
     ComPtr<ID3D12QueryHeap> timestampHeap;
     bool timestampsSupported{};
     std::uint64_t timestampFrequency{};
@@ -3050,7 +3097,8 @@ void V2GpuRenderer::requestCutTrace() noexcept { impl_->traceCut = true; }
 std::span<const V2GpuRenderer::CutEntry> V2GpuRenderer::cutTrace() const noexcept { return impl_->tracedCut; }
 
 std::size_t V2GpuRenderer::pageRequestSweepFrames() const noexcept {
-    return std::max<std::size_t>(1, (impl_->resident.size() + kMaxPageMissRequests - 1) / kMaxPageMissRequests);
+    const auto limit = impl_->lastRequestWindowLimit;
+    return std::max<std::size_t>(1, (impl_->resident.size() + limit - 1) / limit);
 }
 
 } // namespace horizon::render::v2

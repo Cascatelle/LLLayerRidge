@@ -3,7 +3,9 @@
 #include "settings_state.hpp"
 
 #include <cstddef>
+#include <memory>
 #include <optional>
+#include <string>
 
 namespace horizon::ui {
 
@@ -13,6 +15,7 @@ struct LoadingHudSnapshot {
     std::size_t activeTiles{}, queuedSnapshots{};
     GenerationProgress generation{};
     std::optional<std::size_t> drawnNodes; // 当前世界已完成的 GPU 回读，不是像素覆盖率。
+    std::shared_ptr<const std::string> detailText{}; // 生产方预格式化的分组诊断；空值时保留普通加载提示。
     bool operator==(const LoadingHudSnapshot&) const = default;
 };
 

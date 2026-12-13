@@ -43,6 +43,7 @@ struct CullStats {
     uint selectedKeyFingerprint[2];
     uint watchedFlags;
     uint watchedChildren;
+    uint focusedMissCount;
 };
 
 cbuffer CullConstants : register(b0) {
@@ -57,6 +58,7 @@ cbuffer CullConstants : register(b0) {
     uint waitForFineCoverage;
     uint squareTerrainRadius;
     uint traceSelectedKeys;
+    uint focusedRequestLimit;
 };
 
 bool insideCullRadius(float2 nearestXZ) {
@@ -270,8 +272,12 @@ uint selectNode(uint slot, GpuNodeRecord node, out uint yieldedOctants, out uint
                 : configFlags.x - requestWindowStart + slot;
             // 被父级覆盖的零面分支仍由既有 CPU 缺页转发处理，避免重复请求。
             const bool mayRequest = !coveredByAncestor || (flags & 16u) == 0u;
-            if (mayRequest && windowOffset < requestWindowSize) {
-                missing = (childMask & (~readyMask)) | (inView ? 0u : 256u);
+            if (mayRequest) {
+                if (windowOffset < requestWindowSize) {
+                    missing = (childMask & (~readyMask)) | (inView ? 0u : 256u);
+                } else if (focusedRequestLimit != 0u && inView) {
+                    missing = (childMask & (~readyMask)) | 512u;
+                }
             }
             // 仍反馈缺页，但不提交已经判定过粗的父网格。
             if (waitForFineCoverage != 0u) {
@@ -321,14 +327,29 @@ void countSelection(uint slot, GpuNodeRecord node, uint result, uint missing) {
     WAVE_ADD(frustumCulled, uint(result == kFrustum));
     WAVE_ADD(lodSkipped, uint(result == kLod));
     WAVE_ADD(hiZCulled, uint(result == kHiZ));
-    uint requests = WaveActiveCountBits(missing != 0u);
+    const bool focused = (missing & 512u) != 0u;
+    const bool regular = missing != 0u && !focused;
+    const uint regularLimit = limits.y - focusedRequestLimit;
+    uint requests = WaveActiveCountBits(regular);
     if (requests) {
         uint base = 0u;
         if (WaveIsFirstLane()) InterlockedAdd(cullStats[0].pageMissCount, requests, base);
-        uint index = WaveReadLaneFirst(base) + WavePrefixCountBits(missing != 0u);
-        if (missing && index < limits.y) {
+        uint index = WaveReadLaneFirst(base) + WavePrefixCountBits(regular);
+        if (regular && index < regularLimit) {
             PageMissRequest req = {slot, missing, asuint(node.boundsMaxAndErrorPxSq.w), limits.z};
             pageRequests[index] = req;
+        }
+    }
+    if (focusedRequestLimit != 0u) {
+        requests = WaveActiveCountBits(focused);
+        if (requests) {
+            uint base = 0u;
+            if (WaveIsFirstLane()) InterlockedAdd(cullStats[0].focusedMissCount, requests, base);
+            uint index = WaveReadLaneFirst(base) + WavePrefixCountBits(focused);
+            if (focused && index < focusedRequestLimit) {
+                PageMissRequest req = {slot, missing & 255u, asuint(node.boundsMaxAndErrorPxSq.w), limits.z};
+                pageRequests[regularLimit + index] = req;
+            }
         }
     }
 }
