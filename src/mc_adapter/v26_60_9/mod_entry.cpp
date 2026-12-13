@@ -1548,7 +1548,10 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
                 static_cast<std::int64_t>(level.getLevelSeed64().mValue), static_cast<int>(level.getLevelData().getGenerator())};
         }
         // 目标缓存文件不存在时找回同一世界的旧缓存，并沿用它的 world 命名空间。
-        if (session.cacheIdentity) {
+        // 旧缓存恢复默认关闭：同种子不同存档的节点 key 会被映射到错误坐标，
+        // 地形会变成漂浮碎片，且每次启动都会重新踩一遍。需要时改成 true 重新编译。
+        constexpr bool kRecoverCacheBySeed = false;
+        if (kRecoverCacheBySeed && session.cacheIdentity) {
             std::error_code cacheEc;
             if (!std::filesystem::is_regular_file(session.dbPath, cacheEc)) {
                 if (auto recovered = recoverCacheBySeed(worldsDir_ / "v2", *session.cacheIdentity, hash, dim, workerLogger_)) {
