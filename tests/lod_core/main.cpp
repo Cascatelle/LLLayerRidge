@@ -1567,6 +1567,35 @@ void testExposedCoarseSurfaces() {
 
 void testWaterHeightAcrossLods() {
     using namespace horizon::lod::v2;
+    {
+        VoxelNode leaf;
+        leaf.materialPalette = {"minecraft:air", "minecraft:stone", "minecraft:water"};
+        leaf.palette = {{.materialId = 0}, {.materialId = 1}, {.materialId = 2}, {}};
+        leaf.bits = 2;
+        leaf.words.assign(kNodeVoxelCount / 32, 0);
+        const auto set = [&](unsigned x, unsigned y, unsigned z, unsigned id) {
+            const auto i = voxelIndex(x,y,z);
+            leaf.words[i / 32] |= std::uint64_t{id} << (2 * (i % 32));
+        };
+        for (unsigned z = 0; z < 2; ++z) for (unsigned x = 0; x < 4; ++x)
+            set(x,0,z,1);
+        set(0,1,0,2); set(1,1,0,2);
+        set(2,1,0,2); set(3,1,0,1); // 岸线优先于零星水样。
+        for (unsigned x = 0; x < 4; ++x) for (unsigned z = 0; z < 2; ++z)
+            for (unsigned y = 2; y < 4; ++y) set(x,y,z,3);
+        auto const parent = downsample(parentKey(leaf.key), std::array<VoxelNode const*,8>{&leaf}, 1);
+        check(parent.materialPalette.at(parent.at(0,0,0).materialId) == "minecraft:water",
+              "A sampled upper water patch must survive coarse reduction above its bed");
+        check(parent.materialPalette.at(parent.at(1,0,0).materialId) == "minecraft:stone",
+              "Coarse water must not replace an exposed shore");
+        QuadStyleTable styles;
+        const auto mesh = buildNodeQuadMesh(parent, {}, ColorLut{}, styles);
+        const auto& water = mesh.channels[static_cast<unsigned>(MaterialChannel::Water)];
+        check(std::ranges::any_of(water, [](auto q) { return unpackQuad(q).face == FaceDir::PosY; }),
+              "A coarse water patch under unsampled space must retain its top");
+        check(mesh.hasUnobservedBoundary && mesh.uncertainOctants,
+              "Approximated water must not mark unknown coverage complete");
+    }
     std::array<VoxelNode, 4> pages;
     auto& leaf = pages[0];
     leaf.materialPalette.push_back("minecraft:water");

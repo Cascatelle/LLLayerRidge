@@ -13,23 +13,8 @@
     "bindings": [
       {"binding_type": "global", "binding_name": "#3lr_debug_open", "binding_name_override": "#visible", "binding_condition": "always"}
     ],
-    "button_mappings": [
-      {"from_button_id": "button.menu_cancel", "to_button_id": "button.3lr_debug_close", "mapping_type": "global", "button_up_right_of_first_refusal": true}
-    ],
     "controls": [
-      {"backdrop@common.button": {
-        "size": ["100%", "100%"],
-        "focus_enabled": false,
-        "sound_volume": 0.0,
-        "button_mappings": [
-          {"from_button_id": "button.menu_select", "to_button_id": "button.3lr_debug_blocked", "mapping_type": "pressed"}
-        ],
-        "controls": [
-          {"default@common.screen_background": {"alpha": 0.75}},
-          {"hover@common.screen_background": {"alpha": 0.75}},
-          {"pressed@common.screen_background": {"alpha": 0.75}}
-        ]
-      }},
+      {"backdrop@common.screen_background": {"size": ["100%", "100%"], "alpha": 0.75}},
       {"dialog": {
         "type": "panel",
         "size": ["100% - 16px", "100% - 12px"],
@@ -43,7 +28,7 @@
             "orientation": "vertical",
             "layer": 1,
             "controls": [
-              {"title@three_lr.debug_label": {"size": ["100%", 22], "$text_binding": "#3lr_debug_title"}},
+              {"title": {"type": "label", "size": ["100%", 22], "text_alignment": "center", "color": [0.19, 0.19, 0.19], "localize": false, "text": "3LR Settings / 设置"}},
               {"tabs": {
                 "type": "stack_panel",
                 "orientation": "horizontal",
@@ -114,7 +99,7 @@
                 "controls": [
                   {"apply@three_lr.debug_button": {"size": ["49%", 20], "$button_text": "#3lr_debug_apply", "$pressed_button_name": "button.3lr_debug_apply"}},
                   {"gap": {"type": "panel", "size": ["2%", 0]}},
-                  {"close@three_lr.debug_button": {"size": ["49%", 20], "$button_text": "#3lr_debug_close", "$pressed_button_name": "button.3lr_debug_close"}}
+                  {"close@three_lr.debug_button": {"size": ["49%", 20], "$button_text": "Back / 返回", "$button_text_binding_type": "none", "$pressed_button_name": "button.3lr_debug_close"}}
                 ]
               }}
             ]
@@ -231,7 +216,16 @@
     "controls": [
       {"error@three_lr.debug_button": {"$button_text": "#3lr_debug_error", "$pressed_button_name": "button.3lr_debug_error"}},
       {"prefetch@three_lr.debug_button": {"$button_text": "#3lr_debug_prefetch", "$pressed_button_name": "button.3lr_debug_prefetch"}},
-      {"import@three_lr.debug_button": {"$button_text": "#3lr_debug_import", "$pressed_button_name": "button.3lr_debug_import"}}
+      {"import@three_lr.debug_button": {"$button_text": "#3lr_debug_import", "$pressed_button_name": "button.3lr_debug_import"}},
+      {"hud_details@three_lr.debug_button": {"$button_text": "#3lr_hud_details", "$pressed_button_name": "button.3lr_hud_details"}},
+      {"hud_loading@three_lr.debug_button": {"$button_text": "#3lr_hud_loading", "$pressed_button_name": "button.3lr_hud_loading"}},
+      {"hud_timing@three_lr.debug_button": {"$button_text": "#3lr_hud_timing", "$pressed_button_name": "button.3lr_hud_timing"}},
+      {"hud_memory@three_lr.debug_button": {"$button_text": "#3lr_hud_memory", "$pressed_button_name": "button.3lr_hud_memory"}},
+      {"hud_render@three_lr.debug_button": {"$button_text": "#3lr_hud_render", "$pressed_button_name": "button.3lr_hud_render"}},
+      {"hud_slow@three_lr.debug_button": {"$button_text": "#3lr_hud_slow", "$pressed_button_name": "button.3lr_hud_slow"}},
+      {"live@three_lr.debug_label": {
+        "size": ["100%", "default"], "text_alignment": "left", "$text_binding": "#3lr_diagnostics_live"
+      }}
     ]
   },
   "debug_label": {

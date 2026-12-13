@@ -1,9 +1,9 @@
 {
   "namespace": "pause",
-  "3lr_debug_entry@common_buttons.light_text_button": {
+  "3lr_debug_entry@pause.pause_button_template": {
     "size": ["100%", 21],
     "visible": false,
-    "focus_identifier": "button.3lr_debug_open",
+    "$focus_override_right": "button.3lr_debug_open",
     "$button_text": "3LR Settings / 设置",
     "$button_text_binding_type": "none",
     "$pressed_button_name": "button.3lr_debug_open",

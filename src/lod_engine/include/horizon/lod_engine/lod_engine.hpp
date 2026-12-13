@@ -33,7 +33,6 @@ struct WorldSessionConfig {
     std::filesystem::path clientDataDir;
     std::optional<lod_storage::CacheIdentity> cacheIdentity;
     bool transparentLeaves{true};
-    bool readOnly{false};
     std::shared_ptr<const lod::NativeBlockModels> nativeModels;
 
     /**

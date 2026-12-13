@@ -17,6 +17,7 @@
 #include "rd_bridge/live/v2_transfer_queue.hpp"
 
 #include "mc_adapter/v26_60_9/client_config.hpp"
+#include "mc_adapter/v26_60_9/hud_diagnostics.hpp"
 #include <nlohmann/json.hpp>
 #include <fstream>
 #include <DirectXMath.h>
@@ -38,6 +39,10 @@
 #include <source_location>
 #include <stdexcept>
 #include <vector>
+
+namespace horizon::render::v2::detail {
+[[nodiscard]] bool realNodeBlocksPrediction(lod::v2::NodeKey predicted, lod::v2::NodeKey real) noexcept;
+}
 
 namespace {
 
@@ -159,6 +164,23 @@ void testSplicePlannerAllModes() {
         clear.clearDepth = 1.0F;
         frame[3].endStates[worldDepth.identity] = std::nullopt;
         require(!match(), "DXR must reject incomplete world depth transitions");
+        frame[3].endStates.clear();
+        require(match().has_value(), "DXR must recover when depth transitions are known again");
+        const std::array<const CommandListSummary*,7> unknown{
+            &frame[0], &frame[1], &frame[2], &frame[3], nullptr, &frame[4], &frame[5]};
+        require(!planSplice({unknown,swap,0},W,H,true,false,true),
+                "Unobserved command lists must not be treated as state-preserving");
+        CommandListSummary hud{};
+        const std::array<const CommandListSummary*,8> trailingUnknown{
+            &frame[0], &frame[1], &frame[2], &frame[3], &frame[4], &frame[5], &hud, nullptr};
+        const auto baseline = match();
+        const auto withTrailingUnknown = planSplice({trailingUnknown,swap,0},W,H,true,false,true);
+        require(baseline && withTrailingUnknown && withTrailingUnknown->insertBeforeIndex == baseline->insertBeforeIndex,
+                "Unobserved trailing lists must not invalidate an earlier proven DXR boundary");
+        auto adjacentUnknown = trailingUnknown;
+        adjacentUnknown[baseline->insertBeforeIndex] = nullptr;
+        require(!planSplice({adjacentUnknown,swap,0},W,H,true,false,true),
+                "Unobserved command list adjacent to the splice must still block injection");
     }
     std::array<CommandListSummary, 3> arkeFrame;
     // 1. Arke + Photon 1.4 topology (CL[6] Arke Iris -> CL[7..9] Bedrock HUD)
@@ -2669,6 +2691,26 @@ void testV2B1B2B3() {
         require(requested.size() == requestCount,
                 "Persistent misses must not starve other nodes while the camera is stationary");
         std::cout << "PASS saturated page requests rotate within budget without camera movement\n";
+
+        renderer.setWorldEpoch(25);
+        vClose = makeV2Cam(32, 64, 0);
+        vClose.proj[0] *= 5; vClose.proj[5] *= 5;
+        vClose.lodProjReverseZ[0] *= 5; vClose.lodProjReverseZ[5] *= 5;
+        const NodeKey zoomTarget{0xCAFEULL, 0, 1, 0, 0, 5};
+        const auto scoped = drawLodUpdate([&](auto fence) {
+            renderer.clearNodes(fence);
+            for (int i = 0; i < 512; ++i) {
+                behind.key = {0xCAFEULL, 0, 1, i % 8 - 4, i / 64 - 4, (i / 8) % 8 - 12};
+                require(renderer.upsertNode(gpu.list.Get(), 25, behind, fence), "Upload off-axis zoom fixture");
+            }
+            behind.key = zoomTarget;
+            require(renderer.upsertNode(gpu.list.Get(), 25, behind, fence), "Upload zoom target after the rotation window");
+        });
+        const auto zoomRequests = renderer.takePageRequests();
+        require(scoped.pageMissCount <= 512 && std::ranges::any_of(zoomRequests, [&](auto const& req) {
+            return req.nodeKey == zoomTarget && !req.prefetch;
+        }), "Scoped view must request its visible target before the rotating window reaches it");
+        std::cout << "PASS scoped page requests reach the visible target on the first readback\n";
         std::cout << "PASS B2 Parent/Child LOD swap, PageMissRequest (0xF0), Hi-Z occlusion (8/8 culled, gpuMs="
                   << stHiZ.gpuTotalMs << ")\n";
     }
@@ -3743,6 +3785,21 @@ void testPanelQualitySettings() {
             saved.at("lodMicroDetail") == true, "Ultra settings persist by name");
     require(saved.at("privateOption") == 73, "Preserve unknown config keys");
     input.close();
+    require(!loadConfig(path, true).hudDetails, "HUD details must remain opt-in");
+    saveLodSettings(path, {{"hudDetails",true},{"hudMemory",false},{"hudSlowRefresh",true}});
+    auto hudConfig = loadConfig(path, true);
+    require(hudConfig.hudDetails && !hudConfig.hudMemory && hudConfig.hudSlowRefresh,
+            "Debug HUD settings did not survive reload");
+    hudConfig.panelEnglish = true;
+    horizon::mc::v26_60_9::HudMetrics metrics{.epoch = 4};
+    metrics.engine.worldEpoch = 4;
+    metrics.engine.queuedSnapshots = 13;
+    metrics.gpu.worldEpoch = 3;
+    metrics.gpu.submissionFence = 1;
+    metrics.gpu.gpuTotalMs = 4.5;
+    const auto detail = horizon::mc::v26_60_9::formatHudDetails(hudConfig, metrics);
+    require(detail->find("Queued 13") != std::string::npos && detail->find("GPU timings: unavailable") != std::string::npos &&
+            detail->find("4.50") == std::string::npos, "HUD must hide stale GPU frame timing");
     saveLodSettings(path, {{"uploadBudgetMode","invalid"}});
     bool rejected{};
     try { (void)loadConfig(path, true); } catch (const std::invalid_argument&) { rejected = true; }
@@ -4281,8 +4338,43 @@ void benchmarkBridgeCpu() {
     std::cout << "P2 planner " << std::chrono::duration<double,std::milli>(Clock::now()-start).count() << '\n';
 }
 
+namespace {
+
+void testPredictionOverlapPolicy() {
+    using namespace horizon::lod::v2;
+    using horizon::render::v2::detail::realNodeBlocksPrediction;
+
+    const NodeKey parent{0x77, 0, 3, -2, -1, 2};
+    const auto child = childOf(parent, 5);
+    const auto deepChild = childOf(childOf(child, 6), 7);
+    const auto sibling = childOf(parent, 2);
+    require(realNodeBlocksPrediction(child, child), "Real key must block a same-key prediction");
+    require(realNodeBlocksPrediction(child, parent), "Real parent must block a predicted child");
+    require(realNodeBlocksPrediction(parent, child), "Real child must block a predicted parent");
+    require(realNodeBlocksPrediction(deepChild, parent) && realNodeBlocksPrediction(parent, deepChild),
+            "Overlap crosses missing levels and rounds negative coordinates down");
+    require(!realNodeBlocksPrediction(child, sibling) && !realNodeBlocksPrediction(deepChild, sibling),
+            "Adjacent octants sharing a parent must not block each other");
+
+    NodeQuadMesh knownAir{};
+    knownAir.key = deepChild;
+    knownAir.knownEmpty = true;
+    require(!knownAir.hasGeometry() && realNodeBlocksPrediction(parent, knownAir.key),
+            "Known-empty real child must block the predicted parent without geometry");
+
+    auto other = deepChild;
+    ++other.dimension;
+    require(!realNodeBlocksPrediction(parent, other), "Keys in different dimensions must not overlap");
+    other = deepChild;
+    ++other.worldHash;
+    require(!realNodeBlocksPrediction(parent, other), "Keys in different worlds must not overlap");
+}
+
+} // namespace
+
 int main() {
     try {
+        testPredictionOverlapPolicy();
         if (GetEnvironmentVariableW(L"LLLAYER_P2_HOOKS",nullptr,0)) {
             for (unsigned n : {4u, 8u}) recording_stress::run(n, 20000);
             return 0;
