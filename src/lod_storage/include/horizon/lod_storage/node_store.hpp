@@ -9,17 +9,18 @@
 
 namespace horizon::lod_storage {
 
-// One open handle per cache file. Reads and writes on this handle are thread safe.
+// Shared handles use one LMDB environment per cache file. Reads and writes are thread safe.
 class NodeStore {
     struct DecodedCache;
   public:
     using NodeKey = lod::v2::NodeKey;
     using VoxelNode = lod::v2::VoxelNode;
-    explicit NodeStore(const std::filesystem::path& file);
-    static std::shared_ptr<NodeStore> openShared(const std::filesystem::path& file);
+    explicit NodeStore(const std::filesystem::path& file, bool readOnly = false);
+    static std::shared_ptr<NodeStore> openShared(const std::filesystem::path& file, bool readOnly = false);
     ~NodeStore();
     NodeStore(const NodeStore&) = delete;
     NodeStore& operator=(const NodeStore&) = delete;
+    [[nodiscard]] bool isReadOnly() const noexcept;
     // A missing or unreadable record produces no node; contains() tests physical key presence.
     [[nodiscard]] std::optional<VoxelNode> get(NodeKey key) const;
 
@@ -74,7 +75,9 @@ class NodeStore {
 
   private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    NodeStore(std::shared_ptr<Impl> impl, bool readOnly);
+    std::shared_ptr<Impl> impl_;
+    bool readOnly_{false};
 };
 
 } // namespace horizon::lod_storage

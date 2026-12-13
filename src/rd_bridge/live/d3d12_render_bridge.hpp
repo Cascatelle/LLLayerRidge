@@ -46,6 +46,7 @@ struct CameraState {
     float displayBrightness{0.5F};
     // Linear RGB; alpha indicates a valid sky sample or the host sunrise blend.
     std::array<float, 4> skyLightColor{}, sunriseColor{};
+    bool exporting{false};
 };
 
 struct BridgeSettings {

@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <memory>
 #include <thread>
@@ -826,6 +827,80 @@ void testVoxelLibrary(const fs::path& root) {
     std::cout << "PASS v2 cache panel list, snapshot copy, identity, lease and deletion\n";
 }
 
+void testSharedReadOnlyNodeStore(const fs::path& file) {
+    const std::uint64_t world = 42;
+    auto rw = NodeStore::openShared(file);
+    auto ro = NodeStore::openShared(file, true);
+    check(ro->isReadOnly() && !rw->isReadOnly(), "Shared NodeStore lost per-handle access mode");
+    SubChunkSnapshot stone;
+    stone.materialPalette.push_back("minecraft:stone");
+    stone.mainLayer.fill(1);
+    const std::array<const SubChunkSnapshot*, 1> sections{&stone};
+    check(ro->ingest(world, 0, sections).empty() && rw->count() == 0, "Shared RO ingest wrote nodes");
+    ro->identify({"Other", "save/other", 1, 1}, world);
+    std::uint64_t payload{};
+    check(!rw->identity(payload), "Shared RO identify wrote metadata");
+    const auto written = rw->ingest(world, 0, sections);
+    check(!written.empty(), "Shared RW handle stopped accepting writes");
+    ro->clearDimension(world, 0);
+    const auto reads = rw->readStats().pointReads;
+    check(ro->get(written.front()).has_value(), "Shared RO handle lost RW data");
+    check(rw->readStats().pointReads == reads + 1, "Shared handles used different environments");
+    rw.reset();
+    rw = NodeStore::openShared(file);
+    check(rw->readStats().pointReads == reads + 1, "RO view lost the registered environment");
+    std::cout << "PASS shared NodeStore read-only view and writable handle lifetime\n";
+}
+
+void testReadOnlyNodeStore(const fs::path& file) {
+    const std::uint64_t world = 42;
+    const CacheIdentity expectedId{"ReadOnlyWorld", "save/ro", 998877, 1};
+    NodeStore::NodeKey key{};
+    {
+        NodeStore rw(file);
+        check(!rw.isReadOnly(), "RW NodeStore reported readOnly");
+        rw.identify(expectedId, world);
+        SubChunkSnapshot stone;
+        stone.materialPalette.push_back("minecraft:stone");
+        stone.mainLayer.fill(1);
+        const auto written = rw.ingest(world, 0, std::array<const SubChunkSnapshot*, 1>{&stone});
+        check(!written.empty(), "RW ingest produced no keys");
+        key = written.front();
+        rw.flush();
+    }
+    const auto readFileBytes = [](const fs::path& p) {
+        std::ifstream in(p, std::ios::binary | std::ios::ate);
+        check(in.good(), "Failed to open .mdb for byte snapshot");
+        const auto size = static_cast<std::size_t>(in.tellg());
+        in.seekg(0);
+        std::vector<char> bytes(size);
+        if (size) check(in.read(bytes.data(), static_cast<std::streamsize>(size)).good(), "Failed to read .mdb bytes");
+        return bytes;
+    };
+    const auto beforeSize = fs::file_size(file);
+    const auto beforeBytes = readFileBytes(file);
+    {
+        auto ro = NodeStore::openShared(file, /*readOnly=*/true);
+        check(ro->isReadOnly(), "RO NodeStore did not report readOnly");
+        std::uint64_t payloadWorld{};
+        const auto id = ro->identity(payloadWorld);
+        check(id && id->location == expectedId.location &&
+              id->seed == expectedId.seed && payloadWorld == world,
+              "RO NodeStore identity mismatch");
+        check(ro->summary(world, 0).nodes >= 1, "RO NodeStore summary reported no nodes");
+        auto batch = ro->readBatch(std::span{&key, 1});
+        const auto* decoded = batch.decode(key);
+        check(decoded != nullptr && decoded->key == key, "RO NodeStore readBatch failed to decode node");
+        ro->identify({"Other", "save/other", 1, 1}, 99);
+        ro->flush();
+        ro->clearDimension(world, 0);
+        check(ro->summary(world, 0).nodes >= 1, "RO NodeStore clearDimension mutated data");
+    }
+    check(fs::file_size(file) == beforeSize, "RO NodeStore changed .mdb file size");
+    check(readFileBytes(file) == beforeBytes, "RO NodeStore modified .mdb file contents");
+    std::cout << "PASS read-only NodeStore open, readBatch, no-op writes and bit-for-bit immutability\n";
+}
+
 } // namespace
 
 int main(int argc,char** argv) {
@@ -861,6 +936,8 @@ int main(int argc,char** argv) {
         testRebuildRollback(scratch.path / "v2" / "rollback.mdb");
         testDimensionMaintenance(scratch.path / "v2" / "maintenance.mdb");
         testVoxelLibrary(scratch.path/"v2-library");
+        testReadOnlyNodeStore(scratch.path / "v2" / "readonly.mdb");
+        testSharedReadOnlyNodeStore(scratch.path / "v2" / "shared-readonly.mdb");
         if (argc==5) {
             ImportOptions opts;
             opts.worldDir=fs::path(argv[1]); opts.outDb=scratch.path/"v2"/"real.mdb";
