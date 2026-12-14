@@ -14,7 +14,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-INCLUDE = ['src', 'tests', 'resources', 'apps', 'tools', 'xmake.lua', 'manifest.json', 'README.md', 'LICENSE', '.gitignore']
+INCLUDE = ['src', 'tests', 'resources', 'apps', 'tools', 'xmake.lua', 'manifest.json', 'tooth.json', 'README.md', 'LICENSE', '.gitignore']
 EXCLUDE_TOOLS = {'deploy_to_instance.ps1', 'check_comparison_sdr.py'}
 EXCLUDE_ANY = {'__pycache__', '.pytest_cache', 'Thumbs.db', '.DS_Store'}
 

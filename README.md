@@ -28,6 +28,17 @@
 2. 进入实例的 **模组（Mods）** / **内容（Content）** 页面，点击 **导入（Import）** 或直接拖入发布包 `.zip`（压缩包根目录直接包含 `manifest.json`）。
 3. 确认 `LLLayerRidge` 已启用，启动游戏即可。
 
+### 方式三：通过 Lip 安装
+
+仓库根目录带 `tooth.json`，装到已安装客户端 LeviLamina `26.60.x` 的实例：
+
+```powershell
+lip install github.com/Cascatelle/LLLayerRidge
+```
+
+`tooth.json` 把发布包 `LLLayerRidge-<version>-Windows-x64.zip` 解压到 `mods/LLLayerRidge`，并保留已有 `config/config.json`。
+发版前跑一次 `python tools/check_tooth.py` 校验清单与构建版本/打包脚本一致。
+
 ### 方式二：手动安装到实例目录
 
 在 LeviLauncher 中打开该实例目录，新建 `mods/LLLayerRidge/` 并将发布包内容解压到该目录下，保持以下结构：

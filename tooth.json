@@ -1,0 +1,44 @@
+{
+    "format_version": 3,
+    "format_uuid": "289f771f-2c9a-4d73-9f3f-8492495a924d",
+    "tooth": "github.com/Cascatelle/LLLayerRidge",
+    "version": "0.1.2",
+    "info": {
+        "name": "LLLayerRidge",
+        "description": "3LR：基岩版客户端远景 LOD 渲染与持久化世界缓存（Vanilla DX12 / Arke）",
+        "tags": [
+            "type:mod",
+            "platform:levilamina",
+            "platform:client",
+            "lod",
+            "render"
+        ],
+        "avatar_url": ""
+    },
+    "variants": [
+        {
+            "platform": "win-x64",
+            "dependencies": {
+                "github.com/LiteLDev/LeviLamina#client": "26.60.*"
+            },
+            "assets": [
+                {
+                    "type": "zip",
+                    "urls": [
+                        "https://{{tooth}}/releases/download/v{{version}}/LLLayerRidge-{{version}}-Windows-x64.zip"
+                    ],
+                    "placements": [
+                        {
+                            "type": "dir",
+                            "src": ".",
+                            "dest": "mods/LLLayerRidge"
+                        }
+                    ]
+                }
+            ],
+            "preserve_files": [
+                "mods/LLLayerRidge/config/config.json"
+            ]
+        }
+    ]
+}
