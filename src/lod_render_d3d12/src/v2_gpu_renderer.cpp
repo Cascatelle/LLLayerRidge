@@ -10,6 +10,9 @@
 #include "lod_composite_vs.hpp"
 #include "v2_hiz_copy_cs.hpp"
 #include "v2_hiz_reduce_cs.hpp"
+#include "v2_quad_arke_alpha_ps.hpp"
+#include "v2_quad_arke_cutout_ps.hpp"
+#include "v2_quad_arke_opaque_ps.hpp"
 #include "v2_quad_cutout_ps.hpp"
 #include "v2_quad_opaque_ps.hpp"
 #include "v2_quad_shaderpack_cutout_ps.hpp"
@@ -408,6 +411,8 @@ constexpr std::uint32_t kUltraWater = 64;
 constexpr std::uint32_t kMicroDetail = 128;
 constexpr std::uint32_t kShaderpackMaterialIds = 256;
 constexpr std::uint32_t kShaderpackDualLayers = 512;
+constexpr std::uint32_t kArkeJitter = 1024;
+constexpr UINT kDrawDescriptors = 4 + kAtlasPageCount + 1;
 
 struct FreeSpan {
     std::uint32_t offsetQuads{};
@@ -656,7 +661,7 @@ struct V2GpuRenderer::Impl {
 
         // 3. Quad Render Root Signature, Command Signature & Channel PSOs (LH + RH)
         {
-            D3D12_DESCRIPTOR_RANGE srvRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 4 + kAtlasPageCount, 0, 0, 0};
+            D3D12_DESCRIPTOR_RANGE srvRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, kDrawDescriptors, 0, 0, 0};
             std::array<D3D12_ROOT_PARAMETER, 4> params{};
             params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
             params[0].Constants = {0, 0, 2}; // b0: nodeSlot and firstQuad (ExecuteIndirect)
@@ -837,6 +842,47 @@ struct V2GpuRenderer::Impl {
         auto* raw = pso.Get();
         compositePsos.emplace(key, std::move(pso));
         return raw;
+    }
+
+    ID3D12PipelineState* getArkePso(std::size_t kind, bool rightHanded) {
+        const std::size_t idx = kind * 2U + (rightHanded ? 1U : 0U);
+        if (arkePsos[idx]) return arkePsos[idx].Get();
+
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = drawRoot.Get();
+        desc.VS = {horizon_v2_quad_vs, sizeof(horizon_v2_quad_vs)};
+        if (kind == 0) {
+            desc.PS = {horizon_v2_quad_arke_opaque_ps, sizeof(horizon_v2_quad_arke_opaque_ps)};
+        } else if (kind == 1) {
+            desc.PS = {horizon_v2_quad_arke_cutout_ps, sizeof(horizon_v2_quad_arke_cutout_ps)};
+        } else {
+            desc.PS = {horizon_v2_quad_arke_alpha_ps, sizeof(horizon_v2_quad_arke_alpha_ps)};
+        }
+        for (UINT target = 0; target < 2; ++target) {
+            auto& rt = desc.BlendState.RenderTarget[target];
+            rt.BlendEnable = FALSE;
+            rt.LogicOp = D3D12_LOGIC_OP_NOOP;
+            rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        }
+        desc.BlendState.IndependentBlendEnable = FALSE;
+        desc.SampleMask = std::numeric_limits<UINT>::max();
+        desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        desc.RasterizerState.CullMode = (kind == 1) ? D3D12_CULL_MODE_NONE : D3D12_CULL_MODE_BACK;
+        desc.RasterizerState.FrontCounterClockwise = rightHanded ? TRUE : FALSE;
+        desc.RasterizerState.DepthClipEnable = TRUE;
+        desc.DepthStencilState.DepthEnable = TRUE;
+        desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
+        desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        desc.NumRenderTargets = 2;
+        desc.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_UINT;
+        desc.RTVFormats[1] = DXGI_FORMAT_R32_FLOAT;
+        desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        desc.SampleDesc = {1, 0};
+
+        check(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(arkePsos[idx].GetAddressOf())),
+              "CreateV2ArkePSO");
+        return arkePsos[idx].Get();
     }
 
     ID3D12PipelineState* getShaderpackPso(std::size_t kind, bool rightHanded) {
@@ -1957,7 +2003,7 @@ struct V2GpuRenderer::Impl {
             }
         }
 
-        ensureSurfaces(width, height, fence, attachments.shaderpackTarget != nullptr);
+        ensureSurfaces(width, height, fence, attachments.shaderpackTarget != nullptr || attachments.arke.has_value());
         uploadStylesAndAtlasIfNeeded(list, fence);
 
         const UINT ringIdx = nextFrameIndex++ % kFrameRingCount;
@@ -2039,6 +2085,7 @@ struct V2GpuRenderer::Impl {
         // Determine Hi-Z depth source & detect camera teleport / fast turn for prev-frame LOD depth safety.
         const bool hasTranslucent = maxChannelDraws[3] != 0;
         const bool exportingShaderpack = (attachments.shaderpackTarget != nullptr);
+        const bool arkeExport = attachments.arke.has_value();
         // Smaller targets cannot advertise the material format in header texel (4,0).
         const bool dualExport = exportingShaderpack && attachments.shaderpackTranslucentTarget && attachments.shaderpackTranslucentRtv.ptr;
         const bool exportMaterialIds = exportingShaderpack && (dualExport || attachments.shaderpackMaterialIds) &&
@@ -2218,7 +2265,8 @@ struct V2GpuRenderer::Impl {
                              (exportMaterialIds ? kShaderpackMaterialIds : 0u) | (dualExport ? kShaderpackDualLayers : 0u) |
                              (view.useHostSkyFog && attachments.hostColorSrv ? kHostAerial : 0u) |
                              (view.deferredLighting ? kDeferredLighting : 0u) |
-                             (view.terrainRadius > 0 ? kLiveFog : 0u);
+                             (view.terrainRadius > 0 ? kLiveFog : 0u) |
+                             (attachments.arke && attachments.arke->jitter ? kArkeJitter : 0u);
         drawCb.skyLightColor = view.skyLightColor;
         drawCb.sunriseColor = view.sunriseColor;
         for (unsigned axis = 0; axis < 3; ++axis)
@@ -2330,7 +2378,7 @@ struct V2GpuRenderer::Impl {
                                       D3D12_RESOURCE_STATE_COPY_SOURCE));
             pageRequestsState = D3D12_RESOURCE_STATE_COPY_SOURCE;
 
-            if (!exportingShaderpack && surfaces.lodColorState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+            if (!exportingShaderpack && !arkeExport && surfaces.lodColorState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
                 bars.push_back(transition(surfaces.lodColor.Get(), surfaces.lodColorState, D3D12_RESOURCE_STATE_RENDER_TARGET));
                 surfaces.lodColorState = D3D12_RESOURCE_STATE_RENDER_TARGET;
             }
@@ -2338,7 +2386,7 @@ struct V2GpuRenderer::Impl {
                 bars.push_back(transition(surfaces.lodDepth.Get(), surfaces.lodDepthState, D3D12_RESOURCE_STATE_DEPTH_WRITE));
                 surfaces.lodDepthState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
             }
-            if (!exportingShaderpack && hasTranslucent && surfaces.translucentDepthState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
+            if (!exportingShaderpack && !arkeExport && hasTranslucent && surfaces.translucentDepthState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
                 bars.push_back(transition(surfaces.translucentDepth.Get(), surfaces.translucentDepthState,
                                           D3D12_RESOURCE_STATE_RENDER_TARGET));
                 surfaces.translucentDepthState = D3D12_RESOURCE_STATE_RENDER_TARGET;
@@ -2365,7 +2413,7 @@ struct V2GpuRenderer::Impl {
         if (exportingShaderpack) {
             list->ClearRenderTargetView(attachments.rtv, kZero.data(), 0, nullptr);
             if (dualExport) list->ClearRenderTargetView(attachments.shaderpackTranslucentRtv, kZero.data(), 0, nullptr);
-        } else {
+        } else if (!arkeExport) {
             list->ClearRenderTargetView(rtv0, kZero.data(), 0, nullptr);
             if (hasTranslucent) list->ClearRenderTargetView(rtv1, kZero.data(), 0, nullptr);
             if (sunMask) {
@@ -2408,7 +2456,7 @@ struct V2GpuRenderer::Impl {
             static_cast<UINT>(indexCapacity * 6u * sizeof(UINT)), DXGI_FORMAT_R32_UINT};
         list->IASetIndexBuffer(&indices);
 
-        const UINT drawSrvIdx = allocDesc(4 + kAtlasPageCount);
+        const UINT drawSrvIdx = allocDesc(kDrawDescriptors);
         {
             D3D12_SHADER_RESOURCE_VIEW_DESC nSrv{};
             nSrv.Format = DXGI_FORMAT_UNKNOWN;
@@ -2440,6 +2488,17 @@ struct V2GpuRenderer::Impl {
             device->CreateShaderResourceView(meta, &sSrv, cpuHandle(drawSrvIdx + 3));
             device->CopyDescriptorsSimple(kAtlasPageCount, cpuHandle(drawSrvIdx + 4),
                 atlasViews->GetCPUDescriptorHandleForHeapStart(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            const auto jitterHandle = cpuHandle(drawSrvIdx + 4 + kAtlasPageCount);
+            if (attachments.arke && attachments.arke->jitter) {
+                device->CopyDescriptorsSimple(1, jitterHandle, *attachments.arke->jitter, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            } else {
+                D3D12_SHADER_RESOURCE_VIEW_DESC jitterSrv{};
+                jitterSrv.Format = DXGI_FORMAT_R32G32_FLOAT;
+                jitterSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                jitterSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                jitterSrv.Texture2D.MipLevels = 1;
+                device->CreateShaderResourceView(nullptr, &jitterSrv, jitterHandle);
+            }
         }
 
         const bool rightHanded = view.rightHanded.value_or(mode != RenderMode::StandaloneViewer);
@@ -2464,7 +2523,7 @@ struct V2GpuRenderer::Impl {
         // Water and alpha-tested geometry cannot certify coverage in the next frame.
         // Preserve just opaque depth when a later channel will write the same DSV.
         savedOpaqueCopy = canSaveDepth && !resident.empty() &&
-            (maxChannelDraws[1] || maxChannelDraws[2] || (exportingShaderpack && maxChannelDraws[3]));
+            (maxChannelDraws[1] || maxChannelDraws[2] || ((exportingShaderpack || arkeExport) && maxChannelDraws[3]));
         const auto preserveOpaque = [&] {
             if (!savedOpaqueCopy) return;
             if (!surfaces.opaqueHistory) {
@@ -2500,6 +2559,36 @@ struct V2GpuRenderer::Impl {
             for (UINT row = 0; row < 4; ++row)
                 for (UINT col = 0; col < 2; ++col)
                     prevLodViewProj[4*row+col] = raster[0]*lodViewProj[4*row+col] + (raster[0]-1.f)*lodViewProj[4*row+3];
+        }
+        if (arkeExport) {
+            const auto& arke = *attachments.arke;
+            list->OMSetRenderTargets(2, arke.opaque.data(), FALSE, &dsv);
+            if (!resident.empty()) {
+                list->SetPipelineState(getArkePso(0, rightHanded));
+                drawChannel(0U);
+                if (maxChannelDraws[0] && cullCb.lodParams[3] > 0) {
+                    list->SetPipelineState(getArkePso(2, rightHanded));
+                    list->ExecuteIndirect(commandSig.Get(), maxChannelDraws[0], argBuffers[0].Get(),
+                        sizeof(GpuIndirectDrawArgs) * kMaxIndirectPerChannel, drawCountsBuffer.Get(), 4 * sizeof(UINT));
+                }
+                preserveOpaque();
+                list->SetPipelineState(getArkePso(1, rightHanded));
+                drawChannel(1U);
+                list->OMSetRenderTargets(2, arke.translucent.data(), FALSE, &dsv);
+                list->SetPipelineState(getArkePso(3, rightHanded));
+                drawChannel(3U);
+                drawChannel(2U);
+            }
+            if (frameSlot.hasTimestamps) {
+                list->EndQuery(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 3);
+                list->EndQuery(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 4);
+                list->ResolveQueryData(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase,
+                                       kTimestampCount, frameSlot.timestampReadback.Get(), 0);
+            }
+            prevCameraPos = view.cameraPosDouble;
+            prevView = view.view;
+            hasPrevFrameDepth = true;
+            return;
         }
         if (exportingShaderpack) {
             // v1 overlays the water word on the bed. v2 switches RTVs after cutout and retains both layers.
@@ -2898,6 +2987,7 @@ struct V2GpuRenderer::Impl {
     ComPtr<ID3D12PipelineState> hiZCopyPso, hiZReducePso, selectPso;
     std::array<ComPtr<ID3D12PipelineState>, kChannelCount> channelPsoLh, channelPsoRh;
     std::array<ComPtr<ID3D12PipelineState>, 8> shaderpackPsos; // [opaque/cutout/legacy water/edge or alpha][lh/rh]
+    std::array<ComPtr<ID3D12PipelineState>, 8> arkePsos;
     std::map<CompositePsoKey, ComPtr<ID3D12PipelineState>> compositePsos;
 
     ComPtr<ID3D12Resource> dummyFloatTex, dummyRgbaTex, zeroStatsUpload;

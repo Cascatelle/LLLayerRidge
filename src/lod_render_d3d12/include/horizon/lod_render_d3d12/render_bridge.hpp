@@ -57,7 +57,14 @@ struct FrameViewContext {
     std::optional<std::uint64_t> hostPresent; // Detect skipped live draws, including hiding the overlay.
 };
 
+struct ArkeTargets {
+    std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 2> opaque{};
+    std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 2> translucent{};
+    std::optional<D3D12_CPU_DESCRIPTOR_HANDLE> jitter;
+};
+
 struct HostFrameAttachments {
+    std::optional<ArkeTargets> arke;
     D3D12_CPU_DESCRIPTOR_HANDLE rtv{};
     DXGI_FORMAT rtvFormat{DXGI_FORMAT_UNKNOWN};
     // CPU-readable SRV descriptor for a single-sampled, Texture2D<float> depth view.

@@ -50,6 +50,7 @@ ByteAddressBuffer megaBuffer : register(t1);
 StructuredBuffer<GpuQuadStyle> styleTable : register(t2);
 StructuredBuffer<uint2> faceMeta : register(t3);
 Texture2DArray<float4> faceAtlasPages[32] : register(t4);
+Texture2D<float2> arkeJitter : register(t36);
 SamplerState pointWrap : register(s0);
 SamplerState fastWrap : register(s1);
 SamplerState aniso4Wrap : register(s2);
@@ -198,6 +199,7 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
     float3 origin = round(node.originRelAndScale.xyz + cameraPhase.xyz);
     output.worldPhase = local + (origin - 1024.0 * floor(origin / 1024.0));
     output.position = mul(float4(output.relativePosition, 1.0), viewProjection);
+    if ((renderFlags & 1024u) != 0u) output.position.xy += arkeJitter.Load(int3(0, 0, 0)) * output.position.w;
     output.normal = model ? modelNormal : !plant ? kFaceNormal[face] : head ? float3(-1, 0, 0) :
         float3(face == 5u ? -0.70710678 : 0.70710678, 0, 0.70710678);
     // Single-sided cube foliage is planar. All four vertices agree on the
@@ -630,6 +632,71 @@ float4 PSShaderpackCutout(VSOutput input, bool front : SV_IsFrontFace) : SV_Targ
     if (!front && (input.styleFlags & 1024u) != 0u) discard;
     clipShaderpackRadius(input.relativePosition.xz);
     return packShaderpackSurface(input, true, true);
+}
+
+static const uint kArkeWaterKey = 256u;
+
+struct ArkeOutput {
+    uint4 surface : SV_Target0;
+    float depth : SV_Target1;
+};
+
+uint arkeFace(float3 n) {
+    float3 a = abs(n);
+    if (a.y >= a.x && a.y >= a.z) return n.y < 0.0 ? 0u : 1u;
+    if (a.z >= a.x) return n.z < 0.0 ? 2u : 3u;
+    return n.x < 0.0 ? 4u : 5u;
+}
+
+uint arkeColor(float4 c) {
+    uint4 b = uint4(round(saturate(c) * 255.0));
+    return b.x | (b.y << 8u) | (b.z << 16u) | (b.w << 24u);
+}
+
+ArkeOutput arkeSurface(VSOutput input, bool isCutout, bool alphaPass) {
+    bool water = (input.styleFlags & 1u) != 0u;
+    bool isTranslucent = alphaPass && (input.styleFlags & 4u) != 0u;
+    float4 sampled;
+    float4 tint = 1.0;
+    if (water) {
+        float3 color = saturate(toSrgb(input.color.rgb));
+        float value = max(color.r, max(color.g, color.b));
+        sampled = float4(value.xxx, input.color.a);
+        tint = float4(color / max(value, 1.0 / 255.0), 1.0);
+    } else {
+        float4 albedo = sampleQuadAlbedo(input, isCutout, isTranslucent, alphaPass);
+        float3 srgb = saturate(toSrgb(albedo.rgb)) * pow(saturate(1.0 - aoStrength * input.ao), 1.0 / 2.2);
+        sampled = float4(srgb, isTranslucent ? albedo.a : 1.0);
+    }
+    float3 n = normalize(input.normal);
+    float3 p = input.voxelPosition;
+    float2 uv = abs(n.y) > 0.5 ? float2(p.x, n.y > 0.0 ? p.z : -p.z) :
+                abs(n.x) > 0.5 ? float2(n.x > 0.0 ? -p.z : p.z, -p.y) :
+                                  float2(n.z > 0.0 ? p.x : -p.x, -p.y);
+    uint2 uvBits = uint2(round(frac(uv) * 65535.0));
+    uint2 light = uint2(round(saturate(input.light) * 15.0));
+    uint key = water ? kArkeWaterKey : (input.styleFlags >> 24u);
+    ArkeOutput output;
+    output.surface = uint4(arkeColor(sampled), arkeColor(tint),
+        key | (arkeFace(n) << 16u) | (light.y << 20u) | (light.x << 24u),
+        uvBits.x | (uvBits.y << 16u));
+    output.depth = 1.0 - input.position.z;
+    return output;
+}
+
+ArkeOutput PSArkeOpaque(VSOutput input) {
+    return arkeSurface(input, false, false);
+}
+
+ArkeOutput PSArkeCutout(VSOutput input, bool front : SV_IsFrontFace) {
+    if (!front && (input.styleFlags & 1024u) != 0u) discard;
+    clipShaderpackRadius(input.relativePosition.xz);
+    return arkeSurface(input, true, true);
+}
+
+ArkeOutput PSArkeAlpha(VSOutput input) {
+    clipShaderpackRadius(input.relativePosition.xz);
+    return arkeSurface(input, false, true);
 }
 
 // Only blue is written (D3D12_COLOR_WRITE_ENABLE_BLUE) so the submerged bed's R/G/A survive.

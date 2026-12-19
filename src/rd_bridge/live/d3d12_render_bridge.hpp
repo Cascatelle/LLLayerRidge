@@ -80,6 +80,9 @@ public:
 
     void start(probe::HookOps ops, BridgeSettings settings, probe::D3d12TopologyProbe::ErrorHandler onError);
     [[nodiscard]] bool stop() noexcept;
+    bool connectArke(std::vector<std::pair<std::string, std::uint32_t>> blocks);
+    void disconnectArke() noexcept;
+    [[nodiscard]] bool arkeConnected() const noexcept;
 
     void updateSettings(BridgeSettings settings);
     [[nodiscard]] BridgeSettings settings() const;

@@ -1,5 +1,6 @@
 #include "photon_material.hpp"
 #include "horizon/lod_core/types.hpp"
+#include "horizon/lod_core/v2_quad_mesher.hpp"
 
 #include <algorithm>
 #include <iterator>
@@ -87,6 +88,15 @@ std::uint8_t photonMaterial(std::string_view material, std::uint8_t shape, std::
     if (anyState) return anyState->mask;
     if (lit) return 36;
     return isSingleFlower(material) ? 2 : 0;
+}
+
+std::vector<std::pair<std::string_view, std::uint8_t>> photonMaterialNames() {
+    std::vector<std::pair<std::string_view, std::uint8_t>> names;
+    names.reserve(std::size(rules));
+    for (const auto& rule : rules) {
+        if (rule.state == State::Any && rule.mask != 0) names.emplace_back(rule.name, rule.mask);
+    }
+    return names;
 }
 
 } // namespace horizon::lod::v2
