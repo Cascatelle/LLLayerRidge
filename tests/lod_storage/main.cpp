@@ -275,6 +275,22 @@ void testDecorationStates() {
         nbtTag(b,1,"in_wall_bit"); b.push_back(1);
         nbtTag(b,1,"open_bit"); b.push_back(1);
     },gateShape("west",0,true,true),0);
+    for (std::string_view name : {"minecraft:barrier", "minecraft:structure_void",
+                                  "minecraft:invisible_bedrock", "minecraft:light_block_0"}) {
+        Bytes data{9, 1, 0, 0};
+        nbtTag(data, 10, "");
+        nbtTag(data, 8, "name"); nbtString(data, name);
+        nbtTag(data, 10, "states");
+        data.push_back(0); data.push_back(0);
+        auto decoded = decodeSubChunk({{0, 0, 0, 0}, 0, data});
+        check(decoded.has_value(), "Invisible technical subchunk must decode");
+        auto& snapshot = decoded->snapshot;
+        check(snapshot.mainLayer[0] == kAirMaterialId, "Non-emitting invisible technical block must decode as air");
+        applyOfflineSky(std::span{&snapshot, 1}, 0, ColorLut{});
+        check(snapshot.skyLight[0] == 15 && snapshot.blockLight[0] == 0,
+              "Non-emitting invisible technical block must not block sky or emit light");
+    }
+    verify("minecraft:light_block_12", noState, 0, 12);
 }
 
 void testReader(const fs::path& world) {

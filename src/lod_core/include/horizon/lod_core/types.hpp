@@ -100,6 +100,29 @@ inline bool isTallFlower(std::string_view name) noexcept {
 inline bool isWaterBlock(std::string_view name) noexcept {
     return name == "minecraft:water" || name == "minecraft:flowing_water";
 }
+inline std::uint8_t lightBlockEmission(std::string_view name) noexcept {
+    if (!name.starts_with("minecraft:light_block_")) return 0;
+    const auto suffix = name.substr(22);
+    if (suffix.empty() || suffix.size() > 2 || (suffix.size() == 2 && suffix[0] == '0')) return 0;
+    unsigned value = 0;
+    for (const char ch : suffix) {
+        if (ch < '0' || ch > '9') return 0;
+        value = value * 10u + static_cast<unsigned>(ch - '0');
+    }
+    return value <= 15u ? static_cast<std::uint8_t>(value) : std::uint8_t{0};
+}
+inline bool isInvisibleTechnicalBlock(std::string_view name) noexcept {
+    return name == "minecraft:barrier" ||
+           name == "minecraft:structure_void" ||
+           name == "minecraft:invisible_bedrock" ||
+           name == "minecraft:light_block" ||
+           name == "minecraft:light_block_0" ||
+           lightBlockEmission(name) != 0 ||
+           name == "minecraft:moving_block" ||
+           name == "minecraft:movingBlock" ||
+           name == "minecraft:piston_arm_collision" ||
+           name == "minecraft:sticky_piston_arm_collision";
+}
 inline std::uint8_t waterShape(int level) noexcept {
     return level > 0 && level <= 15 ? static_cast<std::uint8_t>(0xf0 | level) : 0;
 }

@@ -8,6 +8,7 @@
 namespace horizon::lod::detail {
 
 std::uint8_t vanillaEmission(std::string_view n) noexcept {
+    if (const auto light = lightBlockEmission(n)) return light;
     if (n == "minecraft:lava" || n == "minecraft:flowing_lava" || n == "minecraft:fire" ||
         n == "minecraft:campfire" || n == "minecraft:lit_campfire") return 15;
     if (n == "minecraft:crying_obsidian" || n == "minecraft:soul_fire" ||

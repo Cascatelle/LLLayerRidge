@@ -211,7 +211,7 @@ public:
         const auto [entry, inserted] = materials_.try_emplace(std::pair{name, shape});
         if (inserted && name != "minecraft:client_request_placeholder_block") {
             auto& material = entry->second;
-            if (block.isAir()) {
+            if (block.isAir() || lod::isInvisibleTechnicalBlock(name)) {
                 material.id = lod::kAirMaterialId;
             } else {
                 material.id = static_cast<std::uint16_t>(snapshot_.materialPalette.size());
@@ -314,7 +314,7 @@ void captureSubChunkSnapshot(const LevelChunk& chunk, const SubChunk& subChunk,
     const auto extraUniform = hasExtra && rawExtra.uniform ? std::optional{palette.get(*rawExtra.blocks[0])} : std::nullopt;
     if (extraUniform && extraUniform->id == lod::kAirMaterialId) hasExtra = false;
     const bool mainAir = mainUniform && mainUniform->id == lod::kAirMaterialId;
-    if (mainAir && !hasExtra && !skyLight && !blockLight) {
+    if (mainAir && !hasExtra && !skyLight && !blockLight && mainUniform->emission == 0) {
         out.mainLayer.fill(lod::kAirMaterialId);
         stats.mainAirBlocks = lod::kSectionBlockCount;
         stats.knownAir = true;

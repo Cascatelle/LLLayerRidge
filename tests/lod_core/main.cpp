@@ -1980,6 +1980,105 @@ void testCoarseContactFacesRestored() {
 
 } // namespace
 
+static void testInvisibleTechnicalBlocks() {
+    using namespace horizon::lod;
+    using namespace horizon::lod::v2;
+    ColorLut colors;
+    colors.replaceOverrides({
+        {"minecraft:barrier", MaterialStyle{{1, 0, 0}, {1, 0, 0}, SpanFlags::Opaque, 1.0F}},
+        {"minecraft:structure_void", MaterialStyle{{0, 1, 0}, {0, 1, 0}, SpanFlags::Opaque, 1.0F}},
+        {"minecraft:light_block_15", MaterialStyle{{1, 1, 0}, {1, 1, 0}, SpanFlags::Opaque, 1.0F}},
+    });
+    for (std::string_view name : {
+             "minecraft:barrier", "minecraft:structure_void", "minecraft:invisible_bedrock",
+             "minecraft:light_block", "minecraft:light_block_0", "minecraft:light_block_1",
+             "minecraft:light_block_15", "minecraft:moving_block", "minecraft:movingBlock",
+             "minecraft:piston_arm_collision", "minecraft:sticky_piston_arm_collision"}) {
+        check(colors.lookup(name).surface == SpanFlags::None,
+              "Invisible technical block must stay hidden even with overrides");
+    }
+    check(colors.lookup("minecraft:border_block").surface != SpanFlags::None,
+          "Visible border_block must not be hidden");
+    check(colors.emission("minecraft:light_block_0") == 0 &&
+              colors.emission("minecraft:light_block_7") == 7 &&
+              colors.emission("minecraft:light_block_15") == 15 &&
+              colors.emission("minecraft:light_block_16") == 0,
+          "Bedrock light_block_1..15 emission levels must parse cleanly");
+
+    // Invisible blocks produce zero quads, waterlogged barriers emit water, and light_block_15 still lights neighbors.
+    OwnedVoxelNode page;
+    page.voxels.resize(kNodeVoxelCount);
+    page.materialPalette = {
+        "minecraft:air", "minecraft:barrier", "minecraft:structure_void",
+        "minecraft:invisible_bedrock", "minecraft:light_block_15", "minecraft:stone", "minecraft:water"};
+    page.voxels[voxelIndex(4, 4, 4)].materialId = 1;
+    page.voxels[voxelIndex(6, 4, 4)].materialId = 2;
+    page.voxels[voxelIndex(8, 4, 4)].materialId = 3;
+    page.voxels[voxelIndex(10, 4, 4)].materialId = 4;
+    page.voxels[voxelIndex(11, 4, 4)].materialId = 5; // stone beside light_block_15
+    auto& wetBarrier = page.voxels[voxelIndex(14, 4, 4)];
+    wetBarrier.materialId = 1;
+    wetBarrier.extraMaterialId = 6;
+    QuadStyleTable styles;
+    const auto mesh = buildNodeQuadMesh(page.view(), colors, styles);
+    check(mesh.channels[unsigned(MaterialChannel::Opaque)].size() == 6,
+          "Only the single stone block should emit opaque faces");
+    check(mesh.channels[unsigned(MaterialChannel::Water)].size() == 6,
+          "Waterlogged barrier should emit seamless water faces");
+    check(mesh.channels[unsigned(MaterialChannel::Cutout)].empty() &&
+              mesh.channels[unsigned(MaterialChannel::Translucent)].empty(),
+          "Invisible technical blocks must not emit cutout or translucent faces");
+    const bool litStoneFace = std::ranges::any_of(mesh.channels[0], [&](CompactQuad packed) {
+        const auto q = unpackQuad(packed);
+        return q.x == 11 && q.y == 4 && q.z == 4 && q.face == FaceDir::NegX && q.blockLight == 15;
+    });
+    check(litStoneFace, "light_block_15 must stay invisible while still illuminating adjacent faces");
+
+    // Downsampling must not let barriers or light blocks above terrain punch holes in coarse LODs.
+    SubChunkSnapshot section;
+    section.materialPalette = {"minecraft:air", "minecraft:grass_block", "minecraft:barrier", "minecraft:light_block_15", "minecraft:water"};
+    section.mainLayer.fill(0);
+    section.extraLayer.emplace();
+    section.extraLayer->fill(0);
+    for (unsigned z = 0; z < 4; ++z) for (unsigned x = 0; x < 4; ++x) {
+        section.mainLayer[SubChunkSnapshot::blockIndex(x, 0, z)] = 1; // grass
+        section.mainLayer[SubChunkSnapshot::blockIndex(x, 1, z)] = (x < 2) ? 2 : 3; // barrier & light_block_15 on top
+        section.blockLight[SubChunkSnapshot::blockIndex(x, 1, z)] = (x < 2) ? 0 : 15;
+    }
+    for (unsigned z = 8; z < 10; ++z) for (unsigned x = 8; x < 10; ++x) {
+        section.mainLayer[SubChunkSnapshot::blockIndex(x, 0, z)] = 2;
+        (*section.extraLayer)[SubChunkSnapshot::blockIndex(x, 0, z)] = 4;
+        section.mainLayer[SubChunkSnapshot::blockIndex(x, 1, z)] = 2;
+        (*section.extraLayer)[SubChunkSnapshot::blockIndex(x, 1, z)] = 4;
+    }
+    const auto leaf = ingestSections(leafKey(1, 0, section), std::array<const SubChunkSnapshot*, 1>{&section}, 1);
+    std::array<const VoxelNode*, 8> children{};
+    children[0] = &leaf;
+    const auto coarse = downsample(parentKey(leaf.key), children, 2);
+    const auto& groundCell = coarse.at(0, 0, 0);
+    check(coarse.materialPalette.at(groundCell.materialId) == "minecraft:grass_block",
+          "Barriers above grass must not replace terrain at coarse LOD");
+    const auto& litGroundCell = coarse.at(1, 0, 0);
+    check(coarse.materialPalette.at(litGroundCell.materialId) == "minecraft:grass_block" &&
+              litGroundCell.blockLight == 15,
+          "light_block_15 above grass must preserve terrain and propagate blockLight at coarse LOD");
+    const auto& wetCell = coarse.at(4, 0, 4);
+    check(coarse.materialPalette.at(wetCell.materialId) == "minecraft:water" &&
+              wetCell.extraMaterialId == kAirMaterialId,
+          "Waterlogged barriers must promote to plain water at coarse LOD");
+
+    // Uniform barrier leaf should collapse to knownEmpty at LOD 1.
+    SubChunkSnapshot barrierOnly;
+    barrierOnly.materialPalette = {"minecraft:air", "minecraft:barrier"};
+    barrierOnly.mainLayer.fill(1);
+    const auto uniformLeaf = ingestSections(leafKey(1, 0, barrierOnly), std::array<const SubChunkSnapshot*, 1>{&barrierOnly}, 1);
+    std::array<const VoxelNode*, 8> uniformChildren{};
+    uniformChildren[0] = &uniformLeaf;
+    const auto uniformCoarse = downsample(parentKey(uniformLeaf.key), uniformChildren, 2);
+    check(uniformCoarse.at(0, 0, 0).coverage() == Coverage::KnownAir,
+          "Uniform barrier octant must downsample to known air");
+}
+
 static void testLayerCoverageAndWaterDepth() {
     using namespace horizon::lod::v2;
     const horizon::lod::ColorLut colors;
@@ -2054,6 +2153,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--mesh-benchmark") { meshBenchmark(false); return 0; }
     try {
         meshBenchmark(true);
+        testInvisibleTechnicalBlocks();
         testLayerCoverageAndWaterDepth();
         testPhotonMaterials();
         testIngest();

@@ -7,7 +7,7 @@ $bin = Join-Path (Split-Path -Parent $PSScriptRoot) 'bin'
 $package = Join-Path $bin 'LLLayerRidge'
 $manifest = Get-Content -LiteralPath (Join-Path $package 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 if ($manifest.name -cne 'LLLayerRidge' -or $manifest.entry -cne 'lllayerridge.dll' -or
-    $manifest.version -notmatch '^\d+\.\d+\.\d+$') {
+    $manifest.version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
     throw "Expected a built LLLayerRidge manifest in $package"
 }
 $destination = Join-Path $bin "LLLayerRidge-$($manifest.version)-Windows-x64.zip"

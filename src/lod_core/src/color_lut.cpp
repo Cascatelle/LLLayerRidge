@@ -261,6 +261,7 @@ std::uint8_t ColorLut::emission(std::string_view material, std::uint8_t shape) c
 }
 
 MaterialStyle ColorLut::lookup(std::string_view material) const {
+    if (isInvisibleTechnicalBlock(material)) return style(0, 0, SpanFlags::None, 0.0F);
     if (const auto it = overrides_.find(material); it != overrides_.end()) {
         return it->second;
     }
@@ -398,7 +399,7 @@ std::uint64_t ColorLut::meshFingerprint() const {
     };
 
     // Mesh generation revision. Rebuild derived pages while retaining recorded voxels.
-    add(std::uint32_t{20});
+    add(std::uint32_t{21});
     add(v2::photonMaterialFingerprint());
     add(lilyPadTint_);
     size(emissions_);

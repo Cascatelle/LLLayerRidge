@@ -75,9 +75,10 @@ std::vector<std::uint16_t> remap(detail::PaletteBuilder& builder, const std::vec
     return ids;
 }
 
-enum class SampleKind { Surface, Other, Plant, Water };
+enum class SampleKind { Surface, Other, Plant, Water, Invisible };
 
 SampleKind sampleKind(std::string_view name) {
+    if (isInvisibleTechnicalBlock(name)) return SampleKind::Invisible;
     if (crossedPlant(name) || isGroundCover(name)) return SampleKind::Plant;
     // Thin upper decorations still vote, but must not displace a whole bank or lake
     // merely because they occupy one exposed upper sample.
@@ -89,22 +90,32 @@ SampleKind sampleKind(std::string_view name) {
 }
 
 Voxel representative(const VoxelNode& child, const std::vector<SampleKind>& kinds, unsigned x, unsigned y, unsigned z) {
+    const auto normalize = [&](Voxel v) {
+        if (v.coverage() == Coverage::Occupied && kinds.at(v.materialId) == SampleKind::Invisible) {
+            v.materialId = v.extraMaterialId;
+            v.shape = v.extraShape;
+            v.extraMaterialId = kAirMaterialId;
+            v.extraShape = 0;
+        }
+        return v;
+    };
     const unsigned first = voxelIndex(x*2, y*2, z*2);
     std::array<unsigned, 8> indices;
     for (unsigned i = 0; i < 8; ++i)
         indices[i] = child.paletteIndex(first + voxelIndex(i & 1, (i >> 1) & 1, i >> 2));
     if (std::all_of(indices.begin() + 1, indices.end(), [&](auto id) { return id == indices[0]; })) {
-        const auto& value = child.palette.at(indices[0]);
+        const auto value = normalize(child.palette.at(indices[0]));
         if (value.coverage() == Coverage::Unsampled || (value.coverage() == Coverage::KnownAir && value.partial))
             return {};
         return value;
     }
+    std::array<Voxel, 8> samples;
     unsigned occupied{}, nonPlant{}, upperSurface{}, upperWater{};
     bool incomplete{}, hasAir{};
     std::uint8_t sky{}, light{};
     Voxel air;
     for (unsigned i = 0; i < 8; ++i) {
-        const auto& v = child.palette.at(indices[i]);
+        const auto v = samples[i] = normalize(child.palette.at(indices[i]));
         incomplete |= v.partial || v.coverage() == Coverage::Unsampled;
         sky = std::max(sky, v.skyLight);
         light = std::max(light, v.blockLight);
@@ -130,11 +141,11 @@ Voxel representative(const VoxelNode& child, const std::vector<SampleKind>& kind
     auto result = air;
     std::pair<int, int> bestScore{};
     for (unsigned remaining = candidates; remaining;) {
-        const auto& v = child.palette[indices[std::countr_zero(remaining)]];
+        const auto& v = samples[std::countr_zero(remaining)];
         unsigned matches{};
         for (unsigned peers = remaining; peers; peers &= peers - 1) {
             const unsigned j = std::countr_zero(peers);
-            const auto& other = child.palette[indices[j]];
+            const auto& other = samples[j];
             // 状态位参与投票：横放原木不能被同材质的竖放票顶掉。
             if (other.materialId == v.materialId && other.extraMaterialId == v.extraMaterialId &&
                 other.shape == v.shape)
@@ -295,7 +306,14 @@ VoxelNode downsample(NodeKey parent, const std::array<const VoxelNode*, 8>& chil
             return v;
         };
         if (!child->bits) {
-            const auto uniform = remapVoxel(child->palette.at(0));
+            auto uniform = remapVoxel(child->palette.at(0));
+            if (uniform.coverage() == Coverage::Occupied &&
+                isInvisibleTechnicalBlock(node.materialPalette.at(uniform.materialId))) {
+                uniform.materialId = uniform.extraMaterialId;
+                uniform.shape = uniform.extraShape;
+                uniform.extraMaterialId = kAirMaterialId;
+                uniform.extraShape = 0;
+            }
             for (unsigned y = 0; y < 16; ++y)
                 for (unsigned z = 0; z < 16; ++z)
                     std::fill_n(&cells[voxelIndex(dx, dy + y, dz + z)], 16, uniform);

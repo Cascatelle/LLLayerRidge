@@ -11,8 +11,9 @@ namespace {
 using namespace offline_io;
 using namespace lod;
 
-constexpr bool isAir(std::string_view name) {
-    return name == "minecraft:air" || name == "minecraft:cave_air" || name == "minecraft:void_air";
+bool isAir(std::string_view name) {
+    return name == "minecraft:air" || name == "minecraft:cave_air" || name == "minecraft:void_air" ||
+           (isInvisibleTechnicalBlock(name) && lightBlockEmission(name) == 0);
 }
 
 constexpr bool isWater(std::string_view name) {
