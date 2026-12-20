@@ -28,7 +28,9 @@ struct FrameViewContext {
     bool clearDepthOnly{};
     float terrainRadius{}; // Horizontal extent of live terrain, zero for unbounded previews.
     float shadedFogDistance{}; // Depth-tested transition into the host HDR or shaderpack fog band.
-    float classicFogDistance{}; // Classic MSAA's native fog band, in blocks. Zero keeps clear samples only.
+    float classicFogDistance{};
+    float nativeTerrainDistance{};
+    bool blendLodAtVanillaEdge{true};
     float depthEpsilon{0.05F}; // Positive view-space units.
     std::optional<bool> rightHanded; // Defaults to RH in Bedrock modes and LH in StandaloneViewer.
     bool outputSrgbEncode{};

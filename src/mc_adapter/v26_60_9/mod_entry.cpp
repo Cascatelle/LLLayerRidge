@@ -9,6 +9,8 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 #include "mc/world/level/Weather.h"
 #include "mc/world/level/storage/LevelData.h"
 #include "client_config.hpp"
+#include "game_language.hpp"
+#include "native_distance_fog.hpp"
 #include "hud_diagnostics.hpp"
 #include <Psapi.h>
 #include "horizon/lod_engine/auto_column_repair.hpp"
@@ -17,6 +19,8 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 #include "loading_hud.hpp"
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/options/IOptionRegistry.h"
+#include "mc/locale/I18n.h"
+#include "mc/locale/Localization.h"
 #include "mc/options/GraphicsMode.h"
 #include "pre_generation.hpp"
 #include "mc/server/ServerLevel.h"
@@ -161,16 +165,23 @@ namespace probe = rd::probe;
 using Registry = ll::mod::ModManagerRegistry;
 using ModEvent = Registry::ModCallbackType;
 
-// Bedrock can update these during the draw (for example during a biome transition).
-// Restore only the value borrowed by this call, preserving new values from the host.
-template <typename T>
-struct ScopedFogOffset {
-    T& value;
-    T original, adjusted;
-    ScopedFogOffset(T& destination, T offset)
-        : value(destination), original(value), adjusted(value + offset) { value = adjusted; }
-    ~ScopedFogOffset() { if (value == adjusted) value = original; }
+struct AppliedNativeFog {
+    const LevelRendererPlayer* renderer{};
+    FogDistanceSetting::DistanceType type{};
+    NativeFogRange previous, applied;
 };
+
+thread_local AppliedNativeFog appliedNativeFog;
+
+void restoreNativeDistanceFog(LevelRendererPlayer& player) noexcept {
+    if (appliedNativeFog.renderer != &player) return;
+    const auto saved = std::exchange(appliedNativeFog, {});
+    auto& fog = *player.mCurrentDistanceFog;
+    if (fog.mType == saved.type && NativeFogRange{fog.mStart, fog.mEnd} == saved.applied) {
+        fog.mStart = saved.previous.start;
+        fog.mEnd = saved.previous.end;
+    }
+}
 
 bool isNativeDistanceFog(const LevelRendererPlayer& player) {
     const auto& fog = *player.mCurrentDistanceFog;
@@ -189,6 +200,85 @@ bool hasSpecialFog(const LevelRendererPlayer& player) {
     return player.mFogWasUnderwaterLastCheck || player.mFogWasUnderLavaLastCheck ||
         player.mFogWasUnderPowderSnowLastCheck || !(player.mMobEffectFogLevel <= 0.001F);
 }
+
+bool isAirCamera(const LevelRendererPlayer& player) noexcept {
+    return !hasSpecialFog(player) && !player.mCameraUnderLiquid && !player.mCameraUnderWater &&
+        !player.mCameraUnderLava && !player.mCameraUnderPowderSnow;
+}
+
+class ScopedFogRange {
+public:
+    ScopedFogRange(float& start, float& end, NativeFogRange applied) noexcept
+        : start_(start), end_(end), previous_{start, end}, applied_(applied) {
+        start_ = applied_.start;
+        end_ = applied_.end;
+    }
+
+    ScopedFogRange(const ScopedFogRange&) = delete;
+    ScopedFogRange& operator=(const ScopedFogRange&) = delete;
+
+    ~ScopedFogRange() {
+        if (start_ == applied_.start) start_ = previous_.start;
+        if (end_ == applied_.end) end_ = previous_.end;
+    }
+
+private:
+    float& start_;
+    float& end_;
+    NativeFogRange previous_, applied_;
+};
+
+// The frame already has its chunk list. Extend the material fog only while recording its draw.
+class NativeFogDrawScope {
+public:
+    NativeFogDrawScope(LevelRendererPlayer& player, float drawLimit) noexcept
+        : player_(player), drawLimit_(drawLimit), previous_(std::exchange(current_, this)) {
+        apply();
+    }
+
+    NativeFogDrawScope(const NativeFogDrawScope&) = delete;
+    NativeFogDrawScope& operator=(const NativeFogDrawScope&) = delete;
+
+    ~NativeFogDrawScope() {
+        restore();
+        current_ = previous_;
+    }
+
+    static NativeFogDrawScope* forPlayer(const LevelRendererPlayer& player) noexcept {
+        return current_ && &current_->player_ == &player ? current_ : nullptr;
+    }
+
+    void apply() noexcept {
+        if (!isAirCamera(player_)) return;
+        const float nativeBlocks = player_.mRenderDistance;
+        if (!std::isfinite(nativeBlocks) || nativeBlocks <= 0.0F) return;
+        const float relativeLimit = drawLimit_ / nativeBlocks;
+        const auto extend = [&](auto& scope, float& start, float& end, bool relative) {
+            if (const auto range = fogBeyondNativeView({start, end}, relative ? relativeLimit : drawLimit_))
+                scope.emplace(start, end, *range);
+        };
+
+        auto& fog = *player_.mCurrentDistanceFog;
+        auto& shader = *player_.mFogControl;
+        extend(distance_, fog.mStart, fog.mEnd,
+               fog.mType == FogDistanceSetting::DistanceType::Render && fog.mEnd <= 2.0F);
+        extend(base_, player_.mBaseFogStart, player_.mBaseFogEnd, player_.mBaseFogEnd <= 2.0F);
+        extend(shader_, shader.x, shader.y, shader.y <= 2.0F);
+    }
+
+    void restore() noexcept {
+        shader_.reset();
+        base_.reset();
+        distance_.reset();
+    }
+
+private:
+    static inline thread_local NativeFogDrawScope* current_{};
+    LevelRendererPlayer& player_;
+    float drawLimit_;
+    NativeFogDrawScope* previous_;
+    std::optional<ScopedFogRange> distance_, base_, shader_;
+};
 
 std::string utf8Path(const std::filesystem::path& path) {
     const auto utf8 = path.u8string();
@@ -470,6 +560,7 @@ private:
         {
             std::lock_guard requests(pauseMutex_);
             appliedPanel_ = panelSettings(config);
+            ui::panelLanguage.store(config.language, std::memory_order_relaxed);
             runtimeConfig_.store(std::move(snapshot));
         }
     }
@@ -543,25 +634,12 @@ private:
 LL_TYPE_INSTANCE_HOOK(RenderLevelHook, ll::memory::HookPriority::High, LevelRenderer,
                       &LevelRenderer::renderLevel, void, ScreenContext& screen, const FrameRenderObject& frame) {
     probe::HookActivity activity;
-    auto& mod = HorizonMod::instance();
-    const float offset = mod.onRenderLevel(*this, frame);
-    const auto& player = mLevelRendererPlayer;
-    if (offset <= 0.0F) {
+    const float drawFogLimit = HorizonMod::instance().onRenderLevel(*this, frame);
+    const auto player = mLevelRendererPlayer;
+    if (player && drawFogLimit > 0.0F && !NativeFogDrawScope::forPlayer(*player)) {
+        NativeFogDrawScope fog(*player, drawFogLimit);
         origin(screen, frame);
-        ui::pollPauseMenuHotkey(mClientInstance);
-        return;
-    }
-    // The biome setting can already be resolved to blocks while shader fog control
-    // is still relative to the native radius. Borrow both representations for this view.
-    auto& setting = *player->mCurrentDistanceFog;
-    const float relative = offset / player->mRenderDistance;
-    const float distanceOffset = setting.mType == FogDistanceSetting::DistanceType::Render ? relative : offset;
-    const float baseOffset = player->mBaseFogEnd <= 2.0F ? relative : offset;
-    auto& control = *player->mFogControl;
-    {
-        ScopedFogOffset start(setting.mStart, distanceOffset), end(setting.mEnd, distanceOffset);
-        ScopedFogOffset baseStart(player->mBaseFogStart, baseOffset), baseEnd(player->mBaseFogEnd, baseOffset);
-        ScopedFogOffset shaderControl(control, glm::vec2(control.y <= 2.0F ? relative : offset));
+    } else {
         origin(screen, frame);
     }
     ui::pollPauseMenuHotkey(mClientInstance);
@@ -599,14 +677,19 @@ LL_TYPE_INSTANCE_HOOK(SetupCameraHook, ll::memory::HookPriority::Normal, LevelRe
 LL_TYPE_INSTANCE_HOOK(SetupFogHook, ll::memory::HookPriority::Normal, LevelRendererPlayer,
                       &LevelRendererPlayer::$setupFog, void, ScreenContext& screen, float skyIntensityOverride) {
     probe::HookActivity activity;
-    auto& mod = HorizonMod::instance();
+    auto* drawFog = NativeFogDrawScope::forPlayer(*this);
+    if (drawFog) drawFog->restore();
+    restoreNativeDistanceFog(*this);
     origin(screen, skyIntensityOverride);
-    mod.onSetupFog(*this, skyIntensityOverride);
+    HorizonMod::instance().onSetupFog(*this, skyIntensityOverride);
+    if (drawFog) drawFog->apply();
 }
 
 LL_TYPE_INSTANCE_HOOK(DimensionHook, ll::memory::HookPriority::Normal, LevelRendererPlayer,
                       &LevelRendererPlayer::$onWillChangeDimension, void, Player& player) {
     probe::HookActivity activity;
+    if (auto* drawFog = NativeFogDrawScope::forPlayer(*this)) drawFog->restore();
+    restoreNativeDistanceFog(*this);
     HorizonMod::instance().onWillChangeDimension();
     origin(player);
 }
@@ -894,6 +977,7 @@ bool HorizonMod::enable() noexcept {
                 std::shared_ptr<std::string const> hudDetail;
                 std::shared_ptr<Config const> hudConfig;
                 std::int64_t hudEpoch{};
+                bool hudEnglish{};
                 auto lastHudSample = std::chrono::steady_clock::time_point{};
                 while (!stop.stop_requested()) {
                     timer.wait_for(lock, stop, std::chrono::milliseconds(250), [] { return false; });
@@ -1080,9 +1164,11 @@ bool HorizonMod::enable() noexcept {
                             const auto draw = renderBridge_->v2FrameStats();
                             if (draw.worldEpoch == epoch && draw.submissionFence) drawnNodes = draw.drawnNodes;
                         }
+                        const bool english = ui::usesEnglish(cfg->language);
                         const bool collectDetails = detail || (menuDetail && epoch != 0);
                         if (!collectDetails) hudDetail.reset();
-                        else if (!hudDetail || hudEpoch != epoch || hudConfig != cfg || now - lastHudSample >=
+                        else if (!hudDetail || hudEpoch != epoch || hudConfig != cfg || hudEnglish != english ||
+                                 now - lastHudSample >=
                                  std::chrono::milliseconds(cfg->hudSlowRefresh ? 1000 : 250)) {
                             try {
                                 HudMetrics metrics{.epoch = epoch, .engine = stats, .generation = progress,
@@ -1101,15 +1187,16 @@ bool HorizonMod::enable() noexcept {
                                         metrics.processPrivate = memory.PrivateUsage;
                                     }
                                 }
-                                hudDetail = formatHudDetails(*cfg, metrics);
+                                hudDetail = formatHudDetails(*cfg, metrics, english);
                                 lastHudSample = now;
                                 hudEpoch = epoch;
+                                hudEnglish = english;
                                 hudConfig = cfg;
                             } catch (const std::exception&) { hudDetail.reset(); }
                         }
                         if (liveEpoch_.load() == epoch) {
                             if (menuDetail) menuDiagnostics_.store(hudDetail);
-                            if (loadingHudInstalled_) ui::publishLoadingHud({cfg->loadingHudPosition, cfg->panelEnglish, active,
+                            if (loadingHudInstalled_) ui::publishLoadingHud({cfg->loadingHudPosition, english, active,
                                 bootstrapping, currentStats ? stats.activeTiles : 0, currentStats ? stats.queuedSnapshots : 0,
                                 progress, drawnNodes, detail ? hudDetail : nullptr});
                         }
@@ -1262,9 +1349,8 @@ std::optional<probe::SampleStamp> HorizonMod::setupCameraStamp() noexcept {
 }
 
 float HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRenderObject& frame) noexcept {
-    float airFogOffset{};
+    float drawFogLimit{};
     observe([&] {
-
         const bool reloadDown = (GetAsyncKeyState(config_.reloadConfigHotkeyVk) & 0x8000) != 0;
         const auto now = std::chrono::steady_clock::now();
         if (reloadDown && !reloadDown_ && now >= nextReload_) {
@@ -1302,6 +1388,11 @@ float HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRender
             if (capturing) sample.views.push_back(copy);
         }
         if (renderBridge_ && sample.camera && main) {
+            const auto* localPlayer = renderer.mClientInstance.getLocalPlayer();
+            if (localPlayer) {
+                const auto language = getI18n().getCurrentLanguage();
+                ui::updateGameLanguage(language->mCode.get());
+            }
             const auto& mainView = *main;
             const auto& player = *renderer.mLevelRendererPlayer;
             const auto& rendering = *player.mRenderingParameters;
@@ -1332,23 +1423,22 @@ float HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRender
             cs.sunriseColor = skySample(mainView.sunriseColor, true);
             cs.renderDistance = mainView.renderDistance;
             cs.inLevel = true;
-            cs.rayTraced = renderer.mClientInstance.getOptions().getGraphicsMode() == GraphicsMode::RayTraced;
+            const auto graphicsMode = renderer.mClientInstance.getOptions().getGraphicsMode();
+            cs.rayTraced = graphicsMode == GraphicsMode::RayTraced;
             cs.worldEpoch = sample.stamp.worldEpoch;
             cs.qpc = sample.stamp.qpc;
             const bool restricted = mainView.cameraUnderLiquid || hasSpecialFog(player);
+            const auto config = runtimeConfig_.load();
+            if (config && config->hideVanillaDistanceFog && localPlayer && !restricted &&
+                graphicsMode < GraphicsMode::Advanced && isAirCamera(player)) {
+                drawFogLimit = nativeFogDrawLimit(cs.renderDistance, cs.invProj);
+            }
             if (restricted) renderBridge_->suspendDrawing();
             if (engine_) updateLiveWorld(renderer, mainView, cs);
             if (restricted) cs.drawLod = false;
             if (cs.inLevel && cs.drawLod && !restricted && liveEnabled_ && liveDimension_ == 0 &&
                 cs.rain <= 0.001F && cs.rainTarget <= 0.001F) {
                 cs.distanceFogAtNativeEdge = isNativeDistanceFog(player);
-                if (cs.distanceFogAtNativeEdge && renderBridge_->usingVanillaPipeline()) {
-                    const auto draw = renderBridge_->v2FrameStats();
-                    const float native = player.mRenderDistance;
-                    if (draw.worldEpoch == cs.worldEpoch && draw.drawnNodes) {
-                        airFogOffset = std::clamp(cs.liveRadiusBlocks - native, 0.0F, std::min(2.0F * native, 160.0F));
-                    }
-                }
             }
             renderBridge_->publishCamera(cs);
 
@@ -1367,7 +1457,7 @@ float HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRender
             pollCapture(frameSeq, renderer, main ? std::optional(main->cameraPos) : std::nullopt);
         }
     });
-    return airFogOffset;
+    return drawFogLimit;
 }
 
 void HorizonMod::onSetupCamera(probe::SampleStamp stamp, const LevelRendererPlayer& player, float argument) noexcept {
@@ -1386,6 +1476,27 @@ void HorizonMod::onSetupFog(LevelRendererPlayer& player, float intensity) noexce
         if (hasSpecialFog(player)) {
             if (renderBridge_) renderBridge_->suspendDrawing();
             return;
+        }
+        const auto config = runtimeConfig_.load();
+        if (!config || !config->hideVanillaDistanceFog || !isAirCamera(player)) return;
+        const auto client = ll::service::getClientInstance();
+        if (!client || static_cast<const IClientInstance*>(&*client) != &player.mClientInstance ||
+            !client->getLocalPlayer())
+            return;
+        const auto& options = player.mClientInstance.getOptions();
+        if (options.getGraphicsMode() >= GraphicsMode::Advanced) return;
+
+        auto& fog = *player.mCurrentDistanceFog;
+        const NativeFogRange previous{fog.mStart, fog.mEnd};
+        const float configuredBlocks = 16.0F * options.getViewDistanceChunks();
+        if (configuredBlocks <= 0.0F) return;
+        const float renderBlocks = std::max(configuredBlocks, player.mRenderDistance);
+        const bool relative = fog.mType == FogDistanceSetting::DistanceType::Render && previous.end <= 2.0F;
+        const float viewLimit = relative ? 1.0F : renderBlocks;
+        if (const auto range = fogBeyondNativeView(previous, viewLimit)) {
+            appliedNativeFog = {&player, fog.mType, previous, *range};
+            fog.mStart = range->start;
+            fog.mEnd = range->end;
         }
     });
 }

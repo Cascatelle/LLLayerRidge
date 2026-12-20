@@ -43,7 +43,9 @@ struct Config {
     bool hudDetails{};
     bool hudLoading{true}, hudTiming{true}, hudMemory{true}, hudRender{true};
     bool hudSlowRefresh{};
-    bool panelEnglish{};
+    ui::Language language{ui::Language::Auto};
+    bool hideVanillaDistanceFog{true};
+    bool blendLodAtVanillaEdge{};
     ui::LoadingHudPosition loadingHudPosition{ui::LoadingHudPosition::UpperLeft};
     float lodSubdividePxSq = ui::detailLevels[1].first;
     float lodCoarsenPxSq = ui::detailLevels[1].second;

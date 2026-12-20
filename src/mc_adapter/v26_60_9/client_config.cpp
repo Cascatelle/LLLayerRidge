@@ -30,6 +30,7 @@ constexpr std::array shadowNames{"off", "low", "high", "ultra"};
 constexpr std::array vramNames{"low", "auto", "high", "ultra"};
 constexpr std::array uploadNames{"smooth", "balanced", "fast"};
 constexpr std::array leavesNames{"follow", "transparent", "opaque"};
+constexpr std::array languageNames{"auto", "en-US", "zh-CN"};
 
 template<class Enum, std::size_t N>
 Enum readMode(const Json& json, const char* key, Enum fallback, const std::array<const char*, N>& names) {
@@ -98,7 +99,7 @@ Config::Config()
 
 rd::live::BridgeSettings bridgeSettings(const Config& c) {
     return {c.lodNear, c.lodFar, c.lodFogStart, c.lodFogEnd, c.hdrRadianceScale, c.allowLegacyComposite,
-            c.allowArkeComposite, c.quality.uploadBudgetMode};
+            c.allowArkeComposite, c.quality.uploadBudgetMode, c.blendLodAtVanillaEdge};
 }
 
 render::v2::V2PassOptions passSettings(const Config& config, render::v2::V2PassOptions pass) {
@@ -119,7 +120,8 @@ render::v2::V2PassOptions passSettings(const Config& config, render::v2::V2PassO
 
 ui::PanelSettings panelSettings(const Config& c) {
     return {c.enableLiveLod, c.lodRadiusChunks, c.lodHiZ, c.lodSubdividePxSq, c.lodCoarsenPxSq,
-            c.panelEnglish, c.loadingHudPosition, c.quality, c.leavesMode, c.lodFogStart,
+            c.language, c.hideVanillaDistanceFog, c.blendLodAtVanillaEdge, c.loadingHudPosition, c.quality,
+            c.leavesMode, c.lodFogStart,
             c.lodFogEnd, c.hdrRadianceScale, c.meshWorkers};
 }
 
@@ -129,7 +131,8 @@ nlohmann::json panelValues(const ui::PanelSettings& s) {
             {"lodSubdividePxSq", s.subdividePxSq}, {"lodCoarsenPxSq", s.coarsenPxSq},
             {"lodFogStart", s.fogStart}, {"lodFogEnd", s.fogEnd}, {"hdrRadianceScale", s.hdrRadianceScale},
             {"meshWorkers", s.meshWorkers}, {"loadingHudPosition", unsigned(s.loadingHudPosition)},
-            {"panelLanguage", s.english ? "en-US" : "zh-CN"}, {"leavesMode", leavesNames[unsigned(s.leavesMode)]},
+            {"uiLanguage", languageNames[unsigned(s.language)]}, {"hideVanillaDistanceFog", s.hideVanillaDistanceFog},
+            {"blendLodAtVanillaEdge", s.blendLodAtVanillaEdge}, {"leavesMode", leavesNames[unsigned(s.leavesMode)]},
             {"aoStrength", q.aoStrength}, {"twoTapTerrainFilter", filterNames[unsigned(q.terrainFilter)]},
             {"detailSharpen", q.detailSharpen}, {"fancyWater", waterNames[unsigned(q.waterQuality)]}, {"lodMicroDetail", q.microDetail},
             {"lodSunShadows", shadowNames[unsigned(q.sunShadows)]},
@@ -213,7 +216,9 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
     config.hudMemory = json.value("hudMemory", config.hudMemory);
     config.hudRender = json.value("hudRender", config.hudRender);
     config.hudSlowRefresh = json.value("hudSlowRefresh", config.hudSlowRefresh);
-    config.panelEnglish = json.value("panelLanguage", std::string{"zh-CN"}) == "en-US";
+    config.language = readMode(json, "uiLanguage", config.language, languageNames);
+    config.hideVanillaDistanceFog = json.value("hideVanillaDistanceFog", config.hideVanillaDistanceFog);
+    config.blendLodAtVanillaEdge = json.value("blendLodAtVanillaEdge", config.blendLodAtVanillaEdge);
     config.loadingHudPosition = static_cast<ui::LoadingHudPosition>(std::min(
         readUnsigned(json, "loadingHudPosition", static_cast<unsigned>(config.loadingHudPosition)),
         static_cast<std::uint64_t>(ui::LoadingHudPosition::UpperRight)));
@@ -312,7 +317,9 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
     json["hudMemory"] = config.hudMemory;
     json["hudRender"] = config.hudRender;
     json["hudSlowRefresh"] = config.hudSlowRefresh;
-    json["panelLanguage"] = config.panelEnglish ? "en-US" : "zh-CN";
+    json["blendLodAtVanillaEdge"] = config.blendLodAtVanillaEdge;
+    json["uiLanguage"] = languageNames[unsigned(config.language)];
+    json["hideVanillaDistanceFog"] = config.hideVanillaDistanceFog;
     json["loadingHudPosition"] = static_cast<unsigned>(config.loadingHudPosition);
     json["lodSubdividePxSq"] = config.lodSubdividePxSq;
     json["lodCoarsenPxSq"] = config.lodCoarsenPxSq;
