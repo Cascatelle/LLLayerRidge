@@ -1,11 +1,13 @@
 {
   "namespace": "pause",
   "3lr_debug_entry@pause.pause_button_template": {
-    "size": ["100%", 21],
+    "anchor_from": "top_middle",
+    "anchor_to": "top_middle",
     "visible": false,
-    "$focus_override_right": "button.3lr_debug_open",
-    "$button_text": "3LR Settings / 设置",
-    "$button_text_binding_type": "none",
+    "focus_change_right": "friendsdrawer_button",
+    "$button_text": "#3lr_settings_title",
+    "$button_text_binding_type": "global",
+    "$button_binding_condition": "always",
     "$pressed_button_name": "button.3lr_debug_open",
     "bindings": [
       {"binding_type": "global", "binding_name": "#3lr_debug_available", "binding_name_override": "#visible", "binding_condition": "always"}
@@ -17,7 +19,16 @@
         "array_name": "controls",
         "operation": "insert_before",
         "control_name": "quit_button",
-        "value": [{"3lr_debug_entry@pause.3lr_debug_entry": {}}]
+        "value": [
+          {"3lr_debug_entry@pause.3lr_debug_entry": {}},
+          {"3lr_debug_padding@pause.vertical_padding": {
+            "size": [0, 3],
+            "visible": false,
+            "bindings": [
+              {"binding_type": "global", "binding_name": "#3lr_debug_available", "binding_name_override": "#visible", "binding_condition": "always"}
+            ]
+          }}
+        ]
       }
     ]
   },

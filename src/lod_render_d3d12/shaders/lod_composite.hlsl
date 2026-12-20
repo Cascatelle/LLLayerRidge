@@ -55,6 +55,11 @@ static const uint DisableWaterReflection = 8192u;
 
 static const uint NoWaterLayers = 16384u;
 static const uint NoTransparentDepth = 32768u;
+static const uint DisableNativeEdgeBlend = 65536u;
+
+bool blendNativeEdge() {
+    return classicFogDistance > 0.0 && (depthFlags & DisableNativeEdgeBlend) == 0u;
+}
 
 float4 waterAt(int3 at) {
     [branch] if ((depthFlags & NoWaterLayers) != 0u) return 0;
@@ -233,6 +238,7 @@ float4 PSMain(float4 position : SV_Position) : SV_Target0 {
             uint width, height;
             sceneDepth.GetDimensions(width, height);
             depthPixel = min(int2(local / viewport.zw * float2(width, height)), int2(width, height) - 1);
+            if ((depthFlags & FlipHostTexturesY) != 0u) depthPixel.y = int(height) - 1 - depthPixel.y;
         }
         float scene = sceneDepth.Load(int3(depthPixel, 0));
         // 本帧原版已写入的最远深度也属于原版。实时覆盖必须与硬件深度路径一致，
@@ -245,16 +251,13 @@ float4 PSMain(float4 position : SV_Position) : SV_Target0 {
         }
         if (!background) {
             float zLod = abs(viewPosition.z);
-            float zScene = viewSpaceZ(ndc, scene, inverseSceneProjection);
             if ((depthFlags & ClearDepthOnly) != 0u) {
-                // Deferred jitter can shift a sloped native surface within one pixel.
-                // Keep the allowance bounded so nearer objects still own their depth.
-                float tolerance = (depthFlags & ShadedFogBand) != 0u
-                    ? clamp(fwidth(zScene), 0.125, 0.5) : 0.125;
-                if (classicFogDistance <= 0.0 || zLod - min(tolerance,viewEpsilon) > zScene) discard;
+                if (!blendNativeEdge()) discard;
+                float zScene = viewSpaceZ(ndc, scene, inverseSceneProjection);
+                if (zLod + min(0.125, viewEpsilon) >= zScene) discard;
                 coverage = classicCoverage(viewPosition);
                 if (coverage <= 0.0) discard;
-            } else if (!(zLod < zScene - viewEpsilon)) discard;
+            } else if (!(zLod < viewSpaceZ(ndc, scene, inverseSceneProjection) - viewEpsilon)) discard;
         }
     }
     bool layered;
@@ -302,7 +305,7 @@ HwDepthOut PSMainHwDepth(float4 position : SV_Position) {
     if (!insideTerrainRadius(viewPosition)) discard;
     float coverage = 1.0;
     bool remainder = (depthFlags & ClassicSkyRemainder) != 0u;
-    if ((depthFlags & ClearDepthOnly) != 0u && classicFogDistance > 0.0) {
+    if ((depthFlags & ClearDepthOnly) != 0u && blendNativeEdge()) {
         coverage = classicCoverage(viewPosition);
         if (remainder ? coverage >= 1.0 : coverage <= 0.0) discard;
     }
@@ -313,7 +316,7 @@ HwDepthOut PSMainHwDepth(float4 position : SV_Position) {
 #endif
     output.color = encodeOutput(color);
     if ((depthFlags & ClearDepthOnly) != 0u) {
-        if (classicFogDistance <= 0.0) {
+        if (!blendNativeEdge()) {
             output.depth = asfloat(asuint(1.0f) - 1u);
             return output;
         }
@@ -327,7 +330,7 @@ HwDepthOut PSMainHwDepth(float4 position : SV_Position) {
         output.color *= coverage;
     }
     float zLod = max(0.01, abs(viewPosition.z) +
-        ((depthFlags & ClearDepthOnly) != 0u ? -min(0.125,viewEpsilon) : viewEpsilon));
+        ((depthFlags & ClearDepthOnly) != 0u ? min(0.125, viewEpsilon) : viewEpsilon));
     float depthSign = (depthFlags & RightHanded) != 0u ? -1.0 : 1.0;
     float2 depthInput = float2(depthSign * zLod, 1.0);
     output.depth = clamp(dot(depthInput, sceneDepthProjection.xy) / dot(depthInput, sceneDepthProjection.zw), 0.0, asfloat(asuint(1.0f)-1u));

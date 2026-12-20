@@ -1,8 +1,8 @@
 """Assemble a clean source tree for GitHub from the working checkout.
 
 Keeps build inputs only: no build output, packages, QA evidence, local snapshots, vendored
-code the build no longer references, or documentation. README links that point at removed
-documentation are stripped so the published README stands on its own.
+code the build no longer references, or internal documentation. Links to removed
+documentation are stripped from the published READMEs.
 """
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-INCLUDE = ['src', 'tests', 'resources', 'apps', 'tools', 'xmake.lua', 'manifest.json', 'tooth.json', 'README.md', 'LICENSE', '.gitignore']
+INCLUDE = ['src', 'tests', 'resources', 'apps', 'tools', 'xmake.lua', 'manifest.json', 'tooth.json', 'README.md', 'README.zh-CN.md', 'LICENSE', '.gitignore']
 EXCLUDE_TOOLS = {'deploy_to_instance.ps1', 'check_comparison_sdr.py'}
 EXCLUDE_ANY = {'__pycache__', '.pytest_cache', 'Thumbs.db', '.DS_Store'}
 
@@ -68,7 +68,7 @@ def build(output: Path, overwrite: bool):
             raise SystemExit(f'missing required entry: {name}')
         if source.is_file():
             stage.mkdir(parents=True, exist_ok=True)
-            if name == 'README.md':
+            if name in {'README.md', 'README.zh-CN.md'}:
                 (stage / name).write_text(clean_readme(source.read_text(encoding='utf-8')), encoding='utf-8')
             else:
                 shutil.copy2(source, stage / name)

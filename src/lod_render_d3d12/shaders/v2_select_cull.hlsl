@@ -59,6 +59,7 @@ cbuffer CullConstants : register(b0) {
     uint squareTerrainRadius;
     uint traceSelectedKeys;
     uint focusedRequestLimit;
+    float nativeTerrainDistance;
 };
 
 bool insideCullRadius(float2 nearestXZ) {
@@ -105,6 +106,15 @@ bool wantsSubdivide(GpuNodeRecord node, float errPxSq) {
 
 bool hiZOccluded(float3 bmin, float3 bmax) {
     if (configFlags.y == 0u || configFlags.w == 0u) return false;
+    // Keep LOD coverage available on both sides of the native chunk boundary.
+    if (nativeTerrainDistance > 0.0) {
+        const float edgeMargin = 32.0;
+        float2 nearest = clamp(0.0, bmin.xz, bmax.xz);
+        float2 farthest = max(abs(bmin.xz), abs(bmax.xz));
+        float inner = max(0.0, nativeTerrainDistance - edgeMargin);
+        float outer = nativeTerrainDistance + edgeMargin;
+        if (dot(nearest, nearest) <= outer * outer && dot(farthest, farthest) >= inner * inner) return false;
+    }
     float2 minUv = float2(1.0, 1.0);
     float2 maxUv = float2(0.0, 0.0);
     float nearestZ = configFlags.z != 0u ? 0.0 : 1.0;

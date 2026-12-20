@@ -1,68 +1,65 @@
 # LLLayerRidge (3LR)
 
-面向 **Minecraft 基岩版（Bedrock）** 的 Direct3D 12 远景 LOD 渲染模组，在原版视距之外绘制持久化地形、水体与建筑。
+[简体中文](README.zh-CN.md)
 
-维护：**伊希娅** · 原作者与第三方贡献及许可保持不变。
+LLLayerRidge is a Direct3D 12 mod for **Minecraft Bedrock Edition**. It renders cached terrain, water, and structures beyond the game's render distance using levels of detail (LOD).
 
-## 主要特性
+Maintained by **伊希娅**. Original authorship, third-party contributions, and licenses are credited in the project and its dependencies.
 
-- **超远视距与持久化缓存**：默认 128 区块（可调 16–4,096 区块），基于 LMDB + Zstd 按世界与维度持久化存储；单人后台只读扫描存档并支持预生成，联机随已接收区块逐步累积。
-- **GPU 驱动多级 LOD**：32³ 调色板体素、LOD 0–9 八叉树、分页 Mega-Buffer 与 GPU 视锥 / Hi-Z 剔除（`ExecuteIndirect`）。
-- **原生暂停菜单设置**：按 `Esc` 进入 **3LR 远景设置**，内置低配 / 均衡 / 高画质 / 极致预设、画质细节滑块、预生成进度与缓存维护。
-- **原版渲染管线兼容**：支持原版 Classic DX12、灵动视效（Vibrant Visuals）与原版光追（DXR）；光影适配暂不在此分支提供，后续将通过独立分支发布。
-- **自然细节与自定义方块**：支持全群系草/叶/枯叶平滑过渡、积雪草侧面、地表薄层装饰，以及附加包复杂方块的离线 6 面软件模型烘焙。
+## Features
 
-## 运行环境
+- **Extended render distance and persistent caching.** Starts at 128 chunks and supports 16–4,096 chunks. LMDB and Zstd store terrain by world and dimension. Singleplayer can scan saves in the background with read-only access and pre-generate terrain. On multiplayer, the cache grows as the server sends chunks.
+- **GPU-driven LOD.** Uses 32³-voxel palettes, an octree with levels 0–9, a paged GPU buffer, and GPU frustum and Hi-Z culling with `ExecuteIndirect`.
+- **In-game settings.** Open **3LR Settings** from the pause menu for Low, Balanced, High, and Ultra presets, quality controls, pre-generation progress, and cache maintenance.
+- **Vanilla rendering support.** Works with Classic DX12, Vibrant Visuals, and vanilla ray tracing (DXR). Shader pack integrations are planned for a separate branch.
+- **Terrain detail and custom blocks.** Includes smooth grass and leaf colors across biomes, snowy grass sides, thin surface decorations, and offline model baking for complex add-on blocks.
 
-- **系统**：Windows x64（Direct3D 12）
-- **游戏**：Minecraft Bedrock `1.26.60.5`
-- **启动器**：LeviLauncher
-- **加载器**：LeviLamina Client `26.60.9`
-- **可选**：UtilityRenderDistanceExpansion（非必需）
+## Requirements
 
-## 安装与使用
+| Component | Version |
+| --- | --- |
+| System | Windows x64 with Direct3D 12 |
+| Minecraft Bedrock | `1.26.60.5` |
+| Launcher | LeviLauncher |
+| Mod loader | LeviLamina Client `26.60.9` |
+| Optional mod | UtilityRenderDistanceExpansion |
 
-### 方式一：通过 LeviLauncher 导入（推荐）
+## Installation
 
-1. 退出游戏，打开 **LeviLauncher**，选择已安装 **LeviLamina `26.60.9`** 的 `1.26.60.5` 实例。
-2. 进入实例的 **模组（Mods）** / **内容（Content）** 页面，点击 **导入（Import）** 或直接拖入发布包 `.zip`（压缩包根目录直接包含 `manifest.json`）。
-3. 确认 `LLLayerRidge` 已启用，启动游戏即可。
+### Import in LeviLauncher
 
-### 方式三：通过 Lip 安装
+1. Close Minecraft and choose a `1.26.60.5` instance with **LeviLamina Client `26.60.9`** installed.
+2. Open the instance's **Mods** or **Content** page and import the release ZIP. Its top level contains `manifest.json`.
+3. Enable **LLLayerRidge** and launch the game.
 
-仓库根目录带 `tooth.json`，装到已安装客户端 LeviLamina `26.60.x` 的实例：
+### Install with Lip
+
+Run this from the instance directory with LeviLamina Client `26.60.x` installed.
 
 ```powershell
 lip install github.com/Cascatelle/LLLayerRidge
 ```
 
-`tooth.json` 把发布包 `LLLayerRidge-<version>-Windows-x64.zip` 解压到 `mods/LLLayerRidge`，并保留已有 `config/config.json`。
-发版前跑一次 `python tools/check_tooth.py` 校验清单与构建版本/打包脚本一致。
+Lip installs the release under `mods/LLLayerRidge/` and preserves the existing `config/config.json`. Before publishing a release, run `python tools/check_tooth.py` to verify the package metadata.
 
-### 方式二：手动安装到实例目录
+### Install manually
 
-在 LeviLauncher 中打开该实例目录，新建 `mods/LLLayerRidge/` 并将发布包内容解压到该目录下，保持以下结构：
+Open the instance folder from LeviLauncher. Extract the release so `manifest.json` and `lllayerridge.dll` are directly inside `mods/LLLayerRidge/`. Keep `resource_packs/3lr_pause/` alongside them inside that same folder so the pause menu and HUD can load their UI assets.
 
-```text
-<实例目录>/mods/LLLayerRidge/
-├── manifest.json
-├── lllayerridge.dll
-└── resource_packs/
-    └── 3lr_pause/
-```
+## Usage
 
-> 请勿直接散装解压到 `mods/` 根目录或多套一层 `LLLayerRidge/LLLayerRidge/`，也不要只复制 `.dll` 或删除 `resource_packs/3lr_pause/`（暂停菜单 **3LR 远景设置** 依赖该目录）。
+- Press **Esc** in a world and open **3LR Settings** to adjust quality, LOD distance, pre-generation, and the cache.
+- **Language** in **3LR Settings → Quality** controls the pause button, settings and HUD. **Auto** follows Minecraft's language, with Simplified Chinese for Chinese locales and English for other locales. The config key `uiLanguage` accepts `"auto"`, `"en-US"` or `"zh-CN"`.
+- **Hide vanilla distance fog** defaults to **On** in Simple and Fancy graphics. It moves native terrain fog beyond the visible view during rendering, including at wide field of view. **LOD fog range** controls distant terrain separately. Set `"hideVanillaDistanceFog": false` in the config to restore the game's distance fog. Vibrant Visuals and ray tracing keep their native fog.
+- **Vanilla edge blending** defaults to **Off**. With it off, 3LR protects pixels where vanilla terrain wrote depth and fills open gaps with distant terrain. This setting can be changed separately from fog in **Quality** or with `blendLodAtVanillaEdge` in the config.
+- When updating, install both the DLL and the new `resource_packs/3lr_pause/` from the release ZIP to refresh the pause menu.
+- **F9** toggles LOD visibility. Chunk collection continues in the background.
+- **F10** reloads `mods/LLLayerRidge/config/config.json`.
+- The LOD cache lives in `mods/LLLayerRidge/data/worlds/v2/`, separate from the Minecraft save.
 
-### 使用说明
+## Build from source
 
-- 进入世界后，按 `Esc` 打开 **3LR 远景设置** 调整预设、视距、预生成与缓存。
-- **`F9`**：隐藏 / 显示实时远景（隐藏期间仍会后台采集）。
-- **`F10`**：热重载 `mods/LLLayerRidge/config/config.json`。
-- 缓存文件位于 `mods/LLLayerRidge/data/worlds/v2/`，与原版存档相互独立。
-
-## 从源码构建
-
-环境要求：Windows x64、xmake `3.1.1`、LLVM `clang-cl`、Visual Studio 2022 链接工具、Windows SDK `10.0.26100.0`（含 `dxc.exe`，可通过环境变量 `DXC_PATH` 自定义路径）。
+Use Windows x64, xmake `3.1.1`, LLVM `clang-cl`, Visual Studio 2022 linker tools, and Windows SDK `10.0.26100.0` with `dxc.exe`. Set the `DXC_PATH` environment variable if `dxc.exe` is installed elsewhere.
 
 ```powershell
 $env:Path = "C:\Program Files\LLVM\bin;$env:Path"
@@ -71,12 +68,12 @@ xmake build -a
 .\tools\package_release.ps1
 ```
 
-构建产物位于 `bin/LLLayerRidge/lllayerridge.dll`，仅编译独立库与测试时可使用 `--with_bedrock=n`。
+The mod DLL is written to `bin/LLLayerRidge/lllayerridge.dll`. Use `--with_bedrock=n` to build the standalone libraries and tests.
 
-## 第三方依赖
+## Dependencies
 
-`LeviLamina`、`LMDB`、`Zstd`、`zlib`、`Snappy`、`SQLite`、`nlohmann/json`、`stb`、`glm`。
+LeviLamina, LMDB, Zstd, zlib, Snappy, SQLite, nlohmann/json, stb, and glm.
 
-## 许可协议
+## License
 
-本项目采用 **GNU Lesser General Public License v3.0（LGPL-3.0）** 开源，详见 [LICENSE](LICENSE)。原作者与第三方依赖的贡献及许可保持不变。
+GNU Lesser General Public License v3.0 (LGPL-3.0). See [LICENSE](LICENSE).

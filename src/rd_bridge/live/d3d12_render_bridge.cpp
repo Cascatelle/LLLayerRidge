@@ -1432,6 +1432,8 @@ struct D3d12RenderBridge::Impl {
                     cam.proj = recordedCamera->proj;
                     cam.invProj = recordedCamera->invProj;
                     cam.cameraPosDouble = recordedCamera->cameraPosDouble;
+                    cam.renderDistance = recordedCamera->renderDistance;
+                    cam.distanceFogAtNativeEdge = recordedCamera->distanceFogAtNativeEdge;
                 }
                 plan->outputHdr10 = plan->colorTarget.viewFormat == DXGI_FORMAT_R10G10B10A2_UNORM &&
                     swapIt->second.colorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
@@ -1704,13 +1706,14 @@ struct D3d12RenderBridge::Impl {
                 view.clearDepthOnly = liveRadius > 0.0F;
                 view.scaledSceneDepth = plan->depthTarget.width != plan->colorTarget.width ||
                     plan->depthTarget.height != plan->colorTarget.height;
-                // Classic terrain already contains native fog at the end of its view range.
-                // Fade in the depth-tested LOD surface before that fog reaches the sky colour.
-                if (view.clearDepthOnly && plan->mode == RenderMode::VanillaClassicDx12 && std::isfinite(cam.renderDistance))
-                    view.classicFogDistance = std::max(0.0F, cam.renderDistance);
-                if (view.clearDepthOnly && cam.distanceFogAtNativeEdge &&
+                view.blendLodAtVanillaEdge = cfg.blendLodAtVanillaEdge;
+                if (view.clearDepthOnly && !packInput && std::isfinite(cam.renderDistance))
+                    view.nativeTerrainDistance = std::max(0.0F, cam.renderDistance);
+                if (plan->mode == RenderMode::VanillaClassicDx12)
+                    view.classicFogDistance = view.nativeTerrainDistance;
+                if (cam.distanceFogAtNativeEdge &&
                     (plan->mode == RenderMode::VanillaDeferredHdr || plan->mode == RenderMode::ArkeL1Composite))
-                    view.shadedFogDistance = std::max(0.0F, cam.renderDistance);
+                    view.shadedFogDistance = view.nativeTerrainDistance;
                 view.depthEpsilon = 1.25F;
 
                 view.rightHanded = cam.proj[11] < 0.0F;

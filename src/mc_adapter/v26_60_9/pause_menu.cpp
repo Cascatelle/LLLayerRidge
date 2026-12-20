@@ -1,4 +1,5 @@
 #include "pause_menu.hpp"
+#include "game_language.hpp"
 
 #include "ll/api/memory/Hook.h"
 #include "ll/api/mod/NativeMod.h"
@@ -112,7 +113,7 @@ struct ControlForm {
     bool registered{}, open{}, queuedAny{}, radiusValid{true}, openedByHotkey{};
     std::optional<bool> lastVisibility;
 
-    const char* tr(const char* zh, const char* en) const { return draft.english ? en : zh; }
+    static const char* tr(const char* zh, const char* en) { return usesEnglish() ? en : zh; }
     const char* onOff(bool value) const { return value ? tr("开", "On") : tr("关", "Off"); }
     bool available() const { return registered && callbacks.read && (callbacks.submit || callbacks.submitDebug); }
     bool active(Section target) const { return available() && open && section == target; }
@@ -308,7 +309,7 @@ struct ControlForm {
         if (!snapshot || !snapshot->generationEpoch || snapshot->progress.state != GenerationState::Running) return {};
         const auto secs = snapshot->progress.etaSeconds();
         if (!secs) return tr("预计剩余：估算中", "ETA: estimating");
-        return draft.english ? std::format("ETA: ~{}m {}s", *secs / 60, *secs % 60) :
+        return usesEnglish() ? std::format("ETA: ~{}m {}s", *secs / 60, *secs % 60) :
                                std::format("预计剩余：约 {} 分 {} 秒", *secs / 60, *secs % 60);
     }
 
@@ -317,7 +318,7 @@ struct ControlForm {
         const auto& snapshot = generationRead();
         if (!snapshot || snapshot->cache.state == lod_engine::CacheState::NoSession) return {};
         const auto& c = snapshot->cache;
-        if (counts) return draft.english ? std::format("Dimension: {} leaves / {} nodes", c.leaves, c.nodes) :
+        if (counts) return usesEnglish() ? std::format("Dimension: {} leaves / {} nodes", c.leaves, c.nodes) :
                                           std::format("当前维度：{} 个叶节点 / 共 {} 个节点", c.leaves, c.nodes);
         return std::string(tr("世界节点库：", "World node file: ")) + std::format("{:.1f} MiB", c.fileBytes / 1048576.0);
     }
@@ -412,7 +413,8 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
             if (state->lastVisibility != visible) {
                 state->lastVisibility = visible;
                 if (auto mod = ll::mod::NativeMod::current()) {
-                    mod->getLogger().info("3LR 暂停 UI 绑定已读取：#3lr_debug_open={}", visible);
+                    mod->getLogger().info("{}", std::vformat(ControlForm::tr("3LR 暂停设置可见：{}",
+                        "3LR pause settings visible: {}"), std::make_format_args(visible)));
                 }
             }
             return visible;
@@ -487,6 +489,8 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
         button("button.3lr_generation_start", [state] { state->submitGeneration(PauseMenuAction::Generate); return refresh(); });
         button("button.3lr_generation_stop", [state] { state->submitGeneration(PauseMenuAction::Stop); return refresh(); });
         label("#3lr_debug_status", [state] { return state->status(); });
+        label("#3lr_settings_title", [] { return ControlForm::tr("3LR 远景设置", "3LR Settings"); });
+        label("#3lr_debug_close", [] { return ControlForm::tr("返回", "Back"); });
         label("#3lr_debug_apply", [state] { return state->tr("应用", "Apply"); });
         const auto lodToggle = [&button, state](const char* action, bool PanelSettings::*member) {
             button(action, [state, member] {
@@ -553,7 +557,7 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
             std::array{Choice{"1","1"}, Choice{"2","2"}, Choice{"3","3"}, Choice{"4","4"}},
             [](auto& f) { return f.draft.meshWorkers - 1; },
             [](auto& f, auto i) { f.draft.meshWorkers = unsigned(i + 1); });
-        choice(quality, "fog", {"雾气范围", "Fog range"},
+        choice(quality, "fog", {"远景雾气范围", "LOD fog range"},
             std::array{Choice{"近","Near"}, Choice{"标准","Standard"}, Choice{"远","Far"}, Choice{"极远","Very far"}},
             [indexOf](auto& f) { return indexOf(fogLevels, ThresholdPair{f.draft.fogStart, f.draft.fogEnd}); },
             [](auto& f, auto i) { f.draft.fogStart = fogLevels[i].first; f.draft.fogEnd = fogLevels[i].second; });
@@ -591,10 +595,18 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
                        Choice{"0.70","0.70"}, Choice{"0.80","0.80"}, Choice{"0.90","0.90"}, Choice{"1.00","1.00"}},
             [indexOf, brightness](auto& f) { return indexOf(brightness, f.draft.hdrRadianceScale); },
             [brightness](auto& f, auto i) { f.draft.hdrRadianceScale = brightness[i]; });
-        choice(quality, "language", {"面板语言","Language"},
-            std::array{Choice{"简体中文","简体中文"}, Choice{"English","English"}},
-            [](auto& f) { return unsigned(f.draft.english); },
-            [](auto& f, auto i) { f.draft.english = i != 0; });
+        choice(quality, "vanilla_fog", {"隐藏原版距离雾", "Hide vanilla distance fog"},
+            std::array{Choice{"关闭", "Off"}, Choice{"开启", "On"}},
+            [](auto& f) { return unsigned(f.draft.hideVanillaDistanceFog); },
+            [](auto& f, auto i) { f.draft.hideVanillaDistanceFog = i != 0; });
+        choice(quality, "edge_blend", {"原版边缘混合", "Vanilla edge blending"},
+            std::array{Choice{"关闭", "Off"}, Choice{"开启", "On"}},
+            [](auto& f) { return unsigned(f.draft.blendLodAtVanillaEdge); },
+            [](auto& f, auto i) { f.draft.blendLodAtVanillaEdge = i != 0; });
+        choice(quality, "language", {"界面语言", "Language"},
+            std::array{Choice{"自动", "Auto"}, Choice{"英语", "English"}, Choice{"简体中文", "Simplified Chinese"}},
+            [](auto& f) { return unsigned(f.draft.language); },
+            [](auto& f, auto i) { f.draft.language = Language(i); });
         const auto hudStep = [state](std::size_t step) {
             if (state->active(Section::Display) && callbacks.submit) {
                 state->draft.loadingHudPosition = hudPositions[(state->hudIndex() + step) % hudPositions.size()].position;
@@ -640,7 +652,7 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
             state->show();
             if (state->open) return refresh();
             if (auto mod = ll::mod::NativeMod::current()) {
-                mod->getLogger().warn("3LR 暂停 UI：设置快照不可用，保留原版暂停菜单");
+                mod->getLogger().warn("{}", ControlForm::tr("3LR 暂停设置当前不可用", "3LR pause settings are currently unavailable"));
             }
             return ::ui::ViewRequest::None;
         });
@@ -672,7 +684,7 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
     } catch (std::exception const&) {
         // 原版暂停菜单仍可使用；本页绑定保持隐藏。
         if (auto mod = ll::mod::NativeMod::current()) {
-            mod->getLogger().warn("3LR 暂停 UI：原版控制器已创建，但注册绑定失败");
+            mod->getLogger().warn("{}", ControlForm::tr("无法注册 3LR 暂停设置绑定", "Could not register 3LR pause settings bindings"));
         }
     }
     return result;
@@ -721,7 +733,8 @@ bool installPauseMenu(PauseMenuCallbacks next) {
         initHooked = result == 0;
         if (!initHooked) {
             if (auto mod = ll::mod::NativeMod::current()) {
-                mod->getLogger().warn("3LR 暂停 UI：当前运行时无法挂接原版暂停控制器（错误 {}）；保留原版暂停菜单", result);
+                mod->getLogger().warn("{}", std::vformat(ControlForm::tr("无法连接 3LR 暂停控制器（错误 {}）",
+                    "Could not attach the 3LR pause controller (error {})"), std::make_format_args(result)));
             }
             return false;
         }

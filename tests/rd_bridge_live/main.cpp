@@ -17,6 +17,7 @@
 #include "rd_bridge/live/v2_transfer_queue.hpp"
 
 #include "mc_adapter/v26_60_9/client_config.hpp"
+#include "mc_adapter/v26_60_9/native_distance_fog.hpp"
 #include "mc_adapter/v26_60_9/hud_diagnostics.hpp"
 #include <nlohmann/json.hpp>
 #include <fstream>
@@ -973,6 +974,19 @@ void testGpuRhWindingAndOcclusion(UINT& nextAdapter) {
             if (nativeRange == 235) require(edge > occluderRed && edge < sky, "Classic SRV did not blend in the fog band");
             if (nativeRange == 100) require(edge > 120, "Classic SRV left a fogged facade uncovered");
         }
+
+        check(gpu.alloc->Reset(), "Reset Classic clear-only SRV allocator");
+        check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset Classic clear-only SRV list");
+        gpu.list->ClearRenderTargetView(att.rtv, clrColor.Color, 0, nullptr);
+        liveView.blendLodAtVanillaEdge = false;
+        att.submissionFence = gpu.nextFence + 1;
+        renderer.recordLodPass(gpu.list.Get(), liveView, att);
+        gpu.runAndWait();
+        renderer.collectCompleted(att.submissionFence);
+        const auto clearOnly = readbackRgba(gpu, colorTex.Get(), W, H, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        require(clearOnly[4 * ((5 * H / 8) * W + 3 * W / 8)] == hostRgba[0] &&
+                clearOnly[4 * ((H / 2) * W + 5 * W / 8)] > 120,
+                "Disabling edge blending must preserve occupied depth and still fill visible LOD");
 
         check(gpu.alloc->Reset(), "Reset");
         check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset");
@@ -3015,7 +3029,8 @@ void testV2B1B2B3() {
             const auto fgWrites = runMsaaCase(fgDsv, occupiedDepth, false);
             require(fgWrites == 0 && skyFilled == 41899,
                     "Classic MSAA sky remainder must fill sky but preserve the last occupied D24 step");
-            vM.classicFogDistance = 0.0F; // 无有效原版视距时回退到只补天空样本。
+            vM.classicFogDistance = 16.0F;
+            vM.blendLodAtVanillaEdge = false;
             const auto liveSkyFilled = runMsaaCase(skyDsv, 1.0F, false);
             const auto liveFgWrites = runMsaaCase(fgDsv, occupiedDepth, false);
             require(liveFgWrites == 0 && liveSkyFilled == skyFilled,
@@ -3726,19 +3741,27 @@ void testPanelQualitySettings() {
     require(initial.quality == defaults.quality && initial.leavesMode == LeavesMode::Follow &&
             qualityPreset(initial) == QualityPreset::Custom, "Legacy custom thresholds must survive migration");
     auto draft = initial;
-    draft.english = true;
-    // An external edit between opening the panel and applying a language-only draft must survive.
-    saveLodSettings(path, {{"lodFogStart", 345}});
+    require(initial.language == Language::Auto && initial.hideVanillaDistanceFog && !initial.blendLodAtVanillaEdge,
+            "Default to game language, hidden vanilla distance fog and protected native depth");
+    draft.language = Language::English;
+    draft.hideVanillaDistanceFog = false;
+    draft.blendLodAtVanillaEdge = true;
+    saveLodSettings(path, {{"lodFogStart", 345}, {"panelLanguage", "zh-CN"}});
+    require(loadConfig(path).language == Language::Auto, "A legacy panel language must not override the game");
     auto delta = panelChanges(initial, draft);
-    require(delta == nlohmann::json{{"panelLanguage","en-US"}}, "Only the edited language belongs in the patch");
+    require(delta == nlohmann::json{{"uiLanguage", "en-US"}, {"hideVanillaDistanceFog", false},
+                                     {"blendLodAtVanillaEdge", true}},
+            "Only edited options belong in the patch");
     saveLodSettings(path, delta);
     const auto reopened = loadConfig(path, true);
-    require(reopened.panelEnglish && reopened.lodFogStart == 345 && reopened.lodSubdividePxSq == 7.25F &&
+    require(reopened.language == Language::English && !reopened.hideVanillaDistanceFog &&
+            bridgeSettings(reopened).blendLodAtVanillaEdge && reopened.lodFogStart == 345 && reopened.lodSubdividePxSq == 7.25F &&
             reopened.lodCoarsenPxSq == 3.5F && reopened.lodFogEnd == 4321, "Apply must preserve custom values");
     for (auto preset : {QualityPreset::Low, QualityPreset::Balanced, QualityPreset::High, QualityPreset::Ultra}) {
         draft = panelSettings(reopened);
         applyPreset(draft, preset);
-        require(qualityPreset(draft) == preset && draft.fogStart == 345 && draft.english,
+        require(qualityPreset(draft) == preset && draft.fogStart == 345 &&
+                draft.language == Language::English && !draft.hideVanillaDistanceFog && draft.blendLodAtVanillaEdge,
                 "Presets must preserve unrelated settings");
         // Use the current file as baseline on each independent edit.
         saveLodSettings(path, panelChanges(panelSettings(loadConfig(path, true)), draft));
@@ -3790,14 +3813,40 @@ void testPanelQualitySettings() {
     auto hudConfig = loadConfig(path, true);
     require(hudConfig.hudDetails && !hudConfig.hudMemory && hudConfig.hudSlowRefresh,
             "Debug HUD settings did not survive reload");
-    hudConfig.panelEnglish = true;
+    updateGameLanguage("zh_CN");
+    require(!usesEnglish(Language::Auto) && usesEnglish(hudConfig.language),
+            "The explicit English choice must override Chinese Minecraft");
+    saveLodSettings(path, {{"uiLanguage", "zh-CN"}});
+    updateGameLanguage("en_GB");
+    require(usesEnglish(Language::Auto) && !usesEnglish(loadConfig(path, true).language),
+            "The explicit Chinese choice must override English Minecraft");
+    require(saved.at("blendLodAtVanillaEdge") == true && saved.at("hideVanillaDistanceFog") == false,
+            "Fog removal and edge blending must stay independent");
+    require(fogBeyondNativeView({40.0F, 65.0F}, 80.0F) == NativeFogRange{80.0F, 85.0F} &&
+            fogBeyondNativeView({0.3F, 0.75F}, 1.0F) == NativeFogRange{1.0F, 1.0625F} &&
+            !fogBeyondNativeView({80.0F, 84.0F}, 80.0F),
+            "Extend world or relative fog to the view boundary and respect already clear ranges");
+    const std::array<float, 16> wideInverseProjection{
+        2, 0, 0, 0,
+        0, 1.5F, 0, 0,
+        0, 0, 0, -9.99F,
+        0, 0, -1, 10
+    };
+    const float drawLimit = nativeFogDrawLimit(80.0F, wideInverseProjection);
+    require(drawLimit > 260.0F && drawLimit < 280.0F &&
+            nativeFogDrawLimit(80.0F, {}) == 576.0F &&
+            nativeFogDrawLimit(0.0F, wideInverseProjection) == 0.0F,
+            "Protect the wide view corners and handle missing projection safely");
+    const auto shaderFog = fogBeyondNativeView({0.8F, 1.0F}, drawLimit / 80.0F);
+    require(shaderFog && shaderFog->start > 3.25F && shaderFog->end > shaderFog->start,
+            "Apply the same fog reach to normalized native shader values");
     horizon::mc::v26_60_9::HudMetrics metrics{.epoch = 4};
     metrics.engine.worldEpoch = 4;
     metrics.engine.queuedSnapshots = 13;
     metrics.gpu.worldEpoch = 3;
     metrics.gpu.submissionFence = 1;
     metrics.gpu.gpuTotalMs = 4.5;
-    const auto detail = horizon::mc::v26_60_9::formatHudDetails(hudConfig, metrics);
+    const auto detail = horizon::mc::v26_60_9::formatHudDetails(hudConfig, metrics, usesEnglish(hudConfig.language));
     require(detail->find("Queued 13") != std::string::npos && detail->find("GPU timings: unavailable") != std::string::npos &&
             detail->find("4.50") == std::string::npos, "HUD must hide stale GPU frame timing");
     saveLodSettings(path, {{"uploadBudgetMode","invalid"}});
