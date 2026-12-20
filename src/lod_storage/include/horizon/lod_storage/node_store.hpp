@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <map>
 #include <memory>
+#include <unordered_map>
 
 namespace horizon::lod_storage {
 
@@ -41,7 +42,7 @@ class NodeStore {
         };
         ReadBatch() = default;
         std::shared_ptr<DecodedCache> cache_;
-        std::map<NodeKey, Entry> entries_;
+        std::unordered_map<NodeKey, Entry, lod::v2::NodeKeyHash> entries_;
         std::shared_ptr<std::atomic_uint64_t> decodes_;
     };
     [[nodiscard]] ReadBatch readBatch(std::span<const NodeKey> keys) const;

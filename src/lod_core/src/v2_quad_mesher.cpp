@@ -562,20 +562,66 @@ struct MeshSamples {
         if (!inferredLight[slot].empty()) sample.blockLight=std::max(sample.blockLight,inferredLight[slot][i]);
         return sample;
     }
-    std::vector<SampledVoxel> litCenter;
-    void finishLighting() {
-        if (inferredLight[0].empty()) return;
-        litCenter.reserve(kNodeVoxelCount);
-        for (unsigned i = 0; i < kNodeVoxelCount; ++i) litCenter.push_back(lit(rawCenter(i),0,i));
+    std::uint8_t centerBlockLight(unsigned i, std::uint8_t base) const noexcept {
+        return inferredLight[0].empty() ? base : std::max(base, inferredLight[0][i]);
     }
-    const SampledVoxel& operator[](unsigned i) const { return litCenter.empty() ? rawCenter(i) : litCenter[i]; }
+    const SampledVoxel& operator[](unsigned i) const { return rawCenter(i); }
 };
+
+// 34x34x34 padded L1-friendly bitflag grid for O(1) AO & water-column lookups.
+// bit 0: mainOpaqueFull, bit 1: foliage, bit 2: water (mainWater || hasExtraWater).
+constexpr unsigned kPaddedSize = kNodeSize + 2U;
+constexpr unsigned kPaddedCount = kPaddedSize * kPaddedSize * kPaddedSize;
+inline unsigned paddedIndex(int x, int y, int z) noexcept {
+    return static_cast<unsigned>(x + 1) + kPaddedSize * (static_cast<unsigned>(z + 1) + kPaddedSize * static_cast<unsigned>(y + 1));
+}
+
+inline std::uint8_t voxelBitflags(const SampledVoxel& s) noexcept {
+    return static_cast<std::uint8_t>((s.mainOpaqueFull ? 1U : 0U) |
+                                     (s.foliage ? 2U : 0U) |
+                                     ((s.mainWater || s.hasExtraWater) ? 4U : 0U));
+}
+
+void buildPaddedFlags(const VoxelNodeView& node, const MeshSamples& center, std::array<std::uint8_t, kPaddedCount>& grid) {
+    grid.fill(0);
+    // Interior 32x32x32
+    for (int y = 0; y < 32; ++y) {
+        const unsigned yBase = static_cast<unsigned>(y + 1) * kPaddedSize * kPaddedSize;
+        for (int z = 0; z < 32; ++z) {
+            const unsigned rowDst = yBase + static_cast<unsigned>(z + 1) * kPaddedSize + 1U;
+            const unsigned rowSrc = voxelIndex(0, y, z);
+            for (int x = 0; x < 32; ++x) {
+                grid[rowDst + static_cast<unsigned>(x)] = voxelBitflags(center.rawCenter(rowSrc + static_cast<unsigned>(x)));
+            }
+        }
+    }
+    // 6 face halos (32x32 each; edge/corner strips stay 0 = KnownAir matching sampleAt).
+    for (unsigned face = 0; face < 6; ++face) {
+        if (node.neighborState[face] != BoundaryState::Occupied || node.neighbors[face] == nullptr) continue;
+        const int axis = kFaceAxis[face];
+        const int dstCoord = kFacePositive[face] ? 32 : -1;
+        const int srcCoord = kFacePositive[face] ? 0 : 31;
+        for (int b = 0; b < 32; ++b) {
+            for (int a = 0; a < 32; ++a) {
+                int dp[3]{};
+                int sp[3]{};
+                dp[axis] = dstCoord;
+                sp[axis] = srcCoord;
+                dp[(axis + 1) % 3] = sp[(axis + 1) % 3] = a;
+                dp[(axis + 2) % 3] = sp[(axis + 2) % 3] = b;
+                const auto s = center.rawNeighbor(face, voxelIndex(sp[0], sp[1], sp[2]));
+                grid[paddedIndex(dp[0], dp[1], dp[2])] = voxelBitflags(s);
+            }
+        }
+    }
+}
 
 SampledVoxel sampleAt(const VoxelNodeView& node, int x, int y, int z, const MeshSamples& center) {
     if (x >= 0 && x < static_cast<int>(kNodeSize) &&
         y >= 0 && y < static_cast<int>(kNodeSize) &&
         z >= 0 && z < static_cast<int>(kNodeSize)) {
-        return center[voxelIndex(x,y,z)];
+        const auto i = voxelIndex(x, y, z);
+        return center.lit(center.rawCenter(i), 0, i);
     }
     // Single-axis neighbor lookup across the 6 node boundaries.
     const int ox = (x < 0) ? -1 : (x >= static_cast<int>(kNodeSize) ? 1 : 0);
@@ -640,7 +686,7 @@ void emitConnections(const VoxelNodeView& node, const MeshSamples& center, const
             UnpackedQuad q{};
             q.x=x; q.y=y; q.z=z; q.face=static_cast<FaceDir>(f); q.styleId=style;
             q.skyLight=std::max(cur.skyLight,neighbors[f].skyLight);
-            q.blockLight=std::max(cur.blockLight,neighbors[f].blockLight);
+            q.blockLight=std::max(center.centerBlockLight(voxelIndex(x,y,z), cur.blockLight), neighbors[f].blockLight);
             quads.push_back(packQuad(q));
         }
     };
@@ -706,20 +752,19 @@ std::array<std::uint8_t,4> cornerOcclusion(const Solid& solid) {
     };
 }
 
-std::array<std::uint8_t, 4> computeFaceAo(const VoxelNodeView& node, int x, int y, int z,
-                                          std::size_t face, const MeshSamples& center, bool foliage) {
+std::array<std::uint8_t, 4> computeFaceAo(int x, int y, int z, std::size_t face,
+                                          const std::array<std::uint8_t, kPaddedCount>& flagsGrid, bool foliage) noexcept {
     const auto& n = kFaceNormal[face];
     const auto& u = kFaceU[face];
     const auto& v = kFaceV[face];
     const int fx = x + n[0];
     const int fy = y + n[1];
     const int fz = z + n[2];
-    const auto solid = [&](int du, int dv) {
-        const auto s = sampleAt(node,
-                                fx + du * u[0] + dv * v[0],
-                                fy + du * u[1] + dv * v[1],
-                                fz + du * u[2] + dv * v[2], center);
-        return s.mainOpaqueFull || (foliage && s.foliage);
+    const std::uint8_t mask = foliage ? 3U : 1U;
+    const auto solid = [&](int du, int dv) noexcept {
+        return (flagsGrid[paddedIndex(fx + du * u[0] + dv * v[0],
+                                      fy + du * u[1] + dv * v[1],
+                                      fz + du * u[2] + dv * v[2])] & mask) != 0U;
     };
     return cornerOcclusion(solid);
 }
@@ -1199,7 +1244,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
 
     MeshSamples center(node, colors, styles);
     center.restoreLight();
-    center.finishLighting();
+    thread_local std::array<std::uint8_t, kPaddedCount> flagsGrid;
     std::map<std::tuple<const BlockModel*,std::uint8_t,std::uint8_t>,CompiledModel> modelDraws;
     std::unordered_map<unsigned,unsigned> stairMasks;
     auto stairMask = [&](int x, int y, int z, unsigned shape) {
@@ -1228,6 +1273,9 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
         return mesh;
     }
 
+    // Build L1-friendly 34x34x34 bitflag grid once for fast AO & water-column queries.
+    buildPaddedFlags(node, center, flagsGrid);
+
     std::array<int, 3> lo{0, 0, 0}, hi{32, 32, 32};
     if (!std::ranges::all_of(center.classified[0], occupied)) {
         lo = {32, 32, 32};
@@ -1245,11 +1293,15 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
     // Adjacent top faces evaluate their shared world-space corners with the same footprint.
     enum TintSource { Water, Grass, Foliage };
     constexpr std::array tintMaterials{"minecraft:water", "minecraft:short_grass", "minecraft:oak_leaves"};
-    std::array<std::map<std::string_view,std::array<float,3>>,3> biomeTints;
+    std::array<std::unordered_map<std::string_view,std::array<float,3>>,3> biomeTints;
     // Corner and 3x3 cell footprints have different origins, and therefore separate cache keys.
-    std::map<std::array<int,5>,std::uint32_t> sampledTints;
+    std::unordered_map<std::uint32_t,std::uint32_t> sampledTints;
     const auto averageTint = [&](TintSource source, bool corner, int x, int y, int z, std::uint32_t fallback) {
-        const std::array<int,5> key{source,corner,x,y,z};
+        const std::uint32_t key = (static_cast<std::uint32_t>(source) << 20U) |
+                                  (static_cast<std::uint32_t>(corner) << 19U) |
+                                  (static_cast<std::uint32_t>(x + 1) << 12U) |
+                                  (static_cast<std::uint32_t>(y + 1) << 6U) |
+                                  static_cast<std::uint32_t>(z + 1);
         if (auto it = sampledTints.find(key); it != sampledTints.end()) return it->second;
         std::array<float,3> sum{};
         unsigned count = 0;
@@ -1347,8 +1399,12 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
         int cells = 1;
         const int scale = 1 << node.key.lod;
         for (int iy = y - 1; iy >= -32 && cells * scale < 255; --iy) {
-            const auto below = sampleAt(node, x, iy, z, center);
-            if (!below.mainWater && !below.hasExtraWater) break;
+            if (iy >= -1) {
+                if ((flagsGrid[paddedIndex(x, iy, z)] & 4U) == 0U) break;
+            } else {
+                const auto below = sampleAt(node, x, iy, z, center);
+                if (!below.mainWater && !below.hasExtraWater) break;
+            }
             ++cells;
         }
         constexpr std::array depths{1,2,3,4,6,8,12,16,24,32,48,64,96,128,192,255};
@@ -1377,15 +1433,17 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                     pos[vAxis] = v;
                     const int x = pos[0], y = pos[1], z = pos[2];
 
-                    const auto& cur = center[voxelIndex(x,y,z)];
+                    const auto curIdx = voxelIndex(x, y, z);
+                    const auto& cur = center[curIdx];
                     if (cur.boundary != BoundaryState::Occupied) continue;
+                    const auto curBlockLight = center.centerBlockLight(curIdx, cur.blockLight);
 
                     const bool plant = cur.mainPlant && !cur.model;
                     if (cur.model && f == 0) {
                         auto [it, inserted] = modelDraws.try_emplace(std::tuple{cur.model,cur.emission,cur.modelMaterial});
                         if (inserted) it->second = compileModel(*cur.model,styles,cur.emission,cur.modelMaterial);
                         UnpackedQuad q{};
-                        q.x=x; q.y=y; q.z=z; q.skyLight=cur.skyLight; q.blockLight=cur.blockLight;
+                        q.x=x; q.y=y; q.z=z; q.skyLight=cur.skyLight; q.blockLight=curBlockLight;
                         const auto& compiled = it->second;
                         for (const auto& draw : compiled.draws) {
                             auto& channel = mesh.channels[static_cast<unsigned>(draw.channel)];
@@ -1413,7 +1471,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                         q.y = static_cast<std::uint8_t>(y);
                         q.z = static_cast<std::uint8_t>(z);
                         q.skyLight = cur.skyLight;
-                        q.blockLight = cur.blockLight;
+                        q.blockLight = curBlockLight;
                         q.styleId = shape == cur.mainShape ? cur.styleId : styles.intern(material, biome, shape, colors);
                         if (blendBiomes && (isGrassPlant(material) || isReeds(material)))
                             q.styleId = tintCell(q.styleId,Grass,x,y,z);
@@ -1433,8 +1491,10 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                     if (plant && !cur.hasExtraWater) continue;
                     const int ax=x+n[0], ay=y+n[1], az=z+n[2];
                     SampledVoxel outside;
-                    const auto& adj = (unsigned(ax)|unsigned(ay)|unsigned(az)) < kNodeSize
-                        ? center[voxelIndex(ax,ay,az)] : (outside = sampleAt(node,ax,ay,az,center));
+                    const bool adjInside = (unsigned(ax)|unsigned(ay)|unsigned(az)) < kNodeSize;
+                    const auto adjIdx = adjInside ? voxelIndex(ax,ay,az) : 0U;
+                    const auto& adj = adjInside ? center[adjIdx] : (outside = sampleAt(node,ax,ay,az,center));
+                    const auto adjBlockLight = adjInside ? center.centerBlockLight(adjIdx, adj.blockLight) : adj.blockLight;
                     const bool adjUnobserved = (adj.boundary == BoundaryState::Unsampled ||
                                                 adj.boundary == BoundaryState::NotResident);
                     const bool connected = isPaneShape(cur.mainShape) || isFenceShape(cur.mainShape);
@@ -1455,7 +1515,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                     const auto faceSky = adj.boundary == BoundaryState::KnownAir || !adj.mainOpaqueFull
                         ? std::max(cur.skyLight, adj.skyLight) : cur.skyLight;
                     const auto faceBlock = adj.boundary == BoundaryState::KnownAir || !adj.mainOpaqueFull
-                        ? std::max(cur.blockLight, adj.blockLight) : cur.blockLight;
+                        ? std::max(curBlockLight, adjBlockLight) : curBlockLight;
 
                     // 1) Main layer face emission.
                     if (cur.hasMain && !plant && !cur.model && (cur.visibleFaces & (1u << f))) {
@@ -1565,7 +1625,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                             entry.blockLight = faceBlock;
                             entry.cornerAo = (ch == MaterialChannel::Water)
                                 ? std::array<std::uint8_t, 4>{0, 0, 0, 0}
-                                : computeFaceAo(node, x, y, z, f, center, cur.foliage);
+                                : computeFaceAo(x, y, z, f, flagsGrid, cur.foliage);
                             if (matName == "minecraft:grass" || matName == "minecraft:grass_block") {
                                 if (f == 3 && blendBiomes) tintSurface(entry,Grass,x,y,z);
                                 if (f != 2 && f != 3) {
@@ -1758,20 +1818,69 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
     } else {
         const float scale = float(1u << mesh.key.lod);
         for (const auto& channel : mesh.channels) {
+            if (mesh.faceOctants == 0xFFU) break;
             for (const auto quad : channel) {
-                const auto verts = expandQuadVerticesCpu(quad, styleEntries[unpackQuad(quad).styleId], scale);
-                auto lo = verts.front().localPos, hi = lo;
-                for (const auto& vertex : verts) for (unsigned axis = 0; axis < 3; ++axis) {
-                    lo[axis] = std::min(lo[axis], vertex.localPos[axis]);
-                    hi[axis] = std::max(hi[axis], vertex.localPos[axis]);
+                const auto uq = unpackQuad(quad);
+                const auto& st = styleEntries[uq.styleId];
+                const std::uint32_t sFlags = st.channelAndFlags >> 8U;
+                std::array<float, 3> qLo{}, qHi{};
+                if ((sFlags & (kStyleFlagModelFace | kStyleFlagCrossedPlant)) != 0U) {
+                    const auto verts = expandQuadVerticesCpu(quad, st, scale);
+                    qLo = qHi = verts.front().localPos;
+                    for (const auto& vertex : verts) for (unsigned axis = 0; axis < 3; ++axis) {
+                        qLo[axis] = std::min(qLo[axis], vertex.localPos[axis]);
+                        qHi[axis] = std::max(qHi[axis], vertex.localPos[axis]);
+                    }
+                } else {
+                    const auto fIdx = static_cast<std::size_t>(uq.face);
+                    const auto& uAx = kFaceU[fIdx];
+                    std::array<float, 3> bMin{
+                        static_cast<float>(st.boxMinMax & 15U) / 16.0F,
+                        static_cast<float>((st.boxMinMax >> 4U) & 15U) / 16.0F,
+                        static_cast<float>((st.boxMinMax >> 8U) & 15U) / 16.0F,
+                    };
+                    std::array<float, 3> bMax{
+                        static_cast<float>(((st.boxMinMax >> 12U) & 15U) + 1U) / 16.0F,
+                        static_cast<float>(((st.boxMinMax >> 16U) & 15U) + 1U) / 16.0F,
+                        static_cast<float>(((st.boxMinMax >> 20U) & 15U) + 1U) / 16.0F,
+                    };
+                    if ((sFlags & kStyleFlagWater) != 0U) {
+                        if (uq.face == FaceDir::PosY && uq.aux > 0)
+                            bMax[1] = 1.0F - static_cast<float>(uq.aux) / (16.0F * scale);
+                        else
+                            bMax[1] = 1.0F - (1.0F - bMax[1]) / scale;
+                        bMax[1] -= static_cast<float>(st.channelAndFlags >> 20U) / scale;
+                    } else if ((sFlags & kStyleFlagStair) != 0U) {
+                        bMin = {0.5F * (uq.aux & 1U), 0.5F * ((uq.aux >> 2U) & 1U), 0.5F * ((uq.aux >> 1U) & 1U)};
+                        bMax = {bMin[0] + 0.5F, bMin[1] + 0.5F, bMin[2] + 0.5F};
+                    }
+                    const std::array<float, 3> base{static_cast<float>(uq.x), static_cast<float>(uq.y), static_cast<float>(uq.z)};
+                    const float wSpan = static_cast<float>(uq.width - 1U);
+                    const float hSpan = static_cast<float>(uq.height - 1U);
+                    for (unsigned axis = 0; axis < 3; ++axis) {
+                        if (static_cast<int>(axis) == kFaceAxis[fIdx]) {
+                            qLo[axis] = qHi[axis] = (base[axis] + (kFacePositive[fIdx] ? bMax[axis] : bMin[axis])) * scale;
+                        } else if (uAx[axis] != 0) {
+                            qLo[axis] = (base[axis] + bMin[axis]) * scale;
+                            qHi[axis] = (base[axis] + wSpan + bMax[axis]) * scale;
+                        } else {
+                            qLo[axis] = (base[axis] + bMin[axis]) * scale;
+                            qHi[axis] = (base[axis] + hSpan + bMax[axis]) * scale;
+                        }
+                    }
                 }
-                // 分界面上的面属于两侧，不能因换级错误撤掉。
+                const float mid = 16.0F * scale;
+                const unsigned xMask = (qLo[0] <= mid ? 1U : 0U) | (qHi[0] >= mid ? 2U : 0U);
+                const unsigned yMask = (qLo[1] <= mid ? 1U : 0U) | (qHi[1] >= mid ? 2U : 0U);
+                const unsigned zMask = (qLo[2] <= mid ? 1U : 0U) | (qHi[2] >= mid ? 2U : 0U);
                 for (unsigned oct = 0; oct < 8; ++oct) {
-                    bool overlaps = true;
-                    for (unsigned axis = 0; axis < 3; ++axis)
-                        overlaps &= (oct & (1u << axis)) ? hi[axis] >= 16 * scale : lo[axis] <= 16 * scale;
-                    if (overlaps) mesh.faceOctants |= static_cast<std::uint8_t>(1u << oct);
+                    if ((xMask & (1U << (oct & 1U))) &&
+                        (yMask & (1U << ((oct >> 1U) & 1U))) &&
+                        (zMask & (1U << ((oct >> 2U) & 1U)))) {
+                        mesh.faceOctants |= static_cast<std::uint8_t>(1U << oct);
+                    }
                 }
+                if (mesh.faceOctants == 0xFFU) break;
             }
         }
         // O(Q) counting-sort scatter into (faceBucket * 8 + octant) buckets so whole-node draws

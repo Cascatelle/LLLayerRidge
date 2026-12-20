@@ -284,15 +284,33 @@ struct MeshPageCache::Impl {
 MeshPageCache::MeshPageCache(std::filesystem::path directory, std::size_t initialMapBytes)
     : directory_(std::move(directory)), initialMapBytes_(std::max<std::size_t>(initialMapBytes,64u << 10)) {}
 
+std::atomic<std::uint64_t>& meshCacheCreateEpoch() noexcept {
+    static std::atomic<std::uint64_t> epoch{1};
+    return epoch;
+}
+
 std::shared_ptr<MeshPageCache::Impl> MeshPageCache::open(bool create) const {
-    std::lock_guard lock(mutex_);
-    if (impl_ || directory_.empty())
+    if (hasImpl_.load(std::memory_order_acquire))
         return impl_;
+    if (directory_.empty())
+        return {};
+    if (!create && missingEpoch_.load(std::memory_order_acquire) == meshCacheCreateEpoch().load(std::memory_order_acquire))
+        return {};
+    std::lock_guard lock(mutex_);
+    if (impl_)
+        return impl_;
+    const auto observedEpoch = meshCacheCreateEpoch().load(std::memory_order_acquire);
     const auto directory = std::filesystem::weakly_canonical(std::filesystem::absolute(directory_));
     const auto data = directory / "data.mdb";
     const bool exists = std::filesystem::exists(data);
-    if (!exists && !create) return {};
-    if (exists && std::filesystem::file_size(data) < 8192) return {};
+    if (!exists && !create) {
+        missingEpoch_.store(observedEpoch, std::memory_order_release);
+        return {};
+    }
+    if (exists && std::filesystem::file_size(data) < 8192) {
+        if (!create) missingEpoch_.store(observedEpoch, std::memory_order_release);
+        return {};
+    }
 
     // 同一进程共享句柄，避免重复打开 LMDB 环境释放文件锁。
     static std::mutex registryMutex;
@@ -306,7 +324,9 @@ std::shared_ptr<MeshPageCache::Impl> MeshPageCache::open(bool create) const {
             std::filesystem::create_directories(directory);
         impl_ = std::make_shared<Impl>(directory,initialMapBytes_);
         registry[directory] = impl_;
+        if (create) meshCacheCreateEpoch().fetch_add(1, std::memory_order_release);
     }
+    hasImpl_.store(true, std::memory_order_release);
     return impl_;
 }
 
@@ -354,6 +374,7 @@ bool MeshPageCache::put(const MeshPageKey& key, const NodeQuadMesh& mesh,
 bool MeshPageCache::putBatch(std::span<const Write> pages) const noexcept {
     try {
         std::vector<std::pair<Buffer,Buffer>> records;
+        records.reserve(pages.size());
         for (const auto& p : pages) {
             auto value = encode(p.key,p.mesh,p.styles,p.sources);
             if (value.empty()) return false;

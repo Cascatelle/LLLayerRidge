@@ -391,7 +391,7 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
                             grid(camera.z - radius), grid(camera.z + radius)};
     if (rootBounds_ != bounds) {
         rootBounds_ = bounds;
-        std::set<Key> roots;
+        KeySet roots;
         for (int y = bounds[2]; y <= bounds[3]; ++y)
             for (int z = bounds[4]; z <= bounds[5]; ++z)
                 for (int x = bounds[0]; x <= bounds[1]; ++x)

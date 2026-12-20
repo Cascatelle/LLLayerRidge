@@ -2,6 +2,7 @@
 
 #include "horizon/lod_core/v2_quad_mesher.hpp"
 
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -49,6 +50,8 @@ class MeshPageCache {
     std::size_t initialMapBytes_;
     mutable std::mutex mutex_;
     mutable std::shared_ptr<Impl> impl_;
+    mutable std::atomic_bool hasImpl_{false};
+    mutable std::atomic<std::uint64_t> missingEpoch_{0};
 };
 
 } // namespace horizon::lod_storage

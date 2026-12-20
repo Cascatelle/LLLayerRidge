@@ -89,7 +89,7 @@ bool VoxelStream::MeshWorkers::ready() const {
     return !results_.empty();
 }
 
-void VoxelStream::MeshWorkers::discardQueuedOutside(const std::set<Key>& roots) {
+void VoxelStream::MeshWorkers::discardQueuedOutside(const KeySet& roots) {
     std::lock_guard lock{mutex_};
     std::erase_if(jobs_, [&](const Job& job) {
         auto root = job.key;
@@ -100,7 +100,7 @@ void VoxelStream::MeshWorkers::discardQueuedOutside(const std::set<Key>& roots) 
     });
 }
 
-void VoxelStream::MeshWorkers::returnQueuedJobs(std::set<Key>& waiting) {
+void VoxelStream::MeshWorkers::returnQueuedJobs(KeySet& waiting) {
     std::lock_guard lock{mutex_};
     // 只撤回尚未被线程取走的任务；已开始的构网格和结果保持不变。
     for (const auto& job : jobs_) {

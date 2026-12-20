@@ -5,6 +5,8 @@
 #include <chrono>
 #include <map>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace horizon::lod_engine {
 
@@ -87,17 +89,18 @@ class VoxelStream {
     void offerSavedMiss(const RankingView& view, Key key);
     void rankWaiting(const Camera& camera);
     void forgetWaiting(const Candidate& candidate);
+    using KeySet = std::unordered_set<Key, lod::v2::NodeKeyHash>;
     std::unique_ptr<MeshWorkers> meshWorkers_;
-    std::set<Key> invalidatedMeshes_;
+    KeySet invalidatedMeshes_;
     std::shared_ptr<lod_storage::NodeStore> store_;
     const WorldSessionConfig& config_;
-    std::map<Key, std::size_t> resident_; ///< Key to resident bytes.
-    std::set<Key> roots_, pending_, retiring_, residentWater_;
-    std::set<Key> deferred_, absent_, corrupt_, savedSourceMisses_;
+    std::unordered_map<Key, std::size_t, lod::v2::NodeKeyHash> resident_; ///< Key to resident bytes.
+    KeySet roots_, pending_, retiring_, residentWater_;
+    KeySet deferred_, absent_, corrupt_, savedSourceMisses_;
     bool savedSourceDemand_{};
     bool absenceOverflow_{}, singleSlotRefresh_{};
     std::optional<RankingView> rankingView_;
-    std::set<Key> unranked_, requested_, committedDemand_, directLeafRequests_;
+    KeySet unranked_, requested_, committedDemand_, directLeafRequests_;
     Ranked waitingMissing_, waitingRefresh_;
     std::vector<Candidate> victimCache_;
     std::optional<Camera> victimView_;

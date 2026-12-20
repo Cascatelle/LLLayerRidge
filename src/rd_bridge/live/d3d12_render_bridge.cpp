@@ -124,6 +124,16 @@ struct GpuContext {
     HANDLE event{};
     std::array<GpuFrame, kFrameSlots> frames;
     ComPtr<ID3D12DescriptorHeap> rtv, dsv, srv;
+    UINT srvStride{};
+    struct CachedViewKey {
+        ID3D12Resource* resource{};
+        std::uint64_t identity{};
+        std::uint64_t generation{};
+        DXGI_FORMAT format{DXGI_FORMAT_UNKNOWN};
+        UINT samples{};
+        bool operator==(const CachedViewKey&) const = default;
+    };
+    CachedViewKey cachedRtv{}, cachedDsv{}, cachedDepthSrv{}, cachedSkySrv{};
     std::unique_ptr<render::LodRendererD3D12> renderer;
     std::unique_ptr<render::v2::V2GpuRenderer> v2Renderer;
     std::uint64_t lastExecuted{}, lastSignalled{}, tileGeneration{};
@@ -162,6 +172,7 @@ struct GpuContext {
         rtv = makeHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
         dsv = makeHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
         srv = makeHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2);
+        srvStride = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
     }
 
@@ -193,6 +204,12 @@ struct GpuContext {
     }
 };
 
+struct DrawFastCache {
+    const void* list{};
+    std::uint64_t generation{};
+    UINT count{};
+};
+
 enum class Timing { RecordBefore, RecordAfter, Before, After, HotBefore, HotAfter, HotVoidAfter, Factory, Execute, Present, Resize };
 
 } // namespace
@@ -205,6 +222,8 @@ struct D3d12RenderBridge::Impl {
     inline static std::mutex submissionGate;
     inline static Impl* observer{};
     inline static std::atomic<bool> tracking{};
+    inline static std::atomic<std::uint64_t> drawCacheGen{1};
+    inline static thread_local DrawFastCache tlsDraw{};
     inline static thread_local bool internal{};
     inline static thread_local unsigned factoryDepth{}, exportDepth{}, executeDepth{}, presentDepth{}, resizeDepth{};
 
@@ -256,6 +275,13 @@ struct D3d12RenderBridge::Impl {
                 }
                 if constexpr (When == Timing::RecordBefore || When == Timing::RecordAfter) {
                     if (!tracking.load(std::memory_order_relaxed) || depth) return origin(self,args...);
+                    if constexpr (std::is_same_v<decltype(Method), decltype(&ID3D12GraphicsCommandList::DrawInstanced)> ||
+                                  std::is_same_v<decltype(Method), decltype(&ID3D12GraphicsCommandList::DrawIndexedInstanced)>) {
+                        if (tlsDraw.list == self && tlsDraw.count >= 4U &&
+                            tlsDraw.generation == drawCacheGen.load(std::memory_order_relaxed)) {
+                            return origin(self, args...);
+                        }
+                    }
                     DepthScope scope(depth);
                     auto record = [&] { observeRecording(self,[&](Impl& state){ (state.*Callback)(self,args...); }); };
                     if constexpr (When == Timing::RecordBefore) { record(); return origin(self,args...); }
@@ -443,7 +469,7 @@ struct D3d12RenderBridge::Impl {
     std::atomic_bool drawPermitted{};
     std::atomic<std::size_t> uploaded{};
     enum class TerrainWork { None, Draw, Clear };
-    TerrainWork lastTerrainWork{TerrainWork::None};
+    std::atomic<TerrainWork> lastTerrainWork{TerrainWork::None};
     std::optional<RenderMode> lastMode;
     struct MatchedPath { std::int64_t epoch{}; RenderMode mode{}; };
     std::atomic<MatchedPath> matchedPath{};
@@ -745,6 +771,7 @@ struct D3d12RenderBridge::Impl {
     }
 
     const void* listKey(const void* list) const {
+        if (listAliases.empty()) return list;
         const auto found = listAliases.find(list);
         return found == listAliases.end() ? list : found->second;
     }
@@ -790,6 +817,8 @@ struct D3d12RenderBridge::Impl {
     }
 
     void reset(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator*, ID3D12PipelineState*) {
+        tlsDraw.list = nullptr;
+        drawCacheGen.fetch_add(1, std::memory_order_relaxed);
         auto& record = recording(list);
         if (&record == &untrackedList) return;
         record.timing = {};
@@ -838,12 +867,24 @@ struct D3d12RenderBridge::Impl {
         record.summary.passes.push_back(pass);
     }
 
+    static void clearPassBindings(PassSummary& pass, UINT newColorCount) noexcept {
+        for (UINT i = newColorCount; i < pass.colorCount; ++i) pass.colors[i] = {};
+        pass.colorCount = newColorCount;
+        pass.depth = {};
+        pass.hasDepthBinding = false;
+        pass.draws = 0;
+        pass.clearDepth.reset();
+        pass.camera.reset();
+    }
+
     void bind(ID3D12GraphicsCommandList* list, UINT count, const D3D12_CPU_DESCRIPTOR_HANDLE* handles,
               BOOL contiguous, const D3D12_CPU_DESCRIPTOR_HANDLE* depth) {
+        tlsDraw.list = nullptr;
         auto& record = recording(list);
         record.batchOpen = false;
-        auto& pass = record.bindings = {};
-        pass.colorCount = std::min<UINT>(count, static_cast<UINT>(pass.colors.size()));
+        auto& pass = record.bindings;
+        const UINT newCount = std::min<UINT>(count, static_cast<UINT>(pass.colors.size()));
+        clearPassBindings(pass, newCount);
         auto& step = record.rtvStep;
         if (contiguous && count > 1 && !step) {
             ComPtr<ID3D12Device> device;
@@ -862,6 +903,7 @@ struct D3d12RenderBridge::Impl {
     void clearDepth(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE handle, D3D12_CLEAR_FLAGS flags,
                     float depth, UINT8, UINT rects, const D3D12_RECT*) {
         if (!(flags & D3D12_CLEAR_FLAG_DEPTH) || rects != 0) return;
+        tlsDraw.list = nullptr;
         const auto target = attachment(dsvs, handle);
         if (!target.resource) return;
         auto& record = recording(list);
@@ -876,7 +918,11 @@ struct D3d12RenderBridge::Impl {
     void draw(ID3D12GraphicsCommandList* list, UINT count, UINT instances, UINT, UINT) {
         if (!count || !instances) return;
         auto& record = recording(list);
-        if (!record.summary.complete || (!record.bindings.colorCount && !record.bindings.hasDepthBinding)) return;
+        if (!record.summary.complete) {
+            tlsDraw = {list, drawCacheGen.load(std::memory_order_relaxed), 4U};
+            return;
+        }
+        if (!record.bindings.colorCount && !record.bindings.hasDepthBinding) return;
         if (!record.batchOpen) {
             // 每个地形批次保留自己的相机，其他深度目标不会覆盖它。
             if (record.bindings.depth.identity && !record.bindings.depth.depthReadOnly) {
@@ -884,11 +930,15 @@ struct D3d12RenderBridge::Impl {
                 record.bindings.camera = camera;
             }
             append(record, record.bindings);
-            if (!record.summary.complete) return;
+            if (!record.summary.complete) {
+                tlsDraw = {list, drawCacheGen.load(std::memory_order_relaxed), 4U};
+                return;
+            }
             record.batchOpen = true;
         }
         auto& draws = record.summary.passes.back().draws;
         if (draws != UINT_MAX) ++draws;
+        if (draws >= 4U) tlsDraw = {list, drawCacheGen.load(std::memory_order_relaxed), 4U};
     }
 
     void drawIndexed(ID3D12GraphicsCommandList* list, UINT count, UINT instances, UINT, INT, UINT) {
@@ -1144,8 +1194,9 @@ struct D3d12RenderBridge::Impl {
     }
 
     void endPass(ID3D12GraphicsCommandList4* list) {
+        tlsDraw.list = nullptr;
         auto& record = recording(list);
-        record.bindings = {};
+        clearPassBindings(record.bindings, 0);
         record.batchOpen = false;
     }
 
@@ -1418,12 +1469,19 @@ struct D3d12RenderBridge::Impl {
                 origin(queue, count, lists);
                 return;
             }
+            auto& summaries = state->submissionSummaries;
+            summaries.clear();
+            summaries.reserve(count);
             for (UINT i=0; i<count; ++i) {
                 if (auto list = state->recordings.find(state->listKey(lists[i])); list != state->recordings.end()) {
                     list->second.submitted = true;
                     list->second.lastUse = ++state->metadataUse;
+                    summaries.push_back(&list->second.summary);
+                } else {
+                    summaries.push_back(nullptr);
                 }
             }
+            drawCacheGen.fetch_add(1, std::memory_order_relaxed);
             const auto swapIt = state->swaps.find(state->mainSwap);
             if (swapIt == state->swaps.end() || swapIt->second.queue != queue) {
                 lock.unlock();
@@ -1450,13 +1508,6 @@ struct D3d12RenderBridge::Impl {
 
             swapW = swapIt->second.width;
             swapH = swapIt->second.height;
-            auto& summaries = state->submissionSummaries;
-            summaries.clear();
-            summaries.reserve(count);
-            for (UINT i = 0; i < count; ++i) {
-                const auto it = state->recordings.find(state->listKey(lists[i]));
-                summaries.push_back(it == state->recordings.end() ? nullptr : &it->second.summary);
-            }
             const SubmissionSummary sub{summaries, state->mainSwap, swapIt->second.backBuffer};
             plan = planSplice(sub, swapW, swapH, state->settings.allowLegacyComposite, state->settings.allowArkeComposite, cam.rayTraced,&state->plannerScratch);
             if (plan) {
@@ -1691,12 +1742,18 @@ struct D3d12RenderBridge::Impl {
                 if (packTranslucent) cmd->ClearRenderTargetView(packTranslucent->rtv->GetCPUDescriptorHandleForHeapStart(), empty, 0, nullptr);
                 terrainWork = TerrainWork::Clear;
             } else if (canDrawThisFrame) {
-                // Create non-owning host RTV view.
-                D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
-                rtvDesc.Format = plan->colorTarget.viewFormat;
-                rtvDesc.ViewDimension = plan->colorTarget.samples > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMS : D3D12_RTV_DIMENSION_TEXTURE2D;
+                // Create/reuse cached non-owning host RTV view.
+                auto* rtvRes = packInput ? packInput->texture.Get() : plan->colorTarget.resource;
+                const auto rtvId = packInput ? packInput->identity : plan->colorTarget.identity;
+                const GpuContext::CachedViewKey rtvKey{rtvRes, rtvId, resGen, plan->colorTarget.viewFormat, plan->colorTarget.samples};
                 const auto rtvHandle = ctx.rtv->GetCPUDescriptorHandleForHeapStart();
-                ctx.device->CreateRenderTargetView(packInput ? packInput->texture.Get() : plan->colorTarget.resource, &rtvDesc, rtvHandle);
+                if (ctx.cachedRtv != rtvKey) {
+                    D3D12_RENDER_TARGET_VIEW_DESC rtvDesc{};
+                    rtvDesc.Format = plan->colorTarget.viewFormat;
+                    rtvDesc.ViewDimension = plan->colorTarget.samples > 1 ? D3D12_RTV_DIMENSION_TEXTURE2DMS : D3D12_RTV_DIMENSION_TEXTURE2D;
+                    ctx.device->CreateRenderTargetView(rtvRes, &rtvDesc, rtvHandle);
+                    ctx.cachedRtv = rtvKey;
+                }
 
                 render::HostFrameAttachments att{};
                 att.rtv = rtvHandle;
@@ -1710,11 +1767,16 @@ struct D3d12RenderBridge::Impl {
                 D3D12_RESOURCE_STATES depthSrvStateUsed = kPixelResource;
                 const auto srvBase = ctx.srv->GetCPUDescriptorHandleForHeapStart();
                 if (plan->useHardwareDepthTest) {
-                    D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
-                    dsvDesc.Format = plan->depthTarget.viewFormat;
-                    dsvDesc.ViewDimension = plan->depthTarget.samples > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
+                    const GpuContext::CachedViewKey dsvKey{plan->depthTarget.resource, plan->depthTarget.identity, resGen,
+                                                           plan->depthTarget.viewFormat, plan->depthTarget.samples};
                     const auto dsvHandle = ctx.dsv->GetCPUDescriptorHandleForHeapStart();
-                    ctx.device->CreateDepthStencilView(plan->depthTarget.resource, &dsvDesc, dsvHandle);
+                    if (ctx.cachedDsv != dsvKey) {
+                        D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+                        dsvDesc.Format = plan->depthTarget.viewFormat;
+                        dsvDesc.ViewDimension = plan->depthTarget.samples > 1 ? D3D12_DSV_DIMENSION_TEXTURE2DMS : D3D12_DSV_DIMENSION_TEXTURE2D;
+                        ctx.device->CreateDepthStencilView(plan->depthTarget.resource, &dsvDesc, dsvHandle);
+                        ctx.cachedDsv = dsvKey;
+                    }
                     att.hostDsv = dsvHandle;
                     att.hostDsvFormat = plan->depthTarget.viewFormat;
                 } else if (!packInput && plan->depthTarget.shaderReadable && plan->depthTarget.samples == 1) {
@@ -1734,13 +1796,21 @@ struct D3d12RenderBridge::Impl {
                          plan->depthTarget.viewFormat == DXGI_FORMAT_D32_FLOAT)
                             ? DXGI_FORMAT_R32_FLOAT
                             : DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-                    makeSrv(ctx.device.Get(), plan->depthTarget.resource, depthSrvFmt, srvBase);
+                    const GpuContext::CachedViewKey depthSrvKey{plan->depthTarget.resource, plan->depthTarget.identity, resGen, depthSrvFmt, 1};
+                    if (ctx.cachedDepthSrv != depthSrvKey) {
+                        makeSrv(ctx.device.Get(), plan->depthTarget.resource, depthSrvFmt, srvBase);
+                        ctx.cachedDepthSrv = depthSrvKey;
+                    }
                     att.sceneDepthSrv = srvBase;
                     att.sceneDepthComputeReadable = wantComputeDepth;
                     if (plan->hostSkyColor) {
-                        const auto step = ctx.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                        const D3D12_CPU_DESCRIPTOR_HANDLE skySrv{srvBase.ptr + step};
-                        makeSrv(ctx.device.Get(), plan->hostSkyColor->resource, plan->hostSkyColor->viewFormat, skySrv);
+                        const D3D12_CPU_DESCRIPTOR_HANDLE skySrv{srvBase.ptr + ctx.srvStride};
+                        const GpuContext::CachedViewKey skySrvKey{plan->hostSkyColor->resource, plan->hostSkyColor->identity,
+                                                                  resGen, plan->hostSkyColor->viewFormat, 1};
+                        if (ctx.cachedSkySrv != skySrvKey) {
+                            makeSrv(ctx.device.Get(), plan->hostSkyColor->resource, plan->hostSkyColor->viewFormat, skySrv);
+                            ctx.cachedSkySrv = skySrvKey;
+                        }
                         att.hostColorSrv = skySrv;
                     }
                 }
@@ -1957,10 +2027,7 @@ struct D3d12RenderBridge::Impl {
             ctx.lastExecuted = nextFenceValue;
             if (packInput) packInput->initialized.store(true);
             if (packTranslucent) packTranslucent->initialized.store(true);
-            {
-                std::lock_guard lock(gate);
-                if (auto* state = observer) state->lastTerrainWork = terrainWork;
-            }
+            if (auto* state = observer) state->lastTerrainWork.store(terrainWork, std::memory_order_relaxed);
             InternalScope scope;
             if (auto* state = observer; state && state->gpu && state->gpu->fence) {
                 if (SUCCEEDED(queue->Signal(state->gpu->fence.Get(), nextFenceValue))) {
@@ -2180,6 +2247,7 @@ void D3d12RenderBridge::setActive(bool active) {
     {
         std::lock_guard lock(Impl::gate);
         if (state.active != (active && !state.failed)) {
+            Impl::drawCacheGen.fetch_add(1, std::memory_order_relaxed);
             for (auto& [list, record] : state.recordings) {
                 const auto stride = record.rtvStep;
                 record = {};
@@ -2439,8 +2507,8 @@ std::string D3d12RenderBridge::diagnostics() const {
     return std::format(
         "active={} failed={} mode={} terrainWork={} splices={} uploaded={} pending={} swaps={} res={} rtv={} dsv={} hooks={} errs={} devRemoved=0x{:08X} rain={:.3f} target={:.3f} saved={:.3f} sky={:.3f} ambient={:.3f} regionQueries={} regionHidden={} samples={} v2Nodes={} v2Pending={} v2Miss={} v2LiveMB={:.1f} v2Drawn={} v2SelectedLods=[{}] v2HiZCulled={} v2GpuMs={:.3f} hizMs={:.3f} cullMs={:.3f} geomMs={:.3f} compMs={:.3f} totalGpuMs={:.3f} drawnQuads=[{},{},{},{}] totalQuads={} v2UploadFence={} v2UploadBytes={} v2UploadCpuUs={} v2UploadAccepted={} v2UploadRetried={} v2DrawFence={} v2DrawEpoch={} depthCameraQpc={} latestCameraQpc={} drawEye=({:.6f},{:.6f},{:.6f}) qpcFrequency={} depthContractFence={} depthFormat={} depthViewFormat={} depthShaderReadable={} hardwareDepth={}{}",
         state.active, state.failed, modeName(state.lastMode),
-        state.lastTerrainWork == Impl::TerrainWork::Draw ? "draw" :
-            state.lastTerrainWork == Impl::TerrainWork::Clear ? "clear" : "none",
+        state.lastTerrainWork.load(std::memory_order_relaxed) == Impl::TerrainWork::Draw ? "draw" :
+            state.lastTerrainWork.load(std::memory_order_relaxed) == Impl::TerrainWork::Clear ? "clear" : "none",
         state.spliceCount, uploadedTileCount(),
         state.pendingCount, state.swaps.size(), state.resources.size(), state.rtvs.size(),
         state.dsvs.size(), state.hooks.size(), state.errors, static_cast<UINT>(removed),

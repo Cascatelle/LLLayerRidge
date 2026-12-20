@@ -34,11 +34,11 @@ struct VoxelStream::MeshWorkers {
     [[nodiscard]] bool ready() const;
     [[nodiscard]] std::size_t jobSlots() const noexcept { return capacity_ - inFlight.size() - completed.size(); }
     void collect();
-    void discardQueuedOutside(const std::set<Key>& roots);
-    void returnQueuedJobs(std::set<Key>& waiting);
+    void discardQueuedOutside(const KeySet& roots);
+    void returnQueuedJobs(KeySet& waiting);
 
-    std::set<Key> inFlight;
-    std::map<Key, Result> completed;
+    KeySet inFlight;
+    std::unordered_map<Key, Result, lod::v2::NodeKeyHash> completed;
 
 private:
     struct CacheWrite {

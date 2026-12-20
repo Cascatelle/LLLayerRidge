@@ -18,6 +18,20 @@ struct NodeKey {
     auto operator<=>(const NodeKey&) const = default;
 };
 
+struct NodeKeyHash {
+    std::size_t operator()(const NodeKey& key) const noexcept {
+        auto hash = key.worldHash;
+        for (const auto value : {static_cast<std::uint32_t>(key.dimension),
+                                 static_cast<std::uint32_t>(key.lod),
+                                 static_cast<std::uint32_t>(key.x),
+                                 static_cast<std::uint32_t>(key.y),
+                                 static_cast<std::uint32_t>(key.z)}) {
+            hash ^= value + 0x9e3779b97f4a7c15ULL + (hash << 6U) + (hash >> 2U);
+        }
+        return static_cast<std::size_t>(hash);
+    }
+};
+
 [[nodiscard]] NodeKey leafKey(std::uint64_t world, int dimension, const SubChunkSnapshot& section) noexcept;
 [[nodiscard]] NodeKey parentKey(NodeKey key);
 [[nodiscard]] unsigned octant(int x, int y, int z) noexcept;

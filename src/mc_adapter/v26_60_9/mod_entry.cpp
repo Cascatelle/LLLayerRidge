@@ -351,7 +351,9 @@ public:
                         epoch && generationEpoch_ == epoch, center, radiusChunks_.load());
                 }
                 if (sampleAvailable_ && liveEnabled_ && showLive_ && epoch && generationEpoch_ == epoch &&
-                    generationServer_ == &level && hostWork < std::chrono::milliseconds(35)) {
+                    generationServer_ == &level && hostWork < std::chrono::milliseconds(35) &&
+                    now >= nextSampleAvailable_) {
+                    nextSampleAvailable_ = now + std::chrono::milliseconds(250);
                     const ChunkPos center{generationCenterX_.load(std::memory_order_relaxed),
                                           generationCenterZ_.load(std::memory_order_relaxed)};
                     candidates = generation_.sampleAvailable(level, epoch, generationDimension_, center,
@@ -454,6 +456,7 @@ private:
     std::atomic_bool autoRepairEnabled_{};
 
     std::chrono::steady_clock::time_point nextReload_{};
+    std::chrono::steady_clock::time_point nextSampleAvailable_{};
     void applyRadius(unsigned radius) {
         if (radiusChunks_.exchange(radius) == radius || !engine_) return;
         const auto epoch = liveEpoch_.load();
