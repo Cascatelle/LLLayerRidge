@@ -86,6 +86,8 @@ rule("hlsl_dxc")
             {source = "v2_quad_render", stage = "ps", entry = "PSCutout", name = "v2_sun_cutout_ps", define = "WRITE_SUN_MASK"},
             {source = "v2_quad_render", stage = "ps", entry = "PSWater", name = "v2_sun_water_ps", define = "WRITE_SUN_MASK"},
             {source = "v2_hiz", stage = "cs", entry = "CSHiZTiles", name = "v2_hiz_copy_cs"},
+            {source = "v2_hiz", stage = "cs", entry = "CSHiZCaptureHalf", name = "v2_hiz_capture_cs"},
+            {source = "v2_hiz", stage = "cs", entry = "CSHiZFilterHalf", name = "v2_hiz_filter_cs"},
             {source = "v2_hiz", stage = "cs", entry = "CSHiZTail", name = "v2_hiz_reduce_cs"},
             {source = "v2_select_cull", stage = "cs", entry = "CSSelectAndCull", name = "v2_select_cull_cs"},
             {source = "v2_quad_render", stage = "vs", entry = "VSMain", name = "v2_quad_vs"},

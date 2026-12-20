@@ -254,8 +254,8 @@ std::optional<MeshPage> decode(const MeshPageKey& key, Bytes bytes) {
             out.push_back(quad);
         }
     }
-    // 簇区间不入盘：由已排序的四边形重建；顺序不对（旧格式）时宁可判定缓存失效。
-    if (!lod::v2::rebuildOctantClusters(mesh))
+    // 方向面桶与簇区间不入盘：由已排序的四边形重建；顺序不对（旧格式）时宁可判定缓存失效。
+    if (!lod::v2::rebuildMeshBuckets(mesh, page.styles))
         return {};
     return page;
 }

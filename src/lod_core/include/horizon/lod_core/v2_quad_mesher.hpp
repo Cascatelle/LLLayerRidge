@@ -331,10 +331,24 @@ struct NodeQuadMesh {
     bool hasUnobservedBoundary{}; // 面被邻区未知抑制，不能作为完整替代。
     std::uint8_t uncertainOctants{}; // Coarse samples or suppressed boundaries with incomplete source coverage.
     std::uint8_t faceOctants{0xff}; // 缺少几何证明时，不放行任何未知子区。
+    static constexpr std::size_t kFaceBucketCount = 7; // 0..5 = NegX..PosZ, 6 = Unculled (cutout/model/plant)
+    bool faceBucketed{};
     /// 逐簇绘制：LOD>0 页面的每个通道按"四边形最小格所在八分区"分桶并排序，
     /// octantQuadStarts[ch][o]..[o+1] 就是该簇在通道里的区间。叶页不分簇。
     std::array<std::array<std::uint32_t, 9>, kChannelCount> octantQuadStarts{};
+    /// 6 方向面桶 + 不可剔除桶 (0..6)：LOD 0 与整页绘制的 LOD>0 直接按可见面掩码剔除 ~50% 背面。
+    std::array<std::array<std::uint32_t, kFaceBucketCount + 1>, kChannelCount> faceQuadStarts{};
+    /// LOD>0 混合 (faceBucket, octant) 二级分桶：索引 [b * 8 + oct]..[+1]，兼顾局部八分区让位与方向面剔除。
+    std::array<std::array<std::uint32_t, kFaceBucketCount * 8 + 1>, kChannelCount> octantFaceQuadStarts{};
     [[nodiscard]] std::uint32_t octantQuadCount(std::size_t channel, unsigned octant) const noexcept {
+        if (faceBucketed && key.lod != 0) {
+            std::uint32_t total = 0;
+            for (std::size_t b = 0; b < kFaceBucketCount; ++b) {
+                const std::size_t idx = b * 8 + octant;
+                total += octantFaceQuadStarts[channel][idx + 1] - octantFaceQuadStarts[channel][idx];
+            }
+            return total;
+        }
         return octantQuadStarts[channel][octant + 1] - octantQuadStarts[channel][octant];
     }
     std::array<std::vector<CompactQuad>, kChannelCount> channels;
@@ -356,6 +370,8 @@ void remapQuadStyles(NodeQuadMesh& mesh, std::span<const GpuQuadStyle> localStyl
 /// Rebuilds octantQuadStarts from the stored quad order; also verifies the order is already
 /// clustered, so a page decoded from an older cache is detected instead of drawn wrongly.
 [[nodiscard]] bool rebuildOctantClusters(NodeQuadMesh& mesh);
+/// Rebuilds 6-direction face buckets (LOD 0) or (faceBucket, octant) buckets (LOD > 0) from stored quad order.
+[[nodiscard]] bool rebuildMeshBuckets(NodeQuadMesh& mesh, std::span<const GpuQuadStyle> styles);
 
 struct NodeMeshOptions {
     bool emitUnobservedBoundaries{false};

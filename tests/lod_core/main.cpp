@@ -1959,18 +1959,37 @@ void testCoarseContactFacesRestored() {
           "A coarse page must mark every octant that its own quads occupy");
     check(coarse.faceOctants != 0xff, "Local coarse geometry must not claim the whole node");
     check(fine.faceOctants == 0, "Leaf pages carry no sub-octant coverage");
-    // 逐簇绘制的前提：每个四边形恰好落在一个簇里，区间首尾相接、覆盖整个通道。
+    // 方向面分桶 + 逐簇绘制的前提：每个四边形恰好落在一个 (faceBucket, octant) 桶里，区间首尾相接、覆盖整个通道。
+    check(coarse.faceBucketed && fine.faceBucketed, "Mesher must produce face-bucketed pages");
     for (std::size_t channel = 0; channel < coarse.channels.size(); ++channel) {
-        const auto& starts = coarse.octantQuadStarts[channel];
-        check(starts[0] == 0 && starts[8] == coarse.channels[channel].size(),
-              "簇区间必须覆盖整个通道");
-        for (unsigned oct = 0; oct < 8; ++oct) {
-            check(starts[oct] <= starts[oct + 1], "簇区间必须单调");
-            for (std::uint32_t i = starts[oct]; i < starts[oct + 1]; ++i) {
-                const auto q = unpackQuad(coarse.channels[channel][i]);
-                const unsigned expected = (q.x >= 16 ? 1U : 0U) | (q.y >= 16 ? 2U : 0U) | (q.z >= 16 ? 4U : 0U);
-                check(expected == oct, "簇内四边形必须归在同一八分区");
+        const auto& faceStarts = coarse.faceQuadStarts[channel];
+        const auto& subStarts = coarse.octantFaceQuadStarts[channel];
+        check(faceStarts[0] == 0 && faceStarts[NodeQuadMesh::kFaceBucketCount] == coarse.channels[channel].size(),
+              "面桶区间必须覆盖整个通道");
+        check(subStarts[0] == 0 && subStarts[NodeQuadMesh::kFaceBucketCount * 8U] == coarse.channels[channel].size(),
+              "混合 (面桶, 簇) 区间必须覆盖整个通道");
+        for (unsigned b = 0; b < NodeQuadMesh::kFaceBucketCount; ++b) {
+            check(faceStarts[b] == subStarts[b * 8U], "面桶起点必须与该面第 0 簇对齐");
+            for (unsigned oct = 0; oct < 8; ++oct) {
+                const unsigned idx = b * 8U + oct;
+                check(subStarts[idx] <= subStarts[idx + 1], "簇区间必须单调");
+                for (std::uint32_t i = subStarts[idx]; i < subStarts[idx + 1]; ++i) {
+                    const auto q = unpackQuad(coarse.channels[channel][i]);
+                    const unsigned expectedOct = (q.x >= 16 ? 1U : 0U) | (q.y >= 16 ? 2U : 0U) | (q.z >= 16 ? 4U : 0U);
+                    check(expectedOct == oct, "簇内四边形必须归在同一八分区");
+                    if (channel != static_cast<std::size_t>(MaterialChannel::Cutout) && b < 6) {
+                        check(static_cast<unsigned>(q.face) == b, "方向面桶内四边形必须朝向一致");
+                    }
+                }
             }
+        }
+    }
+    for (std::size_t channel = 0; channel < fine.channels.size(); ++channel) {
+        const auto& faceStarts = fine.faceQuadStarts[channel];
+        check(faceStarts[0] == 0 && faceStarts[NodeQuadMesh::kFaceBucketCount] == fine.channels[channel].size(),
+              "叶页面桶区间必须覆盖整个通道");
+        for (unsigned b = 0; b < NodeQuadMesh::kFaceBucketCount; ++b) {
+            check(faceStarts[b] <= faceStarts[b + 1], "叶页面桶区间必须单调");
         }
     }
     std::uint64_t leafQuads = 0;

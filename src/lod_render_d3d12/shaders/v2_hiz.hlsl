@@ -8,7 +8,9 @@ cbuffer HiZConstants : register(b0) {
 };
 
 Texture2D<float> srcDepth : register(t0);
+Texture2D<float2> srcHalfMinMax : register(t1);
 RWTexture2D<float> pyramid[14] : register(u0);
+RWTexture2D<float2> dstHalfMinMax : register(u14);
 groupshared float tile[256];
 
 float farthest(float a, float b) { return reverseZ ? min(a,b) : max(a,b); }
@@ -20,19 +22,19 @@ float source(uint2 p) {
     return d > maxHistoryDepth ? 0.0 : d;
 }
 
-// A group owns a 32x32 source footprint and all five of its first reductions.
-[numthreads(16,16,1)]
-void CSHiZTiles(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex) {
-    uint2 xy = group.xy * 16u + local.xy;
-    uint2 p = xy * 2u;
-    float value = farthest(farthest(source(p), source(p + uint2(1,0))),
-                           farthest(source(p + uint2(0,1)), source(p + 1u)));
+float sourceRaw(uint2 p) {
+    p = min(p, srcSize - 1u);
+    if (flipY) p.y = srcSize.y - 1u - p.y;
+    return srcDepth.Load(int3(p, 0));
+}
+
+void reduceTileMips(uint2 xy, uint2 localXy, uint lane, float value) {
     if (all(xy < baseSize)) pyramid[0][xy] = value;
     tile[lane] = value;
     [unroll] for (uint m = 1u; m <= 4u; ++m) {
         GroupMemoryBarrierWithGroupSync();
         uint step = 1u << (m - 1u);
-        if (all((local.xy & (2u * step - 1u)) == 0u)) {
+        if (all((localXy & (2u * step - 1u)) == 0u)) {
             value = farthest(farthest(tile[lane], tile[lane + step]),
                              farthest(tile[lane + 16u*step], tile[lane + 17u*step]));
             tile[lane] = value;
@@ -40,6 +42,41 @@ void CSHiZTiles(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint l
             if (m < mipCount && all(dest < max(1u, baseSize >> m))) pyramid[m][dest] = value;
         }
     }
+}
+
+// A group owns a 32x32 source footprint and all five of its first reductions.
+[numthreads(16,16,1)]
+void CSHiZTiles(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+    uint2 xy = group.xy * 16u + local.xy;
+    uint2 p = xy * 2u;
+    float value = farthest(farthest(source(p), source(p + uint2(1,0))),
+                           farthest(source(p + uint2(0,1)), source(p + 1u)));
+    reduceTileMips(xy, local.xy, lane, value);
+}
+
+// Captures opaque Reverse-Z depth directly into half-res (min, max) history AND builds mips 0..4
+// in a single pass, eliminating the full-resolution D32 opaqueHistory CopyResource.
+[numthreads(16,16,1)]
+void CSHiZCaptureHalf(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+    uint2 xy = group.xy * 16u + local.xy;
+    uint2 p = xy * 2u;
+    float d00 = sourceRaw(p);
+    float d10 = sourceRaw(p + uint2(1,0));
+    float d01 = sourceRaw(p + uint2(0,1));
+    float d11 = sourceRaw(p + 1u);
+    float minD = min(min(d00, d10), min(d01, d11));
+    float maxD = max(max(d00, d10), max(d01, d11));
+    if (all(xy < baseSize)) dstHalfMinMax[xy] = float2(minD, maxD);
+    reduceTileMips(xy, local.xy, lane, minD);
+}
+
+// Re-filters half-res opaque history (min, max) with motion maxHistoryDepth (bit-exact to full-res clamp).
+[numthreads(16,16,1)]
+void CSHiZFilterHalf(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex) {
+    uint2 xy = group.xy * 16u + local.xy;
+    float2 mm = srcHalfMinMax.Load(int3(min(xy, baseSize - 1u), 0));
+    float value = mm.y > maxHistoryDepth ? 0.0 : mm.x;
+    reduceTileMips(xy, local.xy, lane, value);
 }
 
 // Each remaining texel independently reduces its footprint in mip 4. No inter-group

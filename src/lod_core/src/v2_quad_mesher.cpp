@@ -917,10 +917,25 @@ unsigned clusterOfQuad(CompactQuad quad) noexcept {
     const auto q = unpackQuad(quad);
     return (q.x >= 16 ? 1U : 0U) | (q.y >= 16 ? 2U : 0U) | (q.z >= 16 ? 4U : 0U);
 }
+
+unsigned faceBucketOfQuad(std::size_t channel, CompactQuad quad, std::span<const GpuQuadStyle> styles) noexcept {
+    // Cutout is rendered two-sided (D3D12_CULL_MODE_NONE); never directionally face-cull it.
+    if (channel == static_cast<std::size_t>(MaterialChannel::Cutout)) return 6U;
+    const std::uint32_t styleId = (quad.hi >> 4U) & 0xFFFFU;
+    if (styleId < styles.size()) {
+        const std::uint32_t flags = styles[styleId].channelAndFlags >> 8U;
+        if ((flags & (kStyleFlagModelFace | kStyleFlagCrossedPlant)) != 0U) return 6U;
+    }
+    const unsigned face = (quad.lo >> 25U) & 7U;
+    return face < 6U ? face : 6U;
+}
 } // namespace
 
 bool rebuildOctantClusters(NodeQuadMesh& mesh) {
     mesh.octantQuadStarts = {};
+    mesh.faceQuadStarts = {};
+    mesh.octantFaceQuadStarts = {};
+    mesh.faceBucketed = false;
     if (mesh.key.lod == 0) return true;
     for (std::size_t channel = 0; channel < mesh.channels.size(); ++channel) {
         auto& starts = mesh.octantQuadStarts[channel];
@@ -934,6 +949,66 @@ bool rebuildOctantClusters(NodeQuadMesh& mesh) {
         }
         starts[8] = static_cast<std::uint32_t>(quads.size());
         if (index != quads.size()) return false;
+    }
+    return true;
+}
+
+bool rebuildMeshBuckets(NodeQuadMesh& mesh, std::span<const GpuQuadStyle> styles) {
+    mesh.octantQuadStarts = {};
+    mesh.faceQuadStarts = {};
+    mesh.octantFaceQuadStarts = {};
+    mesh.faceBucketed = true;
+    if (mesh.key.lod == 0) {
+        for (std::size_t channel = 0; channel < mesh.channels.size(); ++channel) {
+            auto& starts = mesh.faceQuadStarts[channel];
+            const auto& quads = mesh.channels[channel];
+            std::size_t index = 0;
+            for (unsigned b = 0; b < NodeQuadMesh::kFaceBucketCount; ++b) {
+                starts[b] = static_cast<std::uint32_t>(index);
+                while (index < quads.size() && faceBucketOfQuad(channel, quads[index], styles) == b) ++index;
+                if (index < quads.size() && faceBucketOfQuad(channel, quads[index], styles) < b) {
+                    mesh.faceBucketed = false;
+                    return false;
+                }
+            }
+            starts[NodeQuadMesh::kFaceBucketCount] = static_cast<std::uint32_t>(quads.size());
+            if (index != quads.size()) {
+                mesh.faceBucketed = false;
+                return false;
+            }
+        }
+        return true;
+    }
+    for (std::size_t channel = 0; channel < mesh.channels.size(); ++channel) {
+        auto& subStarts = mesh.octantFaceQuadStarts[channel];
+        auto& faceStarts = mesh.faceQuadStarts[channel];
+        const auto& quads = mesh.channels[channel];
+        std::size_t index = 0;
+        for (unsigned b = 0; b < NodeQuadMesh::kFaceBucketCount; ++b) {
+            faceStarts[b] = static_cast<std::uint32_t>(index);
+            for (unsigned oct = 0; oct < 8; ++oct) {
+                const unsigned key = b * 8U + oct;
+                subStarts[key] = static_cast<std::uint32_t>(index);
+                while (index < quads.size()) {
+                    const unsigned qb = faceBucketOfQuad(channel, quads[index], styles);
+                    const unsigned qo = clusterOfQuad(quads[index]);
+                    const unsigned qKey = qb * 8U + qo;
+                    if (qKey == key) { ++index; continue; }
+                    if (qKey < key) {
+                        mesh.faceBucketed = false;
+                        return false;
+                    }
+                    break;
+                }
+            }
+        }
+        const auto total = static_cast<std::uint32_t>(quads.size());
+        faceStarts[NodeQuadMesh::kFaceBucketCount] = total;
+        subStarts[NodeQuadMesh::kFaceBucketCount * 8U] = total;
+        if (index != quads.size()) {
+            mesh.faceBucketed = false;
+            return false;
+        }
     }
     return true;
 }
@@ -1648,11 +1723,43 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
     }
     mesh.faceOctants = 0;
     mesh.octantQuadStarts = {};
-    if (mesh.key.lod != 0) {
+    mesh.faceQuadStarts = {};
+    mesh.octantFaceQuadStarts = {};
+    mesh.faceBucketed = true;
+    const auto styleEntries = styles.entries();
+    if (mesh.key.lod == 0) {
+        // O(Q) counting-sort scatter into 7 face buckets (NegX..PosZ + Unculled).
+        std::vector<CompactQuad> scratch;
+        for (std::size_t ch = 0; ch < mesh.channels.size(); ++ch) {
+            auto& quads = mesh.channels[ch];
+            auto& starts = mesh.faceQuadStarts[ch];
+            if (quads.empty()) continue;
+            if (ch == static_cast<std::size_t>(MaterialChannel::Cutout)) {
+                starts.fill(0);
+                starts[NodeQuadMesh::kFaceBucketCount] = static_cast<std::uint32_t>(quads.size());
+                continue;
+            }
+            std::array<std::uint32_t, NodeQuadMesh::kFaceBucketCount> counts{};
+            for (const auto q : quads) ++counts[faceBucketOfQuad(ch, q, styleEntries)];
+            std::uint32_t cursor = 0;
+            for (std::size_t b = 0; b < NodeQuadMesh::kFaceBucketCount; ++b) {
+                starts[b] = cursor;
+                cursor += counts[b];
+            }
+            starts[NodeQuadMesh::kFaceBucketCount] = cursor;
+            auto writePos = starts;
+            scratch.resize(quads.size());
+            for (const auto q : quads) {
+                const auto b = faceBucketOfQuad(ch, q, styleEntries);
+                scratch[writePos[b]++] = q;
+            }
+            quads.swap(scratch);
+        }
+    } else {
         const float scale = float(1u << mesh.key.lod);
         for (const auto& channel : mesh.channels) {
             for (const auto quad : channel) {
-                const auto verts = expandQuadVerticesCpu(quad, styles.entries()[unpackQuad(quad).styleId], scale);
+                const auto verts = expandQuadVerticesCpu(quad, styleEntries[unpackQuad(quad).styleId], scale);
                 auto lo = verts.front().localPos, hi = lo;
                 for (const auto& vertex : verts) for (unsigned axis = 0; axis < 3; ++axis) {
                     lo[axis] = std::min(lo[axis], vertex.localPos[axis]);
@@ -1667,13 +1774,39 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                 }
             }
         }
-        // Greedy rectangles stop at octant boundaries, so their origin identifies the owner.
-        for (auto& channel : mesh.channels) {
-            std::ranges::stable_sort(channel, [](CompactQuad a, CompactQuad b) {
-                return clusterOfQuad(a) < clusterOfQuad(b);
-            });
+        // O(Q) counting-sort scatter into (faceBucket * 8 + octant) buckets so whole-node draws
+        // get contiguous 6-direction face culling while partial-handoff draws keep exact octant yield.
+        constexpr std::size_t kSubBuckets = NodeQuadMesh::kFaceBucketCount * 8U;
+        std::vector<CompactQuad> scratch;
+        for (std::size_t ch = 0; ch < mesh.channels.size(); ++ch) {
+            auto& quads = mesh.channels[ch];
+            auto& subStarts = mesh.octantFaceQuadStarts[ch];
+            auto& faceStarts = mesh.faceQuadStarts[ch];
+            if (quads.empty()) continue;
+            std::array<std::uint32_t, kSubBuckets> counts{};
+            for (const auto q : quads) {
+                const unsigned key = faceBucketOfQuad(ch, q, styleEntries) * 8U + clusterOfQuad(q);
+                ++counts[key];
+            }
+            std::uint32_t cursor = 0;
+            for (std::size_t b = 0; b < NodeQuadMesh::kFaceBucketCount; ++b) {
+                faceStarts[b] = cursor;
+                for (std::size_t oct = 0; oct < 8U; ++oct) {
+                    const std::size_t key = b * 8U + oct;
+                    subStarts[key] = cursor;
+                    cursor += counts[key];
+                }
+            }
+            faceStarts[NodeQuadMesh::kFaceBucketCount] = cursor;
+            subStarts[kSubBuckets] = cursor;
+            auto writePos = subStarts;
+            scratch.resize(quads.size());
+            for (const auto q : quads) {
+                const unsigned key = faceBucketOfQuad(ch, q, styleEntries) * 8U + clusterOfQuad(q);
+                scratch[writePos[key]++] = q;
+            }
+            quads.swap(scratch);
         }
-        rebuildOctantClusters(mesh);
     }
     return mesh;
 }

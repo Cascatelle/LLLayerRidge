@@ -1,14 +1,11 @@
 #include "terrain_fog.hlsli"
 
 struct GpuNodeRecord {
-    float4 originRelAndScale;
-    float4 boundsMinAndLod;
-    float4 boundsMaxAndErrorPxSq;
+    int4 originBlockAndLod;
+    uint4 boundsAndRanges;
     uint4 channelOffsets;
     uint4 channelCounts;
     uint4 hierarchy;
-    uint clusterIndex;
-    uint stylePaletteBytes;
 };
 
 struct GpuQuadStyle {
@@ -20,13 +17,9 @@ struct GpuQuadStyle {
     uint textureTintRgb;
 };
 
-cbuffer DrawNodeConstants : register(b0) {
-    uint nodeSlot;
-    uint firstQuad;
-};
-
 cbuffer DrawChannelConstants : register(b2) {
     uint channelIndex;
+    uint metaBaseOffset;
 };
 
 cbuffer FrameConstants : register(b1) {
@@ -43,13 +36,16 @@ cbuffer FrameConstants : register(b1) {
     float4 skyLightColor;
     float4 sunriseColor;
     float4 cameraPhase; // camera world position modulo 1024 blocks
+    int4 cameraBlock;   // floor(cameraPosDouble)
+    float4 cameraFrac;  // cameraPosDouble - cameraBlock
 };
 
 StructuredBuffer<GpuNodeRecord> nodes : register(t0);
 ByteAddressBuffer megaBuffer : register(t1);
 StructuredBuffer<GpuQuadStyle> styleTable : register(t2);
 StructuredBuffer<uint2> faceMeta : register(t3);
-Texture2DArray<float4> faceAtlasPages[32] : register(t4);
+StructuredBuffer<uint2> drawMeta : register(t4);
+Texture2DArray<float4> faceAtlasPages[32] : register(t5);
 SamplerState pointWrap : register(s0);
 SamplerState fastWrap : register(s1);
 SamplerState aniso4Wrap : register(s2);
@@ -101,8 +97,13 @@ static const uint kFacePos[6]  = { 0u, 1u, 0u, 1u, 0u, 1u };
 
 static const uint kFlipOrder[4] = {1u, 3u, 0u, 2u};
 
-VSOutput VSMain(uint vertexId : SV_VertexID) {
+VSOutput VSMain(uint vertexId : SV_VertexID, uint drawId : DRAW_INDEX) {
+    uint2 meta = drawMeta[metaBaseOffset + drawId];
+    uint nodeSlot = meta.x;
+    uint firstQuad = meta.y;
     GpuNodeRecord node = nodes[nodeSlot];
+    float scale = float(1u << uint(node.originBlockAndLod.w));
+    float3 originRel = float3(node.originBlockAndLod.xyz - cameraBlock.xyz) - cameraFrac.xyz;
     uint baseQuad = channelIndex == 0u ? node.channelOffsets.x :
                     channelIndex == 1u ? node.channelOffsets.y :
                     channelIndex == 2u ? node.channelOffsets.z :
@@ -120,7 +121,7 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
 
     uint blockLight = hi & 15u;
     uint styleId = (hi >> 4u) & 65535u;
-    if (node.stylePaletteBytes != 0u) styleId = megaBuffer.Load(node.stylePaletteBytes + 4u * styleId);
+    if (node.boundsAndRanges.w != 0u) styleId = megaBuffer.Load(node.boundsAndRanges.w + 4u * styleId);
     uint ao0 = (hi >> 20u) & 3u;
     uint ao1 = (hi >> 22u) & 3u;
     uint ao2 = (hi >> 24u) & 3u;
@@ -149,12 +150,12 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
         bMin = 0.5 * float3(aux & 1u, (aux >> 2u) & 1u, (aux >> 1u) & 1u);
         bMax = bMin + 0.5;
     } else if ((styleFlags & 1u) != 0u && face == 3u && aux > 0u) {
-        bMax.y = 1.0 - float(aux) / (16.0 * node.originRelAndScale.w);
+        bMax.y = 1.0 - float(aux) / (16.0 * scale);
     } else if ((styleFlags & 1u) != 0u) {
-        bMax.y = 1.0 - (1.0 - bMax.y) / node.originRelAndScale.w;
+        bMax.y = 1.0 - (1.0 - bMax.y) / scale;
     }
 
-    if ((styleFlags & 1u) != 0u) bMax.y -= float(style.channelAndFlags >> 20u) / node.originRelAndScale.w;
+    if ((styleFlags & 1u) != 0u) bMax.y -= float(style.channelAndFlags >> 20u) / scale;
     float3 uAxis = kFaceU[face];
     float3 vAxis = kFaceV[face];
     float3 local = cell;
@@ -171,7 +172,6 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
     bool plant = (styleFlags & 32u) != 0u;
     bool model = (styleFlags & 512u) != 0u;
     bool head = plant && face == 1u;
-    float scale = node.originRelAndScale.w;
     local *= scale;
     if (plant) {
         float inset = (scale - 1.0) * 0.5;
@@ -193,9 +193,9 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
     }
 
     VSOutput output;
-    output.relativePosition = local + node.originRelAndScale.xyz;
+    output.relativePosition = local + originRel;
     // Node origins are integral. Wrap the origin before interpolation, never the individual corners.
-    float3 origin = round(node.originRelAndScale.xyz + cameraPhase.xyz);
+    float3 origin = round(originRel + cameraPhase.xyz);
     output.worldPhase = local + (origin - 1024.0 * floor(origin / 1024.0));
     output.position = mul(float4(output.relativePosition, 1.0), viewProjection);
     output.normal = model ? modelNormal : !plant ? kFaceNormal[face] : head ? float3(-1, 0, 0) :

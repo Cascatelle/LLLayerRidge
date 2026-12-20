@@ -1,21 +1,19 @@
 struct GpuNodeRecord {
-    float4 originRelAndScale; // xyz = nodeOrigin - cameraPos, w = float(1 << lod)
-    float4 boundsMinAndLod;   // xyz = tight AABB min (camera-relative), w = float(lod)
-    float4 boundsMaxAndErrorPxSq;   // xyz = tight AABB max (camera-relative), w = radial pixel error squared
+    int4 originBlockAndLod;   // xyz = world origin in blocks, w = lod (0..9)
+    uint4 boundsAndRanges;    // x = minX|(minY<<8)|(minZ<<16), y = maxX|(maxY<<8)|(maxZ<<16),
+                              // z = rangeOffset (0xFFFFFFFF if none), w = stylePaletteBytes
     uint4 channelOffsets;     // quad index offset in Mega-Buffer per channel (0..3)
     uint4 channelCounts;      // quad count per channel (0..3)
-    uint4 hierarchy;          // x = flags (bit0=active, bit1=knownEmpty, bit2=parentActive,
-                              //     bit3=hysteresisSubdivided, bit4=noFallback, bit6=clustered),
-                              // y = childMask | (childrenReadyMask << 8) | (octantMaskInResidentParent << 16),
+    uint4 hierarchy;          // x = static flags (bit0=active, bit1=knownEmpty, bit2=parentActive,
+                              //     bit4=noFallback, bit5=watched, bit6=clustered,
+                              //     bit7=hasUnobservedBoundary, bits8..15=watchedDirectOctant,
+                              //     bits16..23=watchedDeeperOctant, bit24=shoreline, bit25=faceBucketed),
+                              // y = childMask | (childrenReadyMask << 8) | (octantMaskInResidentParent << 16) | (faceOctants << 24),
                               // z = parentSlot (0xFFFFFFFF if root),
                               // w = diagnostic node key hash
-    uint clusterIndex;
-    uint stylePaletteBytes;
 };
 
-struct IndirectDrawArgs {
-    uint nodeSlot;
-    uint firstQuad;
+struct DrawIndexedArgs {
     uint indexCountPerInstance;
     uint instanceCount;
     uint startIndexLocation;
@@ -48,17 +46,22 @@ struct CullStats {
 
 cbuffer CullConstants : register(b0) {
     row_major float4x4 hiZViewProj;
+    row_major float4x4 legacyClipViewProj;
     float4 frustumPlanes[6];
-    float4 hiZSize;             // xy = hiZ base WH
-    float4 lodParams;           // x = subdividePxSq, y = coarsenPxSq, z = maxRadiusBlocks
+    float4 hiZSize;             // xy = hiZ base WH, zw = motion UV margin
+    float4 lodParams;           // x = subdividePxSq, y = coarsenPxSq, z = maxRadiusBlocks, w = shaderpackEdgeRadius
     uint4 configFlags;          // x = nodeCount, y = enableHiZ, z = hiZReverseZ, w = hiZMipCount
     uint4 limits;               // x = maxIndirectPerChannel, y = maxPageRequests, z = worldEpochLow, w = enableLodSelect
+    int4 cameraBlockAndFlags;   // xyz = int3(floor(cameraPos)), w = bit0:legacyError
+    float4 cameraFracAndFocal;  // xyz = float3(cameraPos - cameraBlock), w = focalLengthPx
+    float4 detailParams;        // x = blockDetailDistance
     uint requestWindowStart;
     uint requestWindowSize;
     uint waitForFineCoverage;
     uint squareTerrainRadius;
     uint traceSelectedKeys;
     uint focusedRequestLimit;
+    uint2 _pad;
 };
 
 bool insideCullRadius(float2 nearestXZ) {
@@ -67,18 +70,50 @@ bool insideCullRadius(float2 nearestXZ) {
 }
 
 StructuredBuffer<GpuNodeRecord> nodes : register(t0);
-StructuredBuffer<uint4> clusterStarts : register(t2);
 Texture2D<float> hiZPyramid : register(t1);
+StructuredBuffer<uint4> rangeStarts : register(t2);
+StructuredBuffer<uint> prevHysteresis : register(t3);
 
-RWStructuredBuffer<IndirectDrawArgs> argsOpaque : register(u0);
-RWStructuredBuffer<IndirectDrawArgs> argsCutout : register(u1);
-RWStructuredBuffer<IndirectDrawArgs> argsWater : register(u2);
-RWStructuredBuffer<IndirectDrawArgs> argsTranslucent : register(u3);
+RWStructuredBuffer<DrawIndexedArgs> argsOpaque : register(u0);
+RWStructuredBuffer<DrawIndexedArgs> argsCutout : register(u1);
+RWStructuredBuffer<DrawIndexedArgs> argsWater : register(u2);
+RWStructuredBuffer<DrawIndexedArgs> argsTranslucent : register(u3);
 RWByteAddressBuffer drawCounts : register(u4);          // Channels 0..3, Arke edge at 4, other opaque distance bins at 5..7.
 RWStructuredBuffer<PageMissRequest> pageRequests : register(u5);
 RWStructuredBuffer<CullStats> cullStats : register(u6);
+RWStructuredBuffer<uint> nextHysteresis : register(u7);
+RWStructuredBuffer<uint2> drawMeta : register(u8);      // [0..5*cap) opaque, [5*cap..6*cap) cutout, [6*cap..7*cap) water, [7*cap..8*cap) translucent
 
-// Keep the frustum and corner loops compact: both can run inside the ancestor walk.
+void computeBoundsAndError(GpuNodeRecord node, out float3 bmin, out float3 bmax, out float scale, out float errPxSq) {
+    uint lod = uint(node.originBlockAndLod.w);
+    scale = float(1u << lod);
+    float3 originRel = float3(node.originBlockAndLod.xyz - cameraBlockAndFlags.xyz) - cameraFracAndFocal.xyz;
+    uint loPack = node.boundsAndRanges.x;
+    uint hiPack = node.boundsAndRanges.y;
+    float3 minCell = float3(float(loPack & 255u), float((loPack >> 8u) & 255u), float((loPack >> 16u) & 255u));
+    float3 maxCell = float3(float(hiPack & 255u), float((hiPack >> 8u) & 255u), float((hiPack >> 16u) & 255u));
+    bmin = originRel + minCell * scale;
+    bmax = originRel + maxCell * scale;
+
+    float3 nearest = clamp(0.0, bmin, bmax);
+    float distanceSq = dot(nearest, nearest);
+    float errorNumerator = scale * cameraFracAndFocal.w;
+    errPxSq = (errorNumerator * errorNumerator) / max(1.0, distanceSq);
+    if ((cameraBlockAndFlags.w & 1) != 0) {
+        float closestW = legacyClipViewProj[3][3]
+            + legacyClipViewProj[0][3] * (legacyClipViewProj[0][3] >= 0.0 ? bmin.x : bmax.x)
+            + legacyClipViewProj[1][3] * (legacyClipViewProj[1][3] >= 0.0 ? bmin.y : bmax.y)
+            + legacyClipViewProj[2][3] * (legacyClipViewProj[2][3] >= 0.0 ? bmin.z : bmax.z);
+        float pixels = errorNumerator / max(1.0, closestW);
+        errPxSq = pixels * pixels;
+    } else if (detailParams.x > 0.0) {
+        bool shoreline = (node.hierarchy.x & (1u << 24u)) != 0u;
+        float reach = detailParams.x * ((shoreline && lod <= 2u) ? 1.25 : 1.0);
+        float detailErr = scale * reach;
+        errPxSq = max(errPxSq, (detailErr * detailErr) / max(1.0, distanceSq));
+    }
+}
+
 bool aabbInFrustum(float3 bmin, float3 bmax) {
     [loop]
     for (uint i = 0u; i < 6u; ++i) {
@@ -94,13 +129,21 @@ bool aabbInFrustum(float3 bmin, float3 bmax) {
     return true;
 }
 
-bool wantsSubdivide(GpuNodeRecord node, float errPxSq) {
-    uint lod = uint(node.boundsMinAndLod.w + 0.5);
-    if (lod == 0u) return false;
-    if ((node.hierarchy.x & (16u | 128u)) != 0u) return true;
-    bool wasSubdivided = (node.hierarchy.x & 8u) != 0u;
+bool wantsSubdivide(GpuNodeRecord node, uint slot, float errPxSq, out bool outNextSubdivided) {
+    uint lod = uint(node.originBlockAndLod.w);
+    uint childMask = node.hierarchy.y & 255u;
+    if (lod == 0u || childMask == 0u) {
+        outNextSubdivided = false;
+        return false;
+    }
+    uint readyMask = (node.hierarchy.y >> 8u) & 255u;
+    bool coveredSubtree = (readyMask & childMask) == childMask;
+    bool noFallback = (node.hierarchy.x & 16u) != 0u;
+    bool wasSubdivided = prevHysteresis[slot] != 0u;
     float threshold = wasSubdivided ? lodParams.y : lodParams.x;
-    return errPxSq > threshold;
+    bool wanted = noFallback || (errPxSq > threshold);
+    outNextSubdivided = (limits.w != 0u) && wanted && coveredSubtree;
+    return wanted;
 }
 
 bool hiZOccluded(float3 bmin, float3 bmax) {
@@ -116,7 +159,6 @@ bool hiZOccluded(float3 bmin, float3 bmax) {
             (i & 2u) ? bmax.y : bmin.y,
             (i & 4u) ? bmax.z : bmin.z);
         float4 clip = mul(float4(corner, 1.0), hiZViewProj);
-        // Never cull any node touching or crossing the camera near plane.
         if (clip.w <= 0.05) return false;
         float invW = rcp(clip.w);
         float3 ndc = clip.xyz * invW;
@@ -163,18 +205,16 @@ bool hiZOccluded(float3 bmin, float3 bmax) {
     return nearestZ > farthest + 1e-5;
 }
 
-// Each invocation is reached by precisely the lanes contributing to this counter.
 #define WAVE_ADD(field, value) { uint sum = WaveActiveSum(value); if (sum && WaveIsFirstLane()) InterlockedAdd(cullStats[0].field, sum); }
 
-uint opaqueRange(GpuNodeRecord node) {
-    float2 farthest = max(abs(node.boundsMinAndLod.xz), abs(node.boundsMaxAndErrorPxSq.xz));
-    if (lodParams.w > 0 && dot(farthest,farthest) >= lodParams.w * lodParams.w) return 1u;
-    float3 nearest = clamp(0.0, node.boundsMinAndLod.xyz, node.boundsMaxAndErrorPxSq.xyz);
+uint opaqueRange(float3 bmin, float3 bmax) {
+    float2 farthest = max(abs(bmin.xz), abs(bmax.xz));
+    if (lodParams.w > 0 && dot(farthest, farthest) >= lodParams.w * lodParams.w) return 1u;
+    float3 nearest = clamp(0.0, bmin, bmax);
     float d2 = dot(nearest, nearest);
     return d2 < 128.0*128.0 ? 0u : d2 < 384.0*384.0 ? 2u : d2 < 1024.0*1024.0 ? 3u : 4u;
 }
 
-// Reserve all retained octants together, with one atomic per occupied wave/bucket.
 uint reserveDraws(uint counter, uint localCount) {
     uint total = WaveActiveSum(localCount);
     uint base = 0u;
@@ -184,72 +224,84 @@ uint reserveDraws(uint counter, uint localCount) {
 
 static const uint kSkip = 0u, kFrustum = 1u, kLod = 2u, kHiZ = 3u, kMeshless = 4u, kDraw = 5u;
 
-// Per-lane traversal has variable length. Reconverge before touching wave counters.
-uint selectNode(uint slot, GpuNodeRecord node, out uint yieldedOctants, out uint missing) {
+uint selectNode(uint slot, GpuNodeRecord node, out float3 bmin, out float3 bmax, out float errPxSq,
+                out uint yieldedOctants, out uint missing) {
+    bmin = 0.0;
+    bmax = 0.0;
+    errPxSq = 0.0;
     yieldedOctants = 0u;
     missing = 0u;
     uint flags = node.hierarchy.x;
-    if ((flags & 1u) == 0u) return kSkip;
+    if ((flags & 1u) == 0u) {
+        nextHysteresis[slot] = 0u;
+        return kSkip;
+    }
     const bool watched = (flags & 32u) != 0u;
     const uint watchedOctant = (flags >> 8u) & 255u;
     if (watchedOctant != 0u) InterlockedOr(cullStats[0].watchedChildren, watchedOctant);
     if (watched) InterlockedOr(cullStats[0].watchedFlags, 1u | ((node.hierarchy.y & 65535u) << 8u));
     if ((flags & 2u) != 0u) {
+        nextHysteresis[slot] = 0u;
         if (watched) InterlockedOr(cullStats[0].watchedFlags, 1u << 2u);
         return kSkip;
     }
 
-    float3 bmin = node.boundsMinAndLod.xyz;
-    float3 bmax = node.boundsMaxAndErrorPxSq.xyz;
+    float scale = 1.0;
+    computeBoundsAndError(node, bmin, bmax, scale, errPxSq);
+    bool nextSub = false;
+    const bool selfWantsSub = wantsSubdivide(node, slot, errPxSq, nextSub);
+    nextHysteresis[slot] = nextSub ? 1u : 0u;
 
-    // Horizontal radius check (supports up to 4096 chunks = 65536 blocks).
     float2 clampedXZ = clamp(float2(0.0, 0.0), bmin.xz, bmax.xz);
     if (!insideCullRadius(clampedXZ)) {
         if (watched) InterlockedOr(cullStats[0].watchedFlags, 2u << 2u);
         return kFrustum;
     }
 
-    // Hierarchical LOD selection: walk all resident ancestors (max 9 hops for LOD 0..9)
-    // so parent and descendants never double-draw and never punch holes.
     const bool inView = aabbInFrustum(bmin, bmax);
-    // Prepare a tight turn ring for fine LODs while still allowing coarse turn coverage (<= 1536 blocks).
     const float prefetchReach = lodParams.z > 0.0
-        ? min(lodParams.z, min(1536.0, 192.0 * node.originRelAndScale.w)) : 256.0;
+        ? min(lodParams.z, min(1536.0, 192.0 * scale)) : 256.0;
     if (!inView && ((node.hierarchy.y & 255u) == 0u || dot(clampedXZ, clampedXZ) > prefetchReach * prefetchReach)) {
         if (watched) InterlockedOr(cullStats[0].watchedFlags, 7u << 2u);
         return kFrustum;
     }
+
+    uint childMask = node.hierarchy.y & 255u;
+    // Fast early-out for Hi-Z occluded leaves (LOD 0 has childMask == 0): skip the 9-hop ancestor walk.
+    if (inView && childMask == 0u && hiZOccluded(bmin, bmax)) {
+        if (watched) InterlockedOr(cullStats[0].watchedFlags, 8u << 2u);
+        return kHiZ;
+    }
+
     if (limits.w != 0u) {
         bool coveredByAncestor = false;
         uint ancSlot = node.hierarchy.z;
         uint ownOctant = (node.hierarchy.y >> 16u) & 255u;
         [loop] for (uint hop = 0u; hop < 9u && ancSlot != 0xFFFFFFFFu && ancSlot < configFlags.x; ++hop) {
             GpuNodeRecord anc = nodes[ancSlot];
-            // A meshless ancestor supplies no fallback; only a later drawable
-            // ancestor (or explicit emptiness) may suppress available descendants.
-            float3 ancMin = anc.boundsMinAndLod.xyz;
-            float3 ancMax = anc.boundsMaxAndErrorPxSq.xyz;
-            // 不可见的祖先不能挡住屏幕内已经可绘制的细页。
-            if ((((anc.hierarchy.y >> 24u) & ownOctant) != 0u) && (anc.hierarchy.x & 17u) == 1u &&
-                insideCullRadius(clamp(float2(0.0, 0.0), ancMin.xz, ancMax.xz)) &&
-                aabbInFrustum(ancMin, ancMax)) {
-                uint aChildMask = anc.hierarchy.y & 255u;
-                uint aReadyMask = (anc.hierarchy.y >> 8u) & 255u;
-                float aErr = anc.boundsMaxAndErrorPxSq.w;
-                const bool retainsCoarse = aChildMask == 0u || !wantsSubdivide(anc, aErr);
-                const bool needsFallback = waitForFineCoverage == 0u &&
-                    (aReadyMask & aChildMask) != aChildMask &&
-                    ((anc.hierarchy.x & 64u) == 0u || (aReadyMask & ownOctant) == 0u);
-                // 已让位的祖先无需重复采样 Hi-Z；已确认的兜底也不必重复确认。
-                [branch]
-                if (retainsCoarse || (needsFallback && !coveredByAncestor)) {
-                    if (!hiZOccluded(ancMin, ancMax)) {
-                        if (retainsCoarse) {
-                            if (watched) InterlockedOr(cullStats[0].watchedFlags, 3u << 2u);
-                            return kLod;
+            if ((((anc.hierarchy.y >> 24u) & ownOctant) != 0u) && (anc.hierarchy.x & 17u) == 1u) {
+                float3 ancMin, ancMax;
+                float ancScale, aErr;
+                computeBoundsAndError(anc, ancMin, ancMax, ancScale, aErr);
+                if (insideCullRadius(clamp(float2(0.0, 0.0), ancMin.xz, ancMax.xz)) &&
+                    aabbInFrustum(ancMin, ancMax)) {
+                    uint aChildMask = anc.hierarchy.y & 255u;
+                    uint aReadyMask = (anc.hierarchy.y >> 8u) & 255u;
+                    bool dummyNext = false;
+                    const bool aWants = wantsSubdivide(anc, ancSlot, aErr, dummyNext);
+                    const bool retainsCoarse = aChildMask == 0u || !aWants;
+                    const bool needsFallback = waitForFineCoverage == 0u &&
+                        (aReadyMask & aChildMask) != aChildMask &&
+                        ((anc.hierarchy.x & 64u) == 0u || (aReadyMask & ownOctant) == 0u);
+                    [branch]
+                    if (retainsCoarse || (needsFallback && !coveredByAncestor)) {
+                        if (!hiZOccluded(ancMin, ancMax)) {
+                            if (retainsCoarse) {
+                                if (watched) InterlockedOr(cullStats[0].watchedFlags, 3u << 2u);
+                                return kLod;
+                            }
+                            coveredByAncestor = true;
                         }
-                        // 兜底只抑制绘制，不阻断已驻留分支准备细节。
-                        coveredByAncestor = true;
                     }
                 }
             }
@@ -257,21 +309,15 @@ uint selectNode(uint slot, GpuNodeRecord node, out uint yieldedOctants, out uint
             ancSlot = anc.hierarchy.z;
         }
 
-        float errPxSq = node.boundsMaxAndErrorPxSq.w;
-        uint childMask = node.hierarchy.y & 255u;
         uint readyMask = (node.hierarchy.y >> 8u) & 255u;
-        if (childMask != 0u && wantsSubdivide(node, errPxSq)) {
-            // 需要细化的八分区里，凡是已有可画细页的就让位；其余继续由本页兜底。
-            // 只有已按簇排序的页面才能局部让位；其余保持整页对整页的旧语义。
+        if (childMask != 0u && selfWantsSub) {
             yieldedOctants = (flags & 64u) != 0u ? (readyMask & childMask) : 0u;
             if ((readyMask & childMask) == childMask) {
-                // All required children (or known-empty octants) are resident; yield to children.
                 if (watched) InterlockedOr(cullStats[0].watchedFlags, 4u << 2u);
                 return kLod;
             }
             const uint windowOffset = slot >= requestWindowStart ? slot - requestWindowStart
                 : configFlags.x - requestWindowStart + slot;
-            // 被父级覆盖的零面分支仍由既有 CPU 缺页转发处理，避免重复请求。
             const bool mayRequest = !coveredByAncestor || (flags & 16u) == 0u;
             if (mayRequest) {
                 if (windowOffset < requestWindowSize) {
@@ -280,7 +326,6 @@ uint selectNode(uint slot, GpuNodeRecord node, out uint yieldedOctants, out uint
                     missing = (childMask & (~readyMask)) | 512u;
                 }
             }
-            // 仍反馈缺页，但不提交已经判定过粗的父网格。
             if (waitForFineCoverage != 0u) {
                 if (watched) InterlockedOr(cullStats[0].watchedFlags, 5u << 2u);
                 return kLod;
@@ -297,7 +342,7 @@ uint selectNode(uint slot, GpuNodeRecord node, out uint yieldedOctants, out uint
         return kFrustum;
     }
 
-    if (hiZOccluded(bmin, bmax)) {
+    if (childMask != 0u && hiZOccluded(bmin, bmax)) {
         if (watched) InterlockedOr(cullStats[0].watchedFlags, 8u << 2u);
         return kHiZ;
     }
@@ -316,14 +361,16 @@ uint selectNode(uint slot, GpuNodeRecord node, out uint yieldedOctants, out uint
 }
 
 void writeDraw(uint ch, uint slot, uint start, uint count, uint index, uint range) {
-    IndirectDrawArgs cmd = {slot,start,count * 6u,1u,0u,0,0u};
+    DrawIndexedArgs cmd = { count * 6u, 1u, 0u, 0, index };
+    uint metaBase = (ch == 0u ? range : (ch + 4u)) * limits.x;
+    drawMeta[metaBase + index] = uint2(slot, start);
     if (ch == 0u) argsOpaque[index + range * limits.x] = cmd;
     else if (ch == 1u) argsCutout[index] = cmd;
     else if (ch == 2u) argsWater[index] = cmd;
     else argsTranslucent[index] = cmd;
 }
 
-void countSelection(uint slot, GpuNodeRecord node, uint result, uint missing) {
+void countSelection(uint slot, float errPxSq, uint result, uint missing) {
     WAVE_ADD(candidateNodes, uint(result != kSkip));
     WAVE_ADD(frustumCulled, uint(result == kFrustum));
     WAVE_ADD(lodSkipped, uint(result == kLod));
@@ -337,7 +384,7 @@ void countSelection(uint slot, GpuNodeRecord node, uint result, uint missing) {
         if (WaveIsFirstLane()) InterlockedAdd(cullStats[0].pageMissCount, requests, base);
         uint index = WaveReadLaneFirst(base) + WavePrefixCountBits(regular);
         if (regular && index < regularLimit) {
-            PageMissRequest req = {slot, missing, asuint(node.boundsMaxAndErrorPxSq.w), limits.z};
+            PageMissRequest req = { slot, missing, asuint(errPxSq), limits.z };
             pageRequests[index] = req;
         }
     }
@@ -348,7 +395,7 @@ void countSelection(uint slot, GpuNodeRecord node, uint result, uint missing) {
             if (WaveIsFirstLane()) InterlockedAdd(cullStats[0].focusedMissCount, requests, base);
             uint index = WaveReadLaneFirst(base) + WavePrefixCountBits(focused);
             if (focused && index < focusedRequestLimit) {
-                PageMissRequest req = {slot, missing & 255u, asuint(node.boundsMaxAndErrorPxSq.w), limits.z};
+                PageMissRequest req = { slot, missing & 255u, asuint(errPxSq), limits.z };
                 pageRequests[regularLimit + index] = req;
             }
         }
@@ -357,7 +404,6 @@ void countSelection(uint slot, GpuNodeRecord node, uint result, uint missing) {
 
 void countDrawn(GpuNodeRecord node) {
     if (traceSelectedKeys != 0u) {
-        // XOR 与模加法无关线程调度顺序，使用节点键而不是可复用的 GPU 槽号。
         uint key = node.hierarchy.w;
         uint keys = WaveActiveBitXor(key);
         if (WaveIsFirstLane()) InterlockedXor(cullStats[0].selectedKeyFingerprint[0], keys);
@@ -366,31 +412,178 @@ void countDrawn(GpuNodeRecord node) {
     WAVE_ADD(drawnNodes, 1u);
 }
 
+// Compute 7-bit visible face bucket mask from camera-relative AABB [bmin, bmax].
+// Bits 0..5 = NegX, PosX, NegY, PosY, NegZ, PosZ; Bit 6 = Unculled (always 1).
+uint computeVisibleFaceMask(float3 bmin, float3 bmax) {
+    return (bmax.x > -1e-4 ? 1u  : 0u) |
+           (bmin.x <  1e-4 ? 2u  : 0u) |
+           (bmax.y > -1e-4 ? 4u  : 0u) |
+           (bmin.y <  1e-4 ? 8u  : 0u) |
+           (bmax.z > -1e-4 ? 16u : 0u) |
+           (bmin.z <  1e-4 ? 32u : 0u) |
+           64u;
+}
+
+// Count or emit merged contiguous quad spans for channel `ch` across visible face buckets & unyielded octants.
+uint emitOrCountSpans(bool emit, uint ch, uint slot, GpuNodeRecord node, uint range,
+                      uint visibleFaceMask, uint yieldedOctants, inout uint cursor, out uint outQuads) {
+    outQuads = 0u;
+    uint totalCount = node.channelCounts[ch];
+    if (totalCount == 0u) return 0u;
+
+    uint flags = node.hierarchy.x;
+    bool clustered = (flags & 64u) != 0u;
+    bool faceBucketed = (flags & (1u << 25u)) != 0u;
+    uint rangeBase = node.boundsAndRanges.z;
+    uint spans = 0u;
+
+    // Cutout (ch == 1) is rendered two-sided (D3D12_CULL_MODE_NONE), so never face-cull it.
+    uint faceMask = (ch == 1u) ? 127u : visibleFaceMask;
+
+    if (rangeBase == 0xFFFFFFFFu || (!faceBucketed && yieldedOctants == 0u)) {
+        if (emit && cursor < limits.x) {
+            writeDraw(ch, slot, 0u, totalCount, cursor++, range);
+            outQuads = totalCount;
+        }
+        return 1u;
+    }
+
+    if (!faceBucketed) {
+        // Legacy clustered-only layout (9 uint4s: octant 0..7).
+        uint runStart = 0u;
+        uint runEnd = 0u;
+        bool inRun = false;
+        [loop] for (uint oct = 0u; oct < 8u; ++oct) {
+            uint s = rangeStarts[rangeBase + oct][ch];
+            uint e = rangeStarts[rangeBase + oct + 1u][ch];
+            bool active = (e > s) && ((yieldedOctants & (1u << oct)) == 0u);
+            if (active) {
+                if (inRun && s == runEnd) {
+                    runEnd = e;
+                } else {
+                    if (inRun) {
+                        if (emit && cursor < limits.x) {
+                            writeDraw(ch, slot, runStart, runEnd - runStart, cursor++, range);
+                            outQuads += runEnd - runStart;
+                        }
+                        ++spans;
+                    }
+                    runStart = s;
+                    runEnd = e;
+                    inRun = true;
+                }
+            }
+        }
+        if (inRun) {
+            if (emit && cursor < limits.x) {
+                writeDraw(ch, slot, runStart, runEnd - runStart, cursor++, range);
+                outQuads += runEnd - runStart;
+            }
+            ++spans;
+        }
+        return spans;
+    }
+
+    if (yieldedOctants == 0u || !clustered) {
+        // Whole-node 6-direction face culling with adjacent visible bucket merging!
+        uint bucketStride = clustered ? 8u : 1u;
+        uint runStart = 0u;
+        uint runEnd = 0u;
+        bool inRun = false;
+        [loop] for (uint b = 0u; b < 7u; ++b) {
+            if ((faceMask & (1u << b)) == 0u) continue;
+            uint s = rangeStarts[rangeBase + b * bucketStride][ch];
+            uint e = rangeStarts[rangeBase + (b + 1u) * bucketStride][ch];
+            if (e <= s) continue;
+            if (inRun && s == runEnd) {
+                runEnd = e;
+            } else {
+                if (inRun) {
+                    if (emit && cursor < limits.x) {
+                        writeDraw(ch, slot, runStart, runEnd - runStart, cursor++, range);
+                        outQuads += runEnd - runStart;
+                    }
+                    ++spans;
+                }
+                runStart = s;
+                runEnd = e;
+                inRun = true;
+            }
+        }
+        if (inRun) {
+            if (emit && cursor < limits.x) {
+                writeDraw(ch, slot, runStart, runEnd - runStart, cursor++, range);
+                outQuads += runEnd - runStart;
+            }
+            ++spans;
+        }
+        return spans;
+    }
+
+    // Partial-handoff LOD > 0 with both 6-direction face culling AND octant yield + span merging!
+    uint runStart = 0u;
+    uint runEnd = 0u;
+    bool inRun = false;
+    [loop] for (uint b = 0u; b < 7u; ++b) {
+        if ((faceMask & (1u << b)) == 0u) continue;
+        uint baseIdx = rangeBase + b * 8u;
+        [loop] for (uint oct = 0u; oct < 8u; ++oct) {
+            if ((yieldedOctants & (1u << oct)) != 0u) continue;
+            uint s = rangeStarts[baseIdx + oct][ch];
+            uint e = rangeStarts[baseIdx + oct + 1u][ch];
+            if (e <= s) continue;
+            if (inRun && s == runEnd) {
+                runEnd = e;
+            } else {
+                if (inRun) {
+                    if (emit && cursor < limits.x) {
+                        writeDraw(ch, slot, runStart, runEnd - runStart, cursor++, range);
+                        outQuads += runEnd - runStart;
+                    }
+                    ++spans;
+                }
+                runStart = s;
+                runEnd = e;
+                inRun = true;
+            }
+        }
+    }
+    if (inRun) {
+        if (emit && cursor < limits.x) {
+            writeDraw(ch, slot, runStart, runEnd - runStart, cursor++, range);
+            outQuads += runEnd - runStart;
+        }
+        ++spans;
+    }
+    return spans;
+}
+
 [numthreads(64,1,1)]
 void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
     uint slot = tid.x;
     if (slot >= configFlags.x) return;
     GpuNodeRecord node = nodes[slot];
+    float3 bmin, bmax;
+    float errPxSq;
     uint yieldedOctants, missing;
-    uint result = selectNode(slot, node, yieldedOctants, missing);
-    countSelection(slot,node,result,missing);
+    uint result = selectNode(slot, node, bmin, bmax, errPxSq, yieldedOctants, missing);
+    countSelection(slot, errPxSq, result, missing);
     if (result != kDraw) return;
     countDrawn(node);
-    uint lod = uint(node.boundsMinAndLod.w);
+    uint lod = uint(node.originBlockAndLod.w);
     [loop] for (uint level = 0; level < 10; ++level) {
         uint count = WaveActiveCountBits(lod == level);
         if (count && WaveIsFirstLane()) InterlockedAdd(cullStats[0].selectedNodesByLod[level], count);
     }
-    uint range = opaqueRange(node);
-    uint4 spans = uint4(node.channelCounts != 0u);
-    uint firstCluster = 9u * node.clusterIndex;
-    if (yieldedOctants != 0u) {
-        spans = 0u;
-        [loop] for (uint oct = 0; oct < 8u; ++oct) {
-            if (!(yieldedOctants & (1u << oct)))
-                spans += uint4(clusterStarts[firstCluster + oct + 1u] != clusterStarts[firstCluster + oct]);
-        }
+    uint range = opaqueRange(bmin, bmax);
+    uint visibleFaceMask = computeVisibleFaceMask(bmin, bmax);
+
+    uint4 spans = 0u;
+    uint dummyCursor = 0u, dummyQuads = 0u;
+    [unroll] for (uint ch = 0; ch < 4u; ++ch) {
+        spans[ch] = emitOrCountSpans(false, ch, slot, node, range, visibleFaceMask, yieldedOctants, dummyCursor, dummyQuads);
     }
+
     uint4 cursor = 0u;
     [loop] for (uint bin = 0u; bin < 5u; ++bin) {
         uint offset = reserveDraws(bin ? bin + 3u : 0u, bin == range ? spans.x : 0u);
@@ -399,20 +592,14 @@ void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
     [loop] for (uint ch = 1u; ch < 4u; ++ch) cursor[ch] = reserveDraws(ch, spans[ch]);
 
     uint4 submitted = 0u, quads = 0u;
-    uint ranges = yieldedOctants ? 8u : 1u;
-    [loop] for (uint oct = 0; oct < ranges; ++oct) {
-        if (yieldedOctants & (1u << oct)) continue;
-        uint4 starts = 0u, counts = node.channelCounts;
-        if (yieldedOctants) {
-            starts = clusterStarts[firstCluster + oct];
-            counts = clusterStarts[firstCluster + oct + 1u] - starts;
-        }
-        [unroll] for (uint ch = 0; ch < 4; ++ch) {
-            if (!counts[ch] || cursor[ch] >= limits.x) continue;
-            writeDraw(ch, slot, starts[ch], counts[ch], cursor[ch]++, range);
-            submitted[ch]++;
-            quads[ch] += counts[ch];
-        }
+    [unroll] for (uint ch = 0u; ch < 4u; ++ch) {
+        if (spans[ch] == 0u) continue;
+        uint q = 0u;
+        uint c = cursor[ch];
+        uint before = c;
+        emitOrCountSpans(true, ch, slot, node, range, visibleFaceMask, yieldedOctants, c, q);
+        submitted[ch] = c - before;
+        quads[ch] = q;
     }
     [loop] for (uint ch = 0; ch < 4; ++ch) {
         WAVE_ADD(indirectDraws[ch], submitted[ch]);
