@@ -1895,7 +1895,7 @@ void testV2B1B2B3() {
                 "Recycled Mega-Buffer spans should be reused without unnecessary growth");
 
         // 3) Budget shrink & recovery verification.
-        renderer.setSimulatedBudgetBytes(4ULL * 1024ULL * 1024ULL);
+        renderer.setSimulatedBudgetBytes(renderer.megaBufferStats().liveUsedBytes / 2);
         const auto shrunk = renderer.budget();
         require(shrunk.simulated && shrunk.underPressure && shrunk.errorScale > 1.0F,
                 "Simulated VRAM shrink must trigger pressure and relax distant errorScale");

@@ -203,12 +203,6 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
     if ((renderFlags & 1024u) != 0u) output.position.xy += arkeJitter.Load(int3(0, 0, 0)) * output.position.w;
     output.normal = model ? modelNormal : !plant ? kFaceNormal[face] : head ? float3(-1, 0, 0) :
         float3(face == 5u ? -0.70710678 : 0.70710678, 0, 0.70710678);
-    // Single-sided cube foliage is planar. All four vertices agree on the
-    // signed distance to its face, so reject the back before pixel shading.
-    // Authored models keep the rasterizer's exact, per-triangle winding test.
-    if (channelIndex == 1u && !model && (styleFlags & 1024u) && viewProjection[3][3] == 0.0 &&
-        dot(output.normal, output.relativePosition) > 0.0)
-        output.position = float4(0, 0, -1, 1);
     output.light = float2(float(skyLight), float(blockLight)) / 15.0;
     if ((styleFlags & 16u) != 0u) output.light.y = max(output.light.y, float((styleFlags >> 12u) & 15u) / 15.0);
     output.voxelPosition = model ? float3(modelUv,0) : plant ? float3(cu, 1.0 - cv, 0) : local;
@@ -579,7 +573,7 @@ TerrainOutput terrainOutput(VSOutput input, bool cutout, bool water) {
 TerrainOutput PSOpaque(VSOutput input) { return terrainOutput(input, false, false); }
 
 TerrainOutput PSCutout(VSOutput input, bool front : SV_IsFrontFace) {
-    if (!front && (input.styleFlags & 1024u) != 0u) discard;
+    if (!front && (input.styleFlags & 1024u) != 0u) input.normal = -input.normal;
     return terrainOutput(input, true, false);
 }
 
@@ -651,7 +645,7 @@ float4 PSShaderpackEdge(VSOutput input) : SV_Target0 {
 }
 
 float4 PSShaderpackCutout(VSOutput input, bool front : SV_IsFrontFace) : SV_Target0 {
-    if (!front && (input.styleFlags & 1024u) != 0u) discard;
+    if (!front && (input.styleFlags & 1024u) != 0u) input.normal = -input.normal;
     clipShaderpackRadius(input.relativePosition.xz);
     return packShaderpackSurface(input, true, true);
 }
@@ -750,7 +744,7 @@ ArkeOpaqueOutput PSArkeOpaque(VSOutput input) {
 }
 
 ArkeOpaqueOutput PSArkeCutout(VSOutput input, bool front : SV_IsFrontFace) {
-    if (!front && (input.styleFlags & 1024u) != 0u) discard;
+    if (!front && (input.styleFlags & 1024u) != 0u) input.normal = -input.normal;
     clipShaderpackRadius(input.relativePosition.xz);
     return arkeOpaque(arkeSurface(input, true, true));
 }

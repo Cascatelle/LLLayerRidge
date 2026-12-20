@@ -1415,7 +1415,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                             const bool same = (cur.fullWidthLayer || cur.foliage) &&
                                 adj.owner->materialPalette[adj.mainMaterialId] == matName;
                             if (same && ((cur.fullWidthLayer && adj.fullWidthLayer && cur.mainBox == adj.mainBox &&
-                                          axis != 1) || (node.key.lod && cur.foliage && adj.foliage))) emit = false;
+                                          axis != 1) || (cur.foliage && adj.foliage))) emit = false;
                             if (f == 3 && adj.fullWidthLayer && !adj.mainWater && !adj.mainCutout && !adj.mainTranslucent &&
                                 touchesBoundary(adj.mainBox,2) && touchesBoundary(cur.mainBox,3)) emit = false;
                         }

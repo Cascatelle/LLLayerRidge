@@ -2159,7 +2159,7 @@ static void meshBenchmark(bool verify) {
             } else if (lod == 0 && (name == "snow_layer" || name == "oak_slab")) {
                 check(count == 6, "Flat fractional slab must have exactly six merged exterior faces");
             } else if (name == "oak_leaves") {
-                check(lod ? count < 200 : count == 1320, "Interior foliage is removed only at coarse LOD");
+                check(count < 200, "Interior foliage is removed at every LOD");
             }
         }
     }
