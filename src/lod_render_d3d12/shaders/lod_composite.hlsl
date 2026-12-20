@@ -11,6 +11,7 @@ Texture2D<float> transparentDepth : register(t6);
 
 #ifdef V2_SUN_SHADOWS
 Texture2D<float> sunMask : register(t7);
+Texture2D<float> sunShadowHalf : register(t8);
 #endif
 
 cbuffer CompositeConstants : register(b0) {
@@ -92,7 +93,7 @@ float4 encodeOutput(float4 color) {
     return color;
 }
 
-float4 terrainColor(int2 pixel, float depth, out bool layered) {
+float4 terrainColor(int2 pixel, float depth, float fogRange, out bool layered) {
     float4 center = lodColor.Load(int3(pixel, 0));
     float4 mask = waterAt(int3(pixel, 0));
     layered = mask.a > 0;
@@ -101,7 +102,7 @@ float4 terrainColor(int2 pixel, float depth, out bool layered) {
         float3 rgb = layers.rgb / max(layers.a, 1e-6);
         return float4(rgb * mask.a, mask.a) + center * (1.0 - mask.a);
     }
-    if (center.a < 0.995 || (depthFlags & DisableDetailSharpen) != 0u) return center;
+    if (center.a < 0.995 || (depthFlags & DisableDetailSharpen) != 0u || fogRange > 0.85) return center;
     // Retain one-pixel stone and grass detail after mip filtering. Never borrow
     // contrast from the sky, an object at another depth, or a water silhouette.
     const float3 luma = float3(0.2126, 0.7152, 0.0722);
@@ -128,69 +129,39 @@ float4 terrainColor(int2 pixel, float depth, out bool layered) {
 }
 
 #ifdef V2_SUN_SHADOWS
-float sunOcclusion(float3 receiver, int2 pixel) {
-    // Project the origin and direction once. This uses the same jittered, handed
-    // Reverse-Z projection as the LOD raster pass, including an off-centre frustum.
-    float4 clip = mul(float4(receiver, 1), lodProjection);
-    float footprint = max(0.05, 2.0 * abs(clip.w) * max(
-        rcp(viewport.z * abs(lodProjection[0][0])), rcp(viewport.w * abs(lodProjection[1][1]))));
-    float bias = clamp(0.75 * footprint, 0.09, 1.5);
-    float3 origin = receiver - normalize(receiver) * bias;
-    clip = mul(float4(origin, 1), lodProjection);
-    float4 direction = sunDirClip;
-    float reach = max(0.55, footprint);
-    bool ultra = (shadowFlags & 1u) != 0u;
-    if (ultra) {
-        // Fixed pixel phase avoids temporal shimmer while breaking up march bands.
-        float noise = frac(52.9829189 * frac(dot(float2(pixel), float2(0.06711056, 0.00583715))));
-        reach *= lerp(0.7, 1.3, noise);
-    }
-    float strongest = 0, supported = 0;
-    int2 lastHit = pixel;
-    [loop] for (uint i = 0; i < shadowSteps; ++i) {
-        float4 probe = clip + reach * direction;
-        if (probe.w <= 0 || probe.z <= 0 || probe.z >= probe.w) break;
-        float3 ndc = probe.xyz / probe.w;
-        float2 uv = ndc.xy * float2(0.5, -0.5) + 0.5;
-        if (any(uv <= 0) || any(uv >= 1)) break;
-        int2 at = int2(uv * viewport.zw);
-        float depth = lodDepth.Load(int3(at, 0));
-        if (depth > ndc.z && any(at != pixel)) {
-            // Standard and off-centre perspective both reconstruct axial Z independently of XY.
-            float axial = abs((depth * inverseLodProjection[2][2] + inverseLodProjection[3][2]) /
-                              (depth * inverseLodProjection[2][3] + inverseLodProjection[3][3]));
-            if ((shadowFlags & 2u) != 0u) {
-                float2 sampleNdc = (float2(at) + 0.5) / viewport.zw * float2(2, -2) + float2(-1, 1);
-                axial = viewSpaceZ(sampleNdc, depth, inverseLodProjection);
-            }
-            float gap = abs(origin.z + reach * sunDirInView.z) - axial;
-            float width = max(0.4, footprint);
-            float thickness = (ultra ? min(13.0, 1.0 + 0.22 * reach) : min(8.0, 1.0 + 0.27 * reach)) + bias;
-            float hit = smoothstep(bias, bias + width, gap) * (1.0 - smoothstep(thickness, thickness + width, gap));
-            if (hit > supported && any(at != lastHit) && sunMask.Load(int3(at, 0)) > 0) {
-                float2 edge = min(uv, 1.0 - uv) * viewport.zw;
-                hit *= saturate(min(edge.x, edge.y) * 0.25);
-                lastHit = at;
-                supported = max(supported, min(strongest, hit));
-                strongest = max(strongest, hit);
-                if (supported >= 0.995) break;
-            }
+float sampleBilateralSunShadow(int2 pixel, float centerDepth) {
+    uint2 halfDims;
+    sunShadowHalf.GetDimensions(halfDims.x, halfDims.y);
+    int2 maxHalf = max(int2(halfDims) - 1, int2(0, 0));
+    int2 fullSize = int2(viewport.zw);
+    int2 baseHalf = pixel >> 1;
+    int2 stepDir = (pixel & 1) * 2 - 1;
+    float sum = 0.0;
+    float wSum = 0.0;
+    [unroll] for (int dy = 0; dy <= 1; ++dy) {
+        float wy = (pixel.y & 1) != 0 ? 0.5 : (dy == 0 ? 0.75 : 0.25);
+        [unroll] for (int dx = 0; dx <= 1; ++dx) {
+            float wx = (pixel.x & 1) != 0 ? 0.5 : (dx == 0 ? 0.75 : 0.25);
+            int2 h = clamp(baseHalf + int2(dx, dy) * stepDir, int2(0, 0), maxHalf);
+            int2 p = min(h * 2, fullSize - 1);
+            float sDepth = lodDepth.Load(int3(p, 0));
+            float relDiff = abs(sDepth - centerDepth) / max(centerDepth, 1e-6);
+            float depthW = sDepth > 0.0 ? exp2(-relDiff * 64.0) : 0.0;
+            float w = wx * wy * depthW;
+            sum += sunShadowHalf.Load(int3(h, 0)) * w;
+            wSum += w;
         }
-        reach = ultra ? reach * 1.24 + 0.48 : shadowSteps == 6 ? reach * 1.75 + 0.65 : reach * 1.28 + 0.38;
-        if (ultra && reach > 192.0) break;
     }
-    // A single thin silhouette gets a softer shadow than a supported depth interval.
-    return lerp(strongest, supported, 0.35);
+    return wSum > 1e-5 ? (sum / wSum) : sunShadowHalf.Load(int3(clamp(baseHalf, int2(0, 0), maxHalf), 0));
 }
 
-float4 shadowTerrain(float4 color, int2 pixel, float3 pos, bool layered) {
+float4 shadowTerrain(float4 color, int2 pixel, float centerDepth, float fogRange, bool layered) {
     [branch] if (shadowSteps == 0 || layered || color.a < 0.995) return color;
     // Water writes zero to sunMask even over an opaque seabed.
     float share = (255.0 * sunMask.Load(int3(pixel, 0)) - 1.0) / 254.0;
     [branch] if (share <= 0) return color;
-    float fog = terrainFogRange(length(pos), fogColorStart.w, fogEnd, terrainRadius > 0.0);
-    float weight = share * sunDirInView.w * (1.0 - smoothstep(0.35, 1.0, fog));
-    [branch] if (weight > 0.001) color.rgb *= 1.0 - weight * sunOcclusion(pos, pixel);
+    float weight = share * sunDirInView.w * (1.0 - smoothstep(0.35, 1.0, fogRange));
+    [branch] if (weight > 0.001) color.rgb *= 1.0 - weight * sampleBilateralSunShadow(pixel, centerDepth);
     return color;
 }
 #endif
@@ -257,14 +228,14 @@ float4 PSMain(float4 position : SV_Position) : SV_Target0 {
             } else if (!(zLod < zScene - viewEpsilon)) discard;
         }
     }
+    float distance = length(viewPosition);
+    float fogRange = terrainFogRange(distance, fogColorStart.w, fogEnd, terrainRadius > 0.0);
     bool layered;
-    float4 color = terrainColor(pixel, lod, layered);
+    float4 color = terrainColor(pixel, lod, fogRange, layered);
 #ifdef V2_SUN_SHADOWS
-    color = shadowTerrain(color, pixel, viewPosition, layered || translucent > 0);
+    color = shadowTerrain(color, pixel, lod, fogRange, layered || translucent > 0);
 #endif
     if (background && (depthFlags & UseHostSkyFog) != 0u) {
-        float distance = length(viewPosition);
-        float fogRange = terrainFogRange(distance, fogColorStart.w, fogEnd, terrainRadius > 0.0);
         float fog = terrainFogOpacity(fogRange);
         float3 sky = hostColor.Load(int3(hostPixel, 0)).rgb;
         if ((depthFlags & HostSkySrgb) != 0u) {
@@ -306,10 +277,11 @@ HwDepthOut PSMainHwDepth(float4 position : SV_Position) {
         coverage = classicCoverage(viewPosition);
         if (remainder ? coverage >= 1.0 : coverage <= 0.0) discard;
     }
+    float fogRange = terrainFogRange(length(viewPosition), fogColorStart.w, fogEnd, terrainRadius > 0.0);
     bool layered;
-    float4 color = terrainColor(pixel, lod, layered);
+    float4 color = terrainColor(pixel, lod, fogRange, layered);
 #ifdef V2_SUN_SHADOWS
-    color = shadowTerrain(color, pixel, viewPosition, layered || translucent > 0);
+    color = shadowTerrain(color, pixel, lod, fogRange, layered || translucent > 0);
 #endif
     output.color = encodeOutput(color);
     if ((depthFlags & ClearDepthOnly) != 0u) {

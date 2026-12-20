@@ -39,7 +39,10 @@ bool observeHook(Predicate attachment, const Args&... args) noexcept {
         return std::get<0>(values).ptr && (!Live || ((std::get<1>(values) & D3D12_CLEAR_FLAG_DEPTH) && !std::get<4>(values)));
     } else if constexpr (sameMethod<Method, &List::ClearRenderTargetView>) {
         const auto* color = std::get<1>(values);
-        return std::get<0>(values).ptr && color && (!Live || (!std::get<2>(values) && color[0] == 0.125F));
+        return std::get<0>(values).ptr && color &&
+               (!Live || (!std::get<2>(values) && color[0] == 0.125F &&
+                          (color[1] == 0.25F || color[1] == 0.375F) &&
+                          (color[2] == 0.5F || color[2] == 0.75F) && color[3] == 0.0F));
     }
     return true;
 }

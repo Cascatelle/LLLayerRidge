@@ -272,8 +272,7 @@ struct D3d12RenderBridge::Impl {
                     DepthScope scope(level);
                     if constexpr (When == Timing::HotVoidAfter) {
                         origin(self, args...);
-                        MarkerCopy copy;
-                        observe([&](Impl& state) { copy = (state.*Callback)(self, args...); });
+                        MarkerCopy copy = observeClearColor(self, args...);
                         recordMarkerCopy(self, copy);
                         return;
                     } else if constexpr (When == Timing::After || When == Timing::HotAfter || When == Timing::Factory) {
@@ -902,11 +901,110 @@ struct D3d12RenderBridge::Impl {
         bool invalidateHeader{};
     };
 
-    // Opt-in marker specified by the shader pack. No host pipeline bindings are changed.
-    MarkerCopy clearColor(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE handle,
-                    const FLOAT* color, UINT rectCount, const D3D12_RECT*) {
+    struct ShaderpackAllocSpec {
+        ComPtr<ID3D12Resource> targetResource;
+        std::uint64_t identity{};
+        ShaderpackPayload payload{ShaderpackPayload::None};
+        D3D12_RESOURCE_DESC desc{};
+    };
+
+    static std::shared_ptr<ShaderpackInput> createShaderpackInput(ID3D12GraphicsCommandList* list,
+                                                                  const ShaderpackAllocSpec& spec) {
+        InternalScope scope;
+        ComPtr<ID3D12Device> device;
+        if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return {};
+        auto input = std::make_shared<ShaderpackInput>();
+        input->payload = spec.payload;
+        const auto& storage = spec.payload == ShaderpackPayload::MaterialIds ? kMaterialIdStorage : kShaderpackStorage;
+        auto single = spec.desc;
+        single.MipLevels = 1;
+        single.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_CLEAR_VALUE clear{};
+        clear.Format = single.Format;
+        // A host may return to a previous texture while its older command lists are in flight.
+        UINT size = sizeof(ID3D12Resource*);
+        if (FAILED(spec.targetResource->GetPrivateData(storage, &size, input->texture.GetAddressOf()))) {
+            if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &single,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET, &clear, IID_PPV_ARGS(&input->texture)))) return {};
+            // Retain the copy source for the same GPU lifetime as Arke's destination.
+            if (FAILED(spec.targetResource->SetPrivateDataInterface(storage, input->texture.Get()))) return {};
+        }
+        input->rtv = makeHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
+        device->CreateRenderTargetView(input->texture.Get(), nullptr, input->rtv->GetCPUDescriptorHandleForHeapStart());
+        input->identity = spec.identity;
+        return input;
+    }
+
+    static MarkerCopy observeClearColor(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE handle,
+                                        const FLOAT* color, UINT rectCount, const D3D12_RECT*) noexcept {
         if (rectCount || !color || color[0] != 0.125F) return {};
         if (list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) return {};
+        ShaderpackAllocSpec allocSpec{};
+        bool needExclusive = false;
+        try {
+            // Fast path: steady-state shared_lock (zero exclusive lock contention when cached input matches).
+            std::shared_lock lock(gate);
+            auto* state = observer;
+            if (!state) return {};
+            const auto target = state->attachment(state->rtvs, handle);
+            const auto payload = shaderpackClearPayload(target.name, color);
+            if (payload == ShaderpackPayload::None || target.format != DXGI_FORMAT_R32G32B32A32_FLOAT ||
+                target.viewFormat != target.format || target.samples != 1 || !target.shaderReadable) return {};
+            if (!state->mainSwap) return {};
+            const auto swapIt = state->swaps.find(state->mainSwap);
+            if (swapIt == state->swaps.end() ||
+                target.width != swapIt->second.width || target.height != swapIt->second.height) return {};
+            const auto recIt = state->recordings.find(state->listKey(list));
+            const bool trans = payload == ShaderpackPayload::VoxyTranslucent;
+            const auto& cached = trans ? state->currentTranslucent : state->currentInput;
+            if (recIt != state->recordings.end()) {
+                auto& rec = recIt->second;
+                auto& recordedTarget = trans ? rec.summary.shaderpackTranslucent : rec.summary.shaderpackInput;
+                if (!rec.summary.complete || recordedTarget) return {};
+                if (cached && cached->identity == target.identity && cached->payload == payload) {
+                    {
+                        std::lock_guard cameraLock(state->cameraMutex);
+                        rec.shaderpackCamera = state->camera;
+                    }
+                    (trans ? rec.translucent : rec.shaderpack) = cached;
+                    recordedTarget = target;
+                    if (!cached->initialized.load()) return {};
+                    (trans ? rec.consumesTranslucent : rec.consumesInput) = true;
+                    return {cached, target.resource, trans || payload == ShaderpackPayload::VoxyOpaque};
+                }
+            }
+            // Slow path: allocate GPU staging target outside gate, then commit under exclusive gate.
+            InternalScope scope;
+            const auto desc = target.resource->GetDesc();
+            if (desc.DepthOrArraySize != 1) return {};
+            allocSpec = {target.resource, target.identity, payload, desc};
+            needExclusive = true;
+        } catch (...) {
+            observe([](Impl& state) { state.fail("ClearRenderTargetView observation failed"); });
+            return {};
+        }
+        if (!needExclusive) return {};
+
+        std::shared_ptr<ShaderpackInput> freshInput;
+        try {
+            freshInput = createShaderpackInput(list, allocSpec);
+        } catch (...) {
+            observe([](Impl& state) { state.fail("Shaderpack target allocation failed"); });
+            return {};
+        }
+        if (!freshInput) return {};
+
+        MarkerCopy copy{};
+        observe([&](Impl& state) {
+            copy = state.commitClearColor(list, handle, color, std::move(freshInput));
+        });
+        return copy;
+    }
+
+    MarkerCopy commitClearColor(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE handle,
+                                const FLOAT* color, std::shared_ptr<ShaderpackInput> freshInput) {
         const auto target = attachment(rtvs, handle);
         const auto payload = shaderpackClearPayload(target.name, color);
         if (payload == ShaderpackPayload::None || target.format != DXGI_FORMAT_R32G32B32A32_FLOAT ||
@@ -918,34 +1016,9 @@ struct D3d12RenderBridge::Impl {
         if (!rec.summary.complete || recordedTarget || !mainSwap) return {};
         const auto& swap = swaps.at(mainSwap);
         if (target.width != swap.width || target.height != swap.height) return {};
-        InternalScope scope;
-        const auto desc = target.resource->GetDesc();
-        if (desc.DepthOrArraySize != 1) return {};
         if (!cached || cached->identity != target.identity || cached->payload != payload) {
-            ComPtr<ID3D12Device> device;
-            if (FAILED(list->GetDevice(IID_PPV_ARGS(&device)))) return {};
-            auto input = std::make_shared<ShaderpackInput>();
-            input->payload = payload;
-            const auto& storage = payload == ShaderpackPayload::MaterialIds ? kMaterialIdStorage : kShaderpackStorage;
-            auto single = desc;
-            single.MipLevels = 1;
-            single.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-            D3D12_HEAP_PROPERTIES heap{};
-            heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-            D3D12_CLEAR_VALUE clear{};
-            clear.Format = single.Format;
-            // A host may return to a previous texture while its older command lists are in flight.
-            UINT size = sizeof(ID3D12Resource*);
-            if (FAILED(target.resource->GetPrivateData(storage, &size, input->texture.GetAddressOf()))) {
-                if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &single,
-                        D3D12_RESOURCE_STATE_RENDER_TARGET, &clear, IID_PPV_ARGS(&input->texture)))) return {};
-                // Retain the copy source for the same GPU lifetime as Arke's destination.
-                if (FAILED(target.resource->SetPrivateDataInterface(storage, input->texture.Get()))) return {};
-            }
-            input->rtv = makeHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
-            device->CreateRenderTargetView(input->texture.Get(), nullptr, input->rtv->GetCPUDescriptorHandleForHeapStart());
-            input->identity = target.identity;
-            cached = std::move(input);
+            if (!freshInput || freshInput->identity != target.identity || freshInput->payload != payload) return {};
+            cached = std::move(freshInput);
         }
         {
             std::lock_guard cameraLock(cameraMutex);
@@ -956,6 +1029,12 @@ struct D3d12RenderBridge::Impl {
         if (!cached->initialized.load()) return {};
         (trans ? rec.consumesTranslucent : rec.consumesInput) = true;
         return {cached, target.resource, trans || payload == ShaderpackPayload::VoxyOpaque};
+    }
+
+    // Opt-in marker specified by the shader pack. No host pipeline bindings are changed.
+    MarkerCopy clearColor(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE handle,
+                    const FLOAT* color, UINT rectCount, const D3D12_RECT*) {
+        return observeClearColor(list, handle, color, rectCount, nullptr);
     }
 
     static void recordMarkerCopy(ID3D12GraphicsCommandList* list, const MarkerCopy& copy) {

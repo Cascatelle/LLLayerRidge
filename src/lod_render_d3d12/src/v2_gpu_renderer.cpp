@@ -6,6 +6,7 @@
 #include "v2_sun_opaque_ps.hpp"
 #include "v2_sun_cutout_ps.hpp"
 #include "v2_sun_water_ps.hpp"
+#include "v2_sun_shadow_cs.hpp"
 #include "v2_composite_ps.hpp"
 #include "lod_composite_vs.hpp"
 #include "v2_hiz_copy_cs.hpp"
@@ -248,7 +249,7 @@ struct VoxyGuard {
         if (view.shaderpackReferenceView) include(&*view.shaderpackReferenceView,true);
         Margins guard{};
         for (unsigned i=0; i<4; ++i)
-            guard[i] = std::min(9.0F,std::max({current[i], recent[0][i], recent[1][i]*0.5F,
+            guard[i] = std::min(5.0F,std::max({current[i], recent[0][i], recent[1][i]*0.5F,
                                                 view.shaderpackUncertainView ? 0.06F : 0.0F}));
         recent[1] = recent[0];
         recent[0] = current;
@@ -522,6 +523,8 @@ struct Surfaces {
     ComPtr<ID3D12Resource> translucentDepth;
     ComPtr<ID3D12Resource> sunMask; // R8: zero for sky/water, positive for an opaque caster
     D3D12_RESOURCE_STATES sunMaskState{D3D12_RESOURCE_STATE_RENDER_TARGET};
+    ComPtr<ID3D12Resource> sunShadowHalf; // Half-res R8_UNORM sun occlusion buffer
+    D3D12_RESOURCE_STATES sunShadowHalfState{D3D12_RESOURCE_STATE_COMMON};
     ComPtr<ID3D12Resource> hiZ;
     D3D12_RESOURCE_STATES lodColorState{D3D12_RESOURCE_STATE_COMMON};
     D3D12_RESOURCE_STATES lodDepthState{D3D12_RESOURCE_STATE_COMMON};
@@ -799,9 +802,9 @@ struct V2GpuRenderer::Impl {
             }
         }
 
-        // 4. Composite Root Signature (matches lod_composite.hlsl)
+        // 4. Composite Root Signature (matches lod_composite.hlsl with V2_SUN_SHADOWS)
         {
-            D3D12_DESCRIPTOR_RANGE srvRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 8, 0, 0, 0};
+            D3D12_DESCRIPTOR_RANGE srvRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 9, 0, 0, 0};
             std::array<D3D12_ROOT_PARAMETER, 2> params{};
             params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
             params[0].Descriptor = {0, 0};
@@ -811,6 +814,29 @@ struct V2GpuRenderer::Impl {
             params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
             compositeRoot = makeRootSig(device, {static_cast<UINT>(params.size()), params.data(), 0, nullptr,
                                                  D3D12_ROOT_SIGNATURE_FLAG_NONE});
+        }
+
+        // 5. Half-Res Sun Shadow Compute Root Signature & PSO
+        {
+            D3D12_DESCRIPTOR_RANGE srvRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 2, 0, 0, 0};
+            D3D12_DESCRIPTOR_RANGE uavRange{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
+            std::array<D3D12_ROOT_PARAMETER, 3> params{};
+            params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+            params[0].Descriptor = {0, 0};
+            params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[1].DescriptorTable = {1, &srvRange};
+            params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[2].DescriptorTable = {1, &uavRange};
+            params[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            sunShadowRoot = makeRootSig(device, {static_cast<UINT>(params.size()), params.data(), 0, nullptr,
+                                                 D3D12_ROOT_SIGNATURE_FLAG_NONE});
+
+            D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+            desc.pRootSignature = sunShadowRoot.Get();
+            desc.CS = {horizon_v2_sun_shadow_cs, sizeof(horizon_v2_sun_shadow_cs)};
+            check(device->CreateComputePipelineState(&desc, IID_PPV_ARGS(sunShadowPso.GetAddressOf())), "SunShadowPSO");
         }
     }
 
@@ -1858,7 +1884,15 @@ struct V2GpuRenderer::Impl {
             clear.Format = DXGI_FORMAT_R8_UNORM;
             surfaces.sunMask = makeTexture2D(device, surfaces.width, surfaces.height, clear.Format,
                 D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, &clear);
+            surfaces.sunMaskState = D3D12_RESOURCE_STATE_RENDER_TARGET;
             device->CreateRenderTargetView(surfaces.sunMask.Get(), nullptr, rtv);
+        }
+        if (!surfaces.sunShadowHalf) {
+            const UINT halfW = std::max(1U, (surfaces.width + 1U) / 2U);
+            const UINT halfH = std::max(1U, (surfaces.height + 1U) / 2U);
+            surfaces.sunShadowHalf = makeTexture2D(device, halfW, halfH, DXGI_FORMAT_R8_UNORM,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+            surfaces.sunShadowHalfState = D3D12_RESOURCE_STATE_COMMON;
         }
         return rtv;
     }
@@ -1899,6 +1933,7 @@ struct V2GpuRenderer::Impl {
         retain(surfaces.lodDepth);
         retain(surfaces.translucentDepth);
         retain(surfaces.sunMask);
+        retain(surfaces.sunShadowHalf);
         retain(surfaces.opaqueHistoryHalf);
         retain(surfaces.hiZ);
         surfaces = {};
@@ -3265,65 +3300,9 @@ struct V2GpuRenderer::Impl {
         // 4. Composite onto Host RTV (supports Classic, Vibrant Visuals Deferred HDR, Arke, StandaloneViewer,
         //    and missing depth fallback when neither sceneDepthSrv nor hostDsv is provided).
         if (options.compositeToHost && attachments.rtvFormat != DXGI_FORMAT_UNKNOWN) {
-            const std::array<D3D12_RESOURCE_BARRIER, 3> toSrv{
-                transition(surfaces.lodColor.Get(), surfaces.lodColorState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-                transition(surfaces.lodDepth.Get(), surfaces.lodDepthState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-                transition(surfaces.translucentDepth.Get(), surfaces.translucentDepthState,
-                           D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-            };
-            list->ResourceBarrier(hasTranslucent ? 3u : 2u, toSrv.data());
-            surfaces.lodColorState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-            surfaces.lodDepthState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-            if (hasTranslucent) surfaces.translucentDepthState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-
             const bool hwDepth = attachments.hostDsv.has_value() && attachments.hostDsvFormat != DXGI_FORMAT_UNKNOWN;
             const bool hasSrvDepth = !hwDepth && attachments.sceneDepthSrv.has_value() &&
                                      (view.enableDepthCompare || view.clearDepthOnly);
-            if (sunMask) {
-                const auto barrier = transition(surfaces.sunMask.Get(), surfaces.sunMaskState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-                list->ResourceBarrier(1, &barrier);
-                surfaces.sunMaskState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-            }
-            const UINT compSrvIdx = allocDesc(8);
-            {
-                D3D12_SHADER_RESOURCE_VIEW_DESC cSrv{};
-                cSrv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-                cSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                cSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                cSrv.Texture2D.MipLevels = 1;
-                device->CreateShaderResourceView(surfaces.lodColor.Get(), &cSrv, cpuHandle(compSrvIdx + 0));
-
-                D3D12_SHADER_RESOURCE_VIEW_DESC dSrv{};
-                dSrv.Format = DXGI_FORMAT_R32_FLOAT;
-                dSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                dSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                dSrv.Texture2D.MipLevels = 1;
-                device->CreateShaderResourceView(surfaces.lodDepth.Get(), &dSrv, cpuHandle(compSrvIdx + 1));
-
-                if (hasSrvDepth) {
-                    device->CopyDescriptorsSimple(1, cpuHandle(compSrvIdx + 2), *attachments.sceneDepthSrv,
-                                                  D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                } else {
-                    device->CreateShaderResourceView(dummyFloatTex.Get(), &dSrv, cpuHandle(compSrvIdx + 2));
-                }
-
-                D3D12_SHADER_RESOURCE_VIEW_DESC rgbaSrv{};
-                rgbaSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-                rgbaSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                rgbaSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                rgbaSrv.Texture2D.MipLevels = 1;
-                if (attachments.hostColorSrv) {
-                    device->CopyDescriptorsSimple(1, cpuHandle(compSrvIdx + 3), *attachments.hostColorSrv,
-                                                  D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                } else {
-                    device->CreateShaderResourceView(dummyRgbaTex.Get(), &rgbaSrv, cpuHandle(compSrvIdx + 3));
-                }
-                device->CreateShaderResourceView(dummyRgbaTex.Get(), &rgbaSrv, cpuHandle(compSrvIdx + 4));
-                device->CreateShaderResourceView(dummyRgbaTex.Get(), &rgbaSrv, cpuHandle(compSrvIdx + 5));
-                device->CreateShaderResourceView(hasTranslucent ? surfaces.translucentDepth.Get() : nullptr, &dSrv, cpuHandle(compSrvIdx + 6));
-                dSrv.Format = DXGI_FORMAT_R8_UNORM;
-                device->CreateShaderResourceView(sunMask ? surfaces.sunMask.Get() : nullptr, &dSrv, cpuHandle(compSrvIdx + 7));
-            }
 
             comp.depthFlags |= kCompNoWaterLayers;
             if (!hasTranslucent) comp.depthFlags |= kCompNoTransparentDepth;
@@ -3362,6 +3341,118 @@ struct V2GpuRenderer::Impl {
             if (view.shadedFogDistance > 0) comp.depthFlags |= kCompShadedFogBand;
             if (view.flipHostTexturesY) comp.depthFlags |= kCompFlipHostTexturesY;
 
+            std::memcpy(frameSlot.cbMapped + kCompositeOffset, &comp, sizeof(comp));
+
+            // Half-resolution screen-space sun shadow pass (4x fewer depth & sunMask taps).
+            if (sunMask) {
+                std::array<D3D12_RESOURCE_BARRIER, 5> preShadow{};
+                UINT nPre = 0;
+                preShadow[nPre++] = transition(surfaces.lodColor.Get(), surfaces.lodColorState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                surfaces.lodColorState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                preShadow[nPre++] = transition(surfaces.lodDepth.Get(), surfaces.lodDepthState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                surfaces.lodDepthState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                if (hasTranslucent) {
+                    preShadow[nPre++] = transition(surfaces.translucentDepth.Get(), surfaces.translucentDepthState,
+                                                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                    surfaces.translucentDepthState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                }
+                preShadow[nPre++] = transition(surfaces.sunMask.Get(), surfaces.sunMaskState, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                surfaces.sunMaskState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                if (surfaces.sunShadowHalfState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+                    preShadow[nPre++] = transition(surfaces.sunShadowHalf.Get(), surfaces.sunShadowHalfState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    surfaces.sunShadowHalfState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                }
+                list->ResourceBarrier(nPre, preShadow.data());
+
+                const UINT shSrvIdx = allocDesc(2);
+                const UINT shUavIdx = allocDesc(1);
+                D3D12_SHADER_RESOURCE_VIEW_DESC sdSrv{};
+                sdSrv.Format = DXGI_FORMAT_R32_FLOAT;
+                sdSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                sdSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                sdSrv.Texture2D.MipLevels = 1;
+                device->CreateShaderResourceView(surfaces.lodDepth.Get(), &sdSrv, cpuHandle(shSrvIdx + 0));
+                sdSrv.Format = DXGI_FORMAT_R8_UNORM;
+                device->CreateShaderResourceView(surfaces.sunMask.Get(), &sdSrv, cpuHandle(shSrvIdx + 1));
+
+                D3D12_UNORDERED_ACCESS_VIEW_DESC shUav{};
+                shUav.Format = DXGI_FORMAT_R8_UNORM;
+                shUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+                device->CreateUnorderedAccessView(surfaces.sunShadowHalf.Get(), nullptr, &shUav, cpuHandle(shUavIdx));
+
+                const UINT halfW = std::max(1U, (surfaces.width + 1U) / 2U);
+                const UINT halfH = std::max(1U, (surfaces.height + 1U) / 2U);
+                list->SetComputeRootSignature(sunShadowRoot.Get());
+                list->SetPipelineState(sunShadowPso.Get());
+                list->SetComputeRootConstantBufferView(0, frameSlot.cbUpload->GetGPUVirtualAddress() + kCompositeOffset);
+                list->SetComputeRootDescriptorTable(1, gpuHandle(shSrvIdx));
+                list->SetComputeRootDescriptorTable(2, gpuHandle(shUavIdx));
+                list->Dispatch((halfW + 7U) / 8U, (halfH + 7U) / 8U, 1U);
+
+                const std::array<D3D12_RESOURCE_BARRIER, 3> postShadow{
+                    transition(surfaces.lodDepth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                    transition(surfaces.sunMask.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                    transition(surfaces.sunShadowHalf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                };
+                list->ResourceBarrier(static_cast<UINT>(postShadow.size()), postShadow.data());
+                surfaces.lodDepthState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                surfaces.sunMaskState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                surfaces.sunShadowHalfState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            } else {
+                const std::array<D3D12_RESOURCE_BARRIER, 3> toSrv{
+                    transition(surfaces.lodColor.Get(), surfaces.lodColorState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                    transition(surfaces.lodDepth.Get(), surfaces.lodDepthState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                    transition(surfaces.translucentDepth.Get(), surfaces.translucentDepthState,
+                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                };
+                list->ResourceBarrier(hasTranslucent ? 3u : 2u, toSrv.data());
+                surfaces.lodColorState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                surfaces.lodDepthState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+                if (hasTranslucent) surfaces.translucentDepthState = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            }
+
+            const UINT compSrvIdx = allocDesc(9);
+            {
+                D3D12_SHADER_RESOURCE_VIEW_DESC cSrv{};
+                cSrv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                cSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                cSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                cSrv.Texture2D.MipLevels = 1;
+                device->CreateShaderResourceView(surfaces.lodColor.Get(), &cSrv, cpuHandle(compSrvIdx + 0));
+
+                D3D12_SHADER_RESOURCE_VIEW_DESC dSrv{};
+                dSrv.Format = DXGI_FORMAT_R32_FLOAT;
+                dSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                dSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                dSrv.Texture2D.MipLevels = 1;
+                device->CreateShaderResourceView(surfaces.lodDepth.Get(), &dSrv, cpuHandle(compSrvIdx + 1));
+
+                if (hasSrvDepth) {
+                    device->CopyDescriptorsSimple(1, cpuHandle(compSrvIdx + 2), *attachments.sceneDepthSrv,
+                                                  D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                } else {
+                    device->CreateShaderResourceView(dummyFloatTex.Get(), &dSrv, cpuHandle(compSrvIdx + 2));
+                }
+
+                D3D12_SHADER_RESOURCE_VIEW_DESC rgbaSrv{};
+                rgbaSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                rgbaSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                rgbaSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                rgbaSrv.Texture2D.MipLevels = 1;
+                if (attachments.hostColorSrv) {
+                    device->CopyDescriptorsSimple(1, cpuHandle(compSrvIdx + 3), *attachments.hostColorSrv,
+                                                  D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                } else {
+                    device->CreateShaderResourceView(dummyRgbaTex.Get(), &rgbaSrv, cpuHandle(compSrvIdx + 3));
+                }
+                device->CreateShaderResourceView(dummyRgbaTex.Get(), &rgbaSrv, cpuHandle(compSrvIdx + 4));
+                device->CreateShaderResourceView(dummyRgbaTex.Get(), &rgbaSrv, cpuHandle(compSrvIdx + 5));
+                device->CreateShaderResourceView(hasTranslucent ? surfaces.translucentDepth.Get() : nullptr, &dSrv, cpuHandle(compSrvIdx + 6));
+                dSrv.Format = DXGI_FORMAT_R8_UNORM;
+                device->CreateShaderResourceView(sunMask ? surfaces.sunMask.Get() : nullptr, &dSrv, cpuHandle(compSrvIdx + 7));
+                device->CreateShaderResourceView(sunMask ? surfaces.sunShadowHalf.Get() : nullptr, &dSrv, cpuHandle(compSrvIdx + 8));
+            }
+
             auto* compPso = getCompositePso(attachments.rtvFormat,
                                             hwDepth ? attachments.hostDsvFormat : DXGI_FORMAT_UNKNOWN,
                                             std::max(1U, attachments.hostSampleCount), attachments.hostSampleQuality);
@@ -3376,18 +3467,15 @@ struct V2GpuRenderer::Impl {
             };
             list->RSSetScissorRects(1, &hostScissor);
             list->OMSetRenderTargets(1, &attachments.rtv, FALSE, hwDepth ? &*attachments.hostDsv : nullptr);
-            const auto bindComposite = [&](std::size_t offset) {
-                std::memcpy(frameSlot.cbMapped + offset, &comp, sizeof(comp));
-                list->SetGraphicsRootConstantBufferView(0, frameSlot.cbUpload->GetGPUVirtualAddress() + offset);
-            };
-            bindComposite(kCompositeOffset);
+            list->SetGraphicsRootConstantBufferView(0, frameSlot.cbUpload->GetGPUVirtualAddress() + kCompositeOffset);
             list->SetGraphicsRootDescriptorTable(1, gpuHandle(compSrvIdx));
             list->DrawInstanced(3, 1, 0, 0);
             // Classic 2x MSAA HW-DSV two-pass composite: fill clear-sky remainder for samples
             // inside [0, 0.97 * classicFogDistance] where Pass 1 applied partial or zero coverage.
             if (hwDepth && view.clearDepthOnly && view.classicFogDistance > 0.0F) {
                 comp.depthFlags |= kCompClassicSkyRemainder;
-                bindComposite(kCompositeOffset + kCompositeStride);
+                std::memcpy(frameSlot.cbMapped + kCompositeOffset + kCompositeStride, &comp, sizeof(comp));
+                list->SetGraphicsRootConstantBufferView(0, frameSlot.cbUpload->GetGPUVirtualAddress() + kCompositeOffset + kCompositeStride);
                 list->DrawInstanced(3, 1, 0, 0);
             }
         }
@@ -3622,9 +3710,9 @@ struct V2GpuRenderer::Impl {
     UINT srvStride{}, rtvStride{};
     ComPtr<ID3D12DescriptorHeap> srvHeap, rtvHeap, dsvHeap;
 
-    ComPtr<ID3D12RootSignature> hiZRoot, selectRoot, drawRoot, compositeRoot;
+    ComPtr<ID3D12RootSignature> hiZRoot, selectRoot, drawRoot, compositeRoot, sunShadowRoot;
     ComPtr<ID3D12CommandSignature> commandSig;
-    ComPtr<ID3D12PipelineState> hiZCopyPso, hiZCapturePso, hiZFilterPso, hiZReducePso, selectPso;
+    ComPtr<ID3D12PipelineState> hiZCopyPso, hiZCapturePso, hiZFilterPso, hiZReducePso, selectPso, sunShadowPso;
     std::array<ComPtr<ID3D12PipelineState>, kChannelCount> channelPsoLh, channelPsoRh;
     std::array<ComPtr<ID3D12PipelineState>, 8> shaderpackPsos; // [opaque/cutout/legacy water/edge or alpha][lh/rh]
     std::map<CompositePsoKey, ComPtr<ID3D12PipelineState>> compositePsos;
