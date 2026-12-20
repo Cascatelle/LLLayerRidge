@@ -2220,11 +2220,12 @@ struct V2GpuRenderer::Impl {
             return 1.f / size + 0.5f * (d + dw) / (minAxisDepth - dw);
         };
         cullCb.hiZSize = {static_cast<float>(width), static_cast<float>(height), margin(0,width), margin(1,height)};
+        const float shaderpackRadius = view.terrainRadius > 0.0F ? view.terrainRadius : options.maxRadiusBlocks;
         cullCb.lodParams = {
             options.subdividePxSq * budgetInfo.errorScale,
             options.coarsenPxSq * budgetInfo.errorScale,
             squareTerrainRadius ? view.terrainRadius : options.maxRadiusBlocks,
-            exportingShaderpack ? (view.terrainRadius > 0 ? view.terrainRadius : options.maxRadiusBlocks) : 0.0F,
+            (exportingShaderpack || arkeExport) ? shaderpackRadius : 0.0F,
         };
         cullCb.configFlags = {
             static_cast<std::uint32_t>(resident.size()),
@@ -2283,7 +2284,7 @@ struct V2GpuRenderer::Impl {
         drawCb.reflectionSky = refl;
         drawCb.animationTick = view.animationTick;
         drawCb.displayBrightness = view.displayBrightness;
-        drawCb.shaderpackRadius = view.terrainRadius > 0.0F ? view.terrainRadius : options.maxRadiusBlocks;
+        drawCb.shaderpackRadius = shaderpackRadius;
         std::memcpy(frameSlot.cbMapped + sizeof(CullConstants), &drawCb, sizeof(drawCb));
 
         // Bind select/cull descriptors (t0=nodes, t1=Hi-Z, t2=octant ranges, u0..u6).
@@ -2579,18 +2580,7 @@ struct V2GpuRenderer::Impl {
                 drawChannel(3U);
                 drawChannel(2U);
             }
-            if (frameSlot.hasTimestamps) {
-                list->EndQuery(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 3);
-                list->EndQuery(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 4);
-                list->ResolveQueryData(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase,
-                                       kTimestampCount, frameSlot.timestampReadback.Get(), 0);
-            }
-            prevCameraPos = view.cameraPosDouble;
-            prevView = view.view;
-            hasPrevFrameDepth = true;
-            return;
-        }
-        if (exportingShaderpack) {
+        } else if (exportingShaderpack) {
             // v1 overlays the water word on the bed. v2 switches RTVs after cutout and retains both layers.
             list->OMSetRenderTargets(1, &attachments.rtv, FALSE, &dsv);
             if (!resident.empty()) {
@@ -2614,9 +2604,10 @@ struct V2GpuRenderer::Impl {
                     if (ch == 0) preserveOpaque();
                 }
             }
-            const float headerRadius = view.terrainRadius > 0.0F ? view.terrainRadius : options.maxRadiusBlocks;
-            writeShaderpackHeader(list, attachments.shaderpackTarget, headerRadius, lodViewProj, frameSlot, exportMaterialIds,
+            writeShaderpackHeader(list, attachments.shaderpackTarget, shaderpackRadius, lodViewProj, frameSlot, exportMaterialIds,
                                   dualExport ? attachments.shaderpackTranslucentTarget : nullptr, raster);
+        }
+        if (arkeExport || exportingShaderpack) {
             if (frameSlot.hasTimestamps) {
                 list->EndQuery(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 3);
                 list->EndQuery(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 4);

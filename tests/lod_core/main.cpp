@@ -93,6 +93,22 @@ void testPhotonMaterials() {
     for (auto name : {"snow","snow_layer","snow_block","powder_snow"}) verify(name,80);
     for (auto name : {"stone","grass","grass_block","water","unlisted_solid"}) verify(name,0);
     verify("blue_stained_glass",87);
+
+    const auto names = photonMaterialNames();
+    const std::set registered(names.begin(), names.end());
+    check(registered.size() == names.size(), "Arke registers each block/key pair only once");
+    check(registered.contains({"redstone_torch", 38}) && registered.contains({"campfire", 36}) &&
+          registered.contains({"campfire", 30}), "Arke registers lit and unlit materials");
+    check(registered.contains({"tall_grass", 3}) && registered.contains({"tall_grass", 4}) &&
+          registered.contains({"seagrass", 3}) && registered.contains({"seagrass", 4}), "Arke registers both plant halves");
+    check(registered.contains({"warped_stem", 19}) && registered.contains({"warped_stem", 20}) &&
+          registered.contains({"warped_stem", 21}), "Arke registers all pillar axes");
+    check(registered.contains({"iron_block", 13}) && !registered.contains({"iron_block", 12}),
+          "Arke uses the mesher's iron override instead of the raw mask");
+    check(!registered.contains({"grass", 36}), "Do not give Bedrock grass a synthetic light emission");
+    check(std::ranges::none_of(names, [](const auto& entry) {
+        return entry.second == 0 || entry.first == "water" || entry.first == "flowing_water";
+    }), "Arke excludes unmapped blocks and reserves water for key 256");
 }
 
 void testIngest() {

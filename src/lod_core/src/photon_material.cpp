@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <string>
 
 namespace horizon::lod::v2 {
 namespace {
@@ -94,8 +95,29 @@ std::vector<std::pair<std::string_view, std::uint8_t>> photonMaterialNames() {
     std::vector<std::pair<std::string_view, std::uint8_t>> names;
     names.reserve(std::size(rules));
     for (const auto& rule : rules) {
-        if (rule.state == State::Any && rule.mask != 0) names.emplace_back(rule.name, rule.mask);
+        // Resolve the declared state just like the mesher, including overrides and the separate water key.
+        const auto material = "minecraft:" + std::string(rule.name);
+        const auto add = [&](std::uint8_t shape, std::uint8_t emission = 0) {
+            if (const auto key = photonMaterial(material, shape, emission)) names.emplace_back(rule.name, key);
+        };
+        switch (rule.state) {
+        case State::Lower: add(0xc0); break;
+        case State::Upper: add(0xc1); break;
+        case State::AxisX: add(pillarShape("x")); break;
+        case State::AxisZ: add(pillarShape("z")); break;
+        case State::Lit: add(0, 1); break;
+        case State::Any:
+        case State::AxisY:
+        case State::Unlit: add(0); break;
+        }
+        // Bedrock also stores both halves of tall seagrass under the ordinary seagrass name.
+        if (rule.name == "seagrass") {
+            add(kLowerSeagrassShape);
+            add(kUpperSeagrassShape);
+        }
     }
+    std::ranges::sort(names);
+    names.erase(std::unique(names.begin(), names.end()), names.end());
     return names;
 }
 

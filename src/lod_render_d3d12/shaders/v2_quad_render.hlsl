@@ -285,8 +285,7 @@ float terrainNoise(float2 uv, uint period) {
                 lerp(terrainHash(cell + int2(0,1), period), terrainHash(cell + 1, period), t.x), t.y);
 }
 
-float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent, bool alphaClip) {
-    float4 albedo = input.color;
+float2 quadSurfaceUV(VSOutput input) {
     float3 n = input.normal;
     float3 p = input.voxelPosition;
     float2 uv = abs(n.y) > 0.5 ? float2(p.x, n.y > 0.0 ? p.z : -p.z) :
@@ -298,6 +297,12 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent, bool 
     if (turn == 1u) uv = float2(uv.y, 1.0 - uv.x);
     else if (turn == 2u) uv = float2(1.0 - uv.x, 1.0 - uv.y);
     else if (turn == 3u) uv = float2(1.0 - uv.y, uv.x);
+    return uv;
+}
+
+float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent, bool alphaClip) {
+    float4 albedo = input.color;
+    float2 uv = quadSurfaceUV(input);
     uint face = input.faceTexture & 65535u;
     if (face != 0u) {
         float2 dx = ddx(uv), dy = ddy(uv);
@@ -335,7 +340,7 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent, bool 
             // The paired leaf atlas marks transparent foliage. Preserve its filtered
             // coverage at a distance even when a whole sprite occupies one pixel.
             // Offset consecutive leaf planes so gaps don't line up through the whole canopy.
-            uint plane = uint(max(0.0, floor(dot(abs(n), p) + 0.01)));
+            uint plane = uint(max(0.0, floor(dot(abs(input.normal), input.voxelPosition) + 0.01)));
             float2 phase = float2(plane & 3u, (plane >> 2u) & 3u);
             float ref = dense != 0u ? lerp(alphaRef, coverageThreshold(input.position.xy + phase), smoothstep(1.0, 3.0, mip)) : alphaRef;
             clip(tex.a - ref);
@@ -669,11 +674,7 @@ ArkeOutput arkeSurface(VSOutput input, bool isCutout, bool alphaPass) {
         sampled = float4(srgb, isTranslucent ? albedo.a : 1.0);
     }
     float3 n = normalize(input.normal);
-    float3 p = input.voxelPosition;
-    float2 uv = abs(n.y) > 0.5 ? float2(p.x, n.y > 0.0 ? p.z : -p.z) :
-                abs(n.x) > 0.5 ? float2(n.x > 0.0 ? -p.z : p.z, -p.y) :
-                                  float2(n.z > 0.0 ? p.x : -p.x, -p.y);
-    uint2 uvBits = uint2(round(frac(uv) * 65535.0));
+    uint2 uvBits = uint2(round(frac(quadSurfaceUV(input)) * 65535.0));
     uint2 light = uint2(round(saturate(input.light) * 15.0));
     uint key = water ? kArkeWaterKey : (input.styleFlags >> 24u);
     ArkeOutput output;
