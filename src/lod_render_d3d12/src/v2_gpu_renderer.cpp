@@ -12,7 +12,10 @@
 #include "v2_hiz_reduce_cs.hpp"
 #include "v2_quad_arke_alpha_ps.hpp"
 #include "v2_quad_arke_cutout_ps.hpp"
+#include "v2_quad_arke_edge_ps.hpp"
 #include "v2_quad_arke_opaque_ps.hpp"
+#include "v2_arke_occlusion_vs.hpp"
+#include "v2_arke_occlusion_ps.hpp"
 #include "v2_quad_cutout_ps.hpp"
 #include "v2_quad_opaque_ps.hpp"
 #include "v2_quad_shaderpack_cutout_ps.hpp"
@@ -412,7 +415,7 @@ constexpr std::uint32_t kMicroDetail = 128;
 constexpr std::uint32_t kShaderpackMaterialIds = 256;
 constexpr std::uint32_t kShaderpackDualLayers = 512;
 constexpr std::uint32_t kArkeJitter = 1024;
-constexpr UINT kDrawDescriptors = 4 + kAtlasPageCount + 1;
+constexpr UINT kDrawDescriptors = 4 + kAtlasPageCount + 2;
 
 struct FreeSpan {
     std::uint32_t offsetQuads{};
@@ -844,6 +847,27 @@ struct V2GpuRenderer::Impl {
         return raw;
     }
 
+    ID3D12PipelineState* getArkeOcclusionPso() {
+        if (arkeOcclusionPso) return arkeOcclusionPso.Get();
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = drawRoot.Get();
+        desc.VS = {horizon_v2_arke_occlusion_vs, sizeof(horizon_v2_arke_occlusion_vs)};
+        desc.PS = {horizon_v2_arke_occlusion_ps, sizeof(horizon_v2_arke_occlusion_ps)};
+        desc.SampleMask = std::numeric_limits<UINT>::max();
+        desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+        desc.RasterizerState.DepthClipEnable = FALSE;
+        desc.DepthStencilState.DepthEnable = TRUE;
+        desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+        desc.SampleDesc = {1, 0};
+        check(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(arkeOcclusionPso.GetAddressOf())),
+              "CreateV2ArkeOcclusionPSO");
+        return arkeOcclusionPso.Get();
+    }
+
     ID3D12PipelineState* getArkePso(std::size_t kind, bool rightHanded) {
         const std::size_t idx = kind * 2U + (rightHanded ? 1U : 0U);
         if (arkePsos[idx]) return arkePsos[idx].Get();
@@ -855,10 +879,13 @@ struct V2GpuRenderer::Impl {
             desc.PS = {horizon_v2_quad_arke_opaque_ps, sizeof(horizon_v2_quad_arke_opaque_ps)};
         } else if (kind == 1) {
             desc.PS = {horizon_v2_quad_arke_cutout_ps, sizeof(horizon_v2_quad_arke_cutout_ps)};
+        } else if (kind == 2) {
+            desc.PS = {horizon_v2_quad_arke_edge_ps, sizeof(horizon_v2_quad_arke_edge_ps)};
         } else {
             desc.PS = {horizon_v2_quad_arke_alpha_ps, sizeof(horizon_v2_quad_arke_alpha_ps)};
         }
-        for (UINT target = 0; target < 2; ++target) {
+        const UINT targets = kind == 3 ? 2U : 3U;
+        for (UINT target = 0; target < targets; ++target) {
             auto& rt = desc.BlendState.RenderTarget[target];
             rt.BlendEnable = FALSE;
             rt.LogicOp = D3D12_LOGIC_OP_NOOP;
@@ -874,9 +901,10 @@ struct V2GpuRenderer::Impl {
         desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
         desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
         desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        desc.NumRenderTargets = 2;
+        desc.NumRenderTargets = targets;
         desc.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_UINT;
         desc.RTVFormats[1] = DXGI_FORMAT_R32_FLOAT;
+        if (targets == 3U) desc.RTVFormats[2] = DXGI_FORMAT_R32_FLOAT;
         desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
         desc.SampleDesc = {1, 0};
 
@@ -1635,7 +1663,7 @@ struct V2GpuRenderer::Impl {
             for (UINT first = 0; first < count; first += kAtlasPageSlices) {
                 const UINT slices = std::min(kAtlasPageSlices, count - first);
                 auto& page = atlasPages[first / kAtlasPageSlices];
-                page = makeTexture2D(device, 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, D3D12_RESOURCE_FLAG_NONE,
+                page = makeTexture2D(device, 16, 16, DXGI_FORMAT_R8G8B8A8_TYPELESS, D3D12_RESOURCE_FLAG_NONE,
                                      D3D12_RESOURCE_STATE_COPY_DEST, nullptr, 5, slices);
                 const auto desc = page->GetDesc();
                 std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> layouts(5 * slices);
@@ -1668,18 +1696,20 @@ struct V2GpuRenderer::Impl {
             }
         }
         if (atlasDirty || !atlasViews) {
-            if (!atlasViews) atlasViews = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kAtlasPageCount);
+            if (!atlasViews) atlasViews = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2 * kAtlasPageCount);
             D3D12_SHADER_RESOURCE_VIEW_DESC pageSrv{};
-            pageSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
             pageSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
             pageSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             pageSrv.Texture2DArray.MipLevels = 5;
             auto handle = atlasViews->GetCPUDescriptorHandleForHeapStart();
-            for (UINT i = 0; i < atlasPages.size(); ++i) {
-                auto* page = atlasPages[i].Get();
-                pageSrv.Texture2DArray.ArraySize = page ? page->GetDesc().DepthOrArraySize : 1;
-                device->CreateShaderResourceView(page, &pageSrv, handle);
-                handle.ptr += srvStride;
+            for (const auto format : {DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM}) {
+                pageSrv.Format = format;
+                for (UINT i = 0; i < atlasPages.size(); ++i) {
+                    auto* page = atlasPages[i].Get();
+                    pageSrv.Texture2DArray.ArraySize = page ? page->GetDesc().DepthOrArraySize : 1;
+                    device->CreateShaderResourceView(page, &pageSrv, handle);
+                    handle.ptr += srvStride;
+                }
             }
             atlasDirty = false;
         }
@@ -2426,6 +2456,7 @@ struct V2GpuRenderer::Impl {
                 list->ClearRenderTargetView(sunRtv, kZero.data(), 0, nullptr);
             }
         }
+        const bool arkeOcclusion = arkeExport && attachments.arke->occlusion.has_value();
         list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0F, 0, 0, nullptr);
 
         const D3D12_VIEWPORT localVp{0.0F, height * (1.0F - raster[0]),
@@ -2487,8 +2518,10 @@ struct V2GpuRenderer::Impl {
             sSrv.Buffer.StructureByteStride = sizeof(UINT) * 2;
             sSrv.Buffer.NumElements = meta ? static_cast<UINT>(meta->GetDesc().Width / sSrv.Buffer.StructureByteStride) : 1u;
             device->CreateShaderResourceView(meta, &sSrv, cpuHandle(drawSrvIdx + 3));
-            device->CopyDescriptorsSimple(kAtlasPageCount, cpuHandle(drawSrvIdx + 4),
-                atlasViews->GetCPUDescriptorHandleForHeapStart(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            auto atlasSource = atlasViews->GetCPUDescriptorHandleForHeapStart();
+            if (arkeExport) atlasSource.ptr += static_cast<SIZE_T>(kAtlasPageCount) * srvStride;
+            device->CopyDescriptorsSimple(kAtlasPageCount, cpuHandle(drawSrvIdx + 4), atlasSource,
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             const auto jitterHandle = cpuHandle(drawSrvIdx + 4 + kAtlasPageCount);
             if (attachments.arke && attachments.arke->jitter) {
                 device->CopyDescriptorsSimple(1, jitterHandle, *attachments.arke->jitter, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -2499,6 +2532,17 @@ struct V2GpuRenderer::Impl {
                 jitterSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
                 jitterSrv.Texture2D.MipLevels = 1;
                 device->CreateShaderResourceView(nullptr, &jitterSrv, jitterHandle);
+            }
+            const auto occlusionHandle = cpuHandle(drawSrvIdx + 5 + kAtlasPageCount);
+            if (arkeOcclusion) {
+                device->CopyDescriptorsSimple(1, occlusionHandle, *attachments.arke->occlusion, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            } else {
+                D3D12_SHADER_RESOURCE_VIEW_DESC occlusionSrv{};
+                occlusionSrv.Format = DXGI_FORMAT_R32_FLOAT;
+                occlusionSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                occlusionSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                occlusionSrv.Texture2D.MipLevels = 1;
+                device->CreateShaderResourceView(nullptr, &occlusionSrv, occlusionHandle);
             }
         }
 
@@ -2563,7 +2607,13 @@ struct V2GpuRenderer::Impl {
         }
         if (arkeExport) {
             const auto& arke = *attachments.arke;
-            list->OMSetRenderTargets(2, arke.opaque.data(), FALSE, &dsv);
+            if (arkeOcclusion) {
+                list->OMSetRenderTargets(0, nullptr, FALSE, &dsv);
+                list->SetPipelineState(getArkeOcclusionPso());
+                list->DrawInstanced(3, 1, 0, 0);
+            }
+            const std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 3> opaqueTargets{arke.opaque[0], arke.opaque[1], arke.translucent[1]};
+            list->OMSetRenderTargets(3, opaqueTargets.data(), FALSE, &dsv);
             if (!resident.empty()) {
                 list->SetPipelineState(getArkePso(0, rightHanded));
                 drawChannel(0U);
@@ -2979,6 +3029,7 @@ struct V2GpuRenderer::Impl {
     std::array<ComPtr<ID3D12PipelineState>, kChannelCount> channelPsoLh, channelPsoRh;
     std::array<ComPtr<ID3D12PipelineState>, 8> shaderpackPsos; // [opaque/cutout/legacy water/edge or alpha][lh/rh]
     std::array<ComPtr<ID3D12PipelineState>, 8> arkePsos;
+    ComPtr<ID3D12PipelineState> arkeOcclusionPso;
     std::map<CompositePsoKey, ComPtr<ID3D12PipelineState>> compositePsos;
 
     ComPtr<ID3D12Resource> dummyFloatTex, dummyRgbaTex, zeroStatsUpload;

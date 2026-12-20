@@ -51,6 +51,7 @@ StructuredBuffer<GpuQuadStyle> styleTable : register(t2);
 StructuredBuffer<uint2> faceMeta : register(t3);
 Texture2DArray<float4> faceAtlasPages[32] : register(t4);
 Texture2D<float2> arkeJitter : register(t36);
+Texture2D<float> arkeOcclusion : register(t37);
 SamplerState pointWrap : register(s0);
 SamplerState fastWrap : register(s1);
 SamplerState aniso4Wrap : register(s2);
@@ -300,32 +301,65 @@ float2 quadSurfaceUV(VSOutput input) {
     return uv;
 }
 
+struct FaceTexel {
+    float4 value;
+    float mip;
+};
+
+FaceTexel sampleQuadFace(VSOutput input, bool isCutout, bool isTranslucent) {
+    uint face = input.faceTexture & 65535u;
+    float2 uv = quadSurfaceUV(input);
+    float2 dx = ddx(uv), dy = ddy(uv);
+    float footprint = 16.0 * max(length(dx), length(dy));
+    FaceTexel texel;
+    texel.mip = clamp(log2(max(1.0, footprint)), 0.0, 4.0);
+    bool terrain = !isCutout && !isTranslucent && (input.styleFlags & (1u | 32u)) == 0u;
+    float bias = terrain ? exp2(-0.72 * smoothstep(1.3, 3.5, footprint)) : 1.0;
+    dx *= bias;
+    dy *= bias;
+    float blend = 0.0;
+    uint next = face;
+    if ((input.faceTexture & (1u << 28u)) != 0u) {
+        uint anim = faceMeta[face - 1u].x;
+        uint count = max(1u, anim & 65535u);
+        uint duration = max(1u, (anim >> 16u) & 32767u);
+        uint frame = (animationTick / duration) % count;
+        next = face + (frame + 1u) % count;
+        face += frame;
+        if ((anim >> 31u) != 0u && ((renderFlags & 2u) == 0u || (input.styleFlags & 1u) == 0u)) blend = float(animationTick % duration) / float(duration);
+    }
+    texel.value = filteredFace(face, uv, dx, dy, footprint);
+    if (blend > 0.0) texel.value = lerp(texel.value, filteredFace(next, uv, dx, dy, footprint), blend);
+    return texel;
+}
+
+void clipQuadCutout(VSOutput input, FaceTexel texel) {
+    uint dense = faceMeta[(input.faceTexture & 65535u) - 1u].y;
+    // Ease the grass cutoff with mip size while leaving gaps between distant blades.
+    const bool grass = (input.styleFlags & 256u) != 0u;
+    const float alphaRef = grass ? lerp(0.45, 0.25, saturate((texel.mip - 1.0) / 3.0)) : 0.35;
+    // The paired leaf atlas marks transparent foliage. Preserve its filtered
+    // coverage at a distance even when a whole sprite occupies one pixel.
+    // Offset consecutive leaf planes so gaps don't line up through the whole canopy.
+    uint plane = uint(max(0.0, floor(dot(abs(input.normal), input.voxelPosition) + 0.01)));
+    float2 phase = float2(plane & 3u, (plane >> 2u) & 3u);
+    float ref = dense != 0u ? lerp(alphaRef, coverageThreshold(input.position.xy + phase), smoothstep(1.0, 3.0, texel.mip)) : alphaRef;
+    clip(texel.value.a - ref);
+}
+
+float quadAlpha(VSOutput input, float alpha, float texelAlpha, bool isTranslucent) {
+    // Textured glass has authored opacity (including opaque borders). The
+    // material's flat-color alpha is only the fallback for a missing atlas face.
+    if (isTranslucent && ((input.faceTexture & (1u << 19u)) != 0u)) return texelAlpha;
+    if (isTranslucent || ((input.faceTexture & (1u << 19u)) != 0u)) return alpha * texelAlpha;
+    return alpha;
+}
+
 float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent, bool alphaClip) {
     float4 albedo = input.color;
-    float2 uv = quadSurfaceUV(input);
-    uint face = input.faceTexture & 65535u;
-    if (face != 0u) {
-        float2 dx = ddx(uv), dy = ddy(uv);
-        float footprint = 16.0 * max(length(dx), length(dy));
-        float mip = clamp(log2(max(1.0, footprint)), 0.0, 4.0);
-        bool terrain = !isCutout && !isTranslucent && (input.styleFlags & (1u | 32u)) == 0u;
-        float bias = terrain ? exp2(-0.72 * smoothstep(1.3, 3.5, footprint)) : 1.0;
-        dx *= bias;
-        dy *= bias;
-        uint dense = isCutout ? faceMeta[face - 1u].y : 0u;
-        float blend = 0.0;
-        uint next = face;
-        if ((input.faceTexture & (1u << 28u)) != 0u) {
-            uint anim = faceMeta[face - 1u].x;
-            uint count = max(1u, anim & 65535u);
-            uint duration = max(1u, (anim >> 16u) & 32767u);
-            uint frame = (animationTick / duration) % count;
-            next = face + (frame + 1u) % count;
-            face += frame;
-            if ((anim >> 31u) != 0u && ((renderFlags & 2u) == 0u || (input.styleFlags & 1u) == 0u)) blend = float(animationTick % duration) / float(duration);
-        }
-        float4 tex = filteredFace(face, uv, dx, dy, footprint);
-        if (blend > 0.0) tex = lerp(tex, filteredFace(next, uv, dx, dy, footprint), blend);
+    if ((input.faceTexture & 65535u) != 0u) {
+        FaceTexel texel = sampleQuadFace(input, isCutout, isTranslucent);
+        float4 tex = texel.value;
         bool maskedTint = (input.faceTexture & (1u << 17u)) != 0u;
         albedo.rgb = tex.rgb * lerp(1.0, input.color.rgb, maskedTint ? tex.a : 1.0);
         if ((input.faceTexture & (1u << 16u)) != 0u && (input.styleFlags & 1u) == 0u) {
@@ -333,25 +367,8 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent, bool 
             float3 tint = lerp(1.0, toSrgb(input.color.rgb), maskedTint ? tex.a : 1.0);
             albedo.rgb = fromSrgb(toSrgb(tex.rgb) * tint);
         }
-        if (isCutout) {
-            // Ease the grass cutoff with mip size while leaving gaps between distant blades.
-            const bool grass = (input.styleFlags & 256u) != 0u;
-            const float alphaRef = grass ? lerp(0.45, 0.25, saturate((mip - 1.0) / 3.0)) : 0.35;
-            // The paired leaf atlas marks transparent foliage. Preserve its filtered
-            // coverage at a distance even when a whole sprite occupies one pixel.
-            // Offset consecutive leaf planes so gaps don't line up through the whole canopy.
-            uint plane = uint(max(0.0, floor(dot(abs(input.normal), input.voxelPosition) + 0.01)));
-            float2 phase = float2(plane & 3u, (plane >> 2u) & 3u);
-            float ref = dense != 0u ? lerp(alphaRef, coverageThreshold(input.position.xy + phase), smoothstep(1.0, 3.0, mip)) : alphaRef;
-            clip(tex.a - ref);
-        }
-        // Textured glass has authored opacity (including opaque borders). The
-        // material's flat-color alpha is only the fallback for a missing atlas face.
-        if (isTranslucent && ((input.faceTexture & (1u << 19u)) != 0u)) {
-            albedo.a = tex.a;
-        } else if (isTranslucent || ((input.faceTexture & (1u << 19u)) != 0u)) {
-            albedo.a *= tex.a;
-        }
+        if (isCutout) clipQuadCutout(input, texel);
+        albedo.a = quadAlpha(input, albedo.a, tex.a, isTranslucent);
     }
     if ((renderFlags & 128u) != 0u && (input.styleFlags & 65536u) != 0u) {
         float3 w = input.worldPhase;
@@ -646,6 +663,12 @@ struct ArkeOutput {
     float depth : SV_Target1;
 };
 
+struct ArkeOpaqueOutput {
+    uint4 surface : SV_Target0;
+    float depth : SV_Target1;
+    float nearest : SV_Target2;
+};
+
 uint arkeFace(float3 n) {
     float3 a = abs(n);
     if (a.y >= a.x && a.y >= a.z) return n.y < 0.0 ? 0u : 1u;
@@ -656,6 +679,34 @@ uint arkeFace(float3 n) {
 uint arkeColor(float4 c) {
     uint4 b = uint4(round(saturate(c) * 255.0));
     return b.x | (b.y << 8u) | (b.z << 16u) | (b.w << 24u);
+}
+
+struct ArkeAlbedo {
+    float4 colour;
+    float3 tint;
+};
+
+ArkeAlbedo arkeAlbedo(VSOutput input, bool isCutout, bool isTranslucent, bool alphaClip) {
+    ArkeAlbedo albedo;
+    albedo.colour = input.color;
+    albedo.tint = 1.0;
+    if ((input.faceTexture & 65535u) != 0u) {
+        FaceTexel texel = sampleQuadFace(input, isCutout, isTranslucent);
+        float3 tint = 1.0;
+        [branch] if (any(input.color.rgb != 1.0)) tint = toSrgb(input.color.rgb);
+        if ((input.faceTexture & (1u << 17u)) != 0u) {
+            albedo.colour.rgb = texel.value.rgb * lerp(1.0, tint, texel.value.a);
+        } else {
+            albedo.colour.rgb = texel.value.rgb;
+            albedo.tint = tint;
+        }
+        if (isCutout) clipQuadCutout(input, texel);
+        albedo.colour.a = quadAlpha(input, albedo.colour.a, texel.value.a, isTranslucent);
+    } else {
+        albedo.colour.rgb = toSrgb(albedo.colour.rgb);
+    }
+    if (alphaClip) clip(albedo.colour.a - 0.5 / 255.0);
+    return albedo;
 }
 
 ArkeOutput arkeSurface(VSOutput input, bool isCutout, bool alphaPass) {
@@ -669,9 +720,10 @@ ArkeOutput arkeSurface(VSOutput input, bool isCutout, bool alphaPass) {
         sampled = float4(value.xxx, input.color.a);
         tint = float4(color / max(value, 1.0 / 255.0), 1.0);
     } else {
-        float4 albedo = sampleQuadAlbedo(input, isCutout, isTranslucent, alphaPass);
-        float3 srgb = saturate(toSrgb(albedo.rgb)) * pow(saturate(1.0 - aoStrength * input.ao), 1.0 / 2.2);
-        sampled = float4(srgb, isTranslucent ? albedo.a : 1.0);
+        ArkeAlbedo albedo = arkeAlbedo(input, isCutout, isTranslucent, alphaPass);
+        float shade = pow(saturate(1.0 - aoStrength * input.ao), 1.0 / 2.2);
+        sampled = float4(saturate(albedo.colour.rgb) * shade, isTranslucent ? albedo.colour.a : 1.0);
+        tint = float4(albedo.tint, 1.0);
     }
     float3 n = normalize(input.normal);
     uint2 uvBits = uint2(round(frac(quadSurfaceUV(input)) * 65535.0));
@@ -685,19 +737,41 @@ ArkeOutput arkeSurface(VSOutput input, bool isCutout, bool alphaPass) {
     return output;
 }
 
-ArkeOutput PSArkeOpaque(VSOutput input) {
-    return arkeSurface(input, false, false);
+ArkeOpaqueOutput arkeOpaque(ArkeOutput surface) {
+    ArkeOpaqueOutput output;
+    output.surface = surface.surface;
+    output.depth = surface.depth;
+    output.nearest = surface.depth;
+    return output;
 }
 
-ArkeOutput PSArkeCutout(VSOutput input, bool front : SV_IsFrontFace) {
+ArkeOpaqueOutput PSArkeOpaque(VSOutput input) {
+    return arkeOpaque(arkeSurface(input, false, false));
+}
+
+ArkeOpaqueOutput PSArkeCutout(VSOutput input, bool front : SV_IsFrontFace) {
     if (!front && (input.styleFlags & 1024u) != 0u) discard;
     clipShaderpackRadius(input.relativePosition.xz);
-    return arkeSurface(input, true, true);
+    return arkeOpaque(arkeSurface(input, true, true));
+}
+
+ArkeOpaqueOutput PSArkeEdge(VSOutput input) {
+    clipShaderpackRadius(input.relativePosition.xz);
+    return arkeOpaque(arkeSurface(input, false, true));
 }
 
 ArkeOutput PSArkeAlpha(VSOutput input) {
     clipShaderpackRadius(input.relativePosition.xz);
     return arkeSurface(input, false, true);
+}
+
+float4 VSArkeOcclusion(uint vertexId : SV_VertexID) : SV_Position {
+    float2 corner = float2((vertexId << 1u) & 2u, vertexId & 2u);
+    return float4(corner * float2(2.0, -2.0) + float2(-1.0, 1.0), 1.0, 1.0);
+}
+
+void PSArkeOcclusion(float4 position : SV_Position) {
+    if (arkeOcclusion.Load(int3(position.xy, 0)) != 0.0) discard;
 }
 
 // Only blue is written (D3D12_COLOR_WRITE_ENABLE_BLUE) so the submerged bed's R/G/A survive.

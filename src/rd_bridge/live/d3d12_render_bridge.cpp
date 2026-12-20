@@ -251,6 +251,9 @@ struct D3d12RenderBridge::Impl {
             static Result STDMETHODCALLTYPE call(Interface* self, Args... args) {
                 horizon::rd::probe::HookActivity activity;
                 const auto origin = reinterpret_cast<Fn>(origins[I].function);
+                if constexpr (When == Timing::RecordBefore || When == Timing::HotVoidAfter) {
+                    if (arkeDriving.load(std::memory_order_relaxed)) return origin(self, args...);
+                }
                 if (!horizon::rd::probe::observeHook<Method, true>(isAttachment, args...)) return origin(self, args...);
                 if (internal) return origin(self, args...);
                 if constexpr (When == Timing::HotBefore || When == Timing::HotAfter || When == Timing::HotVoidAfter || When == Timing::Execute) {
@@ -454,6 +457,7 @@ struct D3d12RenderBridge::Impl {
     ArkeApi arkeApi;
     std::mutex arkeMutex;
     inline static std::atomic<PFN_ArkeLodStatus> arkeStatus{};
+    inline static std::atomic<bool> arkeDriving{};
     std::vector<std::string> arkeNames;
     const void* arkePendingList{};
     std::uint64_t arkePendingFence{};
@@ -812,6 +816,7 @@ struct D3d12RenderBridge::Impl {
         record.shaderpackCamera.reset();
         record.bindings = {};
         record.batchOpen = record.closed = record.submitted = false;
+        if (arkeDriving.load(std::memory_order_relaxed)) record.summary.complete = false;
     }
 
     void close(ID3D12GraphicsCommandList* list) { recording(list).closed = true; }
@@ -1371,7 +1376,7 @@ struct D3d12RenderBridge::Impl {
             ctx.v2Generation, ctx.v2StyleRevision, ctx.v2AtlasRevision, queue, present);
         const float liveRadius = (cam.liveRadiusBlocks > 0.0F && std::isfinite(cam.liveRadiusBlocks)) ? cam.liveRadiusBlocks : 0.0F;
         if (liveRadius > 0.0F) v2Opts.maxRadiusBlocks = liveRadius;
-        v2Opts.useHostDepthForHiZ = false;
+        v2Opts.useHostDepthForHiZ = frame.occlusion && frame.occlusionView;
         render::FrameViewContext view{};
         std::copy_n(frame.view, view.view.size(), view.view.begin());
         std::copy_n(frame.projection, view.proj.size(), view.proj.begin());
@@ -1382,7 +1387,8 @@ struct D3d12RenderBridge::Impl {
         view.fogColor = cam.fogColor;
         view.skyHorizonColor = cam.skyHorizonColor;
         setTerrainFog(view, cfg, cam.renderDistance, liveRadius);
-        view.rightHanded = view.proj[11] < 0.0F;
+        const bool mirrored = (view.proj[0] < 0.0F) != (view.proj[5] < 0.0F);
+        view.rightHanded = (view.proj[11] < 0.0F) != mirrored;
         view.activeRenderMode = RenderMode::ArkeShaderpack;
         view.hostPresent = present;
         view.depthCameraQpc = cam.qpc;
@@ -1400,6 +1406,11 @@ struct D3d12RenderBridge::Impl {
         targets.translucent = {D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(frame.translucentSurface.view)},
                                D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(frame.translucentDepth.view)}};
         if (frame.jitter && frame.jitterView) targets.jitter = D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(frame.jitterView)};
+        if (v2Opts.useHostDepthForHiZ) {
+            targets.occlusion = D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(frame.occlusionView)};
+            att.sceneDepthSrv = targets.occlusion;
+            att.sceneDepthComputeReadable = true;
+        }
         att.arke = targets;
         att.resourceGeneration = resGen;
         att.submissionFence = nextFenceValue;
@@ -1454,7 +1465,9 @@ struct D3d12RenderBridge::Impl {
             return;
         }
         DepthScope depth(executeDepth);
-        if (arkeConsumes()) {
+        const bool consuming = arkeConsumes();
+        arkeDriving.store(consuming, std::memory_order_relaxed);
+        if (consuming) {
             executeArke(origin, queue, count, lists);
             return;
         }

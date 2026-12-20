@@ -99,7 +99,10 @@ rule("hlsl_dxc")
             {source = "v2_quad_render", stage = "ps", entry = "PSShaderpackWater", name = "v2_quad_shaderpack_water_ps"},
             {source = "v2_quad_render", stage = "ps", entry = "PSArkeOpaque", name = "v2_quad_arke_opaque_ps"},
             {source = "v2_quad_render", stage = "ps", entry = "PSArkeCutout", name = "v2_quad_arke_cutout_ps"},
+            {source = "v2_quad_render", stage = "ps", entry = "PSArkeEdge", name = "v2_quad_arke_edge_ps"},
             {source = "v2_quad_render", stage = "ps", entry = "PSArkeAlpha", name = "v2_quad_arke_alpha_ps"},
+            {source = "v2_quad_render", stage = "vs", entry = "VSArkeOcclusion", name = "v2_arke_occlusion_vs"},
+            {source = "v2_quad_render", stage = "ps", entry = "PSArkeOcclusion", name = "v2_arke_occlusion_ps"},
         }
         for _, item in ipairs(shaders) do
             local source = path.join(root, "src", "lod_render_d3d12", "shaders", item.source .. ".hlsl")
