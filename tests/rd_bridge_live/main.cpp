@@ -1895,7 +1895,7 @@ void testV2B1B2B3() {
                 "Recycled Mega-Buffer spans should be reused without unnecessary growth");
 
         // 3) Budget shrink & recovery verification.
-        renderer.setSimulatedBudgetBytes(4ULL * 1024ULL * 1024ULL);
+        renderer.setSimulatedBudgetBytes(renderer.megaBufferStats().liveUsedBytes / 2);
         const auto shrunk = renderer.budget();
         require(shrunk.simulated && shrunk.underPressure && shrunk.errorScale > 1.0F,
                 "Simulated VRAM shrink must trigger pressure and relax distant errorScale");
@@ -3636,6 +3636,7 @@ void testV2B1B2B3() {
                 const auto surface = readbackRgba(gpu, targets[0].Get(), W, H, D3D12_RESOURCE_STATE_RENDER_TARGET, 16);
                 const auto depth = readbackRgba(gpu, targets[1].Get(), W, H, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 const auto inv = XMMatrixInverse(nullptr, unguarded);
+                const auto grassKey = glassColors.blockKey("minecraft:short_grass", 0);
                 bool land{}, grassU{};
                 for (unsigned i = 0; i < W * H; ++i) {
                     float z;
@@ -3648,8 +3649,8 @@ void testV2B1B2B3() {
                     std::array<std::uint32_t, 4> pixel;
                     std::memcpy(pixel.data(), surface.data() + i * sizeof(pixel), sizeof(pixel));
                     const auto key = pixel[2] & 65535u;
-                    if (key == 0) land = true;
-                    if (key == 2 && (pixel[3] & 65535u)) grassU = true;
+                    if (key != grassKey) land = true;
+                    if (key == grassKey && (pixel[3] & 65535u)) grassU = true;
                 }
                 require(land, "ArkeTargets must retain in-range opaque terrain");
                 require(grassU, "ArkeTargets must export nonzero U coordinates on short grass");

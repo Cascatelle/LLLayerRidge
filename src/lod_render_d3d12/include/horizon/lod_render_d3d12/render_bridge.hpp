@@ -61,6 +61,7 @@ struct ArkeTargets {
     std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 2> opaque{};
     std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 2> translucent{};
     std::optional<D3D12_CPU_DESCRIPTOR_HANDLE> jitter;
+    std::optional<D3D12_CPU_DESCRIPTOR_HANDLE> occlusion;
 };
 
 struct HostFrameAttachments {

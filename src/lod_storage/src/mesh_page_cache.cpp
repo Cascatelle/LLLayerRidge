@@ -79,6 +79,7 @@ void putStyle(Buffer& raw, const GpuQuadStyle& style) {
     for (auto component : style.sideColor)
         appendLe(raw, std::bit_cast<std::uint32_t>(component));
     appendLe(raw, style.textureTintRgb);
+    appendLe(raw, style.blockKey);
 }
 
 GpuQuadStyle getStyle(Cursor& c) {
@@ -92,6 +93,7 @@ GpuQuadStyle getStyle(Cursor& c) {
     for (auto& component : style.sideColor)
         component = std::bit_cast<float>(c.le<std::uint32_t>());
     style.textureTintRgb = c.le<std::uint32_t>();
+    style.blockKey = c.le<std::uint32_t>();
     return style;
 }
 

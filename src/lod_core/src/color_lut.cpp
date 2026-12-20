@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <span>
 #include <stdexcept>
 #include <utility>
 
@@ -21,6 +22,47 @@ std::array<float, 3> linearRgb(std::uint32_t rgb) {
     return {srgbToLinear((rgb >> 16U) & 0xffU),
             srgbToLinear((rgb >> 8U) & 0xffU),
             srgbToLinear(rgb & 0xffU)};
+}
+
+constexpr std::uint32_t kBlockVariantBits = 3;
+constexpr std::uint32_t kBlockKeyNames = 1u << (16 - kBlockVariantBits);
+
+enum class BlockFamily { Plain, Pillar, TallPlant, Seagrass, Campfire };
+
+BlockFamily blockFamily(std::string_view material) noexcept {
+    if (isPillar(material)) return BlockFamily::Pillar;
+    if (isTallFlower(material) || material == "minecraft:tall_grass" || material == "minecraft:large_fern")
+        return BlockFamily::TallPlant;
+    if (material == "minecraft:seagrass") return BlockFamily::Seagrass;
+    if (material == "minecraft:campfire" || material == "minecraft:soul_campfire") return BlockFamily::Campfire;
+    return BlockFamily::Plain;
+}
+
+std::span<const std::string_view> blockStates(BlockFamily family) noexcept {
+    static constexpr std::string_view plain[]{""};
+    static constexpr std::string_view pillar[]{"pillar_axis=y", "pillar_axis=x", "pillar_axis=z"};
+    static constexpr std::string_view tallPlant[]{"upper_block_bit=0", "upper_block_bit=1"};
+    static constexpr std::string_view seagrass[]{"", "sea_grass_type=double_bot", "sea_grass_type=double_top"};
+    static constexpr std::string_view campfire[]{"extinguished=0", "extinguished=1"};
+    switch (family) {
+    case BlockFamily::Pillar: return pillar;
+    case BlockFamily::TallPlant: return tallPlant;
+    case BlockFamily::Seagrass: return seagrass;
+    case BlockFamily::Campfire: return campfire;
+    case BlockFamily::Plain: break;
+    }
+    return plain;
+}
+
+std::uint32_t blockVariant(BlockFamily family, std::uint8_t shape) noexcept {
+    switch (family) {
+    case BlockFamily::Pillar: return shape == 0xe1 ? 1u : shape == 0xe2 ? 2u : 0u;
+    case BlockFamily::TallPlant: return shape == 0xc1 ? 1u : 0u;
+    case BlockFamily::Seagrass: return shape == kLowerSeagrassShape ? 1u : shape == kUpperSeagrassShape ? 2u : 0u;
+    case BlockFamily::Campfire: return shape == kExtinguishedCampfireShape ? 1u : 0u;
+    case BlockFamily::Plain: break;
+    }
+    return 0u;
 }
 
 MaterialStyle style(std::uint32_t top, std::uint32_t side,
@@ -252,6 +294,35 @@ ColorLut::ColorLut()
         "beetroot","big_dripleaf","brewing_stand","carrots","fire",
         "frame","glow_frame","nether_wart","piston_arm_collision","pumpkin_stem","redstone_wire",
         "scaffolding","sea_pickle","torchflower","trip_wire","tripwire_hook","turtle_egg","wall_sign"}) add(name,0,0,SpanFlags::None,0.0F);
+    indexBlocks();
+}
+
+std::uint32_t ColorLut::blockKey(std::string_view material, std::uint8_t shape) const noexcept {
+    const auto it = blockIndex_.find(material);
+    return it == blockIndex_.end() ? 0u : it->second << kBlockVariantBits | blockVariant(blockFamily(material), shape);
+}
+
+std::vector<std::pair<std::string, std::uint32_t>> ColorLut::blockKeys() const {
+    std::vector<std::pair<std::string, std::uint32_t>> keys;
+    for (const auto& [name, index] : blockIndex_) {
+        const auto states = blockStates(blockFamily(name));
+        for (std::uint32_t variant = 0; variant < states.size(); ++variant) {
+            keys.emplace_back(states[variant].empty() ? name : name + "[" + std::string(states[variant]) + "]",
+                              index << kBlockVariantBits | variant);
+        }
+    }
+    return keys;
+}
+
+void ColorLut::indexBlocks() {
+    blockIndex_.clear();
+    for (const auto* table : {&defaults_, &overrides_})
+        for (const auto& entry : *table) blockIndex_.try_emplace(entry.first, 0u);
+    std::uint32_t index = 0;
+    for (auto it = blockIndex_.begin(); it != blockIndex_.end();) {
+        if (++index < kBlockKeyNames) (it++)->second = index;
+        else it = blockIndex_.erase(it);
+    }
 }
 
 std::uint8_t ColorLut::emission(std::string_view material, std::uint8_t shape) const noexcept {
@@ -399,7 +470,7 @@ std::uint64_t ColorLut::meshFingerprint() const {
     };
 
     // Mesh generation revision. Rebuild derived pages while retaining recorded voxels.
-    add(std::uint32_t{21});
+    add(std::uint32_t{22});
     add(v2::photonMaterialFingerprint());
     add(lilyPadTint_);
     size(emissions_);
@@ -461,6 +532,7 @@ void ColorLut::replaceOverrides(Table overrides) {
     }
     overrides_ = std::move(overrides);
     atlas_.reset();
+    indexBlocks();
 }
 
 } // namespace horizon::lod
