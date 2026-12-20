@@ -880,7 +880,7 @@ struct V2GpuRenderer::Impl {
                             : D3D12_SHADER_BYTECODE{horizon_v2_quad_arke_radial_vs, sizeof(horizon_v2_quad_arke_radial_vs)};
         if (kind == 0) {
             desc.PS = {horizon_v2_quad_arke_opaque_ps, sizeof(horizon_v2_quad_arke_opaque_ps)};
-        } else if (kind == 1) {
+        } else if (kind == 1 || kind >= 4) {
             desc.PS = {horizon_v2_quad_arke_cutout_ps, sizeof(horizon_v2_quad_arke_cutout_ps)};
         } else if (kind == 2) {
             desc.PS = {horizon_v2_quad_arke_edge_ps, sizeof(horizon_v2_quad_arke_edge_ps)};
@@ -897,7 +897,7 @@ struct V2GpuRenderer::Impl {
         desc.BlendState.IndependentBlendEnable = FALSE;
         desc.SampleMask = std::numeric_limits<UINT>::max();
         desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-        desc.RasterizerState.CullMode = (kind == 1) ? D3D12_CULL_MODE_NONE : D3D12_CULL_MODE_BACK;
+        desc.RasterizerState.CullMode = kind == 1 ? D3D12_CULL_MODE_NONE : kind == 5 ? D3D12_CULL_MODE_FRONT : D3D12_CULL_MODE_BACK;
         desc.RasterizerState.FrontCounterClockwise = rightHanded ? TRUE : FALSE;
         desc.RasterizerState.DepthClipEnable = TRUE;
         desc.DepthStencilState.DepthEnable = TRUE;
@@ -2618,6 +2618,11 @@ struct V2GpuRenderer::Impl {
             const std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 3> opaqueTargets{arke.opaque[0], arke.opaque[1], arke.translucent[1]};
             list->OMSetRenderTargets(3, opaqueTargets.data(), FALSE, &dsv);
             if (!resident.empty()) {
+                const bool splitLeaves = !savedOpaqueCopy;
+                if (splitLeaves) {
+                    list->SetPipelineState(getArkePso(4, rightHanded));
+                    drawChannel(1U);
+                }
                 list->SetPipelineState(getArkePso(0, rightHanded));
                 drawChannel(0U);
                 if (maxChannelDraws[0] && cullCb.lodParams[3] > 0) {
@@ -2626,7 +2631,7 @@ struct V2GpuRenderer::Impl {
                         sizeof(GpuIndirectDrawArgs) * kMaxIndirectPerChannel, drawCountsBuffer.Get(), 4 * sizeof(UINT));
                 }
                 preserveOpaque();
-                list->SetPipelineState(getArkePso(1, rightHanded));
+                list->SetPipelineState(getArkePso(splitLeaves ? 5 : 1, rightHanded));
                 drawChannel(1U);
                 list->OMSetRenderTargets(2, arke.translucent.data(), FALSE, &dsv);
                 list->SetPipelineState(getArkePso(3, rightHanded));
@@ -3031,7 +3036,7 @@ struct V2GpuRenderer::Impl {
     ComPtr<ID3D12PipelineState> hiZCopyPso, hiZReducePso, selectPso;
     std::array<ComPtr<ID3D12PipelineState>, kChannelCount> channelPsoLh, channelPsoRh;
     std::array<ComPtr<ID3D12PipelineState>, 8> shaderpackPsos; // [opaque/cutout/legacy water/edge or alpha][lh/rh]
-    std::array<ComPtr<ID3D12PipelineState>, 8> arkePsos;
+    std::array<ComPtr<ID3D12PipelineState>, 12> arkePsos;
     ComPtr<ID3D12PipelineState> arkeOcclusionPso;
     std::map<CompositePsoKey, ComPtr<ID3D12PipelineState>> compositePsos;
 
