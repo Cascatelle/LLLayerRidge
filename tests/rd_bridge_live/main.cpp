@@ -2720,7 +2720,8 @@ void testV2B1B2B3() {
         const auto fixture = makeJointV2FixtureScene(colors, 0x1234ULL);
         const auto runMode = [&](RenderMode mode, DXGI_FORMAT rtvFmt, UINT samples, bool hasSrvDepth,
                                  bool hwDsv, bool flipY, bool srgbOut, float radScale, const char* label,
-                                 SunShadowQuality shadows = SunShadowQuality::Low) {
+                                 SunShadowQuality shadows = SunShadowQuality::Low,
+                                 LodRenderScale lodScale = LodRenderScale::Native) {
             V2GpuRenderer renderer(gpu.device.Get(), mode, 4ULL * 1024ULL * 1024ULL);
             renderer.setWorldEpoch(1);
             renderer.setStyleTable(fixture.styles);
@@ -2837,6 +2838,7 @@ void testV2B1B2B3() {
 
             V2PassOptions pass{};
             pass.quality.sunShadows = shadows;
+            pass.quality.lodRenderScale = lodScale;
             renderer.recordPass(gpu.list.Get(), v, att, pass, gpu.queue.Get());
             if (samples > 1) {
                 D3D12_RESOURCE_BARRIER b{D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_FLAG_NONE, {}};
@@ -2867,6 +2869,10 @@ void testV2B1B2B3() {
 
         runMode(RenderMode::VanillaClassicDx12, DXGI_FORMAT_R8G8B8A8_UNORM, 1, true, false, false, true, 1.0F,
                 "Classic 1x SRV Standard-Z");
+        runMode(RenderMode::VanillaClassicDx12, DXGI_FORMAT_R8G8B8A8_UNORM, 1, true, false, false, true, 1.0F,
+                "Classic 1x SRV 75% Scale", SunShadowQuality::Low, LodRenderScale::Quality75);
+        runMode(RenderMode::VanillaClassicDx12, DXGI_FORMAT_R8G8B8A8_UNORM, 1, true, false, false, true, 1.0F,
+                "Classic 1x SRV 50% Scale", SunShadowQuality::Low, LodRenderScale::Performance50);
         const auto classicLow = runMode(RenderMode::VanillaClassicDx12, DXGI_FORMAT_R8G8B8A8_UNORM, 2, false, true,
                                         false, true, 1.0F, "Classic 2x MSAA HW-DSV");
         const auto classicOff = runMode(RenderMode::VanillaClassicDx12, DXGI_FORMAT_R8G8B8A8_UNORM, 2, false, true,

@@ -438,7 +438,7 @@ struct D3d12RenderBridge::Impl {
     std::mutex v2StyleMutex;
     lod::v2::QuadStyleTable v2StyleTable;
     bool v2StyleSynced{};
-    mutable std::mutex cameraMutex;
+    mutable std::shared_mutex cameraMutex;
     std::shared_ptr<const CameraState> camera{std::make_shared<const CameraState>()};
     std::uint64_t metadataUse{};
     Recording untrackedList;
@@ -926,7 +926,7 @@ struct D3d12RenderBridge::Impl {
         if (!record.batchOpen) {
             // 每个地形批次保留自己的相机，其他深度目标不会覆盖它。
             if (record.bindings.depth.identity && !record.bindings.depth.depthReadOnly) {
-                std::lock_guard cameraLock(cameraMutex);
+                std::shared_lock cameraLock(cameraMutex);
                 record.bindings.camera = camera;
             }
             append(record, record.bindings);
@@ -1015,7 +1015,7 @@ struct D3d12RenderBridge::Impl {
                 if (!rec.summary.complete || recordedTarget) return {};
                 if (cached && cached->identity == target.identity && cached->payload == payload) {
                     {
-                        std::lock_guard cameraLock(state->cameraMutex);
+                        std::shared_lock cameraLock(state->cameraMutex);
                         rec.shaderpackCamera = state->camera;
                     }
                     (trans ? rec.translucent : rec.shaderpack) = cached;
@@ -1071,7 +1071,7 @@ struct D3d12RenderBridge::Impl {
             cached = std::move(freshInput);
         }
         {
-            std::lock_guard cameraLock(cameraMutex);
+            std::shared_lock cameraLock(cameraMutex);
             rec.shaderpackCamera = camera;
         }
         (trans ? rec.translucent : rec.shaderpack) = cached;
@@ -1490,7 +1490,7 @@ struct D3d12RenderBridge::Impl {
             }
             present = state->mainPresentCount;
             const auto qpcNow = now();
-            { std::lock_guard cameraLock(state->cameraMutex); cam = *state->camera; }
+            { std::shared_lock cameraLock(state->cameraMutex); cam = *state->camera; }
             const bool camFresh = cam.inLevel && cam.worldEpoch == state->worldEpoch &&
                 state->frequency > 0 && (qpcNow - cam.qpc) < (state->frequency / 2);
             const bool hasV1Geometry = !state->pending.empty() || state->uploaded > 0;

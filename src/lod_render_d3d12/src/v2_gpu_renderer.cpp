@@ -558,6 +558,7 @@ struct V2GpuRenderer::Impl {
 
         srvHeap = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kTotalSrvHeapSize,
                            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
+        staticCpuViews = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16);
         rtvHeap = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3);
         dsvHeap = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
 
@@ -2498,6 +2499,120 @@ struct V2GpuRenderer::Impl {
         return h;
     }
 
+    D3D12_CPU_DESCRIPTOR_HANDLE staticViewHandle(UINT slot) const noexcept {
+        auto h = staticCpuViews->GetCPUDescriptorHandleForHeapStart();
+        h.ptr += static_cast<SIZE_T>(slot) * srvStride;
+        return h;
+    }
+
+    void refreshStaticBufferViews() {
+        // Slots 0..6: argBuffers[0..3] UAV, drawCountsBuffer UAV, pageRequestsBuffer UAV, cullStatsBuffer UAV
+        // Slots 7..8: hysteresisBuffers[0..1] UAV, Slot 9: drawMetaBuffer UAV
+        // Slots 10..13: megaBuffer SRV, styleBuffer SRV, atlasBuffer SRV, drawMetaBuffer SRV
+        // Slots 14..15: hysteresisBuffers[0..1] SRV
+        if (!staticFixedViewsReady) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+            u.Format = DXGI_FORMAT_R32_TYPELESS;
+            u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            u.Buffer.NumElements = 8;
+            u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+            device->CreateUnorderedAccessView(drawCountsBuffer.Get(), nullptr, &u, staticViewHandle(4));
+
+            u = {};
+            u.Format = DXGI_FORMAT_UNKNOWN;
+            u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            u.Buffer.NumElements = kMaxPageMissRequests;
+            u.Buffer.StructureByteStride = sizeof(GpuPageMissRequest);
+            device->CreateUnorderedAccessView(pageRequestsBuffer.Get(), nullptr, &u, staticViewHandle(5));
+
+            u.Buffer.NumElements = 1;
+            u.Buffer.StructureByteStride = sizeof(GpuCullStats);
+            device->CreateUnorderedAccessView(cullStatsBuffer.Get(), nullptr, &u, staticViewHandle(6));
+            staticFixedViewsReady = true;
+        }
+        if (cachedIndirectCap != indirectCapacity || cachedArg0Ptr != argBuffers[0].Get() || cachedDrawMetaPtr != drawMetaBuffer.Get()) {
+            for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
+                D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+                u.Format = DXGI_FORMAT_UNKNOWN;
+                u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                u.Buffer.NumElements = indirectCapacity * (ch == 0 ? 5 : 1);
+                u.Buffer.StructureByteStride = sizeof(D3D12_DRAW_INDEXED_ARGUMENTS);
+                device->CreateUnorderedAccessView(argBuffers[ch].Get(), nullptr, &u, staticViewHandle(static_cast<UINT>(ch)));
+            }
+            D3D12_UNORDERED_ACCESS_VIEW_DESC dmUav{};
+            dmUav.Format = DXGI_FORMAT_UNKNOWN;
+            dmUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            dmUav.Buffer.NumElements = indirectCapacity * 8U;
+            dmUav.Buffer.StructureByteStride = sizeof(GpuDrawMeta);
+            device->CreateUnorderedAccessView(drawMetaBuffer.Get(), nullptr, &dmUav, staticViewHandle(9));
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC dmSrv{};
+            dmSrv.Format = DXGI_FORMAT_UNKNOWN;
+            dmSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            dmSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            dmSrv.Buffer.NumElements = indirectCapacity * 8U;
+            dmSrv.Buffer.StructureByteStride = sizeof(GpuDrawMeta);
+            device->CreateShaderResourceView(drawMetaBuffer.Get(), &dmSrv, staticViewHandle(13));
+            cachedIndirectCap = indirectCapacity;
+            cachedArg0Ptr = argBuffers[0].Get();
+            cachedDrawMetaPtr = drawMetaBuffer.Get();
+        }
+        if (cachedHystCap != hysteresisCapacity || cachedHyst0Ptr != hysteresisBuffers[0].Get()) {
+            const UINT elems = static_cast<UINT>(hysteresisCapacity / sizeof(std::uint32_t));
+            D3D12_UNORDERED_ACCESS_VIEW_DESC hUav{};
+            hUav.Format = DXGI_FORMAT_UNKNOWN;
+            hUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            hUav.Buffer.NumElements = elems;
+            hUav.Buffer.StructureByteStride = sizeof(std::uint32_t);
+            D3D12_SHADER_RESOURCE_VIEW_DESC hSrv{};
+            hSrv.Format = DXGI_FORMAT_UNKNOWN;
+            hSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            hSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            hSrv.Buffer.NumElements = elems;
+            hSrv.Buffer.StructureByteStride = sizeof(std::uint32_t);
+            for (UINT i = 0; i < 2; ++i) {
+                device->CreateUnorderedAccessView(hysteresisBuffers[i].Get(), nullptr, &hUav, staticViewHandle(7 + i));
+                device->CreateShaderResourceView(hysteresisBuffers[i].Get(), &hSrv, staticViewHandle(14 + i));
+            }
+            cachedHystCap = hysteresisCapacity;
+            cachedHyst0Ptr = hysteresisBuffers[0].Get();
+        }
+        if (cachedMegaCap != megaCapacityBytes || cachedMegaPtr != megaBuffer.Get()) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC mSrv{};
+            mSrv.Format = DXGI_FORMAT_R32_TYPELESS;
+            mSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            mSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            mSrv.Buffer.NumElements = static_cast<UINT>(megaCapacityBytes / 4ULL);
+            mSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+            device->CreateShaderResourceView(megaBuffer.Get(), &mSrv, staticViewHandle(10));
+            cachedMegaCap = megaCapacityBytes;
+            cachedMegaPtr = megaBuffer.Get();
+        }
+        if (cachedStylePtr != styleBuffer.Get() || cachedStyleCount != styleCount) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC sSrv{};
+            sSrv.Format = DXGI_FORMAT_UNKNOWN;
+            sSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            sSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            sSrv.Buffer.NumElements = styleCount;
+            sSrv.Buffer.StructureByteStride = sizeof(GpuQuadStyle);
+            device->CreateShaderResourceView(styleBuffer.Get(), &sSrv, staticViewHandle(11));
+            cachedStylePtr = styleBuffer.Get();
+            cachedStyleCount = styleCount;
+        }
+        if (cachedAtlasPtr != atlasBuffer.Get() || !cachedAtlasReady) {
+            auto* meta = atlasBuffer.Get();
+            D3D12_SHADER_RESOURCE_VIEW_DESC aSrv{};
+            aSrv.Format = DXGI_FORMAT_UNKNOWN;
+            aSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            aSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            aSrv.Buffer.StructureByteStride = sizeof(UINT) * 2;
+            aSrv.Buffer.NumElements = meta ? static_cast<UINT>(meta->GetDesc().Width / aSrv.Buffer.StructureByteStride) : 1u;
+            device->CreateShaderResourceView(meta, &aSrv, staticViewHandle(12));
+            cachedAtlasPtr = meta;
+            cachedAtlasReady = true;
+        }
+    }
+
     D3D12_GPU_DESCRIPTOR_HANDLE gpuHandle(UINT index) const noexcept {
         auto h = srvHeap->GetGPUDescriptorHandleForHeapStart();
         h.ptr += static_cast<SIZE_T>(index) * srvStride;
@@ -2896,6 +3011,7 @@ struct V2GpuRenderer::Impl {
         std::memcpy(frameSlot.cbMapped + sizeof(CullConstants), &drawCb, sizeof(drawCb));
 
         // Bind select/cull descriptors (t0=nodes, t1=Hi-Z, t2=rangeStarts, t3=prevHysteresis, u0..u8).
+        refreshStaticBufferViews();
         const UINT selSrvIdx = allocDesc(4);
         {
             D3D12_SHADER_RESOURCE_VIEW_DESC nSrv{};
@@ -2908,9 +3024,8 @@ struct V2GpuRenderer::Impl {
             nSrv.Buffer.NumElements = clusterRangeCount;
             nSrv.Buffer.StructureByteStride = sizeof(rangeData[0]);
             device->CreateShaderResourceView(clusterBuffer.Get(), &nSrv, cpuHandle(selSrvIdx + 2));
-            nSrv.Buffer.NumElements = static_cast<UINT>(hysteresisCapacity / sizeof(std::uint32_t));
-            nSrv.Buffer.StructureByteStride = sizeof(std::uint32_t);
-            device->CreateShaderResourceView(hysteresisBuffers[prevHystIdx].Get(), &nSrv, cpuHandle(selSrvIdx + 3));
+            device->CopyDescriptorsSimple(1, cpuHandle(selSrvIdx + 3), staticViewHandle(14 + static_cast<UINT>(prevHystIdx)),
+                                          D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
             D3D12_SHADER_RESOURCE_VIEW_DESC hSrv{};
             hSrv.Format = DXGI_FORMAT_R32_FLOAT;
@@ -2925,54 +3040,10 @@ struct V2GpuRenderer::Impl {
         }
 
         const UINT selUavIdx = allocDesc(9);
-        for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
-            D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
-            u.Format = DXGI_FORMAT_UNKNOWN;
-            u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-            u.Buffer.NumElements = indirectCapacity * (ch == 0 ? 5 : 1);
-            u.Buffer.StructureByteStride = sizeof(D3D12_DRAW_INDEXED_ARGUMENTS);
-            device->CreateUnorderedAccessView(argBuffers[ch].Get(), nullptr, &u, cpuHandle(selUavIdx + static_cast<UINT>(ch)));
-        }
-        {
-            D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
-            u.Format = DXGI_FORMAT_R32_TYPELESS;
-            u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-            u.Buffer.NumElements = 8;
-            u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-            device->CreateUnorderedAccessView(drawCountsBuffer.Get(), nullptr, &u, cpuHandle(selUavIdx + 4));
-        }
-        {
-            D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
-            u.Format = DXGI_FORMAT_UNKNOWN;
-            u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-            u.Buffer.NumElements = kMaxPageMissRequests;
-            u.Buffer.StructureByteStride = sizeof(GpuPageMissRequest);
-            device->CreateUnorderedAccessView(pageRequestsBuffer.Get(), nullptr, &u, cpuHandle(selUavIdx + 5));
-        }
-        {
-            D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
-            u.Format = DXGI_FORMAT_UNKNOWN;
-            u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-            u.Buffer.NumElements = 1;
-            u.Buffer.StructureByteStride = sizeof(GpuCullStats);
-            device->CreateUnorderedAccessView(cullStatsBuffer.Get(), nullptr, &u, cpuHandle(selUavIdx + 6));
-        }
-        {
-            D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
-            u.Format = DXGI_FORMAT_UNKNOWN;
-            u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-            u.Buffer.NumElements = static_cast<UINT>(hysteresisCapacity / sizeof(std::uint32_t));
-            u.Buffer.StructureByteStride = sizeof(std::uint32_t);
-            device->CreateUnorderedAccessView(hysteresisBuffers[nextHystIdx].Get(), nullptr, &u, cpuHandle(selUavIdx + 7));
-        }
-        {
-            D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
-            u.Format = DXGI_FORMAT_UNKNOWN;
-            u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-            u.Buffer.NumElements = indirectCapacity * 8U;
-            u.Buffer.StructureByteStride = sizeof(GpuDrawMeta);
-            device->CreateUnorderedAccessView(drawMetaBuffer.Get(), nullptr, &u, cpuHandle(selUavIdx + 8));
-        }
+        device->CopyDescriptorsSimple(7, cpuHandle(selUavIdx), staticViewHandle(0), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        device->CopyDescriptorsSimple(1, cpuHandle(selUavIdx + 7), staticViewHandle(7 + static_cast<UINT>(nextHystIdx)),
+                                      D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        device->CopyDescriptorsSimple(1, cpuHandle(selUavIdx + 8), staticViewHandle(9), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
         if (!resident.empty()) {
             list->SetComputeRootSignature(selectRoot.Get());
@@ -3100,31 +3171,9 @@ struct V2GpuRenderer::Impl {
             nSrv.Buffer.NumElements = static_cast<UINT>(std::max<std::size_t>(1, resident.size()));
             nSrv.Buffer.StructureByteStride = sizeof(GpuNodeRecord);
             device->CreateShaderResourceView(nodeBuffer.Get(), &nSrv, cpuHandle(drawSrvIdx + 0));
-
-            D3D12_SHADER_RESOURCE_VIEW_DESC mSrv{};
-            mSrv.Format = DXGI_FORMAT_R32_TYPELESS;
-            mSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-            mSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            mSrv.Buffer.NumElements = static_cast<UINT>(megaCapacityBytes / 4ULL);
-            mSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-            device->CreateShaderResourceView(megaBuffer.Get(), &mSrv, cpuHandle(drawSrvIdx + 1));
-
-            D3D12_SHADER_RESOURCE_VIEW_DESC sSrv{};
-            sSrv.Format = DXGI_FORMAT_UNKNOWN;
-            sSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-            sSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            sSrv.Buffer.NumElements = styleCount;
-            sSrv.Buffer.StructureByteStride = sizeof(GpuQuadStyle);
-            device->CreateShaderResourceView(styleBuffer.Get(), &sSrv, cpuHandle(drawSrvIdx + 2));
-
-            auto* meta = atlasBuffer.Get();
-            sSrv.Buffer.StructureByteStride = sizeof(UINT) * 2;
-            sSrv.Buffer.NumElements = meta ? static_cast<UINT>(meta->GetDesc().Width / sSrv.Buffer.StructureByteStride) : 1u;
-            device->CreateShaderResourceView(meta, &sSrv, cpuHandle(drawSrvIdx + 3));
-
-            sSrv.Buffer.StructureByteStride = sizeof(GpuDrawMeta);
-            sSrv.Buffer.NumElements = indirectCapacity * 8U;
-            device->CreateShaderResourceView(drawMetaBuffer.Get(), &sSrv, cpuHandle(drawSrvIdx + 4));
+            // Copy cached megaBuffer, styleBuffer, atlasBuffer, drawMetaBuffer SRVs in one memcpy call!
+            device->CopyDescriptorsSimple(4, cpuHandle(drawSrvIdx + 1), staticViewHandle(10),
+                                          D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
             device->CopyDescriptorsSimple(kAtlasPageCount, cpuHandle(drawSrvIdx + 5),
                 atlasViews->GetCPUDescriptorHandleForHeapStart(), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -3703,6 +3752,8 @@ struct V2GpuRenderer::Impl {
         atlasBuffer.Reset();
         atlasPages = {};
         atlasViews.Reset();
+        cachedAtlasPtr = nullptr;
+        cachedAtlasReady = false;
         metaCapacity = 0;
         atlasDirty = bool(pendingAtlas);
         clusterBuffer.Reset();
@@ -3714,7 +3765,16 @@ struct V2GpuRenderer::Impl {
     ID3D12Device* device{};
     RenderMode mode{RenderMode::StandaloneViewer};
     UINT srvStride{}, rtvStride{};
-    ComPtr<ID3D12DescriptorHeap> srvHeap, rtvHeap, dsvHeap;
+    ComPtr<ID3D12DescriptorHeap> srvHeap, staticCpuViews, rtvHeap, dsvHeap;
+    bool staticFixedViewsReady{}, cachedAtlasReady{};
+    UINT cachedIndirectCap{}, cachedStyleCount{};
+    std::uint64_t cachedHystCap{}, cachedMegaCap{};
+    ID3D12Resource* cachedArg0Ptr{};
+    ID3D12Resource* cachedDrawMetaPtr{};
+    ID3D12Resource* cachedHyst0Ptr{};
+    ID3D12Resource* cachedMegaPtr{};
+    ID3D12Resource* cachedStylePtr{};
+    ID3D12Resource* cachedAtlasPtr{};
 
     ComPtr<ID3D12RootSignature> hiZRoot, selectRoot, drawRoot, compositeRoot, sunShadowRoot;
     ComPtr<ID3D12CommandSignature> commandSig;

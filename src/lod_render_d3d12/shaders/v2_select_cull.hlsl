@@ -440,7 +440,8 @@ uint emitOrCountSpans(bool emit, uint ch, uint slot, GpuNodeRecord node, uint ra
     // Cutout (ch == 1) is rendered two-sided (D3D12_CULL_MODE_NONE), so never face-cull it.
     uint faceMask = (ch == 1u) ? 127u : visibleFaceMask;
 
-    if (rangeBase == 0xFFFFFFFFu || (!faceBucketed && yieldedOctants == 0u)) {
+    // Fast 0-read path: unbucketed whole node, OR Cutout (ch == 1, two-sided) whole node.
+    if (rangeBase == 0xFFFFFFFFu || ((!faceBucketed || ch == 1u) && (yieldedOctants == 0u || !clustered))) {
         if (emit && cursor < limits.x) {
             writeDraw(ch, slot, 0u, totalCount, cursor++, range);
             outQuads = totalCount;
