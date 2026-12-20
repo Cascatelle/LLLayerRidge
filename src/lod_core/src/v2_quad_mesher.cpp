@@ -577,22 +577,86 @@ inline unsigned paddedIndex(int x, int y, int z) noexcept {
 }
 
 inline std::uint8_t voxelBitflags(const SampledVoxel& s) noexcept {
+    const bool opaqueFullNonPartial = s.mainOpaqueFull && !s.partial;
+    const bool occ = s.boundary == BoundaryState::Occupied;
+    const bool fullBox = s.mainBox == packBoxSixteenths(0, 0, 0, 16, 16, 16);
+    const bool specAll = occ && (!fullBox || s.partial || s.mainStair || compoundBoxShape(s.mainShape));
+    const bool specF0 = occ && (s.model != nullptr || s.mainPlant || isPaneShape(s.mainShape) || isFenceShape(s.mainShape));
     return static_cast<std::uint8_t>((s.mainOpaqueFull ? 1U : 0U) |
                                      (s.foliage ? 2U : 0U) |
-                                     ((s.mainWater || s.hasExtraWater) ? 4U : 0U));
+                                     ((s.mainWater || s.hasExtraWater) ? 4U : 0U) |
+                                     (opaqueFullNonPartial ? 8U : 0U) |
+                                     (occ ? 16U : 0U) |
+                                     (specAll ? 32U : 0U) |
+                                     (specF0 ? 64U : 0U));
 }
 
-void buildPaddedFlags(const VoxelNodeView& node, const MeshSamples& center, std::array<std::uint8_t, kPaddedCount>& grid) {
-    grid.fill(0);
-    // Interior 32x32x32
+struct NodeBitmasks {
+    std::array<std::uint8_t, kPaddedCount> flags{};
+    // 3 symmetric 34x34 bitmask planes so ALL 6 faces compute 32-voxel row candidates in 1 instruction!
+    // YZ planes (bit = x): serves NegY (f=2) and PosZ (f=5).
+    std::array<std::array<std::uint32_t, 34>, 34> opaqueYZ{}; // [y+1][z+1], bit x
+    std::array<std::array<std::uint32_t, 32>, 32> occYZ{};    // [y][z], bit x
+    std::array<std::array<std::uint32_t, 32>, 32> specAllYZ{};// [y][z], bit x
+    // XY planes (bit = z): serves NegX (f=0) and PosY (f=3).
+    std::array<std::array<std::uint32_t, 34>, 34> opaqueXY{}; // [x+1][y+1], bit z
+    std::array<std::array<std::uint32_t, 32>, 32> occXY{};    // [x][y], bit z
+    std::array<std::array<std::uint32_t, 32>, 32> specAllXY{};// [x][y], bit z
+    std::array<std::array<std::uint32_t, 32>, 32> specF0XY{}; // [x][y], bit z (f == 0 only)
+    // XZ planes (bit = y): serves PosX (f=1) and NegZ (f=4).
+    std::array<std::array<std::uint32_t, 34>, 34> opaqueXZ{}; // [x+1][z+1], bit y
+    std::array<std::array<std::uint32_t, 32>, 32> occXZ{};    // [x][z], bit y
+    std::array<std::array<std::uint32_t, 32>, 32> specAllXZ{};// [x][z], bit y
+};
+
+void buildPaddedFlags(const VoxelNodeView& node, const MeshSamples& center, NodeBitmasks& bm) {
+    bm.flags.fill(0);
+    for (auto& plane : bm.opaqueYZ) plane.fill(0);
+    for (auto& plane : bm.opaqueXY) plane.fill(0);
+    for (auto& plane : bm.opaqueXZ) plane.fill(0);
+    for (auto& plane : bm.occXY) plane.fill(0);
+    for (auto& plane : bm.specAllXY) plane.fill(0);
+    for (auto& plane : bm.specF0XY) plane.fill(0);
+    for (auto& plane : bm.occXZ) plane.fill(0);
+    for (auto& plane : bm.specAllXZ) plane.fill(0);
+
+    // Interior 32x32x32: build flags + YZ/XY/XZ bitmasks in one linear L1-friendly pass!
     for (int y = 0; y < 32; ++y) {
         const unsigned yBase = static_cast<unsigned>(y + 1) * kPaddedSize * kPaddedSize;
+        const std::uint32_t yBit = 1U << static_cast<unsigned>(y);
         for (int z = 0; z < 32; ++z) {
             const unsigned rowDst = yBase + static_cast<unsigned>(z + 1) * kPaddedSize + 1U;
             const unsigned rowSrc = voxelIndex(0, y, z);
+            const std::uint32_t zBit = 1U << static_cast<unsigned>(z);
+            std::uint32_t rowOpaque = 0U;
+            std::uint32_t rowOcc = 0U;
+            std::uint32_t rowSpecAll = 0U;
             for (int x = 0; x < 32; ++x) {
-                grid[rowDst + static_cast<unsigned>(x)] = voxelBitflags(center.rawCenter(rowSrc + static_cast<unsigned>(x)));
+                const std::uint8_t fl = voxelBitflags(center.rawCenter(rowSrc + static_cast<unsigned>(x)));
+                bm.flags[rowDst + static_cast<unsigned>(x)] = fl;
+                const std::uint32_t xBit = 1U << static_cast<unsigned>(x);
+                if (fl & 8U) {
+                    rowOpaque |= xBit;
+                    bm.opaqueXY[x + 1][y + 1] |= zBit;
+                    bm.opaqueXZ[x + 1][z + 1] |= yBit;
+                }
+                if (fl & 16U) {
+                    rowOcc |= xBit;
+                    bm.occXY[x][y] |= zBit;
+                    bm.occXZ[x][z] |= yBit;
+                }
+                if (fl & 32U) {
+                    rowSpecAll |= xBit;
+                    bm.specAllXY[x][y] |= zBit;
+                    bm.specAllXZ[x][z] |= yBit;
+                }
+                if (fl & 64U) {
+                    bm.specF0XY[x][y] |= zBit;
+                }
             }
+            bm.opaqueYZ[y + 1][z + 1] = rowOpaque;
+            bm.occYZ[y][z] = rowOcc;
+            bm.specAllYZ[y][z] = rowSpecAll;
         }
     }
     // 6 face halos (32x32 each; edge/corner strips stay 0 = KnownAir matching sampleAt).
@@ -610,7 +674,20 @@ void buildPaddedFlags(const VoxelNodeView& node, const MeshSamples& center, std:
                 dp[(axis + 1) % 3] = sp[(axis + 1) % 3] = a;
                 dp[(axis + 2) % 3] = sp[(axis + 2) % 3] = b;
                 const auto s = center.rawNeighbor(face, voxelIndex(sp[0], sp[1], sp[2]));
-                grid[paddedIndex(dp[0], dp[1], dp[2])] = voxelBitflags(s);
+                const std::uint8_t fl = voxelBitflags(s);
+                bm.flags[paddedIndex(dp[0], dp[1], dp[2])] = fl;
+                if (fl & 8U) {
+                    if (axis == 0) {
+                        bm.opaqueXY[dp[0] + 1][dp[1] + 1] |= (1U << static_cast<unsigned>(dp[2]));
+                        bm.opaqueXZ[dp[0] + 1][dp[2] + 1] |= (1U << static_cast<unsigned>(dp[1]));
+                    } else if (axis == 1) {
+                        bm.opaqueYZ[dp[1] + 1][dp[2] + 1] |= (1U << static_cast<unsigned>(dp[0]));
+                        bm.opaqueXY[dp[0] + 1][dp[1] + 1] |= (1U << static_cast<unsigned>(dp[2]));
+                    } else {
+                        bm.opaqueYZ[dp[1] + 1][dp[2] + 1] |= (1U << static_cast<unsigned>(dp[0]));
+                        bm.opaqueXZ[dp[0] + 1][dp[2] + 1] |= (1U << static_cast<unsigned>(dp[1]));
+                    }
+                }
             }
         }
     }
@@ -1244,7 +1321,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
 
     MeshSamples center(node, colors, styles);
     center.restoreLight();
-    thread_local std::array<std::uint8_t, kPaddedCount> flagsGrid;
+    thread_local NodeBitmasks bm;
     std::map<std::tuple<const BlockModel*,std::uint8_t,std::uint8_t>,CompiledModel> modelDraws;
     std::unordered_map<unsigned,unsigned> stairMasks;
     auto stairMask = [&](int x, int y, int z, unsigned shape) {
@@ -1273,21 +1350,21 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
         return mesh;
     }
 
-    // Build L1-friendly 34x34x34 bitflag grid once for fast AO & water-column queries.
-    buildPaddedFlags(node, center, flagsGrid);
+    // Build L1-friendly 34x34x34 bitflag grid + binary surface bitmasks in one linear pass.
+    buildPaddedFlags(node, center, bm);
+    const auto& flagsGrid = bm.flags;
 
     std::array<int, 3> lo{0, 0, 0}, hi{32, 32, 32};
     if (!std::ranges::all_of(center.classified[0], occupied)) {
         lo = {32, 32, 32};
         hi = {0, 0, 0};
         for (int y = 0; y < 32; ++y) for (int z = 0; z < 32; ++z) {
-            int first = 0, end = 32;
-            const auto row = voxelIndex(0, y, z);
-            while (first < end && !occupied(center.rawCenter(row + first))) ++first;
-            if (first == end) continue;
-            while (!occupied(center.rawCenter(row + end - 1))) --end;
-            lo = {std::min(lo[0],first), std::min(lo[1],y), std::min(lo[2],z)};
-            hi = {std::max(hi[0],end), std::max(hi[1],y+1), std::max(hi[2],z+1)};
+            const std::uint32_t occ = bm.occYZ[y][z];
+            if (!occ) continue;
+            const int first = std::countr_zero(occ);
+            const int end = 32 - std::countl_zero(occ);
+            lo = {std::min(lo[0], first), std::min(lo[1], y), std::min(lo[2], z)};
+            hi = {std::max(hi[0], end), std::max(hi[1], y + 1), std::max(hi[2], z + 1)};
         }
     }
     // Adjacent top faces evaluate their shared world-space corners with the same footprint.
@@ -1425,8 +1502,39 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
 
         for (int slice = lo[axis]; slice < hi[axis]; ++slice) {
             std::array<bool, kChannelCount> used{};
+            const int dir = kFacePositive[f] ? 1 : -1;
             for (int v = lo[vAxis]; v < hi[vAxis]; ++v) {
-                for (int u = lo[uAxis]; u < hi[uAxis]; ++u) {
+                // Binary bitmask surface culling: all 6 faces compute 32-voxel candidates in 1 instruction!
+                std::uint32_t rowMask = 0U;
+                switch (f) {
+                case 0U: // NegX: axis=X(slice), v=Y, u=Z(bit)
+                    rowMask = (bm.occXY[slice][v] & ~bm.opaqueXY[slice + 1 + dir][v + 1]) |
+                              bm.specAllXY[slice][v] | bm.specF0XY[slice][v];
+                    break;
+                case 1U: // PosX: axis=X(slice), v=Z, u=Y(bit)
+                    rowMask = (bm.occXZ[slice][v] & ~bm.opaqueXZ[slice + 1 + dir][v + 1]) |
+                              bm.specAllXZ[slice][v];
+                    break;
+                case 2U: // NegY: axis=Y(slice), v=Z, u=X(bit)
+                    rowMask = (bm.occYZ[slice][v] & ~bm.opaqueYZ[slice + 1 + dir][v + 1]) |
+                              bm.specAllYZ[slice][v];
+                    break;
+                case 3U: // PosY: axis=Y(slice), v=X, u=Z(bit)
+                    rowMask = (bm.occXY[v][slice] & ~bm.opaqueXY[v + 1][slice + 1 + dir]) |
+                              bm.specAllXY[v][slice];
+                    break;
+                case 4U: // NegZ: axis=Z(slice), v=X, u=Y(bit)
+                    rowMask = (bm.occXZ[v][slice] & ~bm.opaqueXZ[v + 1][slice + 1 + dir]) |
+                              bm.specAllXZ[v][slice];
+                    break;
+                default: // PosZ: axis=Z(slice), v=Y, u=X(bit)
+                    rowMask = (bm.occYZ[v][slice] & ~bm.opaqueYZ[v + 1][slice + 1 + dir]) |
+                              bm.specAllYZ[v][slice];
+                    break;
+                }
+                while (rowMask != 0U) {
+                    const int u = std::countr_zero(rowMask);
+                    rowMask &= rowMask - 1U;
                     int pos[3]{};
                     pos[axis] = slice;
                     pos[uAxis] = u;

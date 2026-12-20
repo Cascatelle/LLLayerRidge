@@ -367,6 +367,7 @@ struct NodeStore::Impl {
     std::filesystem::path dataFile;
     std::uint64_t summaryTxn{};
     std::map<std::pair<std::uint64_t, int>, DimensionSummary> summaries; // guarded by writer
+    std::map<std::pair<std::uint64_t, int>, std::unordered_map<NodeKey, unsigned, NodeKeyHash>> deferredCoarse; // guarded by writer
     mutable std::shared_mutex generatedMutex;
     mutable std::unordered_set<NodeKey, NodeKeyHash> generatedCache; // O(1) cache of known-generated columns
     void observeTransaction(std::uint64_t revision) {
@@ -688,6 +689,7 @@ void NodeStore::rebuildCoarseLevels(std::uint64_t world, int dim) {
         return result;
     });
     impl_->decoded->forgetDimension(world,dim);
+    impl_->deferredCoarse.erase({world, dim});
     impl_->summaries[{world, dim}] = counts;
 }
 
@@ -699,6 +701,7 @@ void NodeStore::clearDimension(std::uint64_t world, int dim) {
         return 0;
     });
     impl_->decoded->forgetDimension(world,dim);
+    impl_->deferredCoarse.erase({world, dim});
     {
         std::unique_lock cacheLock(impl_->generatedMutex);
         std::erase_if(impl_->generatedCache, [&](const NodeKey& k) {
@@ -707,18 +710,95 @@ void NodeStore::clearDimension(std::uint64_t world, int dim) {
     }
     impl_->summaries[{world, dim}] = {};
 }
+bool NodeStore::hasDeferredCoarse(std::uint64_t world, int dim) const {
+    std::lock_guard writer(impl_->writer);
+    const auto it = impl_->deferredCoarse.find({world, dim});
+    return it != impl_->deferredCoarse.end() && !it->second.empty();
+}
+
+std::vector<NodeKey> NodeStore::flushDeferredCoarse(std::uint64_t world, int dim, BoundaryMasks* boundaries) {
+    std::lock_guard writer(impl_->writer);
+    const auto defIt = impl_->deferredCoarse.find({world, dim});
+    if (defIt == impl_->deferredCoarse.end() || defIt->second.empty()) {
+        if (boundaries) boundaries->clear();
+        return {};
+    }
+    auto initialParents = std::move(defIt->second);
+    impl_->deferredCoarse.erase(defIt);
+    BoundaryMasks masks;
+    DimensionSummary added;
+    auto result = impl_->write([&](MDB_txn* txn) {
+        const auto revision = mdb_txn_id(txn);
+        added = {};
+        masks.clear();
+        std::array<std::unordered_map<NodeKey, unsigned, NodeKeyHash>, kMaxNodeLod + 1> parentsByLod;
+        for (const auto& [pKey, mask] : initialParents) {
+            if (pKey.lod >= 1U && pKey.lod <= kMaxNodeLod) parentsByLod[pKey.lod][pKey] |= mask;
+        }
+        std::unordered_map<NodeKey, VoxelNode, NodeKeyHash> built;
+        std::vector<NodeKey> changed;
+        for (std::uint8_t lod = 1U; lod <= kMaxNodeLod; ++lod) {
+            for (const auto& [key, dirty] : parentsByLod[lod]) {
+                bool corrupt{};
+                auto prior = readForIngest(txn, impl_->nodes, key, corrupt);
+                if (corrupt) continue;
+                std::array<std::optional<VoxelNode>, 8> owned;
+                std::array<const VoxelNode*, 8> children{};
+                for (int i = 0; i < 8; ++i) {
+                    if (prior && !(dirty & (1u << i))) continue;
+                    const NodeKey child{world,
+                                        dim,
+                                        static_cast<std::uint8_t>(key.lod - 1),
+                                        key.x * 2 + (i & 1),
+                                        key.y * 2 + ((i >> 1) & 1),
+                                        key.z * 2 + (i >> 2)};
+                    if (auto it = built.find(child); it != built.end()) {
+                        children[i] = &it->second;
+                        continue;
+                    }
+                    bool childCorrupt{};
+                    owned[i] = readForIngest(txn, impl_->nodes, child, childCorrupt);
+                    if (owned[i]) children[i] = &*owned[i];
+                }
+                auto parent = downsample(key, children, revision, prior ? &*prior : nullptr);
+                if (prior && sameContent(*prior, parent)) continue;
+                if (!prior) ++added.nodes;
+                put(txn, impl_->nodes, key, encode(parent));
+                if (boundaries) masks.emplace(key, changedBoundary(prior ? &*prior : nullptr, parent));
+                built.emplace(key, std::move(parent));
+                changed.push_back(key);
+                if (key.lod < kMaxNodeLod) {
+                    const auto nextParent = parentKey(key);
+                    parentsByLod[nextParent.lod][nextParent] |= 1u << octant(key.x, key.y, key.z);
+                }
+            }
+        }
+        return changed;
+    });
+    if (auto it = impl_->summaries.find({world, dim}); it != impl_->summaries.end()) {
+        it->second.nodes += added.nodes;
+    }
+    impl_->decoded->forget(result);
+    if (boundaries) boundaries->swap(masks);
+    return result;
+}
+
 std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
                                        std::span<const lod::SubChunkSnapshot* const> sections,
                                        std::span<const std::array<int, 2>> generatedColumns,
-                                       std::span<const std::uint64_t> sourceRevisions, bool fromDisk, BoundaryMasks* boundaries) {
+                                       std::span<const std::uint64_t> sourceRevisions, bool fromDisk,
+                                       BoundaryMasks* boundaries, bool deferCoarse) {
     BoundaryMasks masks;
     if (!sourceRevisions.empty() && sourceRevisions.size() != sections.size())
         throw std::invalid_argument("Expected one source revision per section");
-    if (sections.empty() && generatedColumns.empty())
+    if (sections.empty() && generatedColumns.empty()) {
+        if (!deferCoarse) return flushDeferredCoarse(world, dim, boundaries);
         return {};
+    }
     std::lock_guard writer(impl_->writer);
     DimensionSummary added;
     std::vector<std::array<int, 2>> writtenColumns;
+    std::unordered_map<NodeKey, unsigned, NodeKeyHash> deferredThisBatch;
     auto result = impl_->write([&](MDB_txn* txn) {
         const auto revision = mdb_txn_id(txn);
         struct LeafInput {
@@ -726,7 +806,7 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
             std::optional<VoxelNode> previous;
             bool corrupt{};
         };
-        std::map<NodeKey, LeafInput> leaves;
+        std::unordered_map<NodeKey, LeafInput, NodeKeyHash> leaves;
         std::set<std::array<int, 2>> corruptColumns;
         for (std::size_t i = 0; i < sections.size(); ++i) {
             const auto* s = sections[i];
@@ -766,9 +846,10 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
         }
         added = {};
         masks.clear();
-        std::map<NodeKey, unsigned> parents;
-        std::map<NodeKey,VoxelNode> built;
-        std::set<NodeKey> checkedAncestors;
+        deferredThisBatch.clear();
+        std::array<std::unordered_map<NodeKey, unsigned, NodeKeyHash>, kMaxNodeLod + 1> parentsByLod;
+        std::unordered_map<NodeKey, VoxelNode, NodeKeyHash> built;
+        std::unordered_set<NodeKey, NodeKeyHash> checkedAncestors;
         std::vector<NodeKey> changed;
         for (const auto& [key, batch] : leaves) {
             if (batch.corrupt || (batch.updates.empty() && batch.fill.empty())) continue;
@@ -784,7 +865,7 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
                     const auto parent = parentKey(child);
                     if (!checkedAncestors.insert(parent).second) break;
                     if (!exists(txn, impl_->nodes, parent))
-                        parents[parent] |= 1u << octant(child.x, child.y, child.z);
+                        parentsByLod[parent.lod][parent] |= 1u << octant(child.x, child.y, child.z);
                     child = parent;
                 }
             }
@@ -795,11 +876,19 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
             if (boundaries) masks.emplace(key,changedBoundary(old ? &*old : nullptr,node));
             built.emplace(key,std::move(node));
             changed.push_back(key);
-            parents[parentKey(key)] |= 1u << octant(key.x, key.y, key.z);
+            const auto pKey = parentKey(key);
+            parentsByLod[pKey.lod][pKey] |= 1u << octant(key.x, key.y, key.z);
         }
-        while (!parents.empty()) {
-            std::map<NodeKey, unsigned> next;
-            for (const auto& [key, dirty] : parents) {
+        if (!deferCoarse) {
+            if (const auto defIt = impl_->deferredCoarse.find({world, dim}); defIt != impl_->deferredCoarse.end()) {
+                for (const auto& [pKey, mask] : defIt->second) {
+                    parentsByLod[pKey.lod][pKey] |= mask;
+                }
+            }
+        }
+        const std::uint8_t maxLodThisTxn = deferCoarse ? 1U : kMaxNodeLod;
+        for (std::uint8_t lod = 1U; lod <= maxLodThisTxn; ++lod) {
+            for (const auto& [key, dirty] : parentsByLod[lod]) {
                 bool corrupt{};
                 auto prior = readForIngest(txn, impl_->nodes, key, corrupt);
                 if (corrupt) continue;
@@ -829,10 +918,18 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
                 if (boundaries) masks.emplace(key,changedBoundary(prior ? &*prior : nullptr,parent));
                 built.emplace(key,std::move(parent));
                 changed.push_back(key);
-                if (key.lod < kMaxNodeLod)
-                    next[parentKey(key)] |= 1u << octant(key.x, key.y, key.z);
+                if (key.lod < kMaxNodeLod) {
+                    const auto nextParent = parentKey(key);
+                    parentsByLod[nextParent.lod][nextParent] |= 1u << octant(key.x, key.y, key.z);
+                }
             }
-            parents = std::move(next);
+        }
+        if (deferCoarse) {
+            for (std::uint8_t lod = 2U; lod <= kMaxNodeLod; ++lod) {
+                for (const auto& [pKey, mask] : parentsByLod[lod]) {
+                    deferredThisBatch[pKey] |= mask;
+                }
+            }
         }
         writtenColumns.clear();
         for (auto column : generatedColumns)
@@ -842,6 +939,14 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
             }
         return changed;
     });
+    if (deferCoarse) {
+        if (!deferredThisBatch.empty()) {
+            auto& bucket = impl_->deferredCoarse[{world, dim}];
+            for (const auto& [pKey, mask] : deferredThisBatch) bucket[pKey] |= mask;
+        }
+    } else {
+        impl_->deferredCoarse.erase({world, dim});
+    }
     if (auto it = impl_->summaries.find({world, dim}); it != impl_->summaries.end()) {
         it->second.nodes += added.nodes;
         it->second.leaves += added.leaves;

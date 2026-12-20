@@ -615,9 +615,18 @@ struct Session {
         };
         // 提交回执释放预生成的在途名额，不能排在普通编辑之后。
         const bool more = collect(true) || collect(false);
-        if (processed.empty()) return false;
+        if (processed.empty()) {
+            if (nodes->hasDeferredCoarse(config.worldHash, config.dimension)) {
+                lod_storage::NodeStore::BoundaryMasks boundaries;
+                const auto changed = nodes->flushDeferredCoarse(config.worldHash, config.dimension, &boundaries);
+                if (!changed.empty()) stream->changed(changed, nullptr, {}, boundaries);
+            }
+            return false;
+        }
+        const bool deferCoarse = more && !force && stream->active() > 0;
         lod_storage::NodeStore::BoundaryMasks boundaries;
-        const auto changed = nodes->ingest(config.worldHash, config.dimension, snapshots, generated, revisions,false,&boundaries);
+        const auto changed = nodes->ingest(config.worldHash, config.dimension, snapshots, generated, revisions,
+                                           false, &boundaries, deferCoarse);
         stream->changed(changed, !generated.empty() && camera ? &*camera : nullptr, requestedColumns,boundaries);
         for (auto key : processed) {
             if (auto pending=pendingCommits.extract(key); pending)

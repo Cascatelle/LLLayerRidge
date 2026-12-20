@@ -69,9 +69,12 @@ class NodeStore {
     // Only sections with data participate. Returned keys can invalidate resident meshes.
     using BoundaryMasks = std::map<NodeKey,std::uint16_t>; // W/E/D/U/N/S, then four horizontal corners.
     void flush();
+    [[nodiscard]] bool hasDeferredCoarse(std::uint64_t world, int dim) const;
+    std::vector<NodeKey> flushDeferredCoarse(std::uint64_t world, int dim, BoundaryMasks* boundaries = nullptr);
     std::vector<NodeKey> ingest(std::uint64_t world, int dim, std::span<const lod::SubChunkSnapshot* const> sections,
                                 std::span<const std::array<int, 2>> generatedColumns = {},
-                                std::span<const std::uint64_t> sourceRevisions = {}, bool fromDisk = false, BoundaryMasks* boundaries = nullptr);
+                                std::span<const std::uint64_t> sourceRevisions = {}, bool fromDisk = false,
+                                BoundaryMasks* boundaries = nullptr, bool deferCoarse = false);
 
   private:
     struct Impl;

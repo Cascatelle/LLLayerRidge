@@ -669,20 +669,21 @@ ImportStats importVoxelWorld(ImportOptions opts,std::stop_token stop) {
     opts.worldHash=opts.worldHash.value_or(hashWorld(fs::canonical(opts.worldDir)));
     const auto store=NodeStore::openShared(opts.outDb);
     std::vector<SubChunkSnapshot> batch;
-    const auto flush=[&] {
+    const auto flush=[&](bool deferCoarse) {
         std::vector<const SubChunkSnapshot*> refs;
         refs.reserve(batch.size());
         for (const auto& s : batch) refs.push_back(&s);
-        store->ingest(*opts.worldHash,opts.dimension,refs,{},{},true);
+        store->ingest(*opts.worldHash,opts.dimension,refs,{},{},true,nullptr,deferCoarse);
         batch.clear();
     };
     opts.streamSections=[&](std::vector<SubChunkSnapshot>&& sections,std::stop_token) {
         std::move(sections.begin(),sections.end(),std::back_inserter(batch));
-        if (batch.size()>=192) flush();
+        if (batch.size()>=192) flush(true);
     };
     const auto start=std::chrono::steady_clock::now();
     auto stats=importBedrockWorld(opts,stop);
-    if (!stop.stop_requested()) flush();
+    if (!stop.stop_requested()) flush(false);
+    else store->flushDeferredCoarse(*opts.worldHash, opts.dimension);
     stats.generated.tileCount=store->count();
     stats.elapsedMs=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
     return stats;
