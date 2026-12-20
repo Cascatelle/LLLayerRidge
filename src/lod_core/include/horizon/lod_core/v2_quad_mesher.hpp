@@ -10,7 +10,9 @@
 #include <map>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace horizon::lod::v2 {
@@ -353,6 +355,8 @@ struct NodeQuadMesh {
 };
 
 void remapQuadStyles(NodeQuadMesh& mesh, std::span<const GpuQuadStyle> localStyles, QuadStyleTable& styles);
+
+std::vector<std::pair<std::string_view, std::uint8_t>> photonMaterialNames();
 /// Rebuilds octantQuadStarts from the stored quad order; also verifies the order is already
 /// clustered, so a page decoded from an older cache is detected instead of drawn wrongly.
 [[nodiscard]] bool rebuildOctantClusters(NodeQuadMesh& mesh);

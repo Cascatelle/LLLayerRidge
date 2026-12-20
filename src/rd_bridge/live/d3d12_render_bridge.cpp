@@ -9,9 +9,11 @@
 #include "rd_bridge/live/metadata_budget.hpp"
 #include "rd_bridge/live/lod_projection.hpp"
 #include "rd_bridge/live/voxy_camera_history.hpp"
+#include "rd_bridge/live/arke_lod.h"
 #include <unordered_set>
 
 #include <Windows.h>
+#include <DirectXMath.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
@@ -444,6 +446,17 @@ struct D3d12RenderBridge::Impl {
     bool active{}, failed{};
     std::unique_ptr<GpuContext> gpu;
     std::atomic<std::int64_t> reuploadEpoch{};
+    struct ArkeApi {
+        PFN_ArkeLodRegister registerProvider{};
+        PFN_ArkeLodUnregister unregisterProvider{};
+        PFN_ArkeLodDefineBlocks defineBlocks{};
+    };
+    ArkeApi arkeApi;
+    std::mutex arkeMutex;
+    inline static std::atomic<PFN_ArkeLodStatus> arkeStatus{};
+    std::vector<std::string> arkeNames;
+    const void* arkePendingList{};
+    std::uint64_t arkePendingFence{};
 
     void syncEpoch() {
         const auto epoch = requestedEpoch.load();
@@ -1252,6 +1265,188 @@ struct D3d12RenderBridge::Impl {
         return rd::live::makeLodProjReverseZ(sceneProj, lodNear, lodFar);
     }
 
+    static render::Matrix4 invertMatrix(const render::Matrix4& matrix) {
+        DirectX::XMFLOAT4X4 source;
+        std::memcpy(&source, matrix.data(), sizeof(source));
+        DirectX::XMFLOAT4X4 inverse;
+        DirectX::XMStoreFloat4x4(&inverse, DirectX::XMMatrixInverse(nullptr, DirectX::XMLoadFloat4x4(&source)));
+        render::Matrix4 result{};
+        std::memcpy(result.data(), &inverse, sizeof(inverse));
+        return result;
+    }
+
+    static render::Matrix4 reverseDepth(const render::Matrix4& projection) {
+        render::Matrix4 result = projection;
+        for (std::size_t row = 0; row < 4; ++row) result[4 * row + 2] = projection[4 * row + 3] - projection[4 * row + 2];
+        return result;
+    }
+
+    static bool arkeConsumes() noexcept {
+        const auto status = arkeStatus.load(std::memory_order_acquire);
+        return status && (status() & ARKE_LOD_STATUS_CONSUMED) != 0;
+    }
+
+    static float arkeRadius(void*) noexcept {
+        try {
+            std::unique_lock lock(gate);
+            auto* state = observer;
+            if (!state || !state->active || state->failed) return 0.0F;
+            state->syncEpoch();
+            CameraState cam;
+            { std::lock_guard cameraLock(state->cameraMutex); cam = *state->camera; }
+            if (!cam.inLevel || cam.worldEpoch != state->worldEpoch || !cam.drawLod || !state->drawPermitted ||
+                !state->v2Queue.shouldUseV2(cam.worldEpoch) || !state->v2Queue.hasPendingOrResident(cam.worldEpoch)) return 0.0F;
+            return cam.liveRadiusBlocks > 0.0F && std::isfinite(cam.liveRadiusBlocks) ? cam.liveRadiusBlocks : state->settings.lodFar;
+        } catch (...) {
+            return 0.0F;
+        }
+    }
+
+    static void arkeRecord(void*, ID3D12GraphicsCommandList* list, const ArkeLodFrame* frame) noexcept {
+        if (!list || !frame || frame->size < sizeof(ArkeLodFrame)) return;
+        try {
+            recordArke(list, *frame);
+        } catch (const std::exception& e) {
+            std::lock_guard lock(gate);
+            if (auto* state = observer) state->fail(e.what());
+        } catch (...) {
+            std::lock_guard lock(gate);
+            if (auto* state = observer) state->fail("Arke distant terrain recording failed");
+        }
+    }
+
+    static void recordArke(ID3D12GraphicsCommandList* list, const ArkeLodFrame& frame) {
+        std::unique_lock submitLock(submissionGate);
+        CameraState cam{};
+        BridgeSettings cfg{};
+        std::uint64_t resGen{}, present{}, curV2Gen{};
+        ID3D12CommandQueue* queue{};
+        {
+            std::unique_lock lock(gate);
+            auto* state = observer;
+            if (!state || !state->active || state->failed || !state->mainSwap) return;
+            state->syncEpoch();
+            const auto swapIt = state->swaps.find(state->mainSwap);
+            if (swapIt == state->swaps.end() || !swapIt->second.queue) return;
+            queue = swapIt->second.queue;
+            { std::lock_guard cameraLock(state->cameraMutex); cam = *state->camera; }
+            if (!cam.inLevel || cam.worldEpoch != state->worldEpoch || !cam.drawLod || !state->drawPermitted ||
+                !state->v2Queue.shouldUseV2(cam.worldEpoch) || !state->v2Queue.hasPendingOrResident(cam.worldEpoch)) return;
+            cfg = state->settings;
+            resGen = state->resourceGeneration;
+            present = state->mainPresentCount;
+            curV2Gen = state->v2Queue.generation();
+        }
+        InternalScope scope;
+        auto* state = observer;
+        if (!state->gpu || state->gpu->queue.Get() != queue) {
+            if (state->gpu && !state->gpu->drain(false)) return;
+            auto replacement = std::make_unique<GpuContext>();
+            replacement->initialize(queue);
+            if (state->gpu) state->reuploadEpoch.store(cam.worldEpoch);
+            state->gpu = std::move(replacement);
+            state->arkePendingList = nullptr;
+        }
+        auto& ctx = *state->gpu;
+        if (state->arkePendingList) {
+            if (SUCCEEDED(queue->Signal(ctx.fence.Get(), state->arkePendingFence)))
+                ctx.lastSignalled = std::max(ctx.lastSignalled, state->arkePendingFence);
+            state->arkePendingList = nullptr;
+        }
+        if (ctx.lastSignalled < ctx.lastExecuted) {
+            if (FAILED(queue->Signal(ctx.fence.Get(), ctx.lastExecuted))) return;
+            ctx.lastSignalled = ctx.lastExecuted;
+        }
+        const auto completed = ctx.fence->GetCompletedValue();
+        if (completed == UINT64_MAX) throw std::runtime_error("D3D12 device removed before Arke distant terrain");
+        if (ctx.v2Renderer && ctx.v2Generation != curV2Gen && completed >= ctx.lastExecuted) {
+            ctx.v2Renderer->clearNodes(completed);
+            if (ctx.v2Renderer->releaseWorldResources(completed)) ctx.v2Generation = curV2Gen;
+        }
+        auto& slot = ctx.frames[ctx.nextFrame % kFrameSlots];
+        if (slot.fence > completed) return;
+        const auto nextFenceValue = ctx.lastExecuted + 1;
+        auto& v2 = ctx.ensureV2Renderer(RenderMode::ArkeShaderpack);
+        auto v2Opts = state->v2Queue.consumeToRenderer(list, v2, cam.worldEpoch, completed, nextFenceValue,
+            ctx.v2Generation, ctx.v2StyleRevision, ctx.v2AtlasRevision, queue, present);
+        const float liveRadius = (cam.liveRadiusBlocks > 0.0F && std::isfinite(cam.liveRadiusBlocks)) ? cam.liveRadiusBlocks : 0.0F;
+        if (liveRadius > 0.0F) v2Opts.maxRadiusBlocks = liveRadius;
+        v2Opts.useHostDepthForHiZ = false;
+        render::FrameViewContext view{};
+        std::copy_n(frame.view, view.view.size(), view.view.begin());
+        std::copy_n(frame.projection, view.proj.size(), view.proj.begin());
+        view.invProj = invertMatrix(view.proj);
+        view.lodProjReverseZ = reverseDepth(view.proj);
+        view.cameraPosDouble = {frame.camera[0], frame.camera[1], frame.camera[2]};
+        view.viewport = {0.0F, 0.0F, static_cast<float>(frame.width), static_cast<float>(frame.height), 0.0F, 1.0F};
+        view.fogColor = cam.fogColor;
+        view.skyHorizonColor = cam.skyHorizonColor;
+        setTerrainFog(view, cfg, cam.renderDistance, liveRadius);
+        view.rightHanded = view.proj[11] < 0.0F;
+        view.activeRenderMode = RenderMode::ArkeShaderpack;
+        view.hostPresent = present;
+        view.depthCameraQpc = cam.qpc;
+        view.latestCameraQpc = cam.qpc;
+        view.sunDirection = cam.sunDirection;
+        view.skyLightScale = cam.skyLightScale;
+        view.ambientLight = cam.ambientLight;
+        view.displayBrightness = cam.displayBrightness;
+        view.animationTick = cam.animationTick;
+        view.rain = cam.rain;
+        render::HostFrameAttachments att{};
+        render::ArkeTargets targets{};
+        targets.opaque = {D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(frame.opaqueSurface.view)},
+                          D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(frame.opaqueDepth.view)}};
+        targets.translucent = {D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(frame.translucentSurface.view)},
+                               D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(frame.translucentDepth.view)}};
+        if (frame.jitter && frame.jitterView) targets.jitter = D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(frame.jitterView)};
+        att.arke = targets;
+        att.resourceGeneration = resGen;
+        att.submissionFence = nextFenceValue;
+        v2.recordPass(list, view, att, v2Opts, queue);
+        slot.fence = nextFenceValue;
+        ++ctx.nextFrame;
+        ctx.lastExecuted = nextFenceValue;
+        state->arkePendingList = static_cast<ID3D12CommandList*>(list);
+        state->arkePendingFence = nextFenceValue;
+        std::lock_guard lock(gate);
+        state->matchedPath.store({cam.worldEpoch, RenderMode::ArkeShaderpack});
+        state->lastMode = RenderMode::ArkeShaderpack;
+        state->lastSplice = now();
+        state->continuousSurface = true;
+        state->vanillaMode = false;
+        state->lastTerrainWork = TerrainWork::Draw;
+        ++state->spliceCount;
+    }
+
+    template <class Fn>
+    static void executeArke(Fn origin, ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) {
+        std::unique_lock submitLock(submissionGate);
+        auto* state = observer;
+        bool submitsPending = false;
+        if (state) {
+            std::unique_lock lock(gate);
+            const bool ours = state->arkePendingList && state->gpu && state->gpu->queue.Get() == queue;
+            const auto pending = ours ? state->listKey(state->arkePendingList) : nullptr;
+            for (UINT i = 0; i < count; ++i) {
+                if (!lists[i]) continue;
+                const auto key = state->listKey(lists[i]);
+                if (auto list = state->recordings.find(key); list != state->recordings.end()) {
+                    list->second.submitted = true;
+                    list->second.lastUse = ++state->metadataUse;
+                }
+                submitsPending = submitsPending || (ours && key == pending);
+            }
+        }
+        origin(queue, count, lists);
+        if (submitsPending) {
+            InternalScope scope;
+            if (SUCCEEDED(queue->Signal(state->gpu->fence.Get(), state->arkePendingFence)))
+                state->gpu->lastSignalled = std::max(state->gpu->lastSignalled, state->arkePendingFence);
+            state->arkePendingList = nullptr;
+        }
+    }
+
     template <class Fn>
     static void execute(Fn origin, ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) {
         if (executeDepth != 0 || !queue || !lists || count == 0) {
@@ -1259,6 +1454,10 @@ struct D3d12RenderBridge::Impl {
             return;
         }
         DepthScope depth(executeDepth);
+        if (arkeConsumes()) {
+            executeArke(origin, queue, count, lists);
+            return;
+        }
         std::unique_lock submitLock(submissionGate, std::try_to_lock);
         if (!submitLock) {
             origin(queue, count, lists);
@@ -1984,8 +2183,50 @@ void D3d12RenderBridge::start(probe::HookOps ops, BridgeSettings settings,
     state.installBootstrap();
 }
 
+bool D3d12RenderBridge::connectArke(std::vector<std::pair<std::string, std::uint32_t>> blocks) {
+    auto& state = *impl_;
+    std::lock_guard lock(state.arkeMutex);
+    if (state.arkeApi.registerProvider) return true;
+    const HMODULE module = GetModuleHandleW(L"arke.dll");
+    if (!module) return false;
+    Impl::ArkeApi api{};
+    api.registerProvider = reinterpret_cast<PFN_ArkeLodRegister>(GetProcAddress(module, "ArkeLodRegister"));
+    api.unregisterProvider = reinterpret_cast<PFN_ArkeLodUnregister>(GetProcAddress(module, "ArkeLodUnregister"));
+    api.defineBlocks = reinterpret_cast<PFN_ArkeLodDefineBlocks>(GetProcAddress(module, "ArkeLodDefineBlocks"));
+    const auto status = reinterpret_cast<PFN_ArkeLodStatus>(GetProcAddress(module, "ArkeLodStatus"));
+    if (!api.registerProvider || !api.unregisterProvider || !api.defineBlocks || !status) return false;
+    state.arkeNames.clear();
+    state.arkeNames.reserve(blocks.size());
+    std::vector<ArkeLodBlock> entries;
+    entries.reserve(blocks.size());
+    for (auto& [name, key] : blocks) {
+        state.arkeNames.push_back(std::move(name));
+        entries.push_back(ArkeLodBlock{state.arkeNames.back().c_str(), key});
+    }
+    api.defineBlocks(entries.data(), static_cast<std::uint32_t>(entries.size()));
+    const ArkeLodProvider provider{sizeof(ArkeLodProvider), ARKE_LOD_VERSION, &state, &Impl::arkeRadius, &Impl::arkeRecord};
+    if (api.registerProvider(&provider) != ARKE_LOD_VERSION) return false;
+    state.arkeApi = api;
+    Impl::arkeStatus.store(status, std::memory_order_release);
+    return true;
+}
+
+void D3d12RenderBridge::disconnectArke() noexcept {
+    auto& state = *impl_;
+    std::lock_guard lock(state.arkeMutex);
+    if (!state.arkeApi.unregisterProvider) return;
+    Impl::arkeStatus.store(nullptr, std::memory_order_release);
+    state.arkeApi.unregisterProvider(&state);
+    state.arkeApi = {};
+}
+
+bool D3d12RenderBridge::arkeConnected() const noexcept {
+    return Impl::arkeStatus.load(std::memory_order_acquire) != nullptr;
+}
+
 bool D3d12RenderBridge::stop() noexcept {
     auto& state = *impl_;
+    disconnectArke();
     std::unique_lock submitLock(Impl::submissionGate);
     if (state.gpu) {
         Impl::InternalScope scope;
