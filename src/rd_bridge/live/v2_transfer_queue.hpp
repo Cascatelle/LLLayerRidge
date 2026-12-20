@@ -55,6 +55,8 @@ public:
         std::int64_t epoch{};
         std::uint64_t generation{};
         std::shared_ptr<const std::vector<lod::v2::GpuQuadStyle>> updatedStyles;
+        std::size_t updatedStyleBase{};
+        std::shared_ptr<const std::vector<lod::v2::GpuQuadStyle>> updatedStyleDelta;
         std::uint64_t styleRevision{};
         bool hasUpdatedAtlas{};
         std::shared_ptr<const lod::FaceTextureAtlas> updatedAtlas;
@@ -64,20 +66,30 @@ public:
         std::vector<lod::v2::NodeKey> acceptedKeys;
     };
 
+    struct HudUploadSnapshot {
+        UploadFrameStats frame{};
+        std::size_t pendingCount{};
+        std::size_t pendingFeedbackCount{};
+    };
+
     void setActive(bool active) {
-        std::lock_guard lock(mutex_);
-        active_ = active;
-        if (!active_) {
-            clearPendingLocked(false);
+        {
+            std::lock_guard lock(mutex_);
+            active_ = active;
+            if (!active_) {
+                clearPendingLocked(false);
+            }
         }
         spaceCv_.notify_all();
     }
 
     void setFailed(bool failed) {
-        std::lock_guard lock(mutex_);
-        failed_ = failed;
-        if (failed_) {
-            clearPendingLocked(false);
+        {
+            std::lock_guard lock(mutex_);
+            failed_ = failed;
+            if (failed_) {
+                clearPendingLocked(false);
+            }
         }
         spaceCv_.notify_all();
     }
@@ -91,28 +103,37 @@ public:
     }
 
     void setEpoch(std::int64_t epoch) {
-        std::lock_guard lock(mutex_);
-        if (epoch_ == epoch) return;
-        epoch_ = epoch;
-        clearPendingLocked(true);
+        if (epochAtomic_.load(std::memory_order_acquire) == epoch) return;
+        {
+            std::lock_guard lock(mutex_);
+            if (epoch_ == epoch) return;
+            epoch_ = epoch;
+            epochAtomic_.store(epoch, std::memory_order_release);
+            clearPendingLocked(true);
+        }
         spaceCv_.notify_all();
     }
 
     void clearNodes(std::int64_t epoch) {
-        std::lock_guard lock(mutex_);
-        if (epoch != epoch_) return;
-        clearPendingLocked(true);
+        {
+            std::lock_guard lock(mutex_);
+            if (epoch != epoch_) return;
+            clearPendingLocked(true);
+        }
         spaceCv_.notify_all();
     }
 
     void setStyleTable(const lod::v2::QuadStyleTable& table, std::size_t unchangedPrefix = 0) {
         std::lock_guard lock(mutex_);
         const auto entries = table.entries();
-        if (pendingStyles_ && unchangedPrefix == pendingStyles_->size() && unchangedPrefix <= entries.size()) {
+        if (!styleNeedsFullSnapshot_ && unchangedPrefix == fullStyles_.size() && unchangedPrefix <= entries.size()) {
             const auto added = entries.subspan(unchangedPrefix);
-            pendingStyles_->insert(pendingStyles_->end(), added.begin(), added.end());
+            fullStyles_.insert(fullStyles_.end(), added.begin(), added.end());
+            pendingStyleDelta_.insert(pendingStyleDelta_.end(), added.begin(), added.end());
         } else {
-            pendingStyles_.emplace(entries.begin(), entries.end());
+            fullStyles_.assign(entries.begin(), entries.end());
+            pendingStyleDelta_.clear();
+            styleNeedsFullSnapshot_ = true;
         }
         ++styleRevision_;
     }
@@ -187,6 +208,7 @@ public:
         pending_[oldSize].batchSize = changes.size();
         trailing_.clear();
         pendingCount_ += changes.size();
+        pendingCountAtomic_.store(pendingCount_, std::memory_order_release);
         hasV2Activity_.store(true, std::memory_order_release);
         return true;
     }
@@ -202,76 +224,88 @@ public:
                                            std::optional<std::uint64_t> present = std::nullopt,
                                            bool reuseStorage = false) {
         DrainBatch out{};
-        std::lock_guard lock(mutex_);
-        if (reuseStorage) {
-            out.updates.swap(uploadScratch_);
-            out.acceptedKeys.swap(acceptedScratch_);
-        }
-        out.epoch = epoch_;
-        out.generation = generation_;
-        out.passOptions = passOptions_;
-        const auto limits = uploadLimits(passOptions_.quality.uploadBudgetMode);
-        out.styleRevision = styleRevision_;
-        out.atlasRevision = atlasRevision_;
-        if (styleRevision_ != appliedStyleRevision) {
-            if (pendingStyles_) {
-                // Freeze by moving the backing storage. No mutable references survive publication.
-                styleTable_ = std::make_shared<const std::vector<lod::v2::GpuQuadStyle>>(std::move(*pendingStyles_));
-                pendingStyles_.reset();
+        bool wokeProducers = false;
+        {
+            std::lock_guard lock(mutex_);
+            if (reuseStorage) {
+                out.updates.swap(uploadScratch_);
+                out.acceptedKeys.swap(acceptedScratch_);
             }
-            out.updatedStyles = styleTable_;
-        }
-        if (atlasRevision_ != appliedAtlasRevision) {
-            out.hasUpdatedAtlas = true;
-            out.updatedAtlas = atlas_;
-        }
-        if (epoch_ != expectedEpoch || !active_ || failed_) {
-            return out;
-        }
+            out.epoch = epoch_;
+            out.generation = generation_;
+            out.passOptions = passOptions_;
+            const auto limits = uploadLimits(passOptions_.quality.uploadBudgetMode);
+            out.styleRevision = styleRevision_;
+            out.atlasRevision = atlasRevision_;
+            if (styleRevision_ != appliedStyleRevision) {
+                if (!styleNeedsFullSnapshot_ && appliedStyleRevision != 0 &&
+                    appliedStyleRevision == lastDrainedStyleRevision_ && !pendingStyleDelta_.empty()) {
+                    out.updatedStyleBase = fullStyles_.size() - pendingStyleDelta_.size();
+                    out.updatedStyleDelta = std::make_shared<const std::vector<lod::v2::GpuQuadStyle>>(
+                        std::move(pendingStyleDelta_));
+                    pendingStyleDelta_.clear();
+                } else {
+                    styleTable_ = std::make_shared<const std::vector<lod::v2::GpuQuadStyle>>(fullStyles_);
+                    pendingStyleDelta_.clear();
+                    styleNeedsFullSnapshot_ = false;
+                    out.updatedStyles = styleTable_;
+                }
+                lastDrainedStyleRevision_ = styleRevision_;
+            }
+            if (atlasRevision_ != appliedAtlasRevision) {
+                out.hasUpdatedAtlas = true;
+                out.updatedAtlas = atlas_;
+            }
+            if (epoch_ != expectedEpoch || !active_ || failed_) {
+                return out;
+            }
 
-        // A host frame can contain multiple submissions. Standalone callers drain once per frame.
-        if (!present || present != budgetPresent_) {
-            budgetPresent_ = present;
-            frameUploads_ = frameChanges_ = 0;
-            frameBytes_ = 0;
-        }
-        while (pendingHead_ < pending_.size()) {
-            const auto size = pending_[pendingHead_].batchSize;
-            std::size_t batchUploads = 0;
-            std::uint64_t batchBytes = 0;
-            for (std::size_t i = 0; i < size; ++i) {
-                const auto& item = pending_[pendingHead_ + i].update;
-                if (const auto* mesh = item.data()) {
-                    ++batchUploads;
-                    batchBytes += static_cast<std::uint64_t>((mesh->uploadSlots() + (item.palette.size() + 1) / 2)) * sizeof(lod::v2::CompactQuad);
+            // A host frame can contain multiple submissions. Standalone callers drain once per frame.
+            if (!present || present != budgetPresent_) {
+                budgetPresent_ = present;
+                frameUploads_ = frameChanges_ = 0;
+                frameBytes_ = 0;
+            }
+            while (pendingHead_ < pending_.size()) {
+                const auto size = pending_[pendingHead_].batchSize;
+                std::size_t batchUploads = 0;
+                std::uint64_t batchBytes = 0;
+                for (std::size_t i = 0; i < size; ++i) {
+                    const auto& item = pending_[pendingHead_ + i].update;
+                    if (const auto* mesh = item.data()) {
+                        ++batchUploads;
+                        batchBytes += static_cast<std::uint64_t>((mesh->uploadSlots() + (item.palette.size() + 1) / 2)) * sizeof(lod::v2::CompactQuad);
+                    }
+                }
+                // An indivisible oversized first batch gets one frame to itself.
+                if (frameChanges_ > 0 &&
+                    (frameUploads_ + batchUploads > maxUploads.value_or(limits.meshes) ||
+                     frameChanges_ + size > maxChanges ||
+                     frameBytes_ + batchBytes > maxBytes.value_or(limits.bytes))) {
+                    break;
+                }
+                if (out.updates.capacity() < out.updates.size() + size)
+                    out.updates.reserve(std::max(out.updates.capacity() * 2, out.updates.size() + size));
+                frameUploads_ += batchUploads;
+                frameChanges_ += size;
+                frameBytes_ += batchBytes;
+                pendingCount_ = pendingCount_ >= size ? pendingCount_ - size : 0;
+                for (std::size_t i = 0; i < size; ++i) {
+                    auto& item = pending_[pendingHead_].update;
+                    const auto it = trailing_.find(item.key);
+                    if (it != trailing_.end() && it->second == pendingHead_) trailing_.erase(it);
+                    out.updates.push_back(std::move(item));
+                    ++pendingHead_;
                 }
             }
-            // An indivisible oversized first batch gets one frame to itself.
-            if (frameChanges_ > 0 &&
-                (frameUploads_ + batchUploads > maxUploads.value_or(limits.meshes) ||
-                 frameChanges_ + size > maxChanges ||
-                 frameBytes_ + batchBytes > maxBytes.value_or(limits.bytes))) {
-                break;
+            pendingCountAtomic_.store(pendingCount_, std::memory_order_release);
+            if (pendingHead_ == pending_.size()) {
+                pending_.clear();
+                pendingHead_ = 0;
             }
-            if (out.updates.capacity() < out.updates.size() + size)
-                out.updates.reserve(std::max(out.updates.capacity() * 2, out.updates.size() + size));
-            frameUploads_ += batchUploads;
-            frameChanges_ += size;
-            frameBytes_ += batchBytes;
-            pendingCount_ = pendingCount_ >= size ? pendingCount_ - size : 0;
-            for (std::size_t i = 0; i < size; ++i) {
-                auto& item = pending_[pendingHead_].update;
-                const auto it = trailing_.find(item.key);
-                if (it != trailing_.end() && it->second == pendingHead_) trailing_.erase(it);
-                out.updates.push_back(std::move(item));
-                ++pendingHead_;
-            }
+            wokeProducers = !out.updates.empty();
         }
-        if (pendingHead_ == pending_.size()) {
-            pending_.clear();
-            pendingHead_ = 0;
-        }
-        if (!out.updates.empty()) {
+        if (wokeProducers) {
             spaceCv_.notify_all();
         }
         return out;
@@ -362,6 +396,9 @@ public:
             if (drained.updatedStyles) {
                 renderer.setStyleSnapshot(std::move(drained.updatedStyles));
                 appliedStyleRevision = drained.styleRevision;
+            } else if (drained.updatedStyleDelta) {
+                renderer.appendStyleDelta(drained.updatedStyleBase, std::move(drained.updatedStyleDelta));
+                appliedStyleRevision = drained.styleRevision;
             }
             if (drained.hasUpdatedAtlas) {
                 renderer.setTextureAtlas(std::move(drained.updatedAtlas));
@@ -402,6 +439,7 @@ public:
                         appendSingleLocked(std::move(update));
                         ++pendingCount_;
                     }
+                    pendingCountAtomic_.store(pendingCount_, std::memory_order_release);
                 }
                 uploadFrame_ = {submissionFence,
                     mb.uploadedBytesTotal - std::min(uploadedBefore, mb.uploadedBytesTotal),
@@ -497,9 +535,13 @@ public:
         return uploadFrame_;
     }
 
-    [[nodiscard]] std::size_t pendingCount() const noexcept {
+    [[nodiscard]] HudUploadSnapshot hudUploadStats() const noexcept {
         std::lock_guard lock(mutex_);
-        return pendingCount_;
+        return {uploadFrame_, pendingCount_, pageRequests_.size()};
+    }
+
+    [[nodiscard]] std::size_t pendingCount() const noexcept {
+        return pendingCountAtomic_.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] std::size_t pendingFeedbackCount() const noexcept {
@@ -508,14 +550,13 @@ public:
     }
 
     [[nodiscard]] std::uint64_t generation() const noexcept {
-        std::lock_guard lock(mutex_);
-        return generation_;
+        return generationAtomic_.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] bool hasPendingOrResident(std::int64_t expectedEpoch) const noexcept {
         if (uploadedNodeCount(expectedEpoch) > 0) return true;
-        std::lock_guard lock(mutex_);
-        return epoch_ == expectedEpoch && pendingCount_ > 0;
+        return epochAtomic_.load(std::memory_order_acquire) == expectedEpoch &&
+               pendingCountAtomic_.load(std::memory_order_acquire) > 0;
     }
 
     [[nodiscard]] bool canAccept(std::int64_t expectedEpoch) const noexcept {
@@ -546,11 +587,15 @@ private:
     }
 
     void clearPendingLocked(bool bumpGeneration) {
-        if (bumpGeneration) ++generation_;
+        if (bumpGeneration) {
+            ++generation_;
+            generationAtomic_.store(generation_, std::memory_order_release);
+        }
         trailing_.clear();
         pendingHead_ = 0;
         pending_.clear();
         pendingCount_ = 0;
+        pendingCountAtomic_.store(0, std::memory_order_release);
         budgetPresent_.reset();
         pageRequests_.clear();
         ranks_.clear();
@@ -595,6 +640,7 @@ private:
         if (pendingCount_ >= limit) return false;
         appendSingleLocked(std::move(update));
         ++pendingCount_;
+        pendingCountAtomic_.store(pendingCount_, std::memory_order_release);
         hasV2Activity_.store(true, std::memory_order_release);
         return true;
     }
@@ -608,10 +654,15 @@ private:
     std::atomic_bool enabled_{};
     std::atomic_bool hasV2Activity_{};
     std::int64_t epoch_{};
+    std::atomic<std::int64_t> epochAtomic_{};
     std::uint64_t generation_{1};
+    std::atomic<std::uint64_t> generationAtomic_{1};
     std::uint64_t styleRevision_{};
+    std::uint64_t lastDrainedStyleRevision_{};
     std::uint64_t atlasRevision_{};
-    std::optional<std::vector<lod::v2::GpuQuadStyle>> pendingStyles_;
+    std::vector<lod::v2::GpuQuadStyle> fullStyles_;
+    std::vector<lod::v2::GpuQuadStyle> pendingStyleDelta_;
+    bool styleNeedsFullSnapshot_{true};
     std::shared_ptr<const std::vector<lod::v2::GpuQuadStyle>> styleTable_;
     std::shared_ptr<const lod::FaceTextureAtlas> atlas_;
     render::v2::V2PassOptions passOptions_{};
@@ -623,6 +674,7 @@ private:
     std::size_t pendingHead_{};
     std::unordered_map<lod::v2::NodeKey, std::size_t> trailing_;
     std::size_t pendingCount_{};
+    std::atomic<std::size_t> pendingCountAtomic_{};
     std::optional<std::uint64_t> budgetPresent_;
     std::size_t frameUploads_{}, frameChanges_{};
     std::uint64_t frameBytes_{};

@@ -99,6 +99,8 @@ class VoxelStream {
     std::optional<RankingView> rankingView_;
     std::set<Key> unranked_, requested_, committedDemand_, directLeafRequests_;
     Ranked waitingMissing_, waitingRefresh_;
+    std::vector<Candidate> victimCache_;
+    std::optional<Camera> victimView_;
     Camera admissionView_{};
     std::optional<std::array<int, 6>> rootBounds_; ///< x0, x1, y0, y1, z0, z1 in LOD9 cells.
     bool clearingResidents_{};

@@ -22,6 +22,15 @@ constexpr std::size_t nodeStreamBudgetBytes(VramBudgetMode mode) {
     }
 }
 
+constexpr std::size_t nodeStreamMaxNodes(VramBudgetMode mode) {
+    switch (mode) {
+    case VramBudgetMode::Low: return 12000u;
+    case VramBudgetMode::High: return 40000u;
+    case VramBudgetMode::Ultra: return 60000u;
+    default: return 24000u;
+    }
+}
+
 struct QualityOptions {
     float aoStrength{kStandardAoStrength};
     TerrainFilterMode terrainFilter{TerrainFilterMode::Standard};

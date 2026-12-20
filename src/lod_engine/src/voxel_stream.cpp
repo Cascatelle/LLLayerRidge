@@ -196,7 +196,7 @@ bool VoxelStream::savedMissBefore(const RankingView& view, Key a, Key b) const {
 }
 
 void VoxelStream::offerSavedMiss(const RankingView& view, Key key) {
-    constexpr std::size_t maxSourceMisses = maxAbsent;
+    constexpr std::size_t maxSourceMisses = 1024;
     if (savedSourceMisses_.size() < maxSourceMisses) {
         savedSourceMisses_.insert(key);
     } else if (!savedSourceMisses_.contains(key)) {
@@ -248,6 +248,8 @@ void VoxelStream::invalidateDimension(bool clear) {
     unranked_.clear();
     waitingMissing_.clear();
     waitingRefresh_.clear();
+    victimCache_.clear();
+    victimView_.reset();
     rankingView_.reset();
     roots_.clear();
     rootBounds_.reset();
@@ -267,6 +269,8 @@ void VoxelStream::invalidateDimension(bool clear) {
 
 void VoxelStream::reset() {
     deferred_.clear();
+    victimCache_.clear();
+    victimView_.reset();
     for (const auto key : corrupt_) queue(key);
     corrupt_.clear();
     savedSourceMisses_.clear();
@@ -503,40 +507,72 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         if (a.distanceInCellsSq != b.distanceInCellsSq) return a.distanceInCellsSq < b.distanceInCellsSq;
         return a.key.lod > b.key.lod;
     };
-    bool rankedVictims = false;
-    std::vector<Candidate> victims;
-    const auto rankVictims = [&] {
-        if (rankedVictims) return;
-        for (const auto& [key, _] : resident_)
-            if (key.lod < kMaxNodeLod) victims.push_back(view.rank(key));
-        std::ranges::sort(victims, [&](const Candidate& a, const Candidate& b) {
-            if (evictionPriority(a, b)) return true;
-            if (evictionPriority(b, a)) return false;
-            return a.key < b.key;
-        });
-        rankedVictims = true;
+    const auto keepBefore = [&](const Candidate& a, const Candidate& b) {
+        if (evictionPriority(a, b)) return true;
+        if (evictionPriority(b, a)) return false;
+        return a.key < b.key;
+    };
+    if (victimView_ && priorityChanged(*victimView_, camera)) {
+        victimCache_.clear();
+        victimView_.reset();
+    }
+    const auto ensureVictims = [&] {
+        // Trim stale entries from the tail first.
+        while (!victimCache_.empty() && !resident_.contains(victimCache_.back().key)) {
+            victimCache_.pop_back();
+        }
+        if (!victimCache_.empty()) return;
+        victimCache_.clear();
+        victimCache_.reserve(resident_.size());
+        for (const auto& [key, _] : resident_) {
+            if (key.lod < kMaxNodeLod) victimCache_.push_back(view.rank(key));
+        }
+        constexpr std::size_t kVictimWindow = 512;
+        if (victimCache_.size() > kVictimWindow) {
+            // Move the worst kVictimWindow candidates to the prefix in O(N), then sort them
+            // so back() is always the worst victim (matching full sort order).
+            auto worseFirst = [&](const Candidate& a, const Candidate& b) { return keepBefore(b, a); };
+            std::nth_element(victimCache_.begin(), victimCache_.begin() + kVictimWindow, victimCache_.end(), worseFirst);
+            victimCache_.resize(kVictimWindow);
+        }
+        std::ranges::sort(victimCache_, keepBefore);
+        victimView_ = camera;
+    };
+    const auto maxNodes = config_.nodeStreamMaxNodes;
+    const auto overLimit = [&] {
+        return bytes_ > config_.nodeStreamBudgetBytes || resident_.size() > maxNodes;
     };
 
-    // A lower live budget must also retire idle fine pages. Keep roots and cap queue work per tick.
-    if (bytes_ > config_.nodeStreamBudgetBytes && !deliveryBlocked) {
-        rankVictims();
-        for (unsigned i = 0; i < 24 && bytes_ > config_.nodeStreamBudgetBytes && !victims.empty(); ++i) {
-            const auto victim = victims.back().key;
-            victims.pop_back();
+    // A lower live budget or node-count cap must also retire idle fine pages. Keep roots and cap queue work per tick.
+    if (overLimit() && !deliveryBlocked) {
+        for (unsigned i = 0; i < 24 && overLimit(); ++i) {
+            ensureVictims();
+            if (victimCache_.empty()) break;
+            const auto victim = victimCache_.back().key;
+            victimCache_.pop_back();
+            if (!resident_.contains(victim)) continue;
             if (!retire(victim)) return false;
         }
-        if (bytes_ > config_.nodeStreamBudgetBytes && !victims.empty()) return true;
+        if (overLimit()) {
+            ensureVictims();
+            if (!victimCache_.empty()) return true;
+        }
     }
     const auto canAdmit = [&](Key key, std::size_t size) {
         const auto budget = config_.nodeStreamBudgetBytes;
-        if (key.lod == kMaxNodeLod || resident_.contains(key) || (bytes_ <= budget && size <= budget-bytes_)) return true;
-        rankVictims();
+        if (key.lod == kMaxNodeLod || resident_.contains(key) ||
+            (bytes_ <= budget && size <= budget - bytes_ && resident_.size() < maxNodes)) return true;
+        ensureVictims();
         const auto incoming = view.rank(key);
-        auto projected = bytes_ + size;
-        for (auto victim = victims.rbegin(); victim != victims.rend(); ++victim) {
-            if (!evictionPriority(incoming,*victim)) break;
-            if (auto r = resident_.find(victim->key); r != resident_.end()) projected -= r->second;
-            if (projected <= budget) return true;
+        auto projectedBytes = bytes_ + size;
+        auto projectedNodes = resident_.size() + 1;
+        for (auto victim = victimCache_.rbegin(); victim != victimCache_.rend(); ++victim) {
+            if (!evictionPriority(incoming, *victim)) break;
+            if (auto r = resident_.find(victim->key); r != resident_.end()) {
+                projectedBytes -= r->second;
+                --projectedNodes;
+            }
+            if (projectedBytes <= budget && projectedNodes <= maxNodes) return true;
         }
         return false;
     };
@@ -620,7 +656,9 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
             prior = size;
             bytes_ += prior;
 
-            if (config_.prefetchCachedChildren && key.lod != 0 && bytes_ < budget - budget / 4 && pending_.size() < 256) {
+            if (config_.prefetchCachedChildren && key.lod != 0 &&
+                bytes_ < budget - budget / 4 && resident_.size() + (resident_.size() / 8) < maxNodes &&
+                pending_.size() < 256) {
                 const auto mask = built ? built->page->mesh.childMask : node->childMask;
                 const double reach = std::min(radius, 128.0 * (1u << (key.lod - 1)));
                 const double width = 32u << (key.lod - 1);
@@ -628,12 +666,12 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
                     if (pending_.size() >= 256) break;
                     if (!(mask & (1u << oct))) continue;
                     const auto child = childOf(key, static_cast<std::uint8_t>(oct));
+                    if (resident_.contains(child) || absent_.contains(child) || deferred_.contains(child)) continue;
                     const auto origin = blockOrigin(child);
                     const auto gap = [width](double eye, double lo) { return eye - std::clamp(eye, lo, lo + width); };
                     const double dx = gap(camera.x, origin[0]), dy = gap(camera.y, origin[1]), dz = gap(camera.z, origin[2]);
-                    // 父页交付即准备近处细页，不等 GPU 回传；远端仍按实际屏幕误差请求。
-                    if (dx*dx + dy*dy + dz*dz <= reach*reach && !resident_.contains(child) &&
-                        !absent_.contains(child) && !deferred_.contains(child)) queue(child);
+                    // 父页交付即准备视锥内近处细页，不等 GPU 回传；身后与远端按实际屏幕误差请求。
+                    if (dx*dx + dy*dy + dz*dz <= reach*reach && !view.rank(child).outsideView) queue(child);
                 }
             }
         }
@@ -648,11 +686,11 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         }
         // 接收后再回收预算；回收受阻不能重复提交已接收的页。
         if (present) {
-            while (bytes_ > config_.nodeStreamBudgetBytes) {
-                rankVictims();
-                if (victims.empty()) break;
-                const auto victim = victims.back().key;
-                victims.pop_back();
+            while (overLimit()) {
+                ensureVictims();
+                if (victimCache_.empty()) break;
+                const auto victim = victimCache_.back().key;
+                victimCache_.pop_back();
                 if (!resident_.contains(victim)) continue;
                 if (!retire(victim)) {
                     retiring_.insert(victim);

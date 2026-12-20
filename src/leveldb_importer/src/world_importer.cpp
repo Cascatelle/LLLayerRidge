@@ -18,6 +18,7 @@
 #include <mutex>
 #include <thread>
 #include <limits>
+#include <map>
 #include <random>
 #include <set>
 #include <utility>
@@ -413,6 +414,155 @@ ImportStats importBedrockWorld(const ImportOptions& opts, std::stop_token stop) 
         std::chrono::system_clock::now().time_since_epoch()).count();
     ImportStats stats;
     stats.worldHash = opts.worldHash.value_or(hashWorld(world));
+
+    // In-memory fast path for small exact-column demand imports: skip StagingDirectory,
+    // subchunks.sqlite creation, disk I/O, and SQLite reader thread spin-up entirely.
+    if (!exact.empty() && opts.streamSections) {
+        const ColorLut defaults;
+        const auto& colors = opts.resources ? *opts.resources : defaults;
+        struct RawSectionEntry {
+            SubChunkKey key{};
+            std::uint64_t sequence{};
+            std::vector<std::uint8_t> payload;
+        };
+        struct TileBucket {
+            TileKey tile{};
+            std::vector<RawSectionEntry> sections;
+        };
+        std::map<std::pair<std::int32_t, std::int32_t>, TileBucket> tilesByCoord;
+        std::map<std::pair<std::int32_t, std::int32_t>, std::map<std::uint8_t, std::vector<std::uint8_t>>> biomesByChunk;
+
+        std::vector<std::uint64_t> prefixes;
+        const auto encoded = [](std::int64_t coord) {
+            const auto n = static_cast<std::uint32_t>(coord);
+            return (n>>24) | ((n>>8)&0xff00U) | ((n<<8)&0xff0000U) | (n<<24);
+        };
+        prefixes.reserve(exact.size());
+        for (const auto& [x, z] : exact) prefixes.push_back((std::uint64_t{encoded(x)}<<32) | encoded(z));
+        std::ranges::sort(prefixes);
+
+        stats.levelDb = levelDb.forEachSubChunk([&](const RawSubChunkRecord& record) {
+            const auto& key = record.key;
+            unseenExact.erase({key.chunkX, key.chunkZ});
+            const auto tile = lod0KeyForChunk(stats.worldHash, opts.dimension, key.chunkX, key.chunkZ);
+            auto& bucket = tilesByCoord[{tile.tileX, tile.tileZ}];
+            if (bucket.sections.empty()) bucket.tile = tile;
+            bucket.sections.push_back({key, record.sequence,
+                std::vector<std::uint8_t>(record.payload.begin(), record.payload.end())});
+            return true;
+        }, [&](const SubChunkKey& key) {
+            return key.dimension == opts.dimension && exact.contains({key.chunkX, key.chunkZ});
+        }, stop, prefixes, [&](const RawSubChunkRecord& record) {
+            unseenExact.erase({record.key.chunkX, record.key.chunkZ});
+            if (record.payload.empty()) return true;
+            biomesByChunk[{record.key.chunkX, record.key.chunkZ}][record.key.tag].assign(
+                record.payload.begin(), record.payload.end());
+            return true;
+        });
+        if (stop.stop_requested()) return stats;
+
+        std::vector<TileBucket*> orderedTiles;
+        orderedTiles.reserve(tilesByCoord.size());
+        for (auto& [_, bucket] : tilesByCoord) orderedTiles.push_back(&bucket);
+        const auto distSq = [&](const TileBucket* b) {
+            const auto dx = static_cast<std::int64_t>(b->tile.tileX) * 2 - opts.centerChunkX;
+            const auto dz = static_cast<std::int64_t>(b->tile.tileZ) * 2 - opts.centerChunkZ;
+            return dx * dx + dz * dz;
+        };
+        std::ranges::sort(orderedTiles, [&](const TileBucket* a, const TileBucket* b) {
+            return distSq(a) < distSq(b);
+        });
+
+        for (auto* bucket : orderedTiles) {
+            if (stop.stop_requested()) return stats;
+            std::ranges::sort(bucket->sections, [](const RawSectionEntry& a, const RawSectionEntry& b) {
+                if (a.key.chunkX != b.key.chunkX) return a.key.chunkX < b.key.chunkX;
+                if (a.key.chunkZ != b.key.chunkZ) return a.key.chunkZ < b.key.chunkZ;
+                return a.key.subChunkY > b.key.subChunkY;
+            });
+            std::vector<SubChunkSnapshot> snapshots;
+            snapshots.reserve(bucket->sections.size());
+            std::optional<std::pair<int, int>> lastChunk;
+            unsigned decodedChunks{}, incompleteChunks{};
+            ChunkBiomes biomeGrid;
+            for (const auto& entry : bucket->sections) {
+                if (stop.stop_requested()) return stats;
+                const auto& key = entry.key;
+                const unsigned bit = 1U << (2 * (static_cast<unsigned>(key.chunkZ) & 1U) +
+                                            (static_cast<unsigned>(key.chunkX) & 1U));
+                try {
+                    auto decoded = decodeSubChunk({key, entry.sequence, entry.payload});
+                    if (!decoded) {
+                        incompleteChunks |= bit;
+                        ++stats.skippedSubChunks;
+                        continue;
+                    }
+                    const std::pair chunk{key.chunkX, key.chunkZ};
+                    if (lastChunk != chunk) {
+                        lastChunk = chunk;
+                        biomeGrid = {};
+                        if (const auto it = biomesByChunk.find(chunk); it != biomesByChunk.end()) {
+                            for (const auto& [tag, data] : it->second) {
+                                biomeGrid = decodeBiomes(tag, data);
+                                if (!biomeGrid.sections.empty()) break;
+                            }
+                        }
+                    }
+                    biomeGrid.apply(decoded->snapshot, opts.dimension);
+                    ++stats.decodedSubChunks;
+                    stats.negativeYSubChunks += key.subChunkY < 0 ? 1U : 0U;
+                    stats.waterLayerSubChunks += decoded->hasWaterOverlay ? 1U : 0U;
+                    snapshots.push_back(std::move(decoded->snapshot));
+                    decodedChunks |= bit;
+                } catch (const SubChunkDecodeError&) {
+                    incompleteChunks |= bit;
+                    ++stats.failedSubChunks;
+                }
+            }
+            if (snapshots.empty()) continue;
+            const auto complete = opts.sectionRange ? static_cast<std::uint8_t>(decodedChunks & ~incompleteChunks) : 0;
+            std::size_t missing{};
+            if (complete) {
+                const auto [low, high] = *opts.sectionRange;
+                missing = std::popcount(static_cast<unsigned>(complete)) * (high - low + 1);
+                for (const auto& section : snapshots) {
+                    const auto bit = 1u << ((section.chunkX & 1) + 2 * (section.chunkZ & 1));
+                    if ((complete & bit) && section.sectionY >= low && section.sectionY <= high) --missing;
+                }
+            }
+            if (missing) {
+                auto next = snapshots.begin();
+                std::vector<SubChunkSnapshot> ordered;
+                const auto [low, high] = *opts.sectionRange;
+                ordered.reserve(snapshots.size() + missing);
+                for (int x = 0; x < 2; ++x) for (int z = 0; z < 2; ++z) {
+                    const auto cx = bucket->tile.tileX * 2 + x, cz = bucket->tile.tileZ * 2 + z;
+                    const auto inColumn = [&] { return next != snapshots.end() && next->chunkX == cx && next->chunkZ == cz; };
+                    if (complete & (1u << (x + 2 * z))) {
+                        while (inColumn() && next->sectionY > high) ordered.push_back(std::move(*next++));
+                        for (int y = high; y >= low; --y) {
+                            if (inColumn() && next->sectionY == y) ordered.push_back(std::move(*next++));
+                            else {
+                                auto& air = ordered.emplace_back();
+                                air.chunkX = cx; air.chunkZ = cz; air.sectionY = static_cast<std::int16_t>(y);
+                                air.mainLayer.fill(kAirMaterialId);
+                            }
+                        }
+                    }
+                    while (inColumn()) ordered.push_back(std::move(*next++));
+                }
+                snapshots = std::move(ordered);
+            }
+            applyOfflineSky(snapshots, opts.dimension, colors);
+            opts.streamSections(std::move(snapshots), stop);
+        }
+        stats.elapsedMs = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+        if (!stop.stop_requested() && stats.levelDb.incompleteWalTails == 0)
+            stats.exactColumnsWithoutRecords.assign(unseenExact.begin(), unseenExact.end());
+        return stats;
+    }
+
     fs::create_directories(outDb.parent_path());
     const StagingDirectory staging(outDb.parent_path());
     const auto stagingTiles = staging.path / "tiles.sqlite";

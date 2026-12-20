@@ -1,6 +1,7 @@
 #pragma once
 
 #include <d3d12.h>
+#include <string_view>
 #include <tuple>
 #include <type_traits>
 
@@ -8,6 +9,18 @@ namespace horizon::rd::probe {
 template<auto Method, auto Other>
 inline constexpr bool sameMethod = std::is_same_v<std::integral_constant<decltype(Method), Method>,
                                                   std::integral_constant<decltype(Other), Other>>;
+
+inline bool isArkeAttachmentLabel(LPCWSTR name) noexcept {
+    if (!name) return false;
+    const wchar_t first = name[0];
+    if (first != L'd' && first != L'a' && first != L'c') return false;
+    const std::wstring_view label(name);
+    if (first == L'd') return label == L"depthtex0";
+    if (first == L'a') return label == L"arke final";
+    return label == L"colortex15 main" || label == L"colortex16 main" || label == L"colortex17 main" ||
+           label == L"colortex18 main" || label == L"colortex19 main" || label == L"colortex20 main" ||
+           label == L"colortex21 main" || label == L"colortex21 alt";
+}
 
 template<auto Method, bool Live, class Predicate, class... Args>
 bool observeHook(Predicate attachment, const Args&... args) noexcept {
@@ -20,6 +33,8 @@ bool observeHook(Predicate attachment, const Args&... args) noexcept {
     } else if constexpr (sameMethod<Method, &Device::CreateCommittedResource> || sameMethod<Method, &Device::CreatePlacedResource>) {
         const auto* desc = std::get<2>(values);
         return desc && attachment(*desc);
+    } else if constexpr (sameMethod<Method, &ID3D12Object::SetName>) {
+        return !Live || isArkeAttachmentLabel(std::get<0>(values));
     } else if constexpr (sameMethod<Method, &List::ClearDepthStencilView>) {
         return std::get<0>(values).ptr && (!Live || ((std::get<1>(values) & D3D12_CLEAR_FLAG_DEPTH) && !std::get<4>(values)));
     } else if constexpr (sameMethod<Method, &List::ClearRenderTargetView>) {

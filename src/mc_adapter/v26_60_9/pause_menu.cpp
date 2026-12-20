@@ -682,6 +682,10 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
 
 void pollPauseMenuHotkey(IClientInstance& client) noexcept {
     try {
+        thread_local MenuClock::time_point nextPoll{};
+        const auto now = MenuClock::now();
+        if (now < nextPoll) return;
+        nextPoll = now + std::chrono::milliseconds(40);
         const bool down = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
         {
             std::lock_guard lock(uiMutex);

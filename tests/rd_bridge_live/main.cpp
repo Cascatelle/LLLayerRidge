@@ -2232,8 +2232,8 @@ void testV2B1B2B3() {
             child.childMask = 0;
             child.channels[0].push_back(packQuad(UnpackedQuad{.x = 1, .width = 1, .height = 1, .face = FaceDir::NegZ}));
             auto rotationOpts = opts;
-            rotationOpts.subdividePxSq = 36.0F;
-            rotationOpts.coarsenPxSq = 32.5F;
+            rotationOpts.subdividePxSq = 22.0F;
+            rotationOpts.coarsenPxSq = 17.5F;
             auto rotationAtt = att;
             const auto draw = [&](double cameraZ, float yaw, bool upload = false) {
                 check(gpu.alloc->Reset(), "Reset rotation alloc");
@@ -2257,10 +2257,10 @@ void testV2B1B2B3() {
                     "Rotating a fixed camera must not switch LOD for a visible node");
             require(draw(-75.0, 0.50F) == 2 && draw(-92.0, 0.0F) == 2 && draw(-100.0, 0.0F) == 1,
                     "Actual translation must refine and coarsen through both hysteresis thresholds");
-            rotationOpts.subdividePxSq = 20.0F;
-            rotationOpts.coarsenPxSq = 18.0F;
+            rotationOpts.subdividePxSq = 15.0F;
+            rotationOpts.coarsenPxSq = 12.0F;
             require(draw(-100.0, 0.0F) == 2 && draw(-100.0, 0.50F) == 2 && draw(-100.0, 0.0F) == 2,
-                    "The screen-edge error bound must retain finer geometry at a fixed camera distance");
+                    "Normalized radial error bound must retain finer geometry at a fixed camera distance");
             rotationOpts.subdividePxSq = 100.0F;
             rotationOpts.coarsenPxSq = 80.0F;
             require(draw(-100.0, 0.0F) == 1, "Control scene must use the coarse level");
@@ -3750,8 +3750,8 @@ void testPanelQualitySettings() {
         require(route.quality == draft.quality && route.subdividePxSq == draft.subdividePxSq &&
                 route.coarsenPxSq == draft.coarsenPxSq && route.maxRadiusBlocks == 876 &&
                 bridgeSettings(parsed).uploadBudgetMode == draft.quality.uploadBudgetMode, "Render option propagation");
-        const auto nearReach = preset == QualityPreset::Low ? 0.F : preset == QualityPreset::Balanced ? 256.F
-                             : preset == QualityPreset::High ? 384.F : 512.F;
+        const auto nearReach = preset == QualityPreset::Low ? 0.F : preset == QualityPreset::Balanced ? 128.F
+                             : preset == QualityPreset::High ? 192.F : 256.F;
         require(route.blockDetailDistance == nearReach, "Each detail preset has its own near-field protection");
         if (preset == QualityPreset::Low)
             require(draft.radius == 64 && draft.subdividePxSq == 64 && draft.coarsenPxSq == 36 &&

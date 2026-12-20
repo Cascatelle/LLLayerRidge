@@ -67,6 +67,7 @@ struct WorldSessionConfig {
     /// Returns the children the renderer wants next; called on the engine thread.
     std::function<std::vector<lod::v2::NodeKey>(std::int64_t)> nodeRequests;
     std::size_t nodeStreamBudgetBytes{256u << 20};
+    std::size_t nodeStreamMaxNodes{24000};
     // Queued consumers retain the worker page while the cache writer shares its geometry.
     using SharedMeshOutput = std::function<bool(std::int64_t, lod::v2::NodeKey,
         std::shared_ptr<const lod::v2::NodeQuadMesh>, std::span<const lod::v2::GpuQuadStyle>, const lod::ColorLut&)>;
@@ -114,7 +115,8 @@ public:
     /// @{
     /// @brief Producer entry points. They never wait for the worker; false means "retry on a later frame".
     [[nodiscard]] bool openWorld(const WorldSessionConfig& config);
-    [[nodiscard]] bool setNodeStreamBudget(std::int64_t epoch, std::size_t bytes);
+    [[nodiscard]] bool setNodeStreamBudget(std::int64_t epoch, std::size_t bytes,
+                                           std::optional<std::size_t> maxNodes = std::nullopt);
     [[nodiscard]] bool setRadius(std::int64_t epoch, unsigned chunks);
     [[nodiscard]] bool updateCamera(Camera camera);
     [[nodiscard]] bool updateLoadedChunks(std::int64_t epoch, LoadedChunks&& loaded);

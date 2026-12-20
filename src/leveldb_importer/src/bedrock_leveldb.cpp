@@ -20,6 +20,8 @@
 #include <map>
 #include <memory>
 #include <queue>
+#include <unordered_map>
+#include <mutex>
 #include <set>
 #include <string>
 #include <utility>
@@ -64,14 +66,16 @@ decltype(auto) readContext(const Path& path, F&& action) {
 class InputFiles {
 public:
     void read(const Path& path, std::uint64_t offset, MutableBytes buffer) {
-        auto found = std::ranges::find(files_, path, &Entry::path);
-        if (found == files_.end()) {
-            if (files_.size() == 32) {
+        auto it = byPath_.find(path.native());
+        if (it == byPath_.end()) {
+            if (files_.size() == 256) {
+                byPath_.erase(files_.back().path.native());
                 files_.pop_back();
             }
             files_.emplace_front(path);
+            byPath_.emplace(files_.front().path.native(), files_.begin());
         } else {
-            files_.splice(files_.begin(), files_, found);
+            files_.splice(files_.begin(), files_, it->second);
         }
         auto& file = files_.front().file;
 #ifdef _WIN32
@@ -111,6 +115,7 @@ private:
 #endif
     };
     std::list<Entry> files_;
+    std::unordered_map<Path::string_type, std::list<Entry>::iterator> byPath_;
 };
 
 constexpr auto crcTable() {
@@ -231,13 +236,21 @@ std::string currentManifest(InputFiles& files, const Path& directory) {
 
 struct Manifest {
     using Table = std::pair<std::uint32_t, std::uint64_t>; // Level and file number.
-    std::map<Table, std::uint64_t> tables;
+    struct TableMeta {
+        std::uint64_t size{};
+        Buffer smallest, largest;
+    };
+    std::map<Table, TableMeta> tables;
     std::optional<std::uint64_t> logNumber;
     std::uint64_t previousLogNumber{};
 
     void apply(Bytes record) {
         Cursor edit(record);
-        std::vector<std::pair<Table, std::uint64_t>> added;
+        std::vector<std::pair<Table, TableMeta>> added;
+        const auto stripInternal = [](Bytes key) -> Buffer {
+            if (key.size() >= 8) key = key.first(key.size() - 8);
+            return Buffer(key.begin(), key.end());
+        };
         while (edit.remaining() != 0) {
             switch (edit.varint<std::uint32_t>()) {
             case 1:
@@ -254,20 +267,82 @@ struct Manifest {
             case 6: tables.erase(Table{edit.varint<std::uint32_t>(), edit.varint<std::uint64_t>()}); break;
             case 7: {
                 const Table table{edit.varint<std::uint32_t>(), edit.varint<std::uint64_t>()};
-                added.emplace_back(table, edit.varint<std::uint64_t>()); // File size.
-                static_cast<void>(edit.lengthPrefixed()); // Smallest internal key.
-                static_cast<void>(edit.lengthPrefixed()); // Largest internal key.
+                const auto fileSize = edit.varint<std::uint64_t>();
+                const auto smallest = stripInternal(edit.lengthPrefixed());
+                const auto largest = stripInternal(edit.lengthPrefixed());
+                added.emplace_back(table, TableMeta{fileSize, smallest, largest});
                 break;
             }
             case 9: previousLogNumber = edit.varint<std::uint64_t>(); break;
             default: throw std::runtime_error("Unsupported LevelDB VersionEdit tag");
             }
         }
-        for (const auto& [table, size] : added) {
-            tables.insert_or_assign(table, size);
+        for (auto& [table, meta] : added) {
+            tables.insert_or_assign(table, std::move(meta));
         }
     }
 };
+
+std::uint64_t keyPrefixLower(Bytes user) noexcept {
+    std::uint64_t v = 0;
+    for (std::size_t i = 0; i < 8; ++i)
+        v = (v << 8) | (i < user.size() ? static_cast<unsigned char>(user[i]) : 0u);
+    return v;
+}
+
+std::uint64_t keyPrefixUpper(Bytes user) noexcept {
+    std::uint64_t v = 0;
+    for (std::size_t i = 0; i < 8; ++i)
+        v = (v << 8) | (i < user.size() ? static_cast<unsigned char>(user[i]) : 255u);
+    return v;
+}
+
+bool tableMatchesPrefixes(const Manifest::TableMeta& meta, std::span<const std::uint64_t> prefixes) noexcept {
+    if (prefixes.empty() || meta.smallest.empty() || meta.largest.empty()) return true;
+    const auto lo = keyPrefixLower(meta.smallest);
+    const auto hi = keyPrefixUpper(meta.largest);
+    const auto first = std::lower_bound(prefixes.begin(), prefixes.end(), lo);
+    return first != prefixes.end() && *first <= hi;
+}
+
+Manifest loadManifestCached(InputFiles& files, const Path& directory, const std::string& manifestName,
+                            const Path& manifestPath, std::uint64_t manifestSize, std::stop_token stop) {
+    struct CachedManifest {
+        Path::string_type dir;
+        std::string name;
+        std::uint64_t size{};
+        std::filesystem::file_time_type writeTime{};
+        Manifest manifest;
+    };
+    static std::mutex cacheMutex;
+    static std::list<CachedManifest> cache;
+    std::error_code ec;
+    const auto mtime = std::filesystem::last_write_time(manifestPath, ec);
+    if (!ec) {
+        std::lock_guard lock(cacheMutex);
+        for (auto it = cache.begin(); it != cache.end(); ++it) {
+            if (it->dir == directory.native() && it->name == manifestName &&
+                it->size == manifestSize && it->writeTime == mtime) {
+                cache.splice(cache.begin(), cache, it);
+                return it->manifest;
+            }
+        }
+    }
+    Manifest manifest;
+    readContext(manifestPath, [&] {
+        require(!readLog(files, manifestPath, manifestSize, [&](Bytes record, auto) { manifest.apply(record); }, stop),
+            "Incomplete LevelDB MANIFEST tail");
+        if (stop.stop_requested()) return;
+        require(manifest.logNumber.has_value(), "LevelDB MANIFEST has no log number");
+    });
+    if (!stop.stop_requested() && !ec) {
+        std::lock_guard lock(cacheMutex);
+        std::erase_if(cache, [&](const CachedManifest& item) { return item.dir == directory.native(); });
+        if (cache.size() >= 8) cache.pop_back();
+        cache.push_front({directory.native(), manifestName, manifestSize, mtime, manifest});
+    }
+    return manifest;
+}
 
 struct BlockHandle {
     std::uint64_t offset{}, size{};
@@ -711,13 +786,7 @@ LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter&
     const auto manifestName = currentManifest(files, directory_);
     const auto manifestPath = directory_ / manifestName;
     const auto manifestSize = std::filesystem::file_size(manifestPath);
-    Manifest manifest;
-    readContext(manifestPath, [&] {
-        require(!readLog(files, manifestPath, manifestSize, [&](Bytes record, auto) { manifest.apply(record); }, stop),
-            "Incomplete LevelDB MANIFEST tail");
-        if (stop.stop_requested()) return;
-        require(manifest.logNumber.has_value(), "LevelDB MANIFEST has no log number");
-    });
+    const auto manifest = loadManifestCached(files, directory_, manifestName, manifestPath, manifestSize, stop);
     if (stop.stop_requested()) return stats;
     std::map<std::uint64_t, Path> tables, logs;
     for (const auto& entry : std::filesystem::directory_iterator(directory_)) {
@@ -763,15 +832,16 @@ LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter&
     std::priority_queue<TableCursor*, std::vector<TableCursor*>, decltype(later)> heap(later);
     std::vector<std::unique_ptr<TableCursor>> cursors;
     std::set<std::uint64_t> opened;
-    for (const auto& [tableId, size] : manifest.tables) {
+    for (const auto& [tableId, meta] : manifest.tables) {
         if (stop.stop_requested()) return stats;
         const auto number = tableId.second;
+        require(opened.insert(number).second, "LevelDB table appears in multiple levels");
+        if (!tableMatchesPrefixes(meta, prefixes)) continue;
         const auto found = tables.find(number);
         if (found == tables.end()) {
             throw std::runtime_error("Missing live LevelDB table " + std::to_string(number));
         }
-        require(opened.insert(number).second, "LevelDB table appears in multiple levels");
-        auto table = std::make_unique<TableCursor>(files, found->second, size, stats, prefixes);
+        auto table = std::make_unique<TableCursor>(files, found->second, meta.size, stats, prefixes);
         if (table->advance(filter, stop)) {
             heap.push(table.get());
             cursors.push_back(std::move(table));

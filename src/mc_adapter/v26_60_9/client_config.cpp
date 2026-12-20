@@ -105,8 +105,8 @@ render::v2::V2PassOptions passSettings(const Config& config, render::v2::V2PassO
     pass.quality = config.quality;
     pass.enableHiZ = config.lodHiZ;
     const auto detail = config.lodSubdividePxSq;
-    pass.blockDetailDistance = detail >= 48.0F ? 0.0F : detail >= ui::detailLevels[1].first ? 256.0F :
-                               detail >= ui::detailLevels[2].first ? 384.0F : 512.0F;
+    pass.blockDetailDistance = detail >= 48.0F ? 0.0F : detail >= ui::detailLevels[1].first ? 128.0F :
+                               detail >= ui::detailLevels[2].first ? 192.0F : 256.0F;
     // 缺页仍优先加载；移动触发细化时不能在细页到齐前撤掉已有地表。
     pass.waitForFineCoverage = false;
     pass.debugLegacyProjectedError = config.debugLegacyProjectedError;

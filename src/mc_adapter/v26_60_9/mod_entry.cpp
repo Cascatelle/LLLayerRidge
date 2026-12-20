@@ -345,13 +345,18 @@ public:
                 dim = generationDimension_;
                 if (generationServer_ == &level && !generationSavePath_.empty() &&
                     level.hasLevelStorage() && level.getLevelStorage().getFullPath().value == generationSavePath_) {
+                    const std::pair center{generationCenterX_.load(std::memory_order_relaxed),
+                                           generationCenterZ_.load(std::memory_order_relaxed)};
                     repair = autoRepair_.ready(now,autoRepairEnabled_ && liveEnabled_ && showLive_ &&
-                        epoch && generationEpoch_ == epoch,{generationCenter_.x,generationCenter_.z},radiusChunks_.load());
+                        epoch && generationEpoch_ == epoch, center, radiusChunks_.load());
                 }
                 if (sampleAvailable_ && liveEnabled_ && showLive_ && epoch && generationEpoch_ == epoch &&
                     generationServer_ == &level && hostWork < std::chrono::milliseconds(35)) {
-                    candidates = generation_.sampleAvailable(level, epoch, generationDimension_, generationCenter_, generationSide_,
-                        nativeRadius_, std::min(64u, radiusChunks_.load()));
+                    const ChunkPos center{generationCenterX_.load(std::memory_order_relaxed),
+                                          generationCenterZ_.load(std::memory_order_relaxed)};
+                    candidates = generation_.sampleAvailable(level, epoch, generationDimension_, center,
+                        generationSide_.load(std::memory_order_relaxed),
+                        nativeRadius_.load(std::memory_order_relaxed), std::min(64u, radiusChunks_.load()));
                 }
             }
             // Storage may be resizing its mapping. Never hold the render-thread target lock here.
@@ -359,9 +364,11 @@ public:
                 const bool generated = engine_->wasGenerated(epoch,dim,{repair->first,repair->second});
                 std::lock_guard target(targetMutex_);
                 const auto now = std::chrono::steady_clock::now();
+                const std::pair center{generationCenterX_.load(std::memory_order_relaxed),
+                                       generationCenterZ_.load(std::memory_order_relaxed)};
                 if (acceptingGeneration_ && generationEpoch_ == epoch && generationServer_ == &level &&
                     autoRepair_.ready(now,autoRepairEnabled_ && liveEnabled_ && showLive_,
-                        {generationCenter_.x,generationCenter_.z},radiusChunks_.load()) == repair) {
+                        center, radiusChunks_.load()) == repair) {
                     if (generated) autoRepair_.discard();
                     else if (generation_.requestColumn(&level,epoch,dim,{repair->first,repair->second}))
                         autoRepair_.accepted(now);
@@ -427,7 +434,10 @@ private:
     std::atomic_uint radiusChunks_{128};
     unsigned openedRadius_{};
     std::size_t openedStreamBudget_{};
+    std::size_t openedStreamMaxNodes_{};
     bool reloadDown_{};
+    std::chrono::steady_clock::time_point nextReloadPoll_{};
+    std::chrono::steady_clock::time_point nextTogglePoll_{};
     std::atomic<std::int64_t> refreshScanEpoch_{};
     std::atomic<std::int64_t> missedEditEpoch_{};
     PreGeneration generation_;
@@ -435,8 +445,8 @@ private:
     Level* generationServer_{};
     bool acceptingGeneration_{true}; // protected by targetMutex_
     std::string generationSavePath_;
-    ChunkPos generationCenter_{0,0};
-    unsigned generationSide_{}, nativeRadius_{};
+    std::atomic<int> generationCenterX_{0}, generationCenterZ_{0};
+    std::atomic<unsigned> generationSide_{0}, nativeRadius_{8};
     std::atomic_bool sampleAvailable_{};
     std::int64_t generationEpoch_{};
     int generationDimension_{};
@@ -467,6 +477,7 @@ private:
         leavesMode_ = config.leavesMode;
         meshWorkers_ = config.meshWorkers;
         streamBudget_ = render::v2::nodeStreamBudgetBytes(config.quality.vramBudgetMode);
+        streamMaxNodes_ = render::v2::nodeStreamMaxNodes(config.quality.vramBudgetMode);
         {
             std::lock_guard requests(pauseMutex_);
             appliedPanel_ = panelSettings(config);
@@ -520,6 +531,7 @@ private:
     std::atomic<ui::LeavesMode> leavesMode_{ui::LeavesMode::Follow};
     std::atomic_uint meshWorkers_{2};
     std::atomic_size_t streamBudget_{render::v2::nodeStreamBudgetBytes(render::v2::VramBudgetMode::Auto)};
+    std::atomic_size_t streamMaxNodes_{render::v2::nodeStreamMaxNodes(render::v2::VramBudgetMode::Auto)};
     std::optional<PauseRequest> pauseRequest_;
     std::optional<ui::PauseMenuDebugOptions> pauseDebugRequest_;
     bool pauseMenuInstalled_{}, loadingHudInstalled_{};
@@ -937,8 +949,8 @@ bool HorizonMod::enable() noexcept {
                             if (std::filesystem::remove(request, ec) && !ec) {
                                 std::lock_guard target(targetMutex_);
                                 const auto epoch = liveEpoch_.load();
-                                const auto dx = std::abs(static_cast<std::int64_t>(x) - generationCenter_.x);
-                                const auto dz = std::abs(static_cast<std::int64_t>(z) - generationCenter_.z);
+                                const auto dx = std::abs(static_cast<std::int64_t>(x) - generationCenterX_.load(std::memory_order_relaxed));
+                                const auto dz = std::abs(static_cast<std::int64_t>(z) - generationCenterZ_.load(std::memory_order_relaxed));
                                 const bool accepted = valid && acceptingGeneration_ && epoch && generationEpoch_ == epoch &&
                                     std::max(dx, dz) <= radiusChunks_.load() && !engine_->cacheStatus(epoch).busy() && generation_.requestColumn(
                                         generationServer_, epoch, generationDimension_, ChunkPos{x,z});
@@ -982,8 +994,10 @@ bool HorizonMod::enable() noexcept {
                                 if (acceptingGeneration_ && generationEpoch_ == epoch && epoch == action->epoch && !engine_->cacheStatus(epoch).busy()) {
                                     engine_->refreshNearby(epoch, radiusChunks_.load());
                                     refreshScanEpoch_.store(epoch);
+                                    const ChunkPos center{generationCenterX_.load(std::memory_order_relaxed),
+                                                          generationCenterZ_.load(std::memory_order_relaxed)};
                                     generation_.request(generationServer_, epoch, generationDimension_,
-                                        generationCenter_, radiusChunks_.load(), generationSide_);
+                                        center, radiusChunks_.load(), generationSide_.load(std::memory_order_relaxed));
                                 }
                             }
                         } catch (const std::exception& e) {
@@ -1265,17 +1279,20 @@ float HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRender
     float airFogOffset{};
     observe([&] {
 
-        const bool reloadDown = (GetAsyncKeyState(config_.reloadConfigHotkeyVk) & 0x8000) != 0;
         const auto now = std::chrono::steady_clock::now();
-        if (reloadDown && !reloadDown_ && now >= nextReload_) {
-            DWORD process{};
-            GetWindowThreadProcessId(GetForegroundWindow(), &process);
-            if (process == GetCurrentProcessId()) {
-                nextReload_ = now + std::chrono::milliseconds(250);
-                reloadRequested_ = true;
+        if (now >= nextReloadPoll_) {
+            nextReloadPoll_ = now + std::chrono::milliseconds(40);
+            const bool reloadDown = (GetAsyncKeyState(config_.reloadConfigHotkeyVk) & 0x8000) != 0;
+            if (reloadDown && !reloadDown_ && now >= nextReload_) {
+                DWORD process{};
+                GetWindowThreadProcessId(GetForegroundWindow(), &process);
+                if (process == GetCurrentProcessId()) {
+                    nextReload_ = now + std::chrono::milliseconds(250);
+                    reloadRequested_ = true;
+                }
             }
+            reloadDown_ = reloadDown;
         }
-        reloadDown_ = reloadDown;
         probe::CameraFrameSample sample;
         sample.stamp = probe::stamp(probe_->worldEpoch());
         const auto frameSeq = ++frameSeq_;
@@ -1574,6 +1591,7 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         session.watchedLodNode = config_.debugWatchedLodNode;
         session.meshWorkers = meshWorkers_.load();
         session.nodeStreamBudgetBytes = streamBudget_.load();
+        session.nodeStreamMaxNodes = streamMaxNodes_.load();
         session.dimensionCleared = [this](std::int64_t epoch) {
             std::lock_guard target(targetMutex_);
             if (epoch == generationEpoch_ && epoch == liveEpoch_) {
@@ -1592,7 +1610,10 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
                 std::lock_guard target(targetMutex_);
                 if (!acceptingGeneration_ || !epoch || liveEpoch_.load() != epoch || generationEpoch_ != epoch ||
                     generationDimension_ != dimension || generationSavePath_.empty()) return;
-                autoRepair_.offer(columns, now, {generationCenter_.x, generationCenter_.z}, radiusChunks_.load());
+                autoRepair_.offer(columns, now,
+                    {generationCenterX_.load(std::memory_order_relaxed),
+                     generationCenterZ_.load(std::memory_order_relaxed)},
+                    radiusChunks_.load());
             };
         }
         const int first = region.getMinHeight() >> 4;
@@ -1611,6 +1632,7 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         }
         openedRadius_ = radius;
         openedStreamBudget_ = session.nodeStreamBudgetBytes;
+        openedStreamMaxNodes_ = session.nodeStreamMaxNodes;
         deferredOpenEpoch_ = 0;
         liveDimension_ = dim;
         liveTransparentLeaves_ = transparentLeaves;
@@ -1625,17 +1647,25 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         autoRepair_.reset();
     }
     {
-        std::lock_guard target(targetMutex_);
-        generationCenter_ = ChunkPos(player->getPosition());
-        nativeRadius_ = std::isfinite(view.renderDistance)
-            ? static_cast<unsigned>(std::clamp(std::ceil(view.renderDistance / 16.0F), 2.0F, 96.0F)) : 8u;
+        const auto center = ChunkPos(player->getPosition());
+        generationCenterX_.store(center.x, std::memory_order_relaxed);
+        generationCenterZ_.store(center.z, std::memory_order_relaxed);
+        nativeRadius_.store(std::isfinite(view.renderDistance)
+            ? static_cast<unsigned>(std::clamp(std::ceil(view.renderDistance / 16.0F), 2.0F, 96.0F)) : 8u,
+            std::memory_order_relaxed);
         const float sign = std::copysign(1.0F,camera.proj[11]);
         const float x = camera.view[2]*sign, z = camera.view[10]*sign;
         if (std::max(std::abs(x),std::abs(z)) > 0.05F)
-            generationSide_ = std::abs(x) > std::abs(z) ? (x > 0 ? 1u : 3u) : (z > 0 ? 2u : 0u);
+            generationSide_.store(std::abs(x) > std::abs(z) ? (x > 0 ? 1u : 3u) : (z > 0 ? 2u : 0u),
+                std::memory_order_relaxed);
     }
     const auto budget = streamBudget_.load();
-    if (budget != openedStreamBudget_ && engine_->setNodeStreamBudget(liveEpoch_, budget)) openedStreamBudget_ = budget;
+    const auto maxNodes = streamMaxNodes_.load();
+    if ((budget != openedStreamBudget_ || maxNodes != openedStreamMaxNodes_) &&
+        engine_->setNodeStreamBudget(liveEpoch_, budget, maxNodes)) {
+        openedStreamBudget_ = budget;
+        openedStreamMaxNodes_ = maxNodes;
+    }
     if (openedRadius_ != radius && engine_->setRadius(liveEpoch_, radius)) {
         openedRadius_ = radius;
     }
@@ -1644,17 +1674,20 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         camera.inLevel = false;
         return;
     }
-    const bool down = (GetAsyncKeyState(config_.toggleLodHotkeyVk) & 0x8000) != 0;
     const auto now = std::chrono::steady_clock::now();
-    if (down && !toggleDown_ && now >= nextToggle_) {
-        DWORD foreground{};
-        GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
-        if (foreground == GetCurrentProcessId()) {
-            showLive_ = !showLive_.load();
-            nextToggle_ = now + std::chrono::milliseconds(250);
+    if (now >= nextTogglePoll_) {
+        nextTogglePoll_ = now + std::chrono::milliseconds(40);
+        const bool down = (GetAsyncKeyState(config_.toggleLodHotkeyVk) & 0x8000) != 0;
+        if (down && !toggleDown_ && now >= nextToggle_) {
+            DWORD foreground{};
+            GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
+            if (foreground == GetCurrentProcessId()) {
+                showLive_ = !showLive_.load();
+                nextToggle_ = now + std::chrono::milliseconds(250);
+            }
         }
+        toggleDown_ = down;
     }
-    toggleDown_ = down;
     camera.liveRadiusBlocks = radius * 16.0F;
     camera.displayBrightness = renderer.mClientInstance.getOptions().getGamma();
     camera.drawLod = showLive_;
@@ -1761,7 +1794,7 @@ void HorizonMod::deferSection(std::int64_t epoch, const ChunkPos& pos, short y) 
     if (std::ranges::any_of(retrySections_, [&](const auto& e) {
         return e.epoch == epoch && e.y == y && e.chunk.x == pos.x && e.chunk.z == pos.z;
     })) return;
-    if (retrySections_.size() == 256) {
+    if (retrySections_.size() == 512) {
         missedEditEpoch_ = retrySections_.front().epoch;
         retrySections_.pop_front();
     }
@@ -1769,7 +1802,7 @@ void HorizonMod::deferSection(std::int64_t epoch, const ChunkPos& pos, short y) 
 }
 
 void HorizonMod::retryChangedSections(BlockSource& source, const lod_engine::Camera& camera) {
-    std::array<DeferredSection, 4> work;
+    std::array<DeferredSection, 12> work;
     std::size_t count{};
     {
         std::unique_lock lock(retryMutex_, std::try_to_lock);
@@ -1781,7 +1814,15 @@ void HorizonMod::retryChangedSections(BlockSource& source, const lod_engine::Cam
             it = retrySections_.erase(it);
         }
     }
+    const auto budgetUntil = std::chrono::steady_clock::now() + std::chrono::microseconds(600);
     for (std::size_t i = 0; i < count; ++i) {
+        if (i > 0 && std::chrono::steady_clock::now() >= budgetUntil) {
+            if (std::unique_lock lock(retryMutex_, std::try_to_lock); lock) {
+                for (std::size_t j = i; j < count && retrySections_.size() < 512; ++j)
+                    retrySections_.push_front(work[j]);
+            }
+            break;
+        }
         auto& entry = work[i];
         if (entry.epoch != camera.epoch) continue;
         const auto* visible = source.getChunk(entry.chunk);
@@ -1805,7 +1846,7 @@ void HorizonMod::retryChangedSections(BlockSource& source, const lod_engine::Cam
         }
         if (--entry.attempts != 0) {
             entry.readyFrame = frameSeq_.load() + (contended ? std::min(16u,2u*(12-entry.attempts)) : 1u);
-            if (std::unique_lock lock(retryMutex_, std::try_to_lock); lock && retrySections_.size() < 256) {
+            if (std::unique_lock lock(retryMutex_, std::try_to_lock); lock && retrySections_.size() < 512) {
                 retrySections_.push_back(entry);
                 continue;
             }
@@ -1814,13 +1855,13 @@ void HorizonMod::retryChangedSections(BlockSource& source, const lod_engine::Cam
     }
 }
 
-void HorizonMod::onSubChunkLoaded(ClientLevel& level, ChunkSource& source, LevelChunk& chunk, short y) noexcept {
+void HorizonMod::onSubChunkLoaded(ClientLevel& level, ChunkSource&, LevelChunk& chunk, short y) noexcept {
     observe([&] {
         const auto epoch = liveEpoch_.load();
         if (!epoch || !engine_ || liveLevel_ != &level) return;
         const std::int32_t dim = chunk.mDimension.getDimensionId();
         if (dim != liveDimension_) return;
-        submitChangedSection(chunk, y, epoch, dim, lightNeighbors(source,*chunk.mPosition));
+        deferSection(epoch, *chunk.mPosition, y);
     });
 }
 
@@ -2060,12 +2101,9 @@ void HorizonMod::onAreaChanged(BlockSource& source, const BlockPos& min, const B
                 for (int z = first.z; z <= last.z && visited < 4 && attempted < 12; ++z) {
                     for (int x = first.x; x <= last.x && visited < 4 && attempted < 12; ++x) {
                         ++visited;
-                        if (auto* chunk = source.getChunk(ChunkPos{x, z})) {
-                            const auto neighbors = lightNeighbors(source.mChunkSource,*chunk->mPosition);
-                            for (int y = bottom; y <= top && attempted < 12; ++y) {
-                                submitChangedSection(*chunk, static_cast<short>(y), epoch, dim, neighbors);
-                                ++attempted;
-                            }
+                        for (int y = bottom; y <= top && attempted < 12; ++y) {
+                            deferSection(epoch, ChunkPos{x, z}, static_cast<short>(y));
+                            ++attempted;
                         }
                     }
                 }

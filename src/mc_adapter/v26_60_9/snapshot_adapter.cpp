@@ -195,6 +195,36 @@ std::uint8_t blockShape(const Block& block, std::string_view name) {
     return shape;
 }
 
+struct CachedBlockMeta {
+    std::string_view name;
+    std::uint8_t shape{};
+    bool airOrInvisible{};
+    bool placeholder{};
+    bool water{};
+    std::uint8_t emission{};
+};
+
+const CachedBlockMeta& cachedBlockMeta(const Block& block) {
+    // Block permutations are process-lifetime immutable registry entries.
+    thread_local std::unordered_map<const Block*, CachedBlockMeta> cache;
+    if (const auto it = cache.find(&block); it != cache.end()) {
+        return it->second;
+    }
+    const std::string_view name = block.getTypeName();
+    CachedBlockMeta meta{};
+    meta.name = name;
+    meta.placeholder = name == "minecraft:client_request_placeholder_block";
+    meta.airOrInvisible = block.isAir() || lod::isInvisibleTechnicalBlock(name);
+    if (!meta.placeholder && !meta.airOrInvisible) {
+        meta.shape = blockShape(block, name);
+        meta.water = name == "minecraft:water" || name == "minecraft:flowing_water";
+    }
+    if (!block.isAir()) {
+        meta.emission = block.getBlockType().getLightEmission(block).mValue;
+    }
+    return cache.emplace(&block, meta).first->second;
+}
+
 class SectionPalette {
 public:
     explicit SectionPalette(lod::SubChunkSnapshot& snapshot) : snapshot_(snapshot) {}
@@ -206,25 +236,27 @@ public:
             previous_ = &block;
             return previousMaterial_ = *cached;
         }
-        const std::string_view name = block.getTypeName();
-        const auto shape = blockShape(block, name);
-        const auto [entry, inserted] = materials_.try_emplace(std::pair{name, shape});
-        if (inserted && name != "minecraft:client_request_placeholder_block") {
-            auto& material = entry->second;
-            if (block.isAir() || lod::isInvisibleTechnicalBlock(name)) {
-                material.id = lod::kAirMaterialId;
-            } else {
+        const auto& meta = cachedBlockMeta(block);
+        Material mat{};
+        if (meta.placeholder) {
+            mat.id = lod::kUnknownMaterialId;
+        } else if (meta.airOrInvisible) {
+            mat.id = lod::kAirMaterialId;
+        } else {
+            const auto [entry, inserted] = materials_.try_emplace(std::pair{meta.name, meta.shape});
+            if (inserted) {
+                auto& material = entry->second;
                 material.id = static_cast<std::uint16_t>(snapshot_.materialPalette.size());
-                material.water = name == "minecraft:water" || name == "minecraft:flowing_water";
-                snapshot_.materialPalette.emplace_back(name);
-                snapshot_.materialShapes.push_back(shape);
+                material.water = meta.water;
+                snapshot_.materialPalette.emplace_back(meta.name);
+                snapshot_.materialShapes.push_back(meta.shape);
             }
+            mat = entry->second;
         }
-        cached = entry->second;
-        // Emission can depend on block state even when the mesh palette is shared.
-        if (!block.isAir()) cached->emission = block.getBlockType().getLightEmission(block).mValue;
+        mat.emission = meta.emission;
+        cached = mat;
         previous_ = &block;
-        return previousMaterial_ = *cached;
+        return previousMaterial_ = mat;
     }
 
 private:

@@ -16,7 +16,14 @@ struct LoadingHudSnapshot {
     GenerationProgress generation{};
     std::optional<std::size_t> drawnNodes; // 当前世界已完成的 GPU 回读，不是像素覆盖率。
     std::shared_ptr<const std::string> detailText{}; // 生产方预格式化的分组诊断；空值时保留普通加载提示。
-    bool operator==(const LoadingHudSnapshot&) const = default;
+    bool operator==(const LoadingHudSnapshot& other) const noexcept {
+        return position == other.position && english == other.english && worldActive == other.worldActive &&
+               bootstrapping == other.bootstrapping && activeTiles == other.activeTiles &&
+               queuedSnapshots == other.queuedSnapshots && generation == other.generation &&
+               drawnNodes == other.drawnNodes &&
+               ((detailText == other.detailText) ||
+                (detailText && other.detailText && *detailText == *other.detailText));
+    }
 };
 
 [[nodiscard]] bool installLoadingHud();

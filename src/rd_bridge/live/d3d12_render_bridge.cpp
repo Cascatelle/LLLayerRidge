@@ -403,6 +403,7 @@ struct D3d12RenderBridge::Impl {
     std::unordered_map<IDXGISwapChain*, Swap> swaps;
     std::unordered_map<const void*, IDXGISwapChain*> swapAliases;
     IDXGISwapChain* mainSwap{};
+    inline static std::atomic<ID3D12CommandQueue*> mainSwapQueue{};
     std::uint64_t mainPresentCount{};
     VoxyCameraHistory voxyCameras;
     std::condition_variable_any queueSpace;
@@ -431,6 +432,15 @@ struct D3d12RenderBridge::Impl {
     std::uint64_t resourceId{}, resourceGeneration{}, tileGeneration{}, spliceCount{}, errors{};
     std::atomic<std::int64_t> requestedEpoch{}, uploadedEpoch{};
     std::atomic<std::int64_t> classicCaptureRequestedEpoch{};
+    std::atomic_bool clearCaptureReady{};
+    struct DiagGpuState {
+        HRESULT removed{S_OK};
+        render::OcclusionStats occlusion{};
+        bool clearDepthReady{}, clearDepthUnavailable{};
+        std::uint64_t clearDepthFence{};
+        std::int64_t clearDepthEpoch{}, clearDepthQpc{};
+        std::array<std::uint64_t, 5> clearDepthCounts{};
+    } diagGpu;
     std::atomic_bool drawPermitted{};
     std::atomic<std::size_t> uploaded{};
     enum class TerrainWork { None, Draw, Clear };
@@ -559,7 +569,6 @@ struct D3d12RenderBridge::Impl {
         if (active) reset(list.Get(),nullptr,nullptr);
 
         using List = ID3D12GraphicsCommandList;
-        hook<&List::Close, &Impl::close, Timing::RecordAfter>("Close", list.Get(), 9);
         hook<&List::Reset, &Impl::reset, Timing::RecordAfter>("Reset", list.Get(), 10);
         hook<&List::DrawInstanced, &Impl::draw, Timing::RecordBefore>("DrawInstanced", list.Get(), 12);
         hook<&List::DrawIndexedInstanced, &Impl::drawIndexed, Timing::RecordBefore>("DrawIndexedInstanced", list.Get(), 13);
@@ -970,11 +979,6 @@ struct D3d12RenderBridge::Impl {
             // pair on header mismatch, so there is no need to clear two full-resolution images.
             constexpr D3D12_RECT headerPixel{0, 0, 1, 1};
             list->ClearRenderTargetView(copy.input->rtv->GetCPUDescriptorHandleForHeapStart(), empty, 1, &headerPixel);
-        } else {
-            constexpr float empty[4]{};
-            // Legacy readers can sample terrain without validating a frame header. A
-            // skipped producer must see an empty source, not the previous frame's geometry.
-            list->ClearRenderTargetView(copy.input->rtv->GetCPUDescriptorHandleForHeapStart(), empty, 0, nullptr);
         }
     }
 
@@ -1121,7 +1125,12 @@ struct D3d12RenderBridge::Impl {
         if (swap1) swapAliases[swap1.Get()] = base.Get();
         if (swap3) swapAliases[swap3.Get()] = base.Get();
         if (!mainSwap || (swap.gameWindow && (!swaps.at(mainSwap).gameWindow ||
-            swap.window == swaps.at(mainSwap).window || !IsWindow(swaps.at(mainSwap).window)))) mainSwap = base.Get();
+            swap.window == swaps.at(mainSwap).window || !IsWindow(swaps.at(mainSwap).window)))) {
+            mainSwap = base.Get();
+            mainSwapQueue.store(swap.queue, std::memory_order_release);
+        } else if (mainSwap == base.Get()) {
+            mainSwapQueue.store(swap.queue, std::memory_order_release);
+        }
 
         auto hookSwap = [&](IDXGISwapChain* iface) {
             hook<&IDXGISwapChain::Present, nullptr, Timing::Present>("Present", iface, 8);
@@ -1156,8 +1165,10 @@ struct D3d12RenderBridge::Impl {
         auto& swap = swaps.at(key);
         const auto stamp = now();
         if (key != mainSwap && swap.gameWindow && (!mainSwap || !swaps.at(mainSwap).gameWindow ||
-            (swaps.at(mainSwap).lastPresent + frequency < stamp && GetForegroundWindow() == swap.window)))
+            (swaps.at(mainSwap).lastPresent + frequency < stamp && GetForegroundWindow() == swap.window))) {
             mainSwap = key;
+            mainSwapQueue.store(swap.queue, std::memory_order_release);
+        }
         swap.lastPresent = stamp;
         if (key != mainSwap) return;
         ++mainPresentCount;
@@ -1255,6 +1266,11 @@ struct D3d12RenderBridge::Impl {
     template <class Fn>
     static void execute(Fn origin, ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) {
         if (executeDepth != 0 || !queue || !lists || count == 0) {
+            origin(queue, count, lists);
+            return;
+        }
+        if (const auto* swapQueue = mainSwapQueue.load(std::memory_order_acquire);
+            swapQueue && queue != swapQueue) {
             origin(queue, count, lists);
             return;
         }
@@ -1523,10 +1539,12 @@ struct D3d12RenderBridge::Impl {
                         }
                         for (const auto n : ctx.clearCapture.counts) ++ctx.clearDepthCounts[n];
                         ctx.clearDepthReady = true;
+                        state->clearCaptureReady.store(true, std::memory_order_release);
                     }
                 } catch (const std::exception&) {
                     ctx.clearCapture = {};
                     ctx.clearDepthUnavailable = true;
+                    state->clearCaptureReady.store(false, std::memory_order_release);
                 }
                 ctx.clearDepthSample.reset();
             }
@@ -1816,14 +1834,25 @@ struct D3d12RenderBridge::Impl {
             state->continuousSurface = packInput || plan->mode == RenderMode::VanillaClassicDx12;
             state->vanillaMode = plan->mode == RenderMode::VanillaClassicDx12 || plan->mode == RenderMode::VanillaDeferredHdr;
             ++state->spliceCount;
+            state->diagGpu.removed = S_OK;
+            if (ctx.renderer) state->diagGpu.occlusion = ctx.renderer->completedOcclusion();
+            state->diagGpu.clearDepthReady = ctx.clearDepthReady;
+            state->diagGpu.clearDepthUnavailable = ctx.clearDepthUnavailable;
+            state->diagGpu.clearDepthFence = ctx.clearDepthFence;
+            state->diagGpu.clearDepthEpoch = ctx.clearDepthEpoch;
+            state->diagGpu.clearDepthQpc = ctx.clearDepthQpc;
+            state->diagGpu.clearDepthCounts = ctx.clearDepthCounts;
             recordedSlot = &slot;
         } catch (const std::exception& e) {
             auto* state = observer;
             InternalScope scope;
             ComPtr<ID3D12Device> device;
-            if (state && SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device))) && FAILED(device->GetDeviceRemovedReason())) {
+            HRESULT removedHr = S_OK;
+            if (state && SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device))) && FAILED(removedHr = device->GetDeviceRemovedReason())) {
                 if (state->gpu && state->gpu->queue.Get() == queue) state->gpu.reset();
+                state->clearCaptureReady.store(false, std::memory_order_release);
                 std::lock_guard lock(gate);
+                state->diagGpu.removed = removedHr;
                 state->uploaded = 0;
                 state->v2Queue.resetUploadedCounter();
                 state->vanillaMode = false;
@@ -1978,6 +2007,9 @@ void D3d12RenderBridge::start(probe::HookOps ops, BridgeSettings settings,
     state.frequency = freq.QuadPart;
     state.failed = false;
     state.active = false;
+    state.clearCaptureReady.store(false, std::memory_order_release);
+    Impl::mainSwapQueue.store(nullptr, std::memory_order_release);
+    state.diagGpu = {};
     state.v2Queue.setFailed(false);
     state.v2Queue.setActive(false);
     Impl::observer = &state;
@@ -2043,6 +2075,8 @@ bool D3d12RenderBridge::stop() noexcept {
         state.swaps.clear();
         state.swapAliases.clear();
         state.mainSwap = nullptr;
+        Impl::mainSwapQueue.store(nullptr, std::memory_order_release);
+        state.clearCaptureReady.store(false, std::memory_order_release);
     }
     return ok;
 }
@@ -2203,21 +2237,23 @@ bool D3d12RenderBridge::deliverV2Mesh(std::int64_t epoch, lod::v2::NodeKey key,
         }
     }
     while (!update.palette.empty() && update.palette.back() == unused) update.palette.pop_back();
-    std::lock_guard lock{impl_->v2StyleMutex};
-    const auto version = impl_->v2StyleTable.version();
-    const auto unchanged = impl_->v2StyleSynced ? impl_->v2StyleTable.entries().size() : 0;
-    bool identity = true;
-    for (std::size_t index = 0; index < update.palette.size(); ++index) {
-        auto& id = update.palette[index];
-        if (id == unused) continue;
-        id = impl_->v2StyleTable.internResident(styles[index]);
-        identity &= id == index;
-    }
-    if (identity) update.palette.clear();
-    if (!impl_->v2StyleSynced || impl_->v2StyleTable.version() != version) {
-        impl_->v2StyleSynced = false;
-        impl_->v2Queue.setStyleTable(impl_->v2StyleTable, unchanged);
-        impl_->v2StyleSynced = true;
+    {
+        std::lock_guard lock{impl_->v2StyleMutex};
+        const auto version = impl_->v2StyleTable.version();
+        const auto unchanged = impl_->v2StyleSynced ? impl_->v2StyleTable.entries().size() : 0;
+        bool identity = true;
+        for (std::size_t index = 0; index < update.palette.size(); ++index) {
+            auto& id = update.palette[index];
+            if (id == unused) continue;
+            id = impl_->v2StyleTable.internResident(styles[index]);
+            identity &= id == index;
+        }
+        if (identity) update.palette.clear();
+        if (!impl_->v2StyleSynced || impl_->v2StyleTable.version() != version) {
+            impl_->v2StyleSynced = false;
+            impl_->v2Queue.setStyleTable(impl_->v2StyleTable, unchanged);
+            impl_->v2StyleSynced = true;
+        }
     }
     return impl_->v2Queue.tryEnqueueUpdate(epoch, std::move(update));
 }
@@ -2264,9 +2300,10 @@ std::size_t D3d12RenderBridge::uploadedV2NodeCount() const noexcept {
 }
 
 D3d12RenderBridge::HudUploadStats D3d12RenderBridge::hudUploadStats() const noexcept {
-    const auto upload = impl_->v2Queue.uploadFrameStats();
-    return {upload.submissionFence, upload.recordedBytes, upload.cpuMicros, upload.acceptedNodes,
-        upload.retriedNodes, impl_->v2Queue.pendingCount(), impl_->v2Queue.pendingFeedbackCount()};
+    const auto snapshot = impl_->v2Queue.hudUploadStats();
+    return {snapshot.frame.submissionFence, snapshot.frame.recordedBytes, snapshot.frame.cpuMicros,
+            snapshot.frame.acceptedNodes, snapshot.frame.retriedNodes, snapshot.pendingCount,
+            snapshot.pendingFeedbackCount};
 }
 
 bool D3d12RenderBridge::usingVanillaPipeline() const noexcept {
@@ -2283,8 +2320,10 @@ void D3d12RenderBridge::requestClassicClearCapture(std::int64_t epoch) noexcept 
 }
 
 std::optional<ClassicClearCapture> D3d12RenderBridge::takeClassicClearCapture() {
-    std::lock_guard submitLock(Impl::submissionGate);
     auto& state = *impl_;
+    if (!state.clearCaptureReady.load(std::memory_order_acquire)) return {};
+    std::lock_guard submitLock(Impl::submissionGate);
+    state.clearCaptureReady.store(false, std::memory_order_release);
     if (!state.gpu || !state.gpu->clearDepthReady || state.gpu->clearCapture.counts.empty() ||
         state.gpu->clearDepthEpoch != state.requestedEpoch) return {};
     ClassicClearCapture result;
@@ -2294,17 +2333,13 @@ std::optional<ClassicClearCapture> D3d12RenderBridge::takeClassicClearCapture() 
 
 std::string D3d12RenderBridge::diagnostics() const {
     const auto& state = *impl_;
-    std::lock_guard submitLock(Impl::submissionGate);
     std::lock_guard lock(Impl::gate);
-    HRESULT removed = S_OK;
-    if (state.gpu && state.gpu->device) {
-        Impl::InternalScope scope;
-        removed = state.gpu->device->GetDeviceRemovedReason();
-    }
-    const auto regions=state.gpu && state.gpu->renderer ? state.gpu->renderer->completedOcclusion() : render::OcclusionStats{};
+    const HRESULT removed = state.diagGpu.removed;
+    const auto regions = state.diagGpu.occlusion;
     const auto v2Mb = state.v2Queue.megaBufferStats();
     const auto v2Frame = state.v2Queue.frameStats();
-    const auto uploads = state.v2Queue.uploadFrameStats();
+    const auto uploadSnapshot = state.v2Queue.hudUploadStats();
+    const auto& uploads = uploadSnapshot.frame;
     std::string selectedLods;
     for (std::size_t lod = 0; lod < v2Frame.selectedNodesByLod.size(); ++lod) {
         if (const auto count = v2Frame.selectedNodesByLod[lod]) {
@@ -2313,13 +2348,12 @@ std::string D3d12RenderBridge::diagnostics() const {
         }
     }
     std::string depthProbe;
-    if (state.gpu && state.gpu->clearDepthReady && state.gpu->clearDepthEpoch == state.requestedEpoch) {
-        const auto& gpu = *state.gpu;
-        const auto& counts = gpu.clearDepthCounts;
+    if (state.diagGpu.clearDepthReady && state.diagGpu.clearDepthEpoch == state.requestedEpoch) {
+        const auto& counts = state.diagGpu.clearDepthCounts;
         depthProbe = std::format(" clearProbeFence={} clearProbeEpoch={} clearProbeQpc={} clearProbeCounts=[{},{},{},{},{}]",
-            gpu.clearDepthFence, gpu.clearDepthEpoch, gpu.clearDepthQpc,
+            state.diagGpu.clearDepthFence, state.diagGpu.clearDepthEpoch, state.diagGpu.clearDepthQpc,
             counts[0], counts[1], counts[2], counts[3], counts[4]);
-    } else if (state.gpu && state.gpu->clearDepthUnavailable) {
+    } else if (state.diagGpu.clearDepthUnavailable) {
         depthProbe = " clearProbe=unavailable";
     }
     std::lock_guard cameraLock(state.cameraMutex);

@@ -212,8 +212,9 @@ uint selectNode(uint slot, GpuNodeRecord node, out uint yieldedOctants, out uint
     // Hierarchical LOD selection: walk all resident ancestors (max 9 hops for LOD 0..9)
     // so parent and descendants never double-draw and never punch holes.
     const bool inView = aabbInFrustum(bmin, bmax);
-    // Prepare a nearby ring for turns, progressively coarser coverage farther away.
-    const float prefetchReach = lodParams.z > 0.0 ? min(lodParams.z, 256.0 * node.originRelAndScale.w) : 256.0;
+    // Prepare a tight turn ring for fine LODs while still allowing coarse turn coverage (<= 1536 blocks).
+    const float prefetchReach = lodParams.z > 0.0
+        ? min(lodParams.z, min(1536.0, 192.0 * node.originRelAndScale.w)) : 256.0;
     if (!inView && ((node.hierarchy.y & 255u) == 0u || dot(clampedXZ, clampedXZ) > prefetchReach * prefetchReach)) {
         if (watched) InterlockedOr(cullStats[0].watchedFlags, 7u << 2u);
         return kFrustum;

@@ -196,14 +196,24 @@ struct CorruptNode : std::runtime_error { using std::runtime_error::runtime_erro
 VoxelNode decodeChecked(NodeKey key, MDB_val value) {
     try {
         auto node = decodeNode(key, value);
-        // 不能只在「调色板大小不是 2 的幂」时校验：绝大多数节点正好是 1/2/4/8/16 这种 2 的幂，
-        // 旧缓存里被截短的调色板会因此完全跳过校验，越界索引被网格器当成"未采样"补面，
-        // 渲染出来就是竖直薄片 + 只剩一部分的地形。这里一律逐体素校验。
         if (node.bits) {
             const auto paletteCount = node.palette.size();
-            for (unsigned i = 0; i < kVoxelCount; ++i)
-                if (node.paletteIndex(i) >= paletteCount)
-                    throw std::runtime_error("Invalid packed voxel palette index");
+            const std::size_t capacity = std::size_t{1} << node.bits;
+            // When paletteCount == 2^bits, every bits-wide index is mathematically in-bounds.
+            if (paletteCount < capacity) {
+                const auto* words = node.words.data();
+                const unsigned bits = node.bits;
+                const std::uint64_t mask = capacity - 1;
+                for (unsigned i = 0; i < kVoxelCount; ++i) {
+                    const unsigned bit = i * bits;
+                    const unsigned word = bit >> 6;
+                    const unsigned shift = bit & 63;
+                    std::uint64_t id = words[word] >> shift;
+                    if (shift + bits > 64) id |= words[word + 1] << (64 - shift);
+                    if ((id & mask) >= paletteCount)
+                        throw std::runtime_error("Invalid packed voxel palette index");
+                }
+            }
         }
         return node;
     } catch (const std::runtime_error& e) {

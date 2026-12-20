@@ -457,7 +457,7 @@ float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent
         // （法线/反射/雾/色调），于是恰好在 3000 格出现一条横贯视距的黑线。
         // 权重到 1 后 lerp 已经等价于结果，不需要提前返回。
     }
-    if (isWater && (renderFlags & 2u) == 0u) {
+    if (isWater && (renderFlags & 2u) == 0u && cheapWaterWeight < 1.0) {
         float3 eye = -input.relativePosition / max(length(input.relativePosition), 0.001);
         float3 waterNormal = n;
         bool ripples = (renderFlags & 64u) != 0u && n.y > 0.5;

@@ -687,6 +687,7 @@ struct Session {
         // The producer has exited. Any completed tiles remain queued for merging.
         scanned.clear();
         surveyed.clear();
+        sectorIncompleteRetries.clear();
         retryAfter = {};
         demandBootstrap.reset();
         nextDemandImport = {};
@@ -765,7 +766,18 @@ struct Session {
         std::set<lod::v2::NodeKey> direct(directLeaves.begin(), directLeaves.end());
         std::stable_partition(keys.begin(), keys.end(), [&](const auto key) { return direct.contains(key); });
         std::vector<lod::v2::NodeKey> admitted, waiting;
-        for (const auto key : keys) {
+        std::unordered_set<std::uint64_t> seenColumns;
+        seenColumns.reserve(maxColumns * 2);
+        const auto packColumn = [](int x, int z) noexcept -> std::uint64_t {
+            return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32U) |
+                   static_cast<std::uint32_t>(z);
+        };
+        for (std::size_t idx = 0; idx < keys.size(); ++idx) {
+            const auto key = keys[idx];
+            if (options.exactColumns.size() >= maxColumns) {
+                waiting.insert(waiting.end(), keys.begin() + static_cast<std::ptrdiff_t>(idx), keys.end());
+                break;
+            }
             const auto width = std::int64_t{2} << key.lod;
             const auto x0 = std::max(minX, key.x * width), x1 = std::min(maxX, (std::int64_t{key.x} + 1) * width - 1);
             const auto z0 = std::max(minZ, key.z * width), z1 = std::min(maxZ, (std::int64_t{key.z} + 1) * width - 1);
@@ -776,11 +788,12 @@ struct Session {
             std::vector<std::pair<int, int>> fresh;
             for (auto px = std::max(x0, x - reach); px <= std::min(x1, x + reach); ++px) {
                 for (auto pz = std::max(z0, z - reach); pz <= std::min(z1, z + reach); ++pz) {
-                    const auto column = std::pair{static_cast<int>(px), static_cast<int>(pz)};
-                    if (std::ranges::find(options.exactColumns, column) == options.exactColumns.end()) fresh.push_back(column);
+                    const auto packed = packColumn(static_cast<int>(px), static_cast<int>(pz));
+                    if (!seenColumns.contains(packed)) fresh.emplace_back(static_cast<int>(px), static_cast<int>(pz));
                 }
             }
             if (fresh.size() > maxColumns - options.exactColumns.size()) { waiting.push_back(key); continue; }
+            for (const auto& col : fresh) seenColumns.insert(packColumn(col.first, col.second));
             options.exactColumns.insert(options.exactColumns.end(), fresh.begin(), fresh.end());
             admitted.push_back(key);
         }
@@ -838,12 +851,16 @@ struct Session {
             }
             importThread.join();
             if (importSuccess) {
+                sectorIncompleteRetries.erase(importSector);
                 scanned.insert(importSector);
                 for (int z = -reach; z <= reach; ++z)
                     for (int x = -reach; x <= reach; ++x)
                         surveyed.insert({importSector.x + x, importSector.z + z});
-            } else if (sector == importSector)
-                retryAfter = Clock::now() + 2s;
+            } else if (sector == importSector) {
+                const auto failures = ++sectorIncompleteRetries[importSector];
+                const auto backoff = failures == 1 ? 2s : failures == 2 ? 30s : failures == 3 ? 120s : 300s;
+                retryAfter = Clock::now() + backoff;
+            }
         }
         if (scanned.contains(sector) || Clock::now() < retryAfter) return;
         importSector = sector;
@@ -946,13 +963,15 @@ struct Session {
                         prioritizeCenter = false;
                     }
                     const auto result = leveldb_importer::importBedrockWorld(options, stop);
+                    const auto totalDecoded = result.decodedSubChunks + nearbyDecoded;
+                    const auto totalFailed = result.failedSubChunks + nearbyFailed;
                     if (config.log)
                         config.log(std::format(
-                            "scan {} decoded={} failed={} elapsedMs={}",
-                            stop.stop_requested() ? "cancelled" : "finished", result.decodedSubChunks + nearbyDecoded,
-                            result.failedSubChunks + nearbyFailed,
+                            "scan {} decoded={} failed={} skipped={} walTails={} elapsedMs={}",
+                            stop.stop_requested() ? "cancelled" : "finished", totalDecoded,
+                            totalFailed, result.skippedSubChunks, result.levelDb.incompleteWalTails,
                             std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count()));
-                    importSuccess = !stop.stop_requested() && !result.failedSubChunks && !result.skippedSubChunks &&
+                    importSuccess = !stop.stop_requested() && totalFailed == 0 && result.skippedSubChunks == 0 &&
                                     !result.levelDb.incompleteWalTails;
                     break;
                 } catch (const std::exception& e) {
@@ -1324,6 +1343,7 @@ struct Session {
     LodScheduler scheduler;
     lod::ColorLut colors;
     LoadedChunks scanned, surveyed;
+    std::unordered_map<ChunkCoord, unsigned, ChunkCoordHash> sectorIncompleteRetries;
     ChunkCoord importSector;
     Clock::time_point retryAfter{}, nextDemandImport{};
     std::optional<Clock::time_point> demandBootstrap;
@@ -1401,7 +1421,7 @@ struct LodEngine::Impl {
             std::optional<std::packaged_task<void()>> cacheWork;
             std::deque<GeneratedColumn> columns;
             std::optional<std::pair<std::int64_t, unsigned>> radius;
-            std::optional<std::pair<std::int64_t, std::size_t>> streamBudget;
+            std::optional<StreamBudgetUpdate> streamBudget;
             std::int64_t refreshEpoch{}, uploadEpoch{}, targetEpoch{};
             auto deadline = Clock::now() + (std::exchange(streamReady, false) ? 0ms : 16ms);
             if (session) for (const auto& [_, due] : session->dirty) deadline = std::min(deadline, due);
@@ -1541,14 +1561,28 @@ struct LodEngine::Impl {
                     session->finishingClear = result == CacheState::Cleared && session->stream->awaitingClearRemovals();
                     publishSummary(*session, session->finishingClear ? CacheState::Clearing : result);
                 }
-                if (streamBudget && streamBudget->first == cfg.worldEpoch) {
-                    session->config.nodeStreamBudgetBytes = streamBudget->second;
+                if (streamBudget && streamBudget->epoch == cfg.worldEpoch) {
+                    session->config.nodeStreamBudgetBytes = streamBudget->bytes;
+                    if (streamBudget->maxNodes) session->config.nodeStreamMaxNodes = *streamBudget->maxNodes;
                     if (session->stream) session->stream->retryDeferred();
                 }
                 if (radius && radius->first == cfg.worldEpoch && radius->second != cfg.lodRadiusChunks) {
+                    const auto oldRadius = cfg.lodRadiusChunks;
                     session->config.lodRadiusChunks = radius->second;
                     if (refreshEpoch != cfg.worldEpoch) {
-                        session->resetSurvey();
+                        if (radius->second > oldRadius) {
+                            if (session->importThread.joinable()) {
+                                session->importThread.request_stop();
+                                session->importThread.join();
+                            }
+                            session->scanned.clear();
+                            session->sectorIncompleteRetries.clear();
+                            session->retryAfter = {};
+                            session->demandImport = false;
+                            session->scheduleDirty = session->recompute = true;
+                        } else {
+                            session->scheduleDirty = session->recompute = true;
+                        }
                         if (session->stream) session->stream->retryDeferred();
                     }
                 }
@@ -1671,7 +1705,12 @@ struct LodEngine::Impl {
     std::atomic<std::int64_t> reopenEpoch{};
     std::optional<Camera> nextCamera, lastCamera;
     std::optional<std::pair<std::int64_t, unsigned>> nextRadius;
-    std::optional<std::pair<std::int64_t, std::size_t>> nextStreamBudget;
+    struct StreamBudgetUpdate {
+        std::int64_t epoch{};
+        std::size_t bytes{};
+        std::optional<std::size_t> maxNodes;
+    };
+    std::optional<StreamBudgetUpdate> nextStreamBudget;
     std::int64_t nextRefresh{};
     std::int64_t nextUpload{};
     std::optional<std::pair<std::int64_t, LoadedChunks>> nextLoaded;
@@ -1795,10 +1834,11 @@ bool LodEngine::submitGeneratedColumn(std::int64_t epoch, int dim, std::uint64_t
     return true;
 }
 
-bool LodEngine::setNodeStreamBudget(std::int64_t epoch, std::size_t bytes) {
+bool LodEngine::setNodeStreamBudget(std::int64_t epoch, std::size_t bytes,
+                                    std::optional<std::size_t> maxNodes) {
     std::unique_lock lock(impl_->mutex, std::try_to_lock);
     if (!lock || epoch <= 0 || impl_->desiredEpoch != epoch) return false;
-    impl_->nextStreamBudget.emplace(epoch, bytes);
+    impl_->nextStreamBudget.emplace(Impl::StreamBudgetUpdate{epoch, bytes, maxNodes});
     impl_->wake.notify_one();
     return true;
 }

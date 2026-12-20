@@ -70,7 +70,8 @@ constexpr UINT kAtlasPageCount = 32; // Full one-based 16-bit face ID range.
 constexpr UINT kAtlasPageSlices = 2048;
 constexpr UINT kMaxDescriptorsPerFrame = 192;
 constexpr UINT kTotalSrvHeapSize = kFrameRingCount * kMaxDescriptorsPerFrame;
-constexpr UINT kMaxIndirectPerChannel = 65536;
+constexpr UINT kInitialIndirectPerChannel = 65536;
+constexpr UINT kMaxIndirectPerChannel = 262144;
 constexpr UINT kMaxPageMissRequests = 512;
 constexpr UINT kFocusedPageMissRequests = 64;
 constexpr float kScopedProjectionScale = 3.0F;
@@ -1011,7 +1012,7 @@ struct V2GpuRenderer::Impl {
     void initGpuBuffers() {
         for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
             argBuffers[ch] = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
-                                        sizeof(GpuIndirectDrawArgs) * kMaxIndirectPerChannel * (ch == 0 ? 5 : 1),
+                                        sizeof(GpuIndirectDrawArgs) * indirectCapacity * (ch == 0 ? 5 : 1),
                                         D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
             argStates[ch] = D3D12_RESOURCE_STATE_COMMON;
         }
@@ -1025,6 +1026,25 @@ struct V2GpuRenderer::Impl {
         cullStatsBuffer = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT, sizeof(GpuCullStats),
                                      D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         cullStatsState = D3D12_RESOURCE_STATE_COMMON;
+    }
+
+    void ensureIndirectCapacity(UINT needed, std::uint64_t fence) {
+        if (needed <= indirectCapacity || indirectCapacity == kMaxIndirectPerChannel) return;
+        UINT capacity = indirectCapacity;
+        while (capacity < needed && capacity < kMaxIndirectPerChannel)
+            capacity = std::min(capacity * 2, kMaxIndirectPerChannel);
+
+        decltype(argBuffers) replacements;
+        for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
+            replacements[ch] = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
+                                          sizeof(GpuIndirectDrawArgs) * capacity * (ch == 0 ? 5 : 1),
+                                          D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true);
+            if (!replacements[ch]) return;
+        }
+        for (auto& buffer : argBuffers) deferredResources.push_back({std::move(buffer), fence});
+        argBuffers = std::move(replacements);
+        argStates.fill(D3D12_RESOURCE_STATE_COMMON);
+        indirectCapacity = capacity;
     }
 
     void coalesceFreeList() {
@@ -1565,12 +1585,45 @@ struct V2GpuRenderer::Impl {
             dummiesInitialized = true;
         }
         if (styleDirty) {
-            const GpuQuadStyle fallback{};
-            uploadTable(list, fence, styleBuffer, styleBufferCapacity,
-                        styleCpu && !styleCpu->empty() ? styleCpu->data() : &fallback,
-                        static_cast<std::size_t>(styleCount) * sizeof(GpuQuadStyle),
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-            styleCpu.reset();
+            constexpr auto readState =
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            if (!styleFullUpload && styleBuffer && !styleDelta.empty() && styleDeltaOffset == uploadedStyleCount) {
+                const auto totalCount = styleDeltaOffset + styleDelta.size();
+                const auto totalBytes = static_cast<std::uint64_t>(totalCount) * sizeof(GpuQuadStyle);
+                const auto prefixBytes = static_cast<std::uint64_t>(uploadedStyleCount) * sizeof(GpuQuadStyle);
+                const auto deltaBytes = static_cast<std::uint64_t>(styleDelta.size()) * sizeof(GpuQuadStyle);
+                const auto staging = stage(deltaBytes, fence);
+                std::memcpy(staging.data, styleDelta.data(), deltaBytes);
+                if (styleBufferCapacity < totalBytes) {
+                    const auto grown = std::max({totalBytes, styleBufferCapacity * 2, std::uint64_t{4096}});
+                    auto next = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT, grown, D3D12_RESOURCE_STATE_COPY_DEST);
+                    if (prefixBytes > 0) {
+                        const auto toSrc = transition(styleBuffer.Get(), readState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        list->ResourceBarrier(1, &toSrc);
+                        list->CopyBufferRegion(next.Get(), 0, styleBuffer.Get(), 0, prefixBytes);
+                    }
+                    deferredResources.push_back({std::move(styleBuffer), fence});
+                    styleBuffer = std::move(next);
+                    styleBufferCapacity = grown;
+                } else {
+                    const auto toCopy = transition(styleBuffer.Get(), readState, D3D12_RESOURCE_STATE_COPY_DEST);
+                    list->ResourceBarrier(1, &toCopy);
+                }
+                list->CopyBufferRegion(styleBuffer.Get(), prefixBytes, staging.resource, staging.offset, deltaBytes);
+                const auto ready = transition(styleBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, readState);
+                list->ResourceBarrier(1, &ready);
+                uploadedStyleCount = static_cast<UINT>(totalCount);
+                styleDelta.clear();
+            } else {
+                const GpuQuadStyle fallback{};
+                uploadTable(list, fence, styleBuffer, styleBufferCapacity,
+                            styleCpu && !styleCpu->empty() ? styleCpu->data() : &fallback,
+                            static_cast<std::size_t>(styleCount) * sizeof(GpuQuadStyle), readState);
+                uploadedStyleCount = styleCpu && !styleCpu->empty() ? static_cast<UINT>(styleCpu->size()) : 0u;
+                styleCpu.reset();
+                styleDelta.clear();
+            }
+            styleFullUpload = false;
             styleDirty = false;
         }
 
@@ -1725,6 +1778,8 @@ struct V2GpuRenderer::Impl {
                 (parentOctantMask << 16U) | (static_cast<std::uint32_t>(node.faceOctants) << 24U);
             r.hierarchy[2] = parentSlot;
         }
+        ensureIndirectCapacity(*std::ranges::max_element(maxChannelDraws), fence);
+        for (auto& draws : maxChannelDraws) draws = std::min(draws, indirectCapacity);
         // Only clustered parents need ranges. Leaves and camera motion do not add table traffic.
         if (clusters.empty()) clusters.emplace_back();
         uploadTable(list, fence, clusterBuffer, clusterCapacity, clusters.data(),
@@ -1749,26 +1804,16 @@ struct V2GpuRenderer::Impl {
             cachedHierarchyOptions = hierarchyOptions;
         }
 
-        const float projX = std::abs(view.lodProjReverseZ[0]);
         const float projY = std::abs(view.lodProjReverseZ[5]);
-        const float focalLengthPx = projY * view.viewport.Height * 0.5F;
-        // 按视口角落的斜距/轴深比估算像素误差，不让同一地形因转头而换级。
-        const float edgeX = (1.0F + std::abs(view.lodProjReverseZ[8])) / std::max(projX, 0.01F);
-        const float edgeY = (1.0F + std::abs(view.lodProjReverseZ[9])) / std::max(projY, 0.01F);
-        const float screenErrorScale = 1.0F + edgeX * edgeX + edgeY * edgeY;
+        // Normalize against 1080p so 1440p/4K displays do not explode resident LOD counts 2x-4x.
+        const float focalLengthPx = projY * std::min(view.viewport.Height, 1080.0F) * 0.5F;
+        // Keep radial error free of 3x viewport-corner inflation; focalLengthPx already scales with FOV.
+        const float screenErrorScale = 1.0F;
         Matrix4 legacyClip{};
         if (options.debugLegacyProjectedError) legacyClip = storeMatrix(XMMatrixMultiply(
             loadMatrix(view.view), loadMatrix(view.lodProjReverseZ)));
-        // 阈值随视场缩放：拉近（缩小 FOV）时 projY 变大 → 阈值变小 → 更细；
-        // 缩回去时 projY 回到基准 → 阈值恢复 → 细节回落，省下被放大时才需要的面。
-        // 基准取"本机正常视场"（首帧），而不是写死 70°：
-        // 写死会让 FOV 不是 70 的玩家从一开始就被整体放大/缩小阈值，
-        // 实测就是四边形从 566 万涨到 2174 万那种量级的差。
-        if (referenceProjY <= 0.0F) referenceProjY = projY;
-        const float fovRatio = referenceProjY / std::max(projY, 0.05F);
-        const float fovScaleSq = std::clamp(fovRatio * fovRatio, 0.05F, 8.0F);
-        const float effSubdivide = options.subdividePxSq * budgetInfo.errorScale * fovScaleSq;
-        const float effCoarsen = options.coarsenPxSq * budgetInfo.errorScale * fovScaleSq;
+        const float effSubdivide = options.subdividePxSq * budgetInfo.errorScale;
+        const float effCoarsen = options.coarsenPxSq * budgetInfo.errorScale;
         const RecordInputs inputs{view.cameraPosDouble,legacyClip,focalLengthPx,screenErrorScale,effSubdivide,
             effCoarsen,options.blockDetailDistance,options.debugLegacyProjectedError,options.traceSelectedKeys,options.watchedNode};
         if (lastRecordInputs == inputs && !traceCut) return;
@@ -1843,7 +1888,7 @@ struct V2GpuRenderer::Impl {
             if (r.hierarchy[2] != 0xFFFFFFFFU) flags |= 4U;
             if (wasSubdivided) flags |= 8U;
             if (noFallback) flags |= 16U;
-            if (refineIncomplete) flags |= 128U;
+            if (refineWanted) flags |= 128U;
             if (options.watchedNode) {
                 const auto& target = *options.watchedNode;
                 if (target == std::array<std::int32_t, 5>{node.key.dimension, node.key.lod,
@@ -2186,7 +2231,7 @@ struct V2GpuRenderer::Impl {
             runHiZ ? surfaces.hiZMips : 0U,
         };
         cullCb.limits = {
-            kMaxIndirectPerChannel,
+            indirectCapacity,
             kMaxPageMissRequests,
             static_cast<std::uint32_t>(worldEpoch & 0xFFFFFFFFLL),
             options.enableLodSelection ? 1U : 0U,
@@ -2269,7 +2314,7 @@ struct V2GpuRenderer::Impl {
             D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
             u.Format = DXGI_FORMAT_UNKNOWN;
             u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-            u.Buffer.NumElements = kMaxIndirectPerChannel * (ch == 0 ? 5 : 1);
+            u.Buffer.NumElements = indirectCapacity * (ch == 0 ? 5 : 1);
             u.Buffer.StructureByteStride = sizeof(GpuIndirectDrawArgs);
             device->CreateUnorderedAccessView(argBuffers[ch].Get(), nullptr, &u, cpuHandle(selUavIdx + static_cast<UINT>(ch)));
         }
@@ -2456,7 +2501,7 @@ struct V2GpuRenderer::Impl {
                 const UINT range = ranges[bucket];
                 const UINT counter = range == 0 ? ch : range + 3;
                 list->ExecuteIndirect(commandSig.Get(), maxChannelDraws[ch], argBuffers[ch].Get(),
-                    UINT64(range) * sizeof(GpuIndirectDrawArgs) * kMaxIndirectPerChannel,
+                    UINT64(range) * sizeof(GpuIndirectDrawArgs) * indirectCapacity,
                     drawCountsBuffer.Get(), counter * sizeof(UINT));
             }
         };
@@ -2520,7 +2565,7 @@ struct V2GpuRenderer::Impl {
                     if (ch == 0 && maxChannelDraws[0] && cullCb.lodParams[3] > 0) {
                         list->SetPipelineState(getShaderpackPso(3, rightHanded));
                         list->ExecuteIndirect(commandSig.Get(), maxChannelDraws[0], argBuffers[0].Get(),
-                            sizeof(GpuIndirectDrawArgs) * kMaxIndirectPerChannel, drawCountsBuffer.Get(), 4 * sizeof(UINT));
+                            sizeof(GpuIndirectDrawArgs) * indirectCapacity, drawCountsBuffer.Get(), 4 * sizeof(UINT));
                     }
                     if (ch == 0) preserveOpaque();
                 }
@@ -2913,8 +2958,10 @@ struct V2GpuRenderer::Impl {
     ComPtr<ID3D12Resource> nodeBuffer, styleBuffer, atlasBuffer;
     std::uint64_t nodeBufferCapacity{}, styleBufferCapacity{};
     std::shared_ptr<const std::vector<GpuQuadStyle>> styleCpu;
-    UINT styleCount{1};
-    bool styleDirty{};
+    std::vector<GpuQuadStyle> styleDelta;
+    std::size_t styleDeltaOffset{};
+    UINT styleCount{1}, uploadedStyleCount{};
+    bool styleDirty{}, styleFullUpload{};
     std::shared_ptr<const lod::FaceTextureAtlas> pendingAtlas;
     bool atlasDirty{};
     ComPtr<ID3D12DescriptorHeap> atlasViews;
@@ -2922,6 +2969,8 @@ struct V2GpuRenderer::Impl {
     std::uint64_t metaCapacity{};
     ComPtr<ID3D12Resource> indexBuffer;
     UINT indexCapacity{}, requiredQuads{1};
+
+    UINT indirectCapacity{kInitialIndirectPerChannel};
 
     std::array<ComPtr<ID3D12Resource>, kChannelCount> argBuffers;
     std::array<D3D12_RESOURCE_STATES, kChannelCount> argStates{};
@@ -3025,6 +3074,30 @@ void V2GpuRenderer::setStyleSnapshot(std::shared_ptr<const std::vector<GpuQuadSt
     impl_->reusableDepth = false;
     impl_->styleCount = styles && !styles->empty() ? static_cast<UINT>(styles->size()) : 1;
     impl_->styleCpu = std::move(styles);
+    impl_->styleDelta.clear();
+    impl_->styleFullUpload = true;
+    impl_->styleDirty = true;
+}
+
+void V2GpuRenderer::appendStyleDelta(std::size_t baseOffset, std::shared_ptr<const std::vector<GpuQuadStyle>> delta) {
+    if (!delta || delta->empty()) return;
+    if (impl_->styleFullUpload) {
+        // A full upload is already pending; extend the full table copy safely.
+        auto merged = std::make_shared<std::vector<GpuQuadStyle>>();
+        if (impl_->styleCpu) merged->assign(impl_->styleCpu->begin(), impl_->styleCpu->end());
+        if (baseOffset == merged->size()) merged->insert(merged->end(), delta->begin(), delta->end());
+        else return;
+        impl_->styleCount = static_cast<UINT>(merged->size());
+        impl_->styleCpu = std::move(merged);
+        impl_->styleDirty = true;
+        return;
+    }
+    const auto expected = impl_->styleDelta.empty() ? std::size_t{impl_->uploadedStyleCount}
+                                                    : impl_->styleDeltaOffset + impl_->styleDelta.size();
+    if (baseOffset != expected) return;
+    if (impl_->styleDelta.empty()) impl_->styleDeltaOffset = baseOffset;
+    impl_->styleDelta.insert(impl_->styleDelta.end(), delta->begin(), delta->end());
+    impl_->styleCount = static_cast<UINT>(impl_->styleDeltaOffset + impl_->styleDelta.size());
     impl_->styleDirty = true;
 }
 

@@ -38,6 +38,7 @@ public:
     [[nodiscard]] std::int64_t worldEpoch() const noexcept;
 
     void setStyleSnapshot(std::shared_ptr<const std::vector<lod::v2::GpuQuadStyle>> styles);
+    void appendStyleDelta(std::size_t baseOffset, std::shared_ptr<const std::vector<lod::v2::GpuQuadStyle>> delta);
     void setStyleTable(std::span<const lod::v2::GpuQuadStyle> styles);
     void setStyleTable(const lod::v2::QuadStyleTable& styles) { setStyleTable(styles.entries()); }
     void setTextureAtlas(std::shared_ptr<const lod::FaceTextureAtlas> atlas);
