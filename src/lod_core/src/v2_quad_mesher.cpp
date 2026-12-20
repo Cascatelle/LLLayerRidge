@@ -1520,7 +1520,9 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                     // 1) Main layer face emission.
                     if (cur.hasMain && !plant && !cur.model && (cur.visibleFaces & (1u << f))) {
                         const auto& matName = node.materialPalette[cur.mainMaterialId];
-                        auto ch = cur.mainWater ? MaterialChannel::Water : cur.mainCutout ? MaterialChannel::Cutout :
+                        // Promote distant foliage (LOD >= 2) to Opaque for Early-Z, HW backface cull, and 6-dir compute face culling.
+                        const bool opaqueFoliage = cur.foliage && node.key.lod >= 2;
+                        auto ch = cur.mainWater ? MaterialChannel::Water : (cur.mainCutout && !opaqueFoliage) ? MaterialChannel::Cutout :
                                         cur.mainTranslucent ? MaterialChannel::Translucent : MaterialChannel::Opaque;
                         if (cur.glassFaces || cur.cutoutFaces) {
                             ch = cur.glassFaces & (1u<<f) ? MaterialChannel::Translucent :
@@ -1612,13 +1614,25 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                             entry.valid = true;
                             entry.mergeable = cur.fullWidthLayer || (cur.mainWater && axis == 1) || cur.mainBox == packBoxSixteenths(0,0,0,16,16,16);
                             entry.styleId = styleId;
-                            if ((cur.glassFaces || cur.cutoutFaces) &&
+                            if ((cur.glassFaces || cur.cutoutFaces || opaqueFoliage) &&
                                 (styles.entries()[styleId].channelAndFlags & 3u) != static_cast<unsigned>(ch)) {
                                 auto style=styles.entries()[styleId];
-                                style.channelAndFlags &= ~(3u | ((kStyleFlagCutout|kStyleFlagTranslucent)<<8));
+                                style.channelAndFlags &= ~(3u | ((kStyleFlagCutout|kStyleFlagTranslucent|kStyleFlagSingleSidedCutout)<<8));
                                 style.channelAndFlags |= static_cast<unsigned>(ch);
                                 if (ch==MaterialChannel::Cutout) style.channelAndFlags |= kStyleFlagCutout<<8;
                                 if (ch==MaterialChannel::Translucent) style.channelAndFlags |= kStyleFlagTranslucent<<8;
+                                if (opaqueFoliage) {
+                                    const auto* atlas = colors.atlas().get();
+                                    for (auto& ft : style.faceTextures) {
+                                        ft &= ~kFaceCutout;
+                                        if (atlas) {
+                                            const auto id = ft & 65535u;
+                                            if (const auto dit = atlas->distantLeaves.find(id); dit != atlas->distantLeaves.end()) {
+                                                ft = (ft & ~65535u) | (dit->second & 65535u);
+                                            }
+                                        }
+                                    }
+                                }
                                 entry.styleId=styles.internRaw(style);
                             }
                             entry.skyLight = faceSky;

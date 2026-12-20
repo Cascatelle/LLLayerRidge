@@ -58,7 +58,7 @@ struct VSOutput {
     float3 voxelPosition : TEXCOORD2;
     nointerpolation uint faceTexture : TEXCOORD3;
     nointerpolation uint styleFlags : TEXCOORD4;
-    nointerpolation uint packedLightAndFace : TEXCOORD5; // bits 0..3 skyLight, 4..7 blockLight, 8..10 faceId (6=model/plant), 11=srgbVertexColor
+    nointerpolation uint packedLightAndFace : TEXCOORD5; // bits 0..3 skyLight, 4..7 blockLight, 8..10 faceId (6=model/plant), 11=srgbVertexColor, 12..15=nodeLod
     float ao : TEXCOORD6;
     float4 color : COLOR;
 };
@@ -118,7 +118,8 @@ VSOutput VSMain(uint vertexId : SV_VertexID, uint drawId : DRAW_INDEX) {
     uint nodeSlot = meta.x;
     uint firstQuad = meta.y;
     GpuNodeRecord node = nodes[nodeSlot];
-    float scale = float(1u << uint(node.originBlockAndLod.w));
+    uint nodeLod = uint(node.originBlockAndLod.w);
+    float scale = float(1u << nodeLod);
     float3 originRel = float3(node.originBlockAndLod.xyz - cameraBlock.xyz) - cameraFrac.xyz;
     uint baseQuad = channelIndex == 0u ? node.channelOffsets.x :
                     channelIndex == 1u ? node.channelOffsets.y :
@@ -230,6 +231,10 @@ VSOutput VSMain(uint vertexId : SV_VertexID, uint drawId : DRAW_INDEX) {
         output.voxelPosition = torchUv + float3(7.0 / 16.0, 0, 7.0 / 16.0);
     }
     output.faceTexture = style.faceTextures[model ? 5u : face];
+    // Distant opaque horizon (LOD >= 3): bypass Texture2DArray sampling and use pre-averaged biome-tinted linear color.
+    bool flatDistantTerrain = nodeLod >= 3u && channelIndex == 0u &&
+                              (styleFlags & (1u | 2u | 4u | 32u | 64u | 512u | 262144u)) == 0u;
+    if (flatDistantTerrain) output.faceTexture = 0u;
     // Water uses a separate signed payload. For solids the high interpolator byte
     // is free, including for models whose tint word is occupied by packed UVs.
     uint materialId = (model ? style.faceTextures[4] : style.textureTintRgb) >> 24u;
@@ -252,7 +257,8 @@ VSOutput VSMain(uint vertexId : SV_VertexID, uint drawId : DRAW_INDEX) {
                          (styleFlags & (1u | 64u)) == 0u;
     if (preEncodeSrgb) output.color.rgb = toSrgb(output.color.rgb);
     output.packedLightAndFace = (skyLight & 15u) | ((effBlockLight & 15u) << 4u) |
-                                (faceId << 8u) | (preEncodeSrgb ? (1u << 11u) : 0u);
+                                (faceId << 8u) | (preEncodeSrgb ? (1u << 11u) : 0u) |
+                                ((nodeLod & 15u) << 12u);
     return output;
 }
 
@@ -263,9 +269,10 @@ float4 sampleFace(uint face, float2 uv, float2 dx, float2 dy, SamplerState filte
     return faceAtlasPages[NonUniformResourceIndex(index >> 11u)].SampleGrad(filtering, coord, dx, dy);
 }
 
-float4 filteredFace(uint face, float2 uv, float2 dx, float2 dy, float footprint) {
+float4 filteredFace(uint face, float2 uv, float2 dx, float2 dy, float footprint, uint nodeLod) {
     if (footprint <= 1.0) return sampleFace(face, uv, dx, dy, pointWrap);
-    if ((renderFlags & 1u) != 0u) return sampleFace(face, uv, dx, dy, fastWrap);
+    // Medium/coarse LODs or minified footprints (>8 texels/px) drop expensive 4x/8x anisotropic taps to 1-tap trilinear.
+    if ((renderFlags & 1u) != 0u || nodeLod >= 2u || footprint > 8.0) return sampleFace(face, uv, dx, dy, fastWrap);
     if ((renderFlags & 32u) != 0u) return sampleFace(face, uv, dx, dy, aniso8Wrap);
     return sampleFace(face, uv, dx, dy, aniso4Wrap);
 }
@@ -318,10 +325,11 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent, bool 
         float bias = terrain ? exp2(-0.72 * smoothstep(1.3, 3.5, footprint)) : 1.0;
         dx *= bias;
         dy *= bias;
+        uint nodeLod = (input.packedLightAndFace >> 12u) & 15u;
         uint dense = isCutout ? faceMeta[face - 1u].y : 0u;
         float blend = 0.0;
         uint next = face;
-        if ((input.faceTexture & (1u << 28u)) != 0u) {
+        if (nodeLod < 2u && (input.faceTexture & (1u << 28u)) != 0u) {
             uint anim = faceMeta[face - 1u].x;
             uint count = max(1u, anim & 65535u);
             uint duration = max(1u, (anim >> 16u) & 32767u);
@@ -330,8 +338,8 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent, bool 
             face += frame;
             if ((anim >> 31u) != 0u && ((renderFlags & 2u) == 0u || (input.styleFlags & 1u) == 0u)) blend = float(animationTick % duration) / float(duration);
         }
-        float4 tex = filteredFace(face, uv, dx, dy, footprint);
-        if (blend > 0.0) tex = lerp(tex, filteredFace(next, uv, dx, dy, footprint), blend);
+        float4 tex = filteredFace(face, uv, dx, dy, footprint, nodeLod);
+        if (blend > 0.0) tex = lerp(tex, filteredFace(next, uv, dx, dy, footprint, nodeLod), blend);
         bool maskedTint = (input.faceTexture & (1u << 17u)) != 0u;
         if ((input.faceTexture & (1u << 16u)) != 0u && (input.styleFlags & 1u) == 0u) {
             // Bedrock multiplies vegetation sprites and the (possibly masked) biome tint in sRGB.

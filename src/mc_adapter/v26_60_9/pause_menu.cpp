@@ -565,6 +565,10 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
             std::array{Choice{"关闭","Off"}, Choice{"低","Low"}, Choice{"高","High"}, Choice{"极致","Ultra"}},
             [](auto& f) { return unsigned(f.draft.quality.sunShadows); },
             [](auto& f, auto i) { f.draft.quality.sunShadows = render::v2::SunShadowQuality(i); }, true);
+        choice(quality, "render_scale", {"远景分辨率缩放", "LOD render scale"},
+            std::array{Choice{"原生 100%","Native 100%"}, Choice{"品质 75%","Quality 75%"}, Choice{"性能 50%","Performance 50%"}},
+            [](auto& f) { return unsigned(f.draft.quality.lodRenderScale); },
+            [](auto& f, auto i) { f.draft.quality.lodRenderScale = render::v2::LodRenderScale(i); }, true);
         choice(quality, "leaves", {"远景树叶", "Leaves"},
             std::array{Choice{"跟随游戏","Follow game"}, Choice{"透明镂空","Cutout"}, Choice{"不透明","Opaque"}},
             [](auto& f) { return unsigned(f.draft.leavesMode); },

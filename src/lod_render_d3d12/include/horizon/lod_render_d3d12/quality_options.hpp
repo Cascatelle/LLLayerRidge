@@ -10,6 +10,15 @@ enum class WaterQuality { Simple, Standard, Ultra };
 enum class SunShadowQuality { Off, Low, High, Ultra };
 enum class VramBudgetMode { Low, Auto, High, Ultra };
 enum class UploadBudgetMode { Smooth, Balanced, Fast };
+enum class LodRenderScale { Native, Quality75, Performance50 };
+
+constexpr float lodRenderScaleFactor(LodRenderScale scale) noexcept {
+    switch (scale) {
+    case LodRenderScale::Quality75: return 0.75F;
+    case LodRenderScale::Performance50: return 0.50F;
+    default: return 1.0F;
+    }
+}
 
 inline constexpr float kStandardAoStrength = 0.58F;
 
@@ -40,6 +49,7 @@ struct QualityOptions {
     UploadBudgetMode uploadBudgetMode{UploadBudgetMode::Balanced};
     SunShadowQuality sunShadows{SunShadowQuality::Low};
     bool microDetail{true};
+    LodRenderScale lodRenderScale{LodRenderScale::Native};
     bool operator==(const QualityOptions&) const = default;
 };
 

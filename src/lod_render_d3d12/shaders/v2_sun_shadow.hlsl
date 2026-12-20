@@ -24,6 +24,8 @@ cbuffer CompositeConstants : register(b0) {
     row_major float4x4 lodProjection;
     uint shadowSteps;
     uint shadowFlags;
+    float lodScaleX;
+    float lodScaleY;
     float4 sunDirClip;
 };
 
@@ -32,10 +34,10 @@ float viewSpaceZ(float2 ndc, float depth, float4x4 inverseProjection) {
     return view.w == 0.0 ? 3.402823e38 : abs(view.z / view.w);
 }
 
-float computeSunOcclusion(float3 receiver, int2 pixel) {
+float computeSunOcclusion(float3 receiver, int2 pixel, float2 fullSizeF) {
     float4 clip = mul(float4(receiver, 1.0), lodProjection);
     float footprint = max(0.05, 2.0 * abs(clip.w) * max(
-        rcp(viewport.z * abs(lodProjection[0][0])), rcp(viewport.w * abs(lodProjection[1][1]))));
+        rcp(fullSizeF.x * abs(lodProjection[0][0])), rcp(fullSizeF.y * abs(lodProjection[1][1]))));
     float bias = clamp(0.75 * footprint, 0.09, 1.5);
     float3 origin = receiver - normalize(receiver) * bias;
     clip = mul(float4(origin, 1.0), lodProjection);
@@ -54,13 +56,13 @@ float computeSunOcclusion(float3 receiver, int2 pixel) {
         float3 ndc = probe.xyz / probe.w;
         float2 uv = ndc.xy * float2(0.5, -0.5) + 0.5;
         if (any(uv <= 0.0) || any(uv >= 1.0)) break;
-        int2 at = int2(uv * viewport.zw);
+        int2 at = int2(uv * fullSizeF);
         float depth = lodDepth.Load(int3(at, 0));
         if (depth > ndc.z && any(at != pixel)) {
             float axial = abs((depth * inverseLodProjection[2][2] + inverseLodProjection[3][2]) /
                               (depth * inverseLodProjection[2][3] + inverseLodProjection[3][3]));
             if ((shadowFlags & 2u) != 0u) {
-                float2 sampleNdc = (float2(at) + 0.5) / viewport.zw * float2(2.0, -2.0) + float2(-1.0, 1.0);
+                float2 sampleNdc = (float2(at) + 0.5) / fullSizeF * float2(2.0, -2.0) + float2(-1.0, 1.0);
                 axial = viewSpaceZ(sampleNdc, depth, inverseLodProjection);
             }
             float gap = abs(origin.z + reach * sunDirInView.z) - axial;
@@ -68,7 +70,7 @@ float computeSunOcclusion(float3 receiver, int2 pixel) {
             float thickness = (ultra ? min(13.0, 1.0 + 0.22 * reach) : min(8.0, 1.0 + 0.27 * reach)) + bias;
             float hit = smoothstep(bias, bias + width, gap) * (1.0 - smoothstep(thickness, thickness + width, gap));
             if (hit > supported && any(at != lastHit) && sunMask.Load(int3(at, 0)) > 0.0) {
-                float2 edge = min(uv, 1.0 - uv) * viewport.zw;
+                float2 edge = min(uv, 1.0 - uv) * fullSizeF;
                 hit *= saturate(min(edge.x, edge.y) * 0.25);
                 lastHit = at;
                 supported = max(supported, min(strongest, hit));
@@ -87,7 +89,10 @@ void CSHalfSunShadow(uint3 tid : SV_DispatchThreadID) {
     uint2 halfDims;
     outShadowHalf.GetDimensions(halfDims.x, halfDims.y);
     if (tid.x >= halfDims.x || tid.y >= halfDims.y) return;
-    int2 fullSize = int2(viewport.zw);
+    uint2 lodDims;
+    lodDepth.GetDimensions(lodDims.x, lodDims.y);
+    int2 fullSize = int2(lodDims);
+    float2 fullSizeF = float2(lodDims);
     int2 pixel = min(int2(tid.xy) * 2, fullSize - 1);
     float depth = lodDepth.Load(int3(pixel, 0));
     if (depth <= 0.0 || shadowSteps == 0u) {
@@ -99,7 +104,7 @@ void CSHalfSunShadow(uint3 tid : SV_DispatchThreadID) {
         outShadowHalf[tid.xy] = 0.0;
         return;
     }
-    float2 ndc = (float2(pixel) + 0.5) / viewport.zw * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    float2 ndc = (float2(pixel) + 0.5) / fullSizeF * float2(2.0, -2.0) + float2(-1.0, 1.0);
     float4 view = mul(float4(ndc, depth, 1.0), inverseLodProjection);
     float3 viewPosition = view.xyz / view.w;
     float fog = terrainFogRange(length(viewPosition), fogColorStart.w, fogEnd, terrainRadius > 0.0);
@@ -107,5 +112,5 @@ void CSHalfSunShadow(uint3 tid : SV_DispatchThreadID) {
         outShadowHalf[tid.xy] = 0.0;
         return;
     }
-    outShadowHalf[tid.xy] = saturate(computeSunOcclusion(viewPosition, pixel));
+    outShadowHalf[tid.xy] = saturate(computeSunOcclusion(viewPosition, pixel, fullSizeF));
 }

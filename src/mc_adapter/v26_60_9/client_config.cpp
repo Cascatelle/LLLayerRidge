@@ -30,6 +30,7 @@ constexpr std::array shadowNames{"off", "low", "high", "ultra"};
 constexpr std::array vramNames{"low", "auto", "high", "ultra"};
 constexpr std::array uploadNames{"smooth", "balanced", "fast"};
 constexpr std::array leavesNames{"follow", "transparent", "opaque"};
+constexpr std::array renderScaleNames{"native", "quality75", "performance50"};
 
 template<class Enum, std::size_t N>
 Enum readMode(const Json& json, const char* key, Enum fallback, const std::array<const char*, N>& names) {
@@ -133,6 +134,7 @@ nlohmann::json panelValues(const ui::PanelSettings& s) {
             {"aoStrength", q.aoStrength}, {"twoTapTerrainFilter", filterNames[unsigned(q.terrainFilter)]},
             {"detailSharpen", q.detailSharpen}, {"fancyWater", waterNames[unsigned(q.waterQuality)]}, {"lodMicroDetail", q.microDetail},
             {"lodSunShadows", shadowNames[unsigned(q.sunShadows)]},
+            {"lodRenderScale", renderScaleNames[unsigned(q.lodRenderScale)]},
             {"vramBudgetMode", vramNames[unsigned(q.vramBudgetMode)]},
             {"uploadBudgetMode", uploadNames[unsigned(q.uploadBudgetMode)]}};
 }
@@ -195,6 +197,7 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
     q.waterQuality = readLegacyQuality(json, "fancyWater", q.waterQuality, waterNames);
     q.microDetail = json.value("lodMicroDetail", q.microDetail);
     q.sunShadows = readMode(json, "lodSunShadows", q.sunShadows, shadowNames);
+    q.lodRenderScale = readMode(json, "lodRenderScale", q.lodRenderScale, renderScaleNames);
     q.vramBudgetMode = readMode(json, "vramBudgetMode", q.vramBudgetMode, vramNames);
     q.uploadBudgetMode = readMode(json, "uploadBudgetMode", q.uploadBudgetMode, uploadNames);
     config.leavesMode = readMode(json, "leavesMode", config.leavesMode, leavesNames);
@@ -292,6 +295,7 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
     if (!json.contains("fancyWater")) json["fancyWater"] = waterNames[unsigned(q.waterQuality)];
     json["lodMicroDetail"] = q.microDetail;
     json["lodSunShadows"] = shadowNames[unsigned(q.sunShadows)];
+    json["lodRenderScale"] = renderScaleNames[unsigned(q.lodRenderScale)];
     json["vramBudgetMode"] = vramNames[unsigned(q.vramBudgetMode)];
     json["uploadBudgetMode"] = uploadNames[unsigned(q.uploadBudgetMode)];
     json["leavesMode"] = leavesNames[unsigned(config.leavesMode)];

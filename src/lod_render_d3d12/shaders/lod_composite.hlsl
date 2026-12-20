@@ -35,6 +35,8 @@ cbuffer CompositeConstants : register(b0) {
     row_major float4x4 lodProjection;
     uint shadowSteps;
     uint shadowFlags;
+    float lodScaleX;
+    float lodScaleY;
     float4 sunDirClip;
 #endif
 };
@@ -93,8 +95,38 @@ float4 encodeOutput(float4 color) {
     return color;
 }
 
-float4 terrainColor(int2 pixel, float depth, float fogRange, out bool layered) {
+#ifdef V2_SUN_SHADOWS
+float4 sampleScaledLodColor(float2 local, float centerDepth, int2 lodSize) {
+    float2 coord = local * float2(lodScaleX, lodScaleY) - 0.5;
+    int2 base = int2(floor(coord));
+    float2 f = saturate(coord - float2(base));
+    int2 maxP = max(lodSize - 1, int2(0, 0));
+    float4 sum = 0.0;
+    float wSum = 0.0;
+    [unroll] for (int dy = 0; dy <= 1; ++dy) {
+        float wy = dy == 0 ? (1.0 - f.y) : f.y;
+        [unroll] for (int dx = 0; dx <= 1; ++dx) {
+            float wx = dx == 0 ? (1.0 - f.x) : f.x;
+            int2 p = clamp(base + int2(dx, dy), int2(0, 0), maxP);
+            float d = max(lodDepth.Load(int3(p, 0)), frontDepth(p));
+            float relDiff = abs(d - centerDepth) / max(centerDepth, 1e-6);
+            float w = wx * wy * (d > 0.0 ? exp2(-relDiff * 64.0) : 0.0);
+            sum += lodColor.Load(int3(p, 0)) * w;
+            wSum += w;
+        }
+    }
+    if (wSum > 1e-5) return sum / wSum;
+    int2 nearest = clamp(int2(local * float2(lodScaleX, lodScaleY)), int2(0, 0), maxP);
+    return lodColor.Load(int3(nearest, 0));
+}
+#endif
+
+float4 terrainColor(int2 pixel, float2 local, float depth, float fogRange, bool scaledLod, int2 lodSize, out bool layered) {
+#ifdef V2_SUN_SHADOWS
+    float4 center = scaledLod ? sampleScaledLodColor(local, depth, lodSize) : lodColor.Load(int3(pixel, 0));
+#else
     float4 center = lodColor.Load(int3(pixel, 0));
+#endif
     float4 mask = waterAt(int3(pixel, 0));
     layered = mask.a > 0;
     if (layered) {
@@ -102,7 +134,7 @@ float4 terrainColor(int2 pixel, float depth, float fogRange, out bool layered) {
         float3 rgb = layers.rgb / max(layers.a, 1e-6);
         return float4(rgb * mask.a, mask.a) + center * (1.0 - mask.a);
     }
-    if (center.a < 0.995 || (depthFlags & DisableDetailSharpen) != 0u || fogRange > 0.85) return center;
+    if (scaledLod || center.a < 0.995 || (depthFlags & DisableDetailSharpen) != 0u || fogRange > 0.85) return center;
     // Retain one-pixel stone and grass detail after mip filtering. Never borrow
     // contrast from the sky, an object at another depth, or a water silhouette.
     const float3 luma = float3(0.2126, 0.7152, 0.0722);
@@ -129,11 +161,11 @@ float4 terrainColor(int2 pixel, float depth, float fogRange, out bool layered) {
 }
 
 #ifdef V2_SUN_SHADOWS
-float sampleBilateralSunShadow(int2 pixel, float centerDepth) {
+float sampleBilateralSunShadow(int2 pixel, float centerDepth, int2 lodSize) {
     uint2 halfDims;
     sunShadowHalf.GetDimensions(halfDims.x, halfDims.y);
     int2 maxHalf = max(int2(halfDims) - 1, int2(0, 0));
-    int2 fullSize = int2(viewport.zw);
+    int2 fullSize = lodSize;
     int2 baseHalf = pixel >> 1;
     int2 stepDir = (pixel & 1) * 2 - 1;
     float sum = 0.0;
@@ -155,13 +187,13 @@ float sampleBilateralSunShadow(int2 pixel, float centerDepth) {
     return wSum > 1e-5 ? (sum / wSum) : sunShadowHalf.Load(int3(clamp(baseHalf, int2(0, 0), maxHalf), 0));
 }
 
-float4 shadowTerrain(float4 color, int2 pixel, float centerDepth, float fogRange, bool layered) {
+float4 shadowTerrain(float4 color, int2 pixel, float centerDepth, float fogRange, int2 lodSize, bool layered) {
     [branch] if (shadowSteps == 0 || layered || color.a < 0.995) return color;
     // Water writes zero to sunMask even over an opaque seabed.
     float share = (255.0 * sunMask.Load(int3(pixel, 0)) - 1.0) / 254.0;
     [branch] if (share <= 0) return color;
     float weight = share * sunDirInView.w * (1.0 - smoothstep(0.35, 1.0, fogRange));
-    [branch] if (weight > 0.001) color.rgb *= 1.0 - weight * sampleBilateralSunShadow(pixel, centerDepth);
+    [branch] if (weight > 0.001) color.rgb *= 1.0 - weight * sampleBilateralSunShadow(pixel, centerDepth, lodSize);
     return color;
 }
 #endif
@@ -183,8 +215,19 @@ float classicCoverage(float3 viewPosition) {
 float4 PSMain(float4 position : SV_Position) : SV_Target0 {
     float2 local = position.xy - viewport.xy;
     int2 pixel = int2(local);
-    float translucent = frontDepth(pixel);
-    float lod = max(lodDepth.Load(int3(pixel, 0)), translucent);
+#ifdef V2_SUN_SHADOWS
+    uint2 lodDims;
+    lodDepth.GetDimensions(lodDims.x, lodDims.y);
+    int2 lodSize = int2(lodDims);
+    bool scaledLod = (lodScaleX < 0.999 || lodScaleY < 0.999);
+    int2 lodPixel = scaledLod ? clamp(int2(local * float2(lodScaleX, lodScaleY)), int2(0, 0), max(lodSize - 1, int2(0, 0))) : pixel;
+#else
+    int2 lodSize = int2(viewport.zw);
+    bool scaledLod = false;
+    int2 lodPixel = pixel;
+#endif
+    float translucent = frontDepth(lodPixel);
+    float lod = max(lodDepth.Load(int3(lodPixel, 0)), translucent);
     if (lod <= 0.0) {
         discard;
     }
@@ -231,9 +274,9 @@ float4 PSMain(float4 position : SV_Position) : SV_Target0 {
     float distance = length(viewPosition);
     float fogRange = terrainFogRange(distance, fogColorStart.w, fogEnd, terrainRadius > 0.0);
     bool layered;
-    float4 color = terrainColor(pixel, lod, fogRange, layered);
+    float4 color = terrainColor(lodPixel, local, lod, fogRange, scaledLod, lodSize, layered);
 #ifdef V2_SUN_SHADOWS
-    color = shadowTerrain(color, pixel, lod, fogRange, layered || translucent > 0);
+    color = shadowTerrain(color, lodPixel, lod, fogRange, lodSize, layered || translucent > 0);
 #endif
     if (background && (depthFlags & UseHostSkyFog) != 0u) {
         float fog = terrainFogOpacity(fogRange);
@@ -245,7 +288,7 @@ float4 PSMain(float4 position : SV_Position) : SV_Target0 {
         color.rgb = max(color.rgb + (sky - fogColorStart.rgb) * (fog * color.a), 0.0);
         float aerial = 0.10 * smoothstep(fogColorStart.w, max(fogEnd, fogColorStart.w + 0.001), distance);
         if ((depthFlags & (DisableWaterReflection | NoWaterLayers)) == 0u) {
-            float reflection = waterReflection.Load(int3(pixel, 0)).r;
+            float reflection = waterReflection.Load(int3(lodPixel, 0)).r;
             aerial += (1.0 - aerial) * reflection * lerp(0.34, 0.72, smoothstep(64.0, 480.0, distance));
         }
         color.rgb = lerp(color.rgb, sky * color.a, aerial);
@@ -261,8 +304,19 @@ struct HwDepthOut {
 HwDepthOut PSMainHwDepth(float4 position : SV_Position) {
     float2 local = position.xy - viewport.xy;
     int2 pixel = int2(local);
-    float translucent = frontDepth(pixel);
-    float lod = max(lodDepth.Load(int3(pixel, 0)), translucent);
+#ifdef V2_SUN_SHADOWS
+    uint2 lodDims;
+    lodDepth.GetDimensions(lodDims.x, lodDims.y);
+    int2 lodSize = int2(lodDims);
+    bool scaledLod = (lodScaleX < 0.999 || lodScaleY < 0.999);
+    int2 lodPixel = scaledLod ? clamp(int2(local * float2(lodScaleX, lodScaleY)), int2(0, 0), max(lodSize - 1, int2(0, 0))) : pixel;
+#else
+    int2 lodSize = int2(viewport.zw);
+    bool scaledLod = false;
+    int2 lodPixel = pixel;
+#endif
+    float translucent = frontDepth(lodPixel);
+    float lod = max(lodDepth.Load(int3(lodPixel, 0)), translucent);
     if (lod <= 0.0) {
         discard;
     }
@@ -279,9 +333,9 @@ HwDepthOut PSMainHwDepth(float4 position : SV_Position) {
     }
     float fogRange = terrainFogRange(length(viewPosition), fogColorStart.w, fogEnd, terrainRadius > 0.0);
     bool layered;
-    float4 color = terrainColor(pixel, lod, fogRange, layered);
+    float4 color = terrainColor(lodPixel, local, lod, fogRange, scaledLod, lodSize, layered);
 #ifdef V2_SUN_SHADOWS
-    color = shadowTerrain(color, pixel, lod, fogRange, layered || translucent > 0);
+    color = shadowTerrain(color, lodPixel, lod, fogRange, lodSize, layered || translucent > 0);
 #endif
     output.color = encodeOutput(color);
     if ((depthFlags & ClearDepthOnly) != 0u) {

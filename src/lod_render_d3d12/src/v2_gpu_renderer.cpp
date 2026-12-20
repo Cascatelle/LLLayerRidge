@@ -2514,6 +2514,10 @@ struct V2GpuRenderer::Impl {
         }
         const UINT width = std::max(1U, static_cast<UINT>(std::lround(view.viewport.Width)));
         const UINT height = std::max(1U, static_cast<UINT>(std::lround(view.viewport.Height)));
+        const float lodScale = (attachments.shaderpackTarget != nullptr || attachments.inspectLodDepth != nullptr)
+            ? 1.0F : lodRenderScaleFactor(options.quality.lodRenderScale);
+        const UINT lodWidth = std::max(1U, static_cast<UINT>(std::lround(width * lodScale)));
+        const UINT lodHeight = std::max(1U, static_cast<UINT>(std::lround(height * lodScale)));
         const auto fence = attachments.submissionFence;
         latestSubmission = std::max(latestSubmission, fence);
 
@@ -2524,7 +2528,7 @@ struct V2GpuRenderer::Impl {
             }
         }
 
-        ensureSurfaces(width, height, fence, attachments.shaderpackTarget != nullptr);
+        ensureSurfaces(lodWidth, lodHeight, fence, attachments.shaderpackTarget != nullptr);
         uploadStylesAndAtlasIfNeeded(list, fence);
 
         const UINT ringIdx = nextFrameIndex++ % kFrameRingCount;
@@ -2722,7 +2726,7 @@ struct V2GpuRenderer::Impl {
                 list->ResourceBarrier(barriers, beginBuild.data());
                 list->SetComputeRootSignature(hiZRoot.Get());
                 list->SetPipelineState(hiZFilterPso.Get());
-                const std::array<UINT,8> constants{width,height,surfaces.baseWidth,surfaces.baseHeight,
+                const std::array<UINT,8> constants{lodWidth,lodHeight,surfaces.baseWidth,surfaces.baseHeight,
                     1u,0u,surfaces.hiZMips,std::bit_cast<UINT>(maxDepth)};
                 list->SetComputeRoot32BitConstants(0, 8, constants.data(), 0);
                 list->SetComputeRootDescriptorTable(1, gpuHandle(srcSrvIdx));
@@ -2822,7 +2826,7 @@ struct V2GpuRenderer::Impl {
             const float d = std::abs(hiZViewProj[12 + axis] - prevLodViewProj[12 + axis]);
             return 1.f / size + 0.5f * (d + dw) / (minAxisDepth - dw);
         };
-        cullCb.hiZSize = {static_cast<float>(width), static_cast<float>(height), margin(0,width), margin(1,height)};
+        cullCb.hiZSize = {static_cast<float>(lodWidth), static_cast<float>(lodHeight), margin(0,lodWidth), margin(1,lodHeight)};
         cullCb.lodParams = {
             options.subdividePxSq * budgetInfo.errorScale,
             options.coarsenPxSq * budgetInfo.errorScale,
@@ -3055,9 +3059,9 @@ struct V2GpuRenderer::Impl {
         }
         list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0F, 0, 0, nullptr);
 
-        const D3D12_VIEWPORT localVp{0.0F, height * (1.0F - raster[0]),
-                                      width * raster[0], height * raster[0], 0.0F, 1.0F};
-        const D3D12_RECT localScissor{0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
+        const D3D12_VIEWPORT localVp{0.0F, lodHeight * (1.0F - raster[0]),
+                                      lodWidth * raster[0], lodHeight * raster[0], 0.0F, 1.0F};
+        const D3D12_RECT localScissor{0, 0, static_cast<LONG>(lodWidth), static_cast<LONG>(lodHeight)};
         list->RSSetViewports(1, &localVp);
         list->RSSetScissorRects(1, &localScissor);
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -3185,7 +3189,7 @@ struct V2GpuRenderer::Impl {
 
             list->SetComputeRootSignature(hiZRoot.Get());
             list->SetPipelineState(hiZCapturePso.Get());
-            const std::array<UINT, 8> constants{width, height, surfaces.baseWidth, surfaces.baseHeight,
+            const std::array<UINT, 8> constants{lodWidth, lodHeight, surfaces.baseWidth, surfaces.baseHeight,
                 1u, 0u, surfaces.hiZMips, std::bit_cast<UINT>(1.0F)};
             list->SetComputeRoot32BitConstants(0, 8, constants.data(), 0);
             list->SetComputeRootDescriptorTable(1, gpuHandle(capSrvIdx));
@@ -3319,6 +3323,8 @@ struct V2GpuRenderer::Impl {
             comp.worldUpInView = {view.view[4], view.view[5], view.view[6], 0.0F};
             comp.worldXInView = {view.view[0], view.view[1], view.view[2], 0.0F};
             comp.viewport = {view.viewport.TopLeftX, view.viewport.TopLeftY, view.viewport.Width, view.viewport.Height};
+            comp.lodScaleX = static_cast<float>(lodWidth) / static_cast<float>(width);
+            comp.lodScaleY = static_cast<float>(lodHeight) / static_cast<float>(height);
             comp.sceneClearValue = view.sceneDepthClearValue;
             comp.viewEpsilon = view.depthEpsilon;
             comp.fogEnd = view.fogEnd;
