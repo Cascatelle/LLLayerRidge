@@ -8,6 +8,8 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace horizon::lod {
 
@@ -79,6 +81,8 @@ public:
     [[nodiscard]] std::uint8_t emission(std::string_view material, std::uint8_t shape = 0) const noexcept;
     [[nodiscard]] MaterialStyle tinted(std::string_view material, std::string_view biome) const;
     [[nodiscard]] std::uint64_t meshFingerprint() const;
+    [[nodiscard]] std::uint32_t blockKey(std::string_view material, std::uint8_t shape) const noexcept;
+    [[nodiscard]] std::vector<std::pair<std::string, std::uint32_t>> blockKeys() const;
     // Returns the number of block definitions with usable texture samples.
     std::size_t loadResourcePack(const std::filesystem::path& root,
                                  std::span<const std::filesystem::path> overlays = {},
@@ -99,6 +103,8 @@ public:
     [[nodiscard]] const auto& atlas() const noexcept { return atlas_; }
 
 private:
+    void indexBlocks();
+
     std::shared_ptr<const FaceTextureAtlas> atlas_;
     std::map<std::string, std::uint32_t, std::less<>> waterColors_;
     std::vector<std::array<std::uint32_t,3>> biomeColors_;
@@ -109,6 +115,7 @@ private:
     Table overrides_;
     Emissions emissions_;
     std::map<std::string, std::shared_ptr<const BlockModel>, std::less<>> models_;
+    std::map<std::string, std::uint32_t, std::less<>> blockIndex_;
     MaterialStyle fallback_;
 };
 

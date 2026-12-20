@@ -10,9 +10,7 @@
 #include <map>
 #include <span>
 #include <string>
-#include <string_view>
 #include <unordered_map>
-#include <utility>
 #include <vector>
 
 namespace horizon::lod::v2 {
@@ -230,6 +228,7 @@ struct GpuQuadStyle {
     std::array<float, 4> topColor{1, 1, 1, 1};   // Linear RGB + straight alpha
     std::array<float, 3> sideColor{1, 1, 1};
     std::uint32_t textureTintRgb{0xffffffu};    // Linear biome tint for faces marked kFaceTint.
+    std::uint32_t blockKey{};
 
     // Ordinary faces use RGB tint and authored faces use an RGB normal. In both
     // cases the unused fourth byte holds the Photon block.properties mask.
@@ -241,7 +240,7 @@ struct GpuQuadStyle {
     bool operator==(const GpuQuadStyle&) const = default;
 };
 
-static_assert(sizeof(GpuQuadStyle) == 64);
+static_assert(sizeof(GpuQuadStyle) == 68);
 
 [[nodiscard]] constexpr std::uint32_t packBoxSixteenths(
     std::uint8_t minX, std::uint8_t minY, std::uint8_t minZ,
@@ -355,8 +354,6 @@ struct NodeQuadMesh {
 };
 
 void remapQuadStyles(NodeQuadMesh& mesh, std::span<const GpuQuadStyle> localStyles, QuadStyleTable& styles);
-
-std::vector<std::pair<std::string_view, std::uint8_t>> photonMaterialNames();
 /// Rebuilds octantQuadStarts from the stored quad order; also verifies the order is already
 /// clustered, so a page decoded from an older cache is detected instead of drawn wrongly.
 [[nodiscard]] bool rebuildOctantClusters(NodeQuadMesh& mesh);

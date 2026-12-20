@@ -458,7 +458,7 @@ struct D3d12RenderBridge::Impl {
     std::mutex arkeMutex;
     inline static std::atomic<PFN_ArkeLodStatus> arkeStatus{};
     inline static std::atomic<bool> arkeDriving{};
-    std::vector<std::string> arkeNames;
+    std::vector<std::pair<std::string, std::uint32_t>> arkeBlocks;
     const void* arkePendingList{};
     std::uint64_t arkePendingFence{};
 
@@ -2196,7 +2196,15 @@ void D3d12RenderBridge::start(probe::HookOps ops, BridgeSettings settings,
     state.installBootstrap();
 }
 
-bool D3d12RenderBridge::connectArke(std::vector<std::pair<std::string, std::uint32_t>> blocks) {
+static void defineArkeBlocks(PFN_ArkeLodDefineBlocks define, const std::vector<std::pair<std::string, std::uint32_t>>& blocks) {
+    if (!define || blocks.empty()) return;
+    std::vector<ArkeLodBlock> entries;
+    entries.reserve(blocks.size());
+    for (const auto& [name, key] : blocks) entries.push_back(ArkeLodBlock{name.c_str(), key});
+    define(entries.data(), static_cast<std::uint32_t>(entries.size()));
+}
+
+bool D3d12RenderBridge::connectArke() {
     auto& state = *impl_;
     std::lock_guard lock(state.arkeMutex);
     if (state.arkeApi.registerProvider) return true;
@@ -2208,20 +2216,19 @@ bool D3d12RenderBridge::connectArke(std::vector<std::pair<std::string, std::uint
     api.defineBlocks = reinterpret_cast<PFN_ArkeLodDefineBlocks>(GetProcAddress(module, "ArkeLodDefineBlocks"));
     const auto status = reinterpret_cast<PFN_ArkeLodStatus>(GetProcAddress(module, "ArkeLodStatus"));
     if (!api.registerProvider || !api.unregisterProvider || !api.defineBlocks || !status) return false;
-    state.arkeNames.clear();
-    state.arkeNames.reserve(blocks.size());
-    std::vector<ArkeLodBlock> entries;
-    entries.reserve(blocks.size());
-    for (auto& [name, key] : blocks) {
-        state.arkeNames.push_back(std::move(name));
-        entries.push_back(ArkeLodBlock{state.arkeNames.back().c_str(), key});
-    }
-    api.defineBlocks(entries.data(), static_cast<std::uint32_t>(entries.size()));
+    defineArkeBlocks(api.defineBlocks, state.arkeBlocks);
     const ArkeLodProvider provider{sizeof(ArkeLodProvider), ARKE_LOD_VERSION, &state, &Impl::arkeRadius, &Impl::arkeRecord};
     if (api.registerProvider(&provider) != ARKE_LOD_VERSION) return false;
     state.arkeApi = api;
     Impl::arkeStatus.store(status, std::memory_order_release);
     return true;
+}
+
+void D3d12RenderBridge::setArkeBlocks(std::vector<std::pair<std::string, std::uint32_t>> blocks) {
+    auto& state = *impl_;
+    std::lock_guard lock(state.arkeMutex);
+    state.arkeBlocks = std::move(blocks);
+    defineArkeBlocks(state.arkeApi.defineBlocks, state.arkeBlocks);
 }
 
 void D3d12RenderBridge::disconnectArke() noexcept {

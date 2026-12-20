@@ -146,7 +146,7 @@ unsigned emissionFlags(std::uint8_t level) {
 }
 
 CompiledModel compileModel(const BlockModel& model, QuadStyleTable& styles, std::uint8_t emission,
-                           std::uint8_t materialId) {
+                           std::uint8_t materialId, std::uint32_t blockKey) {
     CompiledModel compiled;
     for (const auto& face : model) {
         const bool blend = (face.texture & kFaceGlass) != 0;
@@ -157,6 +157,7 @@ CompiledModel compileModel(const BlockModel& model, QuadStyleTable& styles, std:
         GpuQuadStyle style{};
         style.channelAndFlags = static_cast<unsigned>(channel) | (flags << 8);
         style.boxMinMax = style.textureTintRgb = 0;
+        style.blockKey = blockKey;
         // Rectangular grid order for the vertex shader. A mirrored bone reverses winding.
         std::array<unsigned,4> order{0,3,1,2};
         const auto& p = face.corners;
@@ -302,6 +303,7 @@ struct SampledVoxel {
     std::uint8_t blockLight{};
     std::uint8_t emission{};
     std::uint8_t modelMaterial{};
+    std::uint32_t modelBlockKey{};
     bool fullWidthLayer{};
     std::uint16_t styleId{}, extraStyleId{};
     bool hasExtraWater{};
@@ -340,7 +342,10 @@ SampledVoxel classifyVoxel(const VoxelNodeView& node, const Cell& cell, const Co
                 }
             }
             if (node.key.lod == 0 || style.bakedFaces < 0) out.model = colors.model(name);
-            if (out.model) out.modelMaterial = photonMaterial(name,out.mainShape,out.emission);
+            if (out.model) {
+                out.modelMaterial = photonMaterial(name,out.mainShape,out.emission);
+                out.modelBlockKey = colors.blockKey(name,out.mainShape);
+            }
             const auto ch = classifyChannel(name, style);
             out.mainWater = (ch == MaterialChannel::Water);
             out.mainTranslucent = (ch == MaterialChannel::Translucent);
@@ -754,6 +759,7 @@ std::size_t QuadStyleTable::RawStyleHash::operator()(const GpuQuadStyle& style) 
     for (const auto c : style.topColor) add(std::bit_cast<std::uint32_t>(c));
     for (const auto c : style.sideColor) add(std::bit_cast<std::uint32_t>(c));
     add(style.textureTintRgb);
+    add(style.blockKey);
     return static_cast<std::size_t>(hash);
 }
 
@@ -762,7 +768,7 @@ bool QuadStyleTable::RawStyleEqual::operator()(const GpuQuadStyle& a, const GpuQ
         return std::bit_cast<std::uint32_t>(x) == std::bit_cast<std::uint32_t>(y);
     };
     return a.faceTextures == b.faceTextures && a.channelAndFlags == b.channelAndFlags &&
-           a.boxMinMax == b.boxMinMax && a.textureTintRgb == b.textureTintRgb &&
+           a.boxMinMax == b.boxMinMax && a.textureTintRgb == b.textureTintRgb && a.blockKey == b.blockKey &&
            std::ranges::equal(a.topColor, b.topColor, equalBits) &&
            std::ranges::equal(a.sideColor, b.sideColor, equalBits);
 }
@@ -819,6 +825,7 @@ std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view
     if (const auto it = lookup_.find(key); it != lookup_.end()) {
         return it->second;
     }
+    const auto blockKey = colors.blockKey(material, shape);
     auto tinted = colors.tinted(material, biome);
     if (tinted.bakedFaces >= 0) shape = kAddonModelShape;
     if (shape == kExtinguishedCampfireShape) detail::useUnlitLogs(tinted);
@@ -866,6 +873,7 @@ std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view
                          (tintByte(tinted.textureTint[2])<<16);
     if (channel != MaterialChannel::Water)
         gpu.textureTintRgb |= std::uint32_t(photonMaterial(material,shape,emission)) << 24;
+    gpu.blockKey = blockKey;
 
     const auto id = append(gpu);
     lookup_.emplace(StyleKey{std::string(material), std::string(biome), key.shape}, id);
@@ -1125,7 +1133,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
     MeshSamples center(node, colors, styles);
     center.restoreLight();
     center.finishLighting();
-    std::map<std::tuple<const BlockModel*,std::uint8_t,std::uint8_t>,CompiledModel> modelDraws;
+    std::map<std::tuple<const BlockModel*,std::uint8_t,std::uint8_t,std::uint32_t>,CompiledModel> modelDraws;
     std::unordered_map<unsigned,unsigned> stairMasks;
     auto stairMask = [&](int x, int y, int z, unsigned shape) {
         if (hasStairCorner(shape) && colors.nativeModels) {
@@ -1307,8 +1315,8 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
 
                     const bool plant = cur.mainPlant && !cur.model;
                     if (cur.model && f == 0) {
-                        auto [it, inserted] = modelDraws.try_emplace(std::tuple{cur.model,cur.emission,cur.modelMaterial});
-                        if (inserted) it->second = compileModel(*cur.model,styles,cur.emission,cur.modelMaterial);
+                        auto [it, inserted] = modelDraws.try_emplace(std::tuple{cur.model,cur.emission,cur.modelMaterial,cur.modelBlockKey});
+                        if (inserted) it->second = compileModel(*cur.model,styles,cur.emission,cur.modelMaterial,cur.modelBlockKey);
                         UnpackedQuad q{};
                         q.x=x; q.y=y; q.z=z; q.skyLight=cur.skyLight; q.blockLight=cur.blockLight;
                         const auto& compiled = it->second;

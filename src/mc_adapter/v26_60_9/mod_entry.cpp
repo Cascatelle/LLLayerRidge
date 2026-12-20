@@ -25,7 +25,6 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 #include "section_read_lock.hpp"
 #include "horizon/lod_core/color_lut.hpp"
 #include "horizon/lod_core/mesher.hpp"
-#include "horizon/lod_core/v2_quad_mesher.hpp"
 #include "horizon/lod_engine/lod_engine.hpp"
 #include "horizon/lod_storage/tile_database.hpp"
 #include "rd_bridge/live/d3d12_render_bridge.hpp"
@@ -1263,12 +1262,7 @@ void HorizonMod::refreshEnvironment(std::string_view name, ModEvent event) {
         renderBridge_->disconnectArke();
         return;
     }
-    constexpr std::uint32_t kArkeWaterKey = 256;
-    std::vector<std::pair<std::string, std::uint32_t>> blocks;
-    for (const auto& [material, id] : lod::v2::photonMaterialNames()) blocks.emplace_back("minecraft:" + std::string(material), id);
-    blocks.emplace_back("minecraft:water", kArkeWaterKey);
-    blocks.emplace_back("minecraft:flowing_water", kArkeWaterKey);
-    if (renderBridge_->connectArke(std::move(blocks)) && workerLogger_)
+    if (renderBridge_->connectArke() && workerLogger_)
         workerLogger_->info("LLLayerRidge: Arke draws distant terrain with the shader pack");
 }
 
@@ -1555,6 +1549,7 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
             if (!initialized) {
                 bridge->resetV2StyleTable();
                 bridge->setV2TextureAtlas(colors.atlas());
+                bridge->setArkeBlocks(colors.blockKeys());
                 initialized = true;
             }
             return bridge->deliverV2Mesh(epoch, key, std::move(mesh), styles);

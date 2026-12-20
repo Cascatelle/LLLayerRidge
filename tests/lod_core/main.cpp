@@ -48,7 +48,7 @@ constexpr std::size_t column(std::size_t x, std::size_t z) { return z * kTileCol
 
 void testPhotonMaterials() {
     using namespace horizon::lod::v2;
-    static_assert(sizeof(CompactQuad) == 8 && sizeof(GpuQuadStyle) == 64);
+    static_assert(sizeof(CompactQuad) == 8 && sizeof(GpuQuadStyle) == 68);
     ColorLut colors;
     QuadStyleTable styles;
     const auto verify = [&](std::string_view block, unsigned mask, std::uint8_t shape = 0) {
@@ -94,21 +94,42 @@ void testPhotonMaterials() {
     for (auto name : {"stone","grass","grass_block","water","unlisted_solid"}) verify(name,0);
     verify("blue_stained_glass",87);
 
-    const auto names = photonMaterialNames();
-    const std::set registered(names.begin(), names.end());
-    check(registered.size() == names.size(), "Arke registers each block/key pair only once");
-    check(registered.contains({"redstone_torch", 38}) && registered.contains({"campfire", 36}) &&
-          registered.contains({"campfire", 30}), "Arke registers lit and unlit materials");
-    check(registered.contains({"tall_grass", 3}) && registered.contains({"tall_grass", 4}) &&
-          registered.contains({"seagrass", 3}) && registered.contains({"seagrass", 4}), "Arke registers both plant halves");
-    check(registered.contains({"warped_stem", 19}) && registered.contains({"warped_stem", 20}) &&
-          registered.contains({"warped_stem", 21}), "Arke registers all pillar axes");
-    check(registered.contains({"iron_block", 13}) && !registered.contains({"iron_block", 12}),
-          "Arke uses the mesher's iron override instead of the raw mask");
-    check(!registered.contains({"grass", 36}), "Do not give Bedrock grass a synthetic light emission");
-    check(std::ranges::none_of(names, [](const auto& entry) {
-        return entry.second == 0 || entry.first == "water" || entry.first == "flowing_water";
-    }), "Arke excludes unmapped blocks and reserves water for key 256");
+    ColorLut::Table blocks;
+    for (const auto name : {"redstone_torch", "unlit_redstone_torch", "campfire", "tall_grass", "seagrass", "warped_stem"})
+        blocks.emplace("minecraft:" + std::string(name), colors.lookup("minecraft:stone"));
+    colors.replaceOverrides(std::move(blocks));
+    const auto keys = colors.blockKeys();
+    std::set<std::uint32_t> distinctKeys;
+    std::set<std::string> distinctNames;
+    for (const auto& [name, key] : keys) {
+        distinctKeys.insert(key);
+        distinctNames.insert(name);
+    }
+    check(distinctKeys.size() == keys.size() && distinctNames.size() == keys.size() && !distinctKeys.contains(0),
+          "Arke gets one name per nonzero block key");
+    const auto named = [&](std::string_view material, std::uint8_t shape) {
+        const auto key = colors.blockKey(material, shape);
+        const auto it = std::ranges::find_if(keys, [&](const auto& entry) { return entry.second == key; });
+        return it == keys.end() ? std::string() : it->first;
+    };
+    check(named("minecraft:redstone_torch", 0) == "minecraft:redstone_torch" &&
+          named("minecraft:unlit_redstone_torch", 0) == "minecraft:unlit_redstone_torch" &&
+          named("minecraft:campfire", kCampfireShape) == "minecraft:campfire[extinguished=0]" &&
+          named("minecraft:campfire", kExtinguishedCampfireShape) == "minecraft:campfire[extinguished=1]",
+          "Arke tells lit and unlit blocks apart");
+    check(named("minecraft:tall_grass", 0xc0) == "minecraft:tall_grass[upper_block_bit=0]" &&
+          named("minecraft:tall_grass", 0xc1) == "minecraft:tall_grass[upper_block_bit=1]" &&
+          named("minecraft:seagrass", kLowerSeagrassShape) == "minecraft:seagrass[sea_grass_type=double_bot]" &&
+          named("minecraft:seagrass", kUpperSeagrassShape) == "minecraft:seagrass[sea_grass_type=double_top]",
+          "Arke tells both plant halves apart");
+    check(named("minecraft:warped_stem", 0) == "minecraft:warped_stem[pillar_axis=y]" &&
+          named("minecraft:warped_stem", 0xe1) == "minecraft:warped_stem[pillar_axis=x]" &&
+          named("minecraft:warped_stem", 0xe2) == "minecraft:warped_stem[pillar_axis=z]", "Arke tells all pillar axes apart");
+    check(named("minecraft:water", 0) == "minecraft:water" && colors.blockKey("minecraft:unlisted_solid", 0) == 0,
+          "Water has a key of its own and unknown blocks have none");
+    QuadStyleTable keyedStyles;
+    const auto tallGrass = keyedStyles.intern("minecraft:tall_grass", "minecraft:plains", 0xc1, colors);
+    check(keyedStyles.entries()[tallGrass].blockKey == colors.blockKey("minecraft:tall_grass", 0xc1), "Styles carry their block key");
 }
 
 void testIngest() {

@@ -18,6 +18,7 @@ struct GpuQuadStyle {
     float4 topColor;
     float3 sideColor;
     uint textureTintRgb;
+    uint blockKey;
 };
 
 cbuffer DrawNodeConstants : register(b0) {
@@ -68,6 +69,7 @@ struct VSOutput {
     float ao : TEXCOORD6;
     float viewDepth : TEXCOORD7;
     float3 worldPhase : TEXCOORD8;
+    nointerpolation uint blockKey : TEXCOORD9;
     float4 color : COLOR;
 };
 
@@ -217,6 +219,7 @@ VSOutput VSMain(uint vertexId : SV_VertexID) {
     // is free, including for models whose tint word is occupied by packed UVs.
     uint materialId = (model ? style.faceTextures[4] : style.textureTintRgb) >> 24u;
     output.styleFlags = styleFlags | (materialId << 24u);
+    output.blockKey = style.blockKey;
     output.ao = (styleFlags & 1u) != 0u ? float((hi >> 20u) & 255u) : float(cornerAo) / 3.0;
     if (plant) output.ao = aux == 0u && !head ? 0.4 * (1.0 - cv) : 0.0;
     output.viewDepth = abs(output.position.w);
@@ -650,8 +653,6 @@ float4 PSShaderpackCutout(VSOutput input, bool front : SV_IsFrontFace) : SV_Targ
     return packShaderpackSurface(input, true, true);
 }
 
-static const uint kArkeWaterKey = 256u;
-
 struct ArkeOutput {
     uint4 surface : SV_Target0;
     float depth : SV_Target1;
@@ -722,10 +723,9 @@ ArkeOutput arkeSurface(VSOutput input, bool isCutout, bool alphaPass) {
     float3 n = normalize(input.normal);
     uint2 uvBits = uint2(round(frac(quadSurfaceUV(input)) * 65535.0));
     uint2 light = uint2(round(saturate(input.light) * 15.0));
-    uint key = water ? kArkeWaterKey : (input.styleFlags >> 24u);
     ArkeOutput output;
     output.surface = uint4(arkeColor(sampled), arkeColor(tint),
-        key | (arkeFace(n) << 16u) | (light.y << 20u) | (light.x << 24u),
+        (input.blockKey & 65535u) | (arkeFace(n) << 16u) | (light.y << 20u) | (light.x << 24u),
         uvBits.x | (uvBits.y << 16u));
     output.depth = 1.0 - input.position.z;
     return output;
