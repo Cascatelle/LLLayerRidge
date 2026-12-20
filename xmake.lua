@@ -97,6 +97,8 @@ rule("hlsl_dxc")
             {source = "v2_quad_render", stage = "ps", entry = "PSShaderpackEdge", name = "v2_quad_shaderpack_edge_ps"},
             {source = "v2_quad_render", stage = "ps", entry = "PSShaderpackCutout", name = "v2_quad_shaderpack_cutout_ps"},
             {source = "v2_quad_render", stage = "ps", entry = "PSShaderpackWater", name = "v2_quad_shaderpack_water_ps"},
+            {source = "v2_quad_render", stage = "vs", entry = "VSArke", name = "v2_quad_arke_vs"},
+            {source = "v2_quad_render", stage = "vs", entry = "VSArkeRadial", name = "v2_quad_arke_radial_vs"},
             {source = "v2_quad_render", stage = "ps", entry = "PSArkeOpaque", name = "v2_quad_arke_opaque_ps"},
             {source = "v2_quad_render", stage = "ps", entry = "PSArkeCutout", name = "v2_quad_arke_cutout_ps"},
             {source = "v2_quad_render", stage = "ps", entry = "PSArkeEdge", name = "v2_quad_arke_edge_ps"},

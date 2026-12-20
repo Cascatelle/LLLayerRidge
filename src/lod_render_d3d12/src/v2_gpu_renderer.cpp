@@ -14,6 +14,8 @@
 #include "v2_quad_arke_cutout_ps.hpp"
 #include "v2_quad_arke_edge_ps.hpp"
 #include "v2_quad_arke_opaque_ps.hpp"
+#include "v2_quad_arke_radial_vs.hpp"
+#include "v2_quad_arke_vs.hpp"
 #include "v2_arke_occlusion_vs.hpp"
 #include "v2_arke_occlusion_ps.hpp"
 #include "v2_quad_cutout_ps.hpp"
@@ -874,7 +876,8 @@ struct V2GpuRenderer::Impl {
 
         D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
         desc.pRootSignature = drawRoot.Get();
-        desc.VS = {horizon_v2_quad_vs, sizeof(horizon_v2_quad_vs)};
+        desc.VS = kind == 0 ? D3D12_SHADER_BYTECODE{horizon_v2_quad_arke_vs, sizeof(horizon_v2_quad_arke_vs)}
+                            : D3D12_SHADER_BYTECODE{horizon_v2_quad_arke_radial_vs, sizeof(horizon_v2_quad_arke_radial_vs)};
         if (kind == 0) {
             desc.PS = {horizon_v2_quad_arke_opaque_ps, sizeof(horizon_v2_quad_arke_opaque_ps)};
         } else if (kind == 1) {
