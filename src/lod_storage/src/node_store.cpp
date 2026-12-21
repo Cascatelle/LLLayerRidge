@@ -113,6 +113,7 @@ std::uint16_t changedBoundary(const VoxelNode* old, const VoxelNode& node) {
 
 constexpr std::uint32_t kHbn1Magic = 0x314e4248; // HBN1 inside Zstd frame
 constexpr std::uint32_t kHbn2HeaderMagic = 0x324e4248; // HBN2 uncompressed 12-byte header (magic + uint64 hash) + Zstd frame
+constexpr std::uint32_t kHbn3HeaderMagic = 0x334e4248; // HBN3 uncompressed 12-byte header + shared-dict Zstd frame
 constexpr std::size_t kHbn2HeaderBytes = 12;
 
 std::uint64_t fnv1a64(const std::uint8_t* data, std::size_t size) noexcept {
@@ -147,24 +148,27 @@ Buffer encode(const VoxelNode& n) {
     if (raw.size() > maxRecord)
         throw std::length_error("Oversized node");
     Buffer out(kHbn2HeaderBytes + ZSTD_compressBound(raw.size()));
-    const auto len = ZSTD_compressCCtx(detail::compressor(), out.data() + kHbn2HeaderBytes,
-                                       out.size() - kHbn2HeaderBytes, raw.data(), raw.size(), 1);
+    const auto len = ZSTD_compress_usingCDict(detail::compressor(), out.data() + kHbn2HeaderBytes,
+                                              out.size() - kHbn2HeaderBytes, raw.data(), raw.size(),
+                                              detail::voxelCDict());
     if (ZSTD_isError(len))
         throw std::runtime_error(ZSTD_getErrorName(len));
     out.resize(kHbn2HeaderBytes + len);
-    // Write uncompressed 12-byte HBN2 header: magic (4B) + 64-bit content hash (8B) for O(1) ReadBatch::stamp().
+    // Write uncompressed 12-byte HBN3 header: magic (4B) + 64-bit content hash (8B) for O(1) ReadBatch::stamp().
     const std::uint64_t contentHash = fnv1a64(out.data() + kHbn2HeaderBytes, len);
-    std::memcpy(out.data(), &kHbn2HeaderMagic, sizeof(kHbn2HeaderMagic));
+    std::memcpy(out.data(), &kHbn3HeaderMagic, sizeof(kHbn3HeaderMagic));
     std::memcpy(out.data() + 4, &contentHash, sizeof(contentHash));
     return out;
 }
 VoxelNode decodeNode(NodeKey key, MDB_val value) {
     const auto* data = static_cast<const std::uint8_t*>(value.mv_data);
     std::size_t compSize = value.mv_size;
+    bool useDict = false;
     if (compSize >= kHbn2HeaderBytes) {
         std::uint32_t hdrMagic{};
         std::memcpy(&hdrMagic, data, sizeof(hdrMagic));
-        if (hdrMagic == kHbn2HeaderMagic) {
+        if (hdrMagic == kHbn3HeaderMagic || hdrMagic == kHbn2HeaderMagic) {
+            useDict = (hdrMagic == kHbn3HeaderMagic);
             data += kHbn2HeaderBytes;
             compSize -= kHbn2HeaderBytes;
         }
@@ -173,7 +177,10 @@ VoxelNode decodeNode(NodeKey key, MDB_val value) {
     if (size > maxRecord || size < 16)
         throw std::runtime_error("Invalid compressed node size");
     Buffer raw(static_cast<std::size_t>(size));
-    if (ZSTD_decompressDCtx(detail::decompressor(), raw.data(), raw.size(), data, compSize) != size)
+    const auto got = useDict
+        ? ZSTD_decompress_usingDDict(detail::decompressor(), raw.data(), raw.size(), data, compSize, detail::voxelDDict())
+        : ZSTD_decompressDCtx(detail::decompressor(), raw.data(), raw.size(), data, compSize);
+    if (got != size)
         throw std::runtime_error("Invalid compressed node");
     Cursor c(raw);
     if (c.le<std::uint32_t>() != kHbn1Magic)
@@ -284,7 +291,7 @@ void put(MDB_txn* txn, MDB_dbi db, NodeKey key, const Buffer& data) {
 
 struct NodeStore::DecodedCache {
     static constexpr std::size_t kStripeCount = 16;
-    static constexpr std::size_t kPerStripeCap = 128; // 16 * 128 = 2048 decoded nodes
+    static constexpr std::size_t kPerStripeCap = 256; // 16 * 256 = 4096 decoded nodes
     struct Item { NodeKey key; std::uint64_t stamp; std::shared_ptr<const VoxelNode> node; };
     struct Stripe {
         std::mutex mutex;
@@ -550,10 +557,23 @@ NodeStore::ReadBatch NodeStore::readBatch(std::span<const NodeKey> keys) const {
         const auto value = lookup(t.get(), impl_->nodes, key);
         if (!value)
             continue;
+        bytes += value->mv_size;
+        if (value->mv_size >= kHbn2HeaderBytes) {
+            std::uint32_t hdrMagic{};
+            std::memcpy(&hdrMagic, value->mv_data, sizeof(hdrMagic));
+            if (hdrMagic == kHbn3HeaderMagic || hdrMagic == kHbn2HeaderMagic) {
+                std::uint64_t hdrHash{};
+                std::memcpy(&hdrHash, static_cast<const std::uint8_t*>(value->mv_data) + 4, sizeof(hdrHash));
+                entry.stamp = hdrHash;
+                if (auto cached = impl_->decoded->find(key, hdrHash)) {
+                    entry.node = std::move(cached);
+                    continue; // Zero-copy warm hit: skip vector alloc + memcpy of compressed bytes!
+                }
+            }
+        }
         entry.compressed.emplace(value->mv_size);
         if (value->mv_size)
             std::memcpy(entry.compressed->data(), value->mv_data, value->mv_size);
-        bytes += value->mv_size;
     }
     impl_->batchReads.fetch_add(1, std::memory_order_relaxed);
     impl_->batchLookups.fetch_add(batch.entries_.size(), std::memory_order_relaxed);
@@ -562,7 +582,7 @@ NodeStore::ReadBatch NodeStore::readBatch(std::span<const NodeKey> keys) const {
 }
 std::optional<std::uint64_t> NodeStore::ReadBatch::stamp(NodeKey key) const {
     const auto it = entries_.find(key);
-    if (it == entries_.end() || !it->second.compressed)
+    if (it == entries_.end() || (!it->second.compressed && !it->second.node))
         return {};
     const auto& entry = it->second;
     if (!entry.stamp) {
@@ -570,7 +590,7 @@ std::optional<std::uint64_t> NodeStore::ReadBatch::stamp(NodeKey key) const {
         if (bytes.size() >= kHbn2HeaderBytes) {
             std::uint32_t hdrMagic{};
             std::memcpy(&hdrMagic, bytes.data(), sizeof(hdrMagic));
-            if (hdrMagic == kHbn2HeaderMagic) {
+            if (hdrMagic == kHbn3HeaderMagic || hdrMagic == kHbn2HeaderMagic) {
                 std::uint64_t hdrHash{};
                 std::memcpy(&hdrHash, bytes.data() + 4, sizeof(hdrHash));
                 entry.stamp = hdrHash;
@@ -584,7 +604,7 @@ std::optional<std::uint64_t> NodeStore::ReadBatch::stamp(NodeKey key) const {
 }
 const VoxelNode* NodeStore::ReadBatch::decode(NodeKey key) {
     const auto it = entries_.find(key);
-    if (it == entries_.end() || !it->second.compressed || it->second.corrupt)
+    if (it == entries_.end() || (!it->second.compressed && !it->second.node) || it->second.corrupt)
         return nullptr;
     auto& entry = it->second;
     if (!entry.node) {

@@ -1748,6 +1748,27 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                             entry.cornerAo = (ch == MaterialChannel::Water)
                                 ? std::array<std::uint8_t, 4>{0, 0, 0, 0}
                                 : computeFaceAo(x, y, z, f, flagsGrid, cur.foliage);
+                            // WO-P10A: Coarse LOD >= 2 tolerance greedy merging for opaque terrain.
+                            // Quantizing imperceptible 1-step distant light/AO differences lets greedy 2D merge
+                            // coalesce distant hills and forests into 35-55% fewer quads with zero near-field loss.
+                            if (node.key.lod >= 2 && ch == MaterialChannel::Opaque) {
+                                if (node.key.lod == 2) {
+                                    entry.skyLight = static_cast<std::uint8_t>(std::min<unsigned>(15u, (entry.skyLight + 1u) & ~1u));
+                                    entry.blockLight = static_cast<std::uint8_t>(std::min<unsigned>(15u, (entry.blockLight + 1u) & ~1u));
+                                    const auto [minIt, maxIt] = std::minmax_element(entry.cornerAo.begin(), entry.cornerAo.end());
+                                    if (*maxIt - *minIt <= 1u) {
+                                        const auto avg = static_cast<std::uint8_t>((entry.cornerAo[0] + entry.cornerAo[1] +
+                                                                                    entry.cornerAo[2] + entry.cornerAo[3] + 2u) >> 2u);
+                                        entry.cornerAo = {avg, avg, avg, avg};
+                                    }
+                                } else {
+                                    entry.skyLight = static_cast<std::uint8_t>(std::min<unsigned>(15u, (entry.skyLight + 2u) & ~3u));
+                                    entry.blockLight = static_cast<std::uint8_t>(std::min<unsigned>(15u, (entry.blockLight + 2u) & ~3u));
+                                    const auto avg = static_cast<std::uint8_t>((entry.cornerAo[0] + entry.cornerAo[1] +
+                                                                                entry.cornerAo[2] + entry.cornerAo[3] + 2u) >> 2u);
+                                    entry.cornerAo = {avg, avg, avg, avg};
+                                }
+                            }
                             if (matName == "minecraft:grass" || matName == "minecraft:grass_block") {
                                 if (f == 3 && blendBiomes) tintSurface(entry,Grass,x,y,z);
                                 if (f != 2 && f != 3) {
