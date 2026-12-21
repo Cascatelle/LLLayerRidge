@@ -549,10 +549,14 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
             std::array{Choice{"防掉帧","Smooth"}, Choice{"均衡","Balanced"}, Choice{"加载优先","Fast"}},
             [](auto& f) { return unsigned(f.draft.quality.uploadBudgetMode); },
             [](auto& f, auto i) { f.draft.quality.uploadBudgetMode = render::v2::UploadBudgetMode(i); }, true);
+        constexpr std::array<unsigned, 6> workerChoices{1, 2, 3, 4, 6, 8};
         choice(lod, "workers", {"建网格线程（重进世界生效）", "Mesh workers (re-enter world)"},
-            std::array{Choice{"1","1"}, Choice{"2","2"}, Choice{"3","3"}, Choice{"4","4"}},
-            [](auto& f) { return f.draft.meshWorkers - 1; },
-            [](auto& f, auto i) { f.draft.meshWorkers = unsigned(i + 1); });
+            std::array{Choice{"1","1"}, Choice{"2","2"}, Choice{"3","3"}, Choice{"4","4"}, Choice{"6","6"}, Choice{"8","8"}},
+            [workerChoices](auto& f) -> std::size_t {
+                const auto it = std::ranges::find(workerChoices, f.draft.meshWorkers);
+                return it != workerChoices.end() ? static_cast<std::size_t>(it - workerChoices.begin()) : 1u;
+            },
+            [workerChoices](auto& f, auto i) { f.draft.meshWorkers = workerChoices[i]; });
         choice(quality, "fog", {"雾气范围", "Fog range"},
             std::array{Choice{"近","Near"}, Choice{"标准","Standard"}, Choice{"远","Far"}, Choice{"极远","Very far"}},
             [indexOf](auto& f) { return indexOf(fogLevels, ThresholdPair{f.draft.fogStart, f.draft.fogEnd}); },

@@ -527,7 +527,7 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         for (const auto& [key, _] : resident_) {
             if (key.lod < kMaxNodeLod) victimCache_.push_back(view.rank(key));
         }
-        constexpr std::size_t kVictimWindow = 512;
+        constexpr std::size_t kVictimWindow = 1024;
         if (victimCache_.size() > kVictimWindow) {
             // Move the worst kVictimWindow candidates to the prefix in O(N), then sort them
             // so back() is always the worst victim (matching full sort order).
@@ -544,8 +544,15 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
     };
 
     // A lower live budget or node-count cap must also retire idle fine pages. Keep roots and cap queue work per tick.
+    // For large resident sets (>= 1024 nodes), trim a 3% headroom band to prevent thrashing every tick.
     if (overLimit() && !deliveryBlocked) {
-        for (unsigned i = 0; i < 24 && overLimit(); ++i) {
+        const bool largeSet = resident_.size() >= 1024 && maxNodes >= 1024;
+        const std::size_t targetNodes = largeSet ? (maxNodes - maxNodes / 32) : maxNodes;
+        const std::size_t targetBytes = largeSet ? (config_.nodeStreamBudgetBytes - config_.nodeStreamBudgetBytes / 32)
+                                                 : config_.nodeStreamBudgetBytes;
+        const auto needsTrim = [&] { return bytes_ > targetBytes || resident_.size() > targetNodes; };
+        const unsigned trimCap = largeSet ? 64u : 24u;
+        for (unsigned i = 0; i < trimCap && needsTrim(); ++i) {
             ensureVictims();
             if (victimCache_.empty()) break;
             const auto victim = victimCache_.back().key;

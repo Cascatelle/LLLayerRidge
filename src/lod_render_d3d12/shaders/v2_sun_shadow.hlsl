@@ -34,7 +34,7 @@ float viewSpaceZ(float2 ndc, float depth, float4x4 inverseProjection) {
     return view.w == 0.0 ? 3.402823e38 : abs(view.z / view.w);
 }
 
-float computeSunOcclusion(float3 receiver, int2 pixel, float2 fullSizeF) {
+float computeSunOcclusion(float3 receiver, int2 pixel, float2 fullSizeF, float dist) {
     float4 clip = mul(float4(receiver, 1.0), lodProjection);
     float footprint = max(0.05, 2.0 * abs(clip.w) * max(
         rcp(fullSizeF.x * abs(lodProjection[0][0])), rcp(fullSizeF.y * abs(lodProjection[1][1]))));
@@ -48,9 +48,10 @@ float computeSunOcclusion(float3 receiver, int2 pixel, float2 fullSizeF) {
         float noise = frac(52.9829189 * frac(dot(float2(pixel), float2(0.06711056, 0.00583715))));
         reach *= lerp(0.7, 1.3, noise);
     }
+    uint maxSteps = dist > 1400.0 ? min(shadowSteps, 6u) : (dist > 850.0 ? min(shadowSteps, 10u) : shadowSteps);
     float strongest = 0.0, supported = 0.0;
     int2 lastHit = pixel;
-    [loop] for (uint i = 0; i < shadowSteps; ++i) {
+    [loop] for (uint i = 0; i < maxSteps; ++i) {
         float4 probe = clip + reach * direction;
         if (probe.w <= 0.0 || probe.z <= 0.0 || probe.z >= probe.w) break;
         float3 ndc = probe.xyz / probe.w;
@@ -107,10 +108,18 @@ void CSHalfSunShadow(uint3 tid : SV_DispatchThreadID) {
     float2 ndc = (float2(pixel) + 0.5) / fullSizeF * float2(2.0, -2.0) + float2(-1.0, 1.0);
     float4 view = mul(float4(ndc, depth, 1.0), inverseLodProjection);
     float3 viewPosition = view.xyz / view.w;
-    float fog = terrainFogRange(length(viewPosition), fogColorStart.w, fogEnd, terrainRadius > 0.0);
+    float dist = length(viewPosition);
+    bool ultra = (shadowFlags & 1u) != 0u;
+    float maxShadowDist = ultra ? 2600.0 : 1800.0;
+    if (dist >= maxShadowDist) {
+        outShadowHalf[tid.xy] = 0.0;
+        return;
+    }
+    float fog = terrainFogRange(dist, fogColorStart.w, fogEnd, terrainRadius > 0.0);
     if (fog >= 1.0) {
         outShadowHalf[tid.xy] = 0.0;
         return;
     }
-    outShadowHalf[tid.xy] = saturate(computeSunOcclusion(viewPosition, pixel, fullSizeF));
+    float distFade = saturate((maxShadowDist - dist) / 350.0);
+    outShadowHalf[tid.xy] = saturate(computeSunOcclusion(viewPosition, pixel, fullSizeF, dist) * distFade);
 }

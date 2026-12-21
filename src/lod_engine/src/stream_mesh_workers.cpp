@@ -53,8 +53,9 @@ VoxelStream::MeshWorkers::MeshWorkers(std::shared_ptr<lod_storage::NodeStore> st
         cache_.emplace(std::move(path));
         fingerprint_ = colors_.meshFingerprint();
     }
-    const auto count = std::clamp(config.meshWorkers, 1u, 4u);
-    capacity_ = count * 6;
+    const auto maxHw = std::clamp(std::thread::hardware_concurrency(), 4u, 8u);
+    const auto count = std::clamp(config.meshWorkers, 1u, maxHw);
+    capacity_ = count * 10;
     for (unsigned i = 0; i < count; ++i) {
         threads_.emplace_back([this](std::stop_token stop) { run(stop); });
     }

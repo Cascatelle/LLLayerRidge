@@ -54,7 +54,7 @@ cbuffer CullConstants : register(b0) {
     uint4 limits;               // x = maxIndirectPerChannel, y = maxPageRequests, z = worldEpochLow, w = enableLodSelect
     int4 cameraBlockAndFlags;   // xyz = int3(floor(cameraPos)), w = bit0:legacyError
     float4 cameraFracAndFocal;  // xyz = float3(cameraPos - cameraBlock), w = focalLengthPx
-    float4 detailParams;        // x = blockDetailDistance
+    float4 detailParams;        // x = blockDetailDistance, y = innerNativeRelaxRadius, zw = reserved
     uint requestWindowStart;
     uint requestWindowSize;
     uint waitForFineCoverage;
@@ -111,6 +111,12 @@ void computeBoundsAndError(GpuNodeRecord node, out float3 bmin, out float3 bmax,
         float reach = detailParams.x * ((shoreline && lod <= 2u) ? 1.25 : 1.0);
         float detailErr = scale * reach;
         errPxSq = max(errPxSq, (detailErr * detailErr) / max(1.0, distanceSq));
+    }
+    if (detailParams.y > 0.0 && lod <= 1u) {
+        float2 farXZ = max(abs(bmin.xz), abs(bmax.xz));
+        if (dot(farXZ, farXZ) < detailParams.y * detailParams.y) {
+            errPxSq *= 0.25;
+        }
     }
 }
 
@@ -274,6 +280,12 @@ uint selectNode(uint slot, GpuNodeRecord node, out float3 bmin, out float3 bmax,
     }
 
     if (limits.w != 0u) {
+        uint readyMask = (node.hierarchy.y >> 8u) & 255u;
+        // Fast early-out for fully subdivided interior nodes: skip the 9-hop ancestor VRAM walk.
+        if (childMask != 0u && selfWantsSub && (readyMask & childMask) == childMask) {
+            if (watched) InterlockedOr(cullStats[0].watchedFlags, 4u << 2u);
+            return kLod;
+        }
         bool coveredByAncestor = false;
         uint ancSlot = node.hierarchy.z;
         uint ownOctant = (node.hierarchy.y >> 16u) & 255u;
@@ -309,13 +321,8 @@ uint selectNode(uint slot, GpuNodeRecord node, out float3 bmin, out float3 bmax,
             ancSlot = anc.hierarchy.z;
         }
 
-        uint readyMask = (node.hierarchy.y >> 8u) & 255u;
         if (childMask != 0u && selfWantsSub) {
             yieldedOctants = (flags & 64u) != 0u ? (readyMask & childMask) : 0u;
-            if ((readyMask & childMask) == childMask) {
-                if (watched) InterlockedOr(cullStats[0].watchedFlags, 4u << 2u);
-                return kLod;
-            }
             const uint windowOffset = slot >= requestWindowStart ? slot - requestWindowStart
                 : configFlags.x - requestWindowStart + slot;
             const bool mayRequest = !coveredByAncestor || (flags & 16u) == 0u;

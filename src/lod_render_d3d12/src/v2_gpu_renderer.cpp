@@ -484,7 +484,7 @@ struct RecordInputs {
 
 // A menu change can withdraw an opaque parent even when the camera is stationary.
 struct HistoryCut {
-    float terrainRadius, maxRadius, subdivide, coarsen, detailDistance;
+    float terrainRadius, maxRadius, subdivide, coarsen, detailDistance, innerNativeRelax;
     bool waitForFineCoverage, projectedError;
     bool operator==(const HistoryCut&) const = default;
 };
@@ -2746,9 +2746,18 @@ struct V2GpuRenderer::Impl {
             view.cameraPosDouble[1] - prevCameraPos[1], view.cameraPosDouble[2] - prevCameraPos[2]));
         const float fDot = view.view[2]*prevView[2] + view.view[6]*prevView[6] + view.view[10]*prevView[10];
         const bool continuous = !view.hostPresent || (prevPresent && *view.hostPresent == *prevPresent + 1);
+        const bool scopedView = std::abs(view.proj[5]) > kScopedProjectionScale;
+        static constexpr std::array<float, 5> kPerfErrorScales{1.0F, 1.35F, 1.85F, 2.6F, 3.6F};
+        const float perfErrorScale = scopedView ? 1.0F : kPerfErrorScales[std::min<std::size_t>(perfTier, kPerfErrorScales.size() - 1)];
+        const float effErrorScale = std::max(budgetInfo.errorScale, perfErrorScale);
+        const float effBlockDetail = (effErrorScale > 1.01F && options.blockDetailDistance > 0.0F)
+            ? (options.blockDetailDistance / std::sqrt(effErrorScale)) : options.blockDetailDistance;
+        const float nativeDist = std::max(view.classicFogDistance, view.shadedFogDistance);
+        const float innerNativeRelaxRadius = (!scopedView && options.enableLodSelection && nativeDist >= 256.0F)
+            ? std::min(nativeDist * 0.55F, nativeDist - 96.0F) : 0.0F;
         const HistoryCut currentCut{view.terrainRadius, options.maxRadiusBlocks,
-            options.subdividePxSq * budgetInfo.errorScale, options.coarsenPxSq * budgetInfo.errorScale,
-            options.blockDetailDistance, options.waitForFineCoverage, options.debugLegacyProjectedError};
+            options.subdividePxSq * effErrorScale, options.coarsenPxSq * effErrorScale,
+            effBlockDetail, innerNativeRelaxRadius, options.waitForFineCoverage, options.debugLegacyProjectedError};
         const bool prevDepthUsable = canSaveDepth && hasPrevFrameDepth && reusableDepth && continuous &&
             prevMode == activeMode && previousCut == currentCut && prevGeneration == attachments.resourceGeneration &&
             prevPackIdentity == attachments.shaderpackIdentity && moved < 8.0f && fDot > 0.96f &&
@@ -2943,8 +2952,8 @@ struct V2GpuRenderer::Impl {
         };
         cullCb.hiZSize = {static_cast<float>(lodWidth), static_cast<float>(lodHeight), margin(0,lodWidth), margin(1,lodHeight)};
         cullCb.lodParams = {
-            options.subdividePxSq * budgetInfo.errorScale,
-            options.coarsenPxSq * budgetInfo.errorScale,
+            options.subdividePxSq * effErrorScale,
+            options.coarsenPxSq * effErrorScale,
             squareTerrainRadius ? view.terrainRadius : options.maxRadiusBlocks,
             exportingShaderpack ? (view.terrainRadius > 0 ? view.terrainRadius : options.maxRadiusBlocks) : 0.0F,
         };
@@ -2962,7 +2971,7 @@ struct V2GpuRenderer::Impl {
         };
         cullCb.cameraBlockAndFlags = {camBlock[0], camBlock[1], camBlock[2], options.debugLegacyProjectedError ? 1 : 0};
         cullCb.cameraFracAndFocal = {camFrac[0], camFrac[1], camFrac[2], focalLengthPx};
-        cullCb.detailParams = {options.blockDetailDistance, 0.0F, 0.0F, 0.0F};
+        cullCb.detailParams = {effBlockDetail, innerNativeRelaxRadius, 0.0F, 0.0F};
         const auto nodeCount = cullCb.configFlags[0];
         cullCb.focusedRequestLimit = nodeCount > kMaxPageMissRequests &&
             std::abs(view.proj[5]) > kScopedProjectionScale ? kFocusedPageMissRequests : 0;
@@ -3657,6 +3666,29 @@ struct V2GpuRenderer::Impl {
                 if (ts[3] >= ts[2]) parsed.gpuDrawMs = static_cast<double>(ts[3] - ts[2]) * toMs;
                 if (ts[4] >= ts[3]) parsed.gpuCompositeMs = static_cast<double>(ts[4] - ts[3]) * toMs;
                 if (ts[4] >= ts[0]) parsed.gpuTotalMs = static_cast<double>(ts[4] - ts[0]) * toMs;
+                // Quantized hysteresis GPU frame-time feedback: relaxes distant LOD error under
+                // sustained heavy GPU load without jittering HistoryCut/Hi-Z every frame.
+                if (parsed.gpuTotalMs > 0.0 && parsed.drawnNodes >= 64) {
+                    emaGpuMs = (emaGpuMs <= 0.0) ? parsed.gpuTotalMs : (emaGpuMs * 0.85 + parsed.gpuTotalMs * 0.15);
+                    static constexpr std::array<double, 4> kUpMs{4.5, 7.5, 11.0, 15.0};
+                    static constexpr std::array<double, 4> kDownMs{2.5, 4.5, 7.0, 10.0};
+                    if (perfTier < 4 && emaGpuMs > kUpMs[perfTier]) {
+                        perfUnderFrames = 0;
+                        if (++perfOverFrames >= 15) {
+                            ++perfTier;
+                            perfOverFrames = 0;
+                        }
+                    } else if (perfTier > 0 && emaGpuMs < kDownMs[perfTier - 1]) {
+                        perfOverFrames = 0;
+                        if (++perfUnderFrames >= 60) {
+                            --perfTier;
+                            perfUnderFrames = 0;
+                        }
+                    } else {
+                        perfOverFrames = 0;
+                        perfUnderFrames = 0;
+                    }
+                }
             }
             if (slot.retainCaptureStats && slot.epoch == worldEpoch) captureStats = parsed;
             if (slot.fence >= latestReadbackFence) {
@@ -3874,6 +3906,8 @@ struct V2GpuRenderer::Impl {
     std::chrono::steady_clock::time_point nextBudgetQuery{};
     BudgetFeedback budgetInfo{};
     VramBudgetMode budgetMode{VramBudgetMode::Auto};
+    double emaGpuMs{};
+    unsigned perfTier{}, perfOverFrames{}, perfUnderFrames{};
 
     bool hasPrevFrameDepth{};
     std::array<double, 3> prevCameraPos{};
@@ -3899,6 +3933,10 @@ void V2GpuRenderer::setWorldEpoch(std::int64_t epoch) {
         impl_->pendingRequests.clear();
         impl_->hasPrevFrameDepth = false;
         impl_->reusableDepth = false;
+        impl_->emaGpuMs = 0.0;
+        impl_->perfTier = 0;
+        impl_->perfOverFrames = 0;
+        impl_->perfUnderFrames = 0;
     }
 }
 

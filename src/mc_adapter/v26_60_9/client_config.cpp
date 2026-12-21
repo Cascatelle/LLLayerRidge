@@ -201,7 +201,7 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
     q.vramBudgetMode = readMode(json, "vramBudgetMode", q.vramBudgetMode, vramNames);
     q.uploadBudgetMode = readMode(json, "uploadBudgetMode", q.uploadBudgetMode, uploadNames);
     config.leavesMode = readMode(json, "leavesMode", config.leavesMode, leavesNames);
-    config.meshWorkers = static_cast<unsigned>(std::clamp<std::uint64_t>(readUnsigned(json, "meshWorkers", config.meshWorkers), 1, 4));
+    config.meshWorkers = static_cast<unsigned>(std::clamp<std::uint64_t>(readUnsigned(json, "meshWorkers", config.meshWorkers), 1, 8));
     config.allowLegacyComposite = json.value(json.contains("allowCompatibilityFallback")
         ? "allowCompatibilityFallback" : "allowLegacyComposite", config.allowLegacyComposite);
     config.lodHiZ = json.value("lodHiZ", config.lodHiZ);
