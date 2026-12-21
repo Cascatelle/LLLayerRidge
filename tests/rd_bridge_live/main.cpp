@@ -1573,6 +1573,26 @@ void testTexturedRidges(GpuHarness& gpu, bool benchmark) {
     options.waitForFineCoverage = !options.waitForFineCoverage;
     replay(true);
     require(renderer.lastFrameStats().hiZCulled == 0,"A change of LOD fallback policy must reject history");
+    // WO-P10B: Two-Phase Hi-Z + GPU Top-Down Hierarchy must still occlude slopes even after a fast turn (zero history)
+    // and match the unculled reference image byte-for-byte.
+    {
+        auto twoPhaseOpts = options;
+        twoPhaseOpts.debugForceHierarchicalTraversal = true;
+        twoPhaseOpts.debugForceTwoPhaseHiZ = true;
+        // Prime visibility at yaw = 0, then force a cut change so temporal history is invalidated and Two-Phase Hi-Z runs.
+        view.view = storeMatrix(XMMatrixLookToLH(XMVectorZero(), XMVectorSet(0.f, -0.08f, 1.f, 0), XMVectorSet(0, 1, 0, 0)));
+        options = twoPhaseOpts;
+        replay(true);
+        options.waitForFineCoverage = !options.waitForFineCoverage;
+        const auto tpImg = replay(true);
+        const auto tpCulled = renderer.lastFrameStats().hiZCulled;
+        const auto tpRef = replay(false);
+        const auto tpMismatch = std::inner_product(tpImg.begin(), tpImg.end(), tpRef.begin(), std::size_t{},
+                                                   std::plus<>{}, std::not_equal_to<>{});
+        std::cout << "PASS WO-P10B Two-Phase Hi-Z + Top-Down GPU Octree (culled=" << tpCulled
+                  << ", mismatchBytes=" << tpMismatch << ")\n";
+        require(tpMismatch == 0 && tpCulled > 0, "Two-Phase Hi-Z must occlude hidden slopes with zero pixel mismatch");
+    }
     gpu.checkDebugClean();
 }
 

@@ -83,6 +83,8 @@ struct V2PassOptions {
     bool waitForFineCoverage{};
     bool traceSelectedKeys{};
     bool retainCaptureStats{};
+    bool debugForceHierarchicalTraversal{};
+    bool debugForceTwoPhaseHiZ{};
     std::optional<std::array<std::int32_t, 5>> watchedNode;
     QualityOptions quality{};
 };

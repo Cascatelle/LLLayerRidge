@@ -76,6 +76,8 @@ StructuredBuffer<GpuNodeRecord> nodes : register(t0);
 Texture2D<float> hiZPyramid : register(t1);
 StructuredBuffer<uint4> rangeStarts : register(t2);
 StructuredBuffer<uint> prevHysteresis : register(t3);
+StructuredBuffer<uint> candidateSlots : register(t4);
+ByteAddressBuffer candidateCount : register(t5);
 
 RWStructuredBuffer<DrawIndexedArgs> argsOpaque : register(u0);
 RWStructuredBuffer<DrawIndexedArgs> argsCutout : register(u1);
@@ -148,7 +150,7 @@ bool wantsSubdivide(GpuNodeRecord node, uint slot, float errPxSq, out bool outNe
     uint readyMask = (node.hierarchy.y >> 8u) & 255u;
     bool coveredSubtree = (readyMask & childMask) == childMask;
     bool noFallback = (node.hierarchy.x & 16u) != 0u;
-    bool wasSubdivided = prevHysteresis[slot] != 0u;
+    bool wasSubdivided = (prevHysteresis[slot] & 1u) != 0u;
     float threshold = wasSubdivided ? lodParams.y : lodParams.x;
     bool wanted = noFallback || (errPxSq > threshold);
     outNextSubdivided = (limits.w != 0u) && wanted && coveredSubtree;
@@ -233,13 +235,14 @@ uint reserveDraws(uint counter, uint localCount) {
 
 static const uint kSkip = 0u, kFrustum = 1u, kLod = 2u, kHiZ = 3u, kMeshless = 4u, kDraw = 5u;
 
-uint selectNode(uint slot, GpuNodeRecord node, out float3 bmin, out float3 bmax, out float errPxSq,
-                out uint yieldedOctants, out uint missing) {
+uint selectNode(uint slot, GpuNodeRecord node, bool skipHiZ, out float3 bmin, out float3 bmax, out float errPxSq,
+                out uint yieldedOctants, out uint missing, out bool outNextSub) {
     bmin = 0.0;
     bmax = 0.0;
     errPxSq = 0.0;
     yieldedOctants = 0u;
     missing = 0u;
+    outNextSub = false;
     uint flags = node.hierarchy.x;
     if ((flags & 1u) == 0u) {
         nextHysteresis[slot] = 0u;
@@ -259,6 +262,7 @@ uint selectNode(uint slot, GpuNodeRecord node, out float3 bmin, out float3 bmax,
     computeBoundsAndError(node, bmin, bmax, scale, errPxSq);
     bool nextSub = false;
     const bool selfWantsSub = wantsSubdivide(node, slot, errPxSq, nextSub);
+    outNextSub = nextSub;
     nextHysteresis[slot] = nextSub ? 1u : 0u;
 
     float2 clampedXZ = clamp(float2(0.0, 0.0), bmin.xz, bmax.xz);
@@ -277,7 +281,7 @@ uint selectNode(uint slot, GpuNodeRecord node, out float3 bmin, out float3 bmax,
 
     uint childMask = node.hierarchy.y & 255u;
     // Fast early-out for Hi-Z occluded leaves (LOD 0 has childMask == 0): skip the 9-hop ancestor walk.
-    if (inView && childMask == 0u && hiZOccluded(bmin, bmax)) {
+    if (!skipHiZ && inView && childMask == 0u && hiZOccluded(bmin, bmax)) {
         if (watched) InterlockedOr(cullStats[0].watchedFlags, 8u << 2u);
         return kHiZ;
     }
@@ -362,7 +366,7 @@ uint selectNode(uint slot, GpuNodeRecord node, out float3 bmin, out float3 bmax,
         return kFrustum;
     }
 
-    if (childMask != 0u && hiZOccluded(bmin, bmax)) {
+    if (!skipHiZ && childMask != 0u && hiZOccluded(bmin, bmax)) {
         if (watched) InterlockedOr(cullStats[0].watchedFlags, 8u << 2u);
         return kHiZ;
     }
@@ -595,15 +599,22 @@ uint emitOrCountSpans(bool emit, uint ch, uint slot, GpuNodeRecord node, uint ra
 
 [numthreads(64,1,1)]
 void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
-    uint slot = tid.x;
+    uint limit = (cameraBlockAndFlags.w & 8) != 0 ? candidateCount.Load(8u) : configFlags.x;
+    if (tid.x >= limit) return;
+    uint slot = (cameraBlockAndFlags.w & 8) != 0 ? candidateSlots[tid.x] : tid.x;
     if (slot >= configFlags.x) return;
+
+    const bool phase2SkipOpaque = ((cameraBlockAndFlags.w & 4) != 0) && ((prevHysteresis[slot] & 2u) != 0u);
     GpuNodeRecord node = nodes[slot];
     float3 bmin, bmax;
     float errPxSq;
     uint yieldedOctants, missing;
-    uint result = selectNode(slot, node, bmin, bmax, errPxSq, yieldedOctants, missing);
+    bool nextSub = false;
+    uint result = selectNode(slot, node, phase2SkipOpaque, bmin, bmax, errPxSq, yieldedOctants, missing, nextSub);
     countSelection(slot, errPxSq, result, missing);
     if (result != kDraw) return;
+
+    nextHysteresis[slot] = (nextSub ? 1u : 0u) | (node.channelCounts.x > 0u ? 2u : 0u);
     countDrawn(node);
     uint lod = uint(node.originBlockAndLod.w);
     [loop] for (uint level = 0; level < 10; ++level) {
@@ -616,7 +627,8 @@ void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
     uint4 spans = 0u;
     uint dummyCursor = 0u, dummyQuads = 0u;
     [unroll] for (uint ch = 0; ch < 4u; ++ch) {
-        spans[ch] = emitOrCountSpans(false, ch, slot, node, range, visibleFaceMask, yieldedOctants, dummyCursor, dummyQuads);
+        spans[ch] = (ch == 0u && phase2SkipOpaque) ? 0u
+            : emitOrCountSpans(false, ch, slot, node, range, visibleFaceMask, yieldedOctants, dummyCursor, dummyQuads);
     }
 
     uint4 cursor = 0u;
@@ -636,8 +648,52 @@ void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
         submitted[ch] = c - before;
         quads[ch] = q;
     }
-    [loop] for (uint ch = 0; ch < 4; ++ch) {
+    [loop] for (uint ch = 0u; ch < 4u; ++ch) {
         WAVE_ADD(indirectDraws[ch], submitted[ch]);
         WAVE_ADD(drawnQuads[ch], quads[ch]);
     }
+}
+
+[numthreads(64,1,1)]
+void CSSelectPhase1(uint3 tid : SV_DispatchThreadID) {
+    uint limit = (cameraBlockAndFlags.w & 8) != 0 ? candidateCount.Load(8u) : configFlags.x;
+    if (tid.x >= limit) return;
+    uint slot = (cameraBlockAndFlags.w & 8) != 0 ? candidateSlots[tid.x] : tid.x;
+    if (slot >= configFlags.x) return;
+    if ((prevHysteresis[slot] & 2u) == 0u) return;
+
+    GpuNodeRecord node = nodes[slot];
+    if (node.channelCounts.x == 0u) return;
+    float3 bmin, bmax;
+    float errPxSq;
+    uint yieldedOctants = 0u;
+    bool nextSub = false;
+    uint flags = node.hierarchy.x;
+    if ((flags & 1u) == 0u || (flags & 2u) != 0u) return;
+    float scale = 1.0;
+    computeBoundsAndError(node, bmin, bmax, scale, errPxSq);
+    if (!insideCullRadius(clamp(float2(0.0, 0.0), bmin.xz, bmax.xz)) || !aabbInFrustum(bmin, bmax)) return;
+    const bool selfWantsSub = wantsSubdivide(node, slot, errPxSq, nextSub);
+    uint childMask = node.hierarchy.y & 255u;
+    uint readyMask = (node.hierarchy.y >> 8u) & 255u;
+    if (limits.w != 0u && childMask != 0u && selfWantsSub) {
+        if ((readyMask & childMask) == childMask || waitForFineCoverage != 0u) return;
+        yieldedOctants = (flags & 64u) != 0u ? (readyMask & childMask) : 0u;
+    }
+
+    uint range = opaqueRange(bmin, bmax);
+    uint visibleFaceMask = computeVisibleFaceMask(bmin, bmax);
+    uint dummyCursor = 0u, dummyQuads = 0u;
+    uint span0 = emitOrCountSpans(false, 0u, slot, node, range, visibleFaceMask, yieldedOctants, dummyCursor, dummyQuads);
+    uint cursor0 = 0u;
+    [loop] for (uint bin = 0u; bin < 5u; ++bin) {
+        uint offset = reserveDraws(bin ? bin + 3u : 0u, bin == range ? span0 : 0u);
+        if (bin == range) cursor0 = offset;
+    }
+    if (span0 == 0u) return;
+    uint q0 = 0u;
+    uint c0 = cursor0;
+    emitOrCountSpans(true, 0u, slot, node, range, visibleFaceMask, yieldedOctants, c0, q0);
+    WAVE_ADD(indirectDraws[0], c0 - cursor0);
+    WAVE_ADD(drawnQuads[0], q0);
 }
