@@ -23,6 +23,7 @@
 #include "v2_quad_shaderpack_water_ps.hpp"
 #include "v2_quad_translucent_ps.hpp"
 #include "v2_quad_vs.hpp"
+#include "v2_quad_ms.hpp"
 #include "v2_quad_water_ps.hpp"
 #include "v2_select_cull_cs.hpp"
 #include "v2_select_phase1_cs.hpp"
@@ -766,6 +767,32 @@ struct V2GpuRenderer::Impl {
             check(device->CreateCommandSignature(&csDesc, nullptr, IID_PPV_ARGS(commandSig.GetAddressOf())),
                   "CreateCommandSignature");
 
+            // WO-P10C: Optional SM 6.5 Mesh Shader Root Signature, 20-byte Indirect Command Signature & PSOs
+            // (active automatically on RTX 20/30/40/50+, RDNA2+, Arc; older GPUs/WARP keep DrawIndexed fallback).
+            D3D12_FEATURE_DATA_D3D12_OPTIONS7 opts7{};
+            if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(device2.GetAddressOf()))) &&
+                SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &opts7, sizeof(opts7))) &&
+                opts7.MeshShaderTier >= D3D12_MESH_SHADER_TIER_1) {
+                auto meshParams = params;
+                meshParams[0].Constants = {2, 0, 4}; // b2: channelIndex, metaBaseOffset, meshDrawId, meshQuadCount
+                meshParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+                meshDrawRoot = makeRootSig(device, {static_cast<UINT>(meshParams.size()), meshParams.data(),
+                    static_cast<UINT>(samplers.size()), samplers.data(), D3D12_ROOT_SIGNATURE_FLAG_NONE});
+
+                std::array<D3D12_INDIRECT_ARGUMENT_DESC, 2> meshArgs{};
+                meshArgs[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+                meshArgs[0].Constant = {0u, 2u, 2u}; // root param 0, dest offset 2, 2 uints (meshDrawId, meshQuadCount)
+                meshArgs[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
+                D3D12_COMMAND_SIGNATURE_DESC meshCsDesc{};
+                meshCsDesc.ByteStride = sizeof(D3D12_DRAW_INDEXED_ARGUMENTS); // exact 20 bytes (8B const + 12B DispatchMesh)
+                meshCsDesc.NumArgumentDescs = static_cast<UINT>(meshArgs.size());
+                meshCsDesc.pArgumentDescs = meshArgs.data();
+                if (SUCCEEDED(device->CreateCommandSignature(&meshCsDesc, meshDrawRoot.Get(),
+                                                             IID_PPV_ARGS(meshCommandSig.GetAddressOf())))) {
+                    meshShadersAvailable = true;
+                }
+            }
+
             static constexpr D3D12_INPUT_ELEMENT_DESC kDrawIdInput{
                 "DRAW_INDEX", 0, DXGI_FORMAT_R32_UINT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1};
 
@@ -847,6 +874,68 @@ struct V2GpuRenderer::Impl {
                 if (ch < 3) {
                     sunPsoLh[ch] = makeChannelPso(ch, false, true);
                     sunPsoRh[ch] = makeChannelPso(ch, true, true);
+                }
+            }
+
+            if (meshShadersAvailable) {
+                auto makeMeshChannelPso = [&](std::size_t ch, bool rightHanded, bool sunMask = false) -> ComPtr<ID3D12PipelineState> {
+                    D3D12_GRAPHICS_PIPELINE_STATE_DESC d{};
+                    d.PS = (ch == 0) ? (sunMask ? D3D12_SHADER_BYTECODE{horizon_v2_sun_opaque_ps, sizeof(horizon_v2_sun_opaque_ps)}
+                                                : D3D12_SHADER_BYTECODE{horizon_v2_quad_opaque_ps, sizeof(horizon_v2_quad_opaque_ps)})
+                         : (ch == 1) ? (sunMask ? D3D12_SHADER_BYTECODE{horizon_v2_sun_cutout_ps, sizeof(horizon_v2_sun_cutout_ps)}
+                                                : D3D12_SHADER_BYTECODE{horizon_v2_quad_cutout_ps, sizeof(horizon_v2_quad_cutout_ps)})
+                         : (ch == 2) ? (sunMask ? D3D12_SHADER_BYTECODE{horizon_v2_sun_water_ps, sizeof(horizon_v2_sun_water_ps)}
+                                                : D3D12_SHADER_BYTECODE{horizon_v2_quad_water_ps, sizeof(horizon_v2_quad_water_ps)})
+                         : D3D12_SHADER_BYTECODE{horizon_v2_quad_translucent_ps, sizeof(horizon_v2_quad_translucent_ps)};
+                    auto& rt0 = d.BlendState.RenderTarget[0];
+                    rt0.BlendEnable = (ch >= 2) ? TRUE : FALSE;
+                    rt0.SrcBlend = D3D12_BLEND_ONE;
+                    rt0.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+                    rt0.BlendOp = D3D12_BLEND_OP_ADD;
+                    rt0.SrcBlendAlpha = D3D12_BLEND_ONE;
+                    rt0.DestBlendAlpha = D3D12_BLEND_INV_SRC_ALPHA;
+                    rt0.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+                    rt0.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                    d.SampleMask = std::numeric_limits<UINT>::max();
+                    d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+                    d.RasterizerState.CullMode = (ch == 1 || ch == 3) ? D3D12_CULL_MODE_NONE : D3D12_CULL_MODE_BACK;
+                    d.RasterizerState.FrontCounterClockwise = rightHanded ? TRUE : FALSE;
+                    d.RasterizerState.DepthClipEnable = TRUE;
+                    d.DepthStencilState.DepthEnable = TRUE;
+                    d.DepthStencilState.DepthWriteMask = (ch == 3) ? D3D12_DEPTH_WRITE_MASK_ZERO : D3D12_DEPTH_WRITE_MASK_ALL;
+                    d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER;
+                    d.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+                    if (ch == 3) {
+                        d.NumRenderTargets = 2;
+                        d.RTVFormats[1] = DXGI_FORMAT_R32_FLOAT;
+                        d.BlendState.IndependentBlendEnable = TRUE;
+                        auto& rt1 = d.BlendState.RenderTarget[1];
+                        rt1.BlendEnable = TRUE;
+                        rt1.SrcBlend = rt1.DestBlend = rt1.SrcBlendAlpha = rt1.DestBlendAlpha = D3D12_BLEND_ONE;
+                        rt1.BlendOp = rt1.BlendOpAlpha = D3D12_BLEND_OP_MAX;
+                        rt1.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+                    } else if (sunMask) {
+                        d.NumRenderTargets = 2;
+                        d.RTVFormats[1] = DXGI_FORMAT_R8_UNORM;
+                        d.BlendState.IndependentBlendEnable = TRUE;
+                        d.BlendState.RenderTarget[1] = rt0;
+                        d.BlendState.RenderTarget[1].BlendEnable = FALSE;
+                    } else {
+                        d.NumRenderTargets = 1;
+                    }
+                    d.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+                    d.SampleDesc = {1, 0};
+                    return createMeshPso(d);
+                };
+                for (std::size_t ch = 0; ch < kChannelCount && meshShadersAvailable; ++ch) {
+                    meshChannelPsoLh[ch] = makeMeshChannelPso(ch, false);
+                    meshChannelPsoRh[ch] = makeMeshChannelPso(ch, true);
+                    if (!meshChannelPsoLh[ch] || !meshChannelPsoRh[ch]) { meshShadersAvailable = false; break; }
+                    if (ch < 3) {
+                        meshSunPsoLh[ch] = makeMeshChannelPso(ch, false, true);
+                        meshSunPsoRh[ch] = makeMeshChannelPso(ch, true, true);
+                        if (!meshSunPsoLh[ch] || !meshSunPsoRh[ch]) { meshShadersAvailable = false; break; }
+                    }
                 }
             }
         }
@@ -934,9 +1023,48 @@ struct V2GpuRenderer::Impl {
         return raw;
     }
 
-    ID3D12PipelineState* getShaderpackPso(std::size_t kind, bool rightHanded) {
+    template<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, typename T>
+    struct alignas(void*) PsoSubobject {
+        D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type{Type};
+        T value{};
+    };
+
+    ComPtr<ID3D12PipelineState> createMeshPso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& g) {
+        if (!device2 || !meshDrawRoot) return {};
+        struct MeshPsoStream {
+            PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature*> rootSig;
+            PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE> ms;
+            PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE> ps;
+            PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, D3D12_BLEND_DESC> blend;
+            PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, UINT> sampleMask;
+            PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, D3D12_RASTERIZER_DESC> rasterizer;
+            PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC> depthStencil;
+            PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, D3D12_RT_FORMAT_ARRAY> rtvFormats;
+            PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, DXGI_FORMAT> dsvFormat;
+            PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC> sampleDesc;
+        } stream{};
+        stream.rootSig.value = meshDrawRoot.Get();
+        stream.ms.value = {horizon_v2_quad_ms, sizeof(horizon_v2_quad_ms)};
+        stream.ps.value = g.PS;
+        stream.blend.value = g.BlendState;
+        stream.sampleMask.value = g.SampleMask;
+        stream.rasterizer.value = g.RasterizerState;
+        stream.depthStencil.value = g.DepthStencilState;
+        stream.rtvFormats.value.NumRenderTargets = g.NumRenderTargets;
+        for (UINT i = 0; i < 8; ++i) stream.rtvFormats.value.RTFormats[i] = g.RTVFormats[i];
+        stream.dsvFormat.value = g.DSVFormat;
+        stream.sampleDesc.value = g.SampleDesc;
+
+        D3D12_PIPELINE_STATE_STREAM_DESC streamDesc{sizeof(stream), &stream};
+        ComPtr<ID3D12PipelineState> pso;
+        if (FAILED(device2->CreatePipelineState(&streamDesc, IID_PPV_ARGS(pso.GetAddressOf())))) return {};
+        return pso;
+    }
+
+    ID3D12PipelineState* getShaderpackPso(std::size_t kind, bool rightHanded, bool useMesh = false) {
         const std::size_t idx = kind * 2U + (rightHanded ? 1U : 0U);
-        if (shaderpackPsos[idx]) return shaderpackPsos[idx].Get();
+        auto& cache = useMesh ? meshShaderpackPsos : shaderpackPsos;
+        if (cache[idx]) return cache[idx].Get();
 
         static constexpr D3D12_INPUT_ELEMENT_DESC kDrawIdInput{
             "DRAW_INDEX", 0, DXGI_FORMAT_R32_UINT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 1};
@@ -975,9 +1103,14 @@ struct V2GpuRenderer::Impl {
         desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
         desc.SampleDesc = {1, 0};
 
-        check(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(shaderpackPsos[idx].GetAddressOf())),
+        if (useMesh) {
+            cache[idx] = createMeshPso(desc);
+            if (!cache[idx]) throw std::runtime_error("CreateV2ShaderpackMeshPSO failed");
+            return cache[idx].Get();
+        }
+        check(device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(cache[idx].GetAddressOf())),
               "CreateV2ShaderpackPSO");
-        return shaderpackPsos[idx].Get();
+        return cache[idx].Get();
     }
 
     std::uint32_t exportSerial{};
@@ -3124,7 +3257,10 @@ struct V2GpuRenderer::Impl {
             syncResidentTree(list, fence);
         }
         const bool activeHierarchy = useHierarchy && rootSlotCount > 0;
-        const int baseCamFlags = (options.debugLegacyProjectedError ? 1 : 0) | (activeHierarchy ? 8 : 0);
+        const bool useMeshShaders = meshShadersAvailable && !options.debugDisableMeshShaders;
+        const int baseCamFlags = (options.debugLegacyProjectedError ? 1 : 0) |
+                                 (activeHierarchy ? 8 : 0) |
+                                 (useMeshShaders ? 16 : 0);
         cullCb.cameraBlockAndFlags[3] = baseCamFlags | (twoPhaseHiZ ? (1 << 1) : 0);
         if (twoPhaseHiZ) {
             cullCb.configFlags[1] = 0u; // Phase 1 occluder pass skips Hi-Z
@@ -3517,30 +3653,34 @@ struct V2GpuRenderer::Impl {
         list->RSSetScissorRects(1, &localScissor);
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-        if (requiredQuads > indexCapacity) {
-            constexpr UINT maxQuads = static_cast<UINT>(kMaxMegaBufferBytes / kQuadBytes);
-            static_assert(UINT64(maxQuads) * 6 * sizeof(UINT) <= UINT_MAX);
-            const UINT capacity = std::max(requiredQuads, std::min(maxQuads, indexCapacity * 2));
-            const UINT bytes = capacity * 6u * sizeof(UINT);
-            const auto upload = stage(bytes, fence);
-            auto* indices = reinterpret_cast<UINT*>(upload.data);
-            constexpr UINT order[]{0,1,2,2,1,3};
-            for (UINT q = 0; q < capacity; ++q)
-                for (UINT corner : order) *indices++ = 4 * q + corner;
-            auto buffer = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COPY_DEST);
-            if (indexBuffer) deferredResources.push_back({indexBuffer, fence});
-            indexBuffer = std::move(buffer);
-            indexCapacity = capacity;
-            list->CopyBufferRegion(indexBuffer.Get(), 0, upload.resource, upload.offset, bytes);
-            const auto ready = transition(indexBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDEX_BUFFER);
-            list->ResourceBarrier(1, &ready);
+        D3D12_INDEX_BUFFER_VIEW indices{};
+        D3D12_VERTEX_BUFFER_VIEW drawIdVbv{};
+        if (!useMeshShaders) {
+            if (requiredQuads > indexCapacity) {
+                constexpr UINT maxQuads = static_cast<UINT>(kMaxMegaBufferBytes / kQuadBytes);
+                static_assert(UINT64(maxQuads) * 6 * sizeof(UINT) <= UINT_MAX);
+                const UINT capacity = std::max(requiredQuads, std::min(maxQuads, indexCapacity * 2));
+                const UINT bytes = capacity * 6u * sizeof(UINT);
+                const auto upload = stage(bytes, fence);
+                auto* idxPtr = reinterpret_cast<UINT*>(upload.data);
+                constexpr UINT order[]{0,1,2,2,1,3};
+                for (UINT q = 0; q < capacity; ++q)
+                    for (UINT corner : order) *idxPtr++ = 4 * q + corner;
+                auto buffer = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COPY_DEST);
+                if (indexBuffer) deferredResources.push_back({indexBuffer, fence});
+                indexBuffer = std::move(buffer);
+                indexCapacity = capacity;
+                list->CopyBufferRegion(indexBuffer.Get(), 0, upload.resource, upload.offset, bytes);
+                const auto ready = transition(indexBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDEX_BUFFER);
+                list->ResourceBarrier(1, &ready);
+            }
+            indices = {indexBuffer->GetGPUVirtualAddress(),
+                       static_cast<UINT>(indexCapacity * 6u * sizeof(UINT)), DXGI_FORMAT_R32_UINT};
+            list->IASetIndexBuffer(&indices);
+            drawIdVbv = {drawIdBuffer->GetGPUVirtualAddress(),
+                         static_cast<UINT>(drawIdCapacity * sizeof(std::uint32_t)), sizeof(std::uint32_t)};
+            list->IASetVertexBuffers(0, 1, &drawIdVbv);
         }
-        const D3D12_INDEX_BUFFER_VIEW indices{indexBuffer->GetGPUVirtualAddress(),
-            static_cast<UINT>(indexCapacity * 6u * sizeof(UINT)), DXGI_FORMAT_R32_UINT};
-        list->IASetIndexBuffer(&indices);
-        const D3D12_VERTEX_BUFFER_VIEW drawIdVbv{drawIdBuffer->GetGPUVirtualAddress(),
-            static_cast<UINT>(drawIdCapacity * sizeof(std::uint32_t)), sizeof(std::uint32_t)};
-        list->IASetVertexBuffers(0, 1, &drawIdVbv);
 
         const UINT drawSrvIdx = allocDesc(5 + kAtlasPageCount);
         {
@@ -3560,9 +3700,12 @@ struct V2GpuRenderer::Impl {
         }
 
         const bool rightHanded = view.rightHanded.value_or(mode != RenderMode::StandaloneViewer);
-        const auto& psos = rightHanded ? channelPsoRh : channelPsoLh;
+        const auto& psos = useMeshShaders ? (rightHanded ? meshChannelPsoRh : meshChannelPsoLh)
+                                          : (rightHanded ? channelPsoRh : channelPsoLh);
+        auto* activeDrawRoot = useMeshShaders ? meshDrawRoot.Get() : drawRoot.Get();
+        auto* activeCmdSig = useMeshShaders ? meshCommandSig.Get() : commandSig.Get();
 
-        list->SetGraphicsRootSignature(drawRoot.Get());
+        list->SetGraphicsRootSignature(activeDrawRoot);
         list->SetGraphicsRootConstantBufferView(1, frameSlot.cbUpload->GetGPUVirtualAddress() + sizeof(CullConstants));
         list->SetGraphicsRootDescriptorTable(2, gpuHandle(drawSrvIdx));
         const auto drawChannel = [&](UINT ch) {
@@ -3574,7 +3717,7 @@ struct V2GpuRenderer::Impl {
                 const UINT metaBase = (ch == 0 ? range : (ch + 4u)) * indirectCapacity;
                 const std::array<UINT, 2> chMeta{ch, metaBase};
                 list->SetGraphicsRoot32BitConstants(0, 2, chMeta.data(), 0);
-                list->ExecuteIndirect(commandSig.Get(), maxChannelDraws[ch], argBuffers[ch].Get(),
+                list->ExecuteIndirect(activeCmdSig, maxChannelDraws[ch], argBuffers[ch].Get(),
                     UINT64(range) * sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) * indirectCapacity,
                     drawCountsBuffer.Get(), counter * sizeof(UINT));
             }
@@ -3724,14 +3867,16 @@ struct V2GpuRenderer::Impl {
                                    sizeof(GpuPageMissRequest) * kMaxPageMissRequests);
 
             // Re-bind graphics root signature & draw state after compute pass.
-            list->SetGraphicsRootSignature(drawRoot.Get());
+            list->SetGraphicsRootSignature(activeDrawRoot);
             list->SetGraphicsRootConstantBufferView(1, frameSlot.cbUpload->GetGPUVirtualAddress() + sizeof(CullConstants));
             list->SetGraphicsRootDescriptorTable(2, gpuHandle(drawSrvIdx));
             list->RSSetViewports(1, &localVp);
             list->RSSetScissorRects(1, &localScissor);
-            list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            list->IASetIndexBuffer(&indices);
-            list->IASetVertexBuffers(0, 1, &drawIdVbv);
+            if (!useMeshShaders) {
+                list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list->IASetIndexBuffer(&indices);
+                list->IASetVertexBuffers(0, 1, &drawIdVbv);
+            }
         };
 
         if (exportingShaderpack) {
@@ -3739,13 +3884,13 @@ struct V2GpuRenderer::Impl {
             list->OMSetRenderTargets(1, &attachments.rtv, FALSE, &dsv);
             if (!resident.empty()) {
                 const auto drawPackOpaque = [&] {
-                    list->SetPipelineState(getShaderpackPso(0U, rightHanded));
+                    list->SetPipelineState(getShaderpackPso(0U, rightHanded, useMeshShaders));
                     drawChannel(0U);
                     if (maxChannelDraws[0] && cullCb.lodParams[3] > 0) {
-                        list->SetPipelineState(getShaderpackPso(3, rightHanded));
+                        list->SetPipelineState(getShaderpackPso(3, rightHanded, useMeshShaders));
                         const std::array<UINT, 2> edgeMeta{0u, indirectCapacity};
                         list->SetGraphicsRoot32BitConstants(0, 2, edgeMeta.data(), 0);
-                        list->ExecuteIndirect(commandSig.Get(), maxChannelDraws[0], argBuffers[0].Get(),
+                        list->ExecuteIndirect(activeCmdSig, maxChannelDraws[0], argBuffers[0].Get(),
                             sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) * indirectCapacity, drawCountsBuffer.Get(), 4 * sizeof(UINT));
                     }
                 };
@@ -3765,7 +3910,7 @@ struct V2GpuRenderer::Impl {
                     if (dualExport && ch == 3)
                         list->OMSetRenderTargets(1, &attachments.shaderpackTranslucentRtv, FALSE, &dsv);
                     // Both transparent channels depth-test against the bed and each other.
-                    list->SetPipelineState(getShaderpackPso(dualExport && ch == 2 ? 3 : psoKind, rightHanded));
+                    list->SetPipelineState(getShaderpackPso(dualExport && ch == 2 ? 3 : psoKind, rightHanded, useMeshShaders));
                     drawChannel(ch);
                 }
             }
@@ -3791,7 +3936,8 @@ struct V2GpuRenderer::Impl {
         if (!resident.empty()) {
             const std::array terrainTargets{rtv0, sunRtv};
             list->OMSetRenderTargets(sunMask ? 2 : 1, terrainTargets.data(), FALSE, &dsv);
-            const auto& sunPsos = rightHanded ? sunPsoRh : sunPsoLh;
+            const auto& sunPsos = useMeshShaders ? (rightHanded ? meshSunPsoRh : meshSunPsoLh)
+                                                 : (rightHanded ? sunPsoRh : sunPsoLh);
             list->SetPipelineState(sunMask ? sunPsos[0].Get() : psos[0].Get());
             drawChannel(0U);
             if (twoPhaseHiZ) {
@@ -4272,6 +4418,8 @@ struct V2GpuRenderer::Impl {
     }
 
     ID3D12Device* device{};
+    ComPtr<ID3D12Device2> device2;
+    bool meshShadersAvailable{};
     RenderMode mode{RenderMode::StandaloneViewer};
     UINT srvStride{}, rtvStride{};
     ComPtr<ID3D12DescriptorHeap> srvHeap, staticCpuViews, rtvHeap, dsvHeap;
@@ -4285,11 +4433,11 @@ struct V2GpuRenderer::Impl {
     ID3D12Resource* cachedStylePtr{};
     ID3D12Resource* cachedAtlasPtr{};
 
-    ComPtr<ID3D12RootSignature> hiZRoot, selectRoot, hierarchyRoot, drawRoot, compositeRoot, sunShadowRoot;
-    ComPtr<ID3D12CommandSignature> commandSig, dispatchCommandSig;
+    ComPtr<ID3D12RootSignature> hiZRoot, selectRoot, hierarchyRoot, drawRoot, meshDrawRoot, compositeRoot, sunShadowRoot;
+    ComPtr<ID3D12CommandSignature> commandSig, meshCommandSig, dispatchCommandSig;
     ComPtr<ID3D12PipelineState> hiZCopyPso, hiZCapturePso, hiZFilterPso, hiZReducePso, selectPso, selectPhase1Pso, hierarchyPrepPso, hierarchyStepPso, sunShadowPso;
-    std::array<ComPtr<ID3D12PipelineState>, kChannelCount> channelPsoLh, channelPsoRh;
-    std::array<ComPtr<ID3D12PipelineState>, 8> shaderpackPsos; // [opaque/cutout/legacy water/edge or alpha][lh/rh]
+    std::array<ComPtr<ID3D12PipelineState>, kChannelCount> channelPsoLh, channelPsoRh, meshChannelPsoLh, meshChannelPsoRh;
+    std::array<ComPtr<ID3D12PipelineState>, 8> shaderpackPsos, meshShaderpackPsos; // [opaque/cutout/legacy water/edge or alpha][lh/rh]
     std::map<CompositePsoKey, ComPtr<ID3D12PipelineState>> compositePsos;
 
     ComPtr<ID3D12Resource> dummyFloatTex, dummyHalfTex, dummyRgbaTex, zeroStatsUpload;
@@ -4371,7 +4519,7 @@ struct V2GpuRenderer::Impl {
     std::vector<std::uint32_t> freeNodeSlots;
     std::vector<std::pair<std::uint32_t, std::uint64_t>> retiredNodeSlots;
 
-    std::array<ComPtr<ID3D12PipelineState>, 3> sunPsoLh, sunPsoRh;
+    std::array<ComPtr<ID3D12PipelineState>, 3> sunPsoLh, sunPsoRh, meshSunPsoLh, meshSunPsoRh;
     Surfaces surfaces;
     std::array<FrameReadbackSlot, kFrameRingCount> frames;
     UINT nextFrameIndex{};

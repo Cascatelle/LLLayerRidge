@@ -85,6 +85,7 @@ struct V2PassOptions {
     bool retainCaptureStats{};
     bool debugForceHierarchicalTraversal{};
     bool debugForceTwoPhaseHiZ{};
+    bool debugDisableMeshShaders{};
     std::optional<std::array<std::int32_t, 5>> watchedNode;
     QualityOptions quality{};
 };

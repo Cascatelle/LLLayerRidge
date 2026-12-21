@@ -1593,6 +1593,20 @@ void testTexturedRidges(GpuHarness& gpu, bool benchmark) {
                   << ", mismatchBytes=" << tpMismatch << ")\n";
         require(tpMismatch == 0 && tpCulled > 0, "Two-Phase Hi-Z must occlude hidden slopes with zero pixel mismatch");
     }
+    // WO-P10C: SM 6.5 Mesh Shader path (RTX/Tier-1) must match DrawIndexed VS fallback byte-for-byte.
+    {
+        options.debugForceHierarchicalTraversal = false;
+        options.debugForceTwoPhaseHiZ = false;
+        options.debugDisableMeshShaders = false;
+        const auto msImg = replay(false);
+        options.debugDisableMeshShaders = true;
+        const auto vsImg = replay(false);
+        options.debugDisableMeshShaders = false;
+        const auto msMismatch = std::inner_product(msImg.begin(), msImg.end(), vsImg.begin(), std::size_t{},
+                                                   std::plus<>{}, std::not_equal_to<>{});
+        std::cout << "PASS WO-P10C Mesh Shader vs DrawIndexed equivalence (mismatchBytes=" << msMismatch << ")\n";
+        require(msMismatch == 0, "Mesh Shader path must match DrawIndexed VS fallback byte-for-byte");
+    }
     gpu.checkDebugClean();
 }
 

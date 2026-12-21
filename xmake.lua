@@ -95,6 +95,7 @@ rule("hlsl_dxc")
             {source = "v2_select_cull", stage = "cs", entry = "CSSelectAndCull", name = "v2_select_cull_cs"},
             {source = "v2_select_cull", stage = "cs", entry = "CSSelectPhase1", name = "v2_select_phase1_cs"},
             {source = "v2_quad_render", stage = "vs", entry = "VSMain", name = "v2_quad_vs"},
+            {source = "v2_quad_mesh", stage = "ms", sm = "6_5", entry = "MSMain", name = "v2_quad_ms"},
             {source = "v2_quad_render", stage = "ps", entry = "PSOpaque", name = "v2_quad_opaque_ps"},
             {source = "v2_quad_render", stage = "ps", entry = "PSCutout", name = "v2_quad_cutout_ps"},
             {source = "v2_quad_render", stage = "ps", entry = "PSWater", name = "v2_quad_water_ps"},
@@ -113,7 +114,8 @@ rule("hlsl_dxc")
             end
             depend.on_changed(function ()
                 local dxil = path.join(output, item.name .. ".dxil")
-                local args = {"-T", item.stage .. "_6_0", "-E", item.entry, "-HV", "2021",
+                local profile = item.stage .. "_" .. (item.sm or "6_0")
+                local args = {"-T", profile, "-E", item.entry, "-HV", "2021",
                     "-Ges", "-WX", "-O3", "-Qstrip_debug", "-Qstrip_reflect",
                     "-Fo", dxil, "-Fh", header, "-Vn", "horizon_" .. item.name, source}
                 if item.define then table.insert(args, 1, "-D" .. item.define .. "=1") end

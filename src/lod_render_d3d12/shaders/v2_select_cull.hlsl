@@ -385,7 +385,21 @@ uint selectNode(uint slot, GpuNodeRecord node, bool skipHiZ, out float3 bmin, ou
 }
 
 void writeDraw(uint ch, uint slot, uint start, uint count, uint index, uint range) {
-    DrawIndexedArgs cmd = { count * 6u, 1u, 0u, 0, index };
+    DrawIndexedArgs cmd;
+    if ((cameraBlockAndFlags.w & 16) != 0) {
+        // WO-P10C: 20-byte Mesh Shader Indirect Command {drawId, quadCount, gx, gy, gz}.
+        cmd.indexCountPerInstance = index;
+        cmd.instanceCount = count;
+        cmd.startIndexLocation = (count + 31u) >> 5u;
+        cmd.baseVertexLocation = 1;
+        cmd.startInstanceLocation = 1u;
+    } else {
+        cmd.indexCountPerInstance = count * 6u;
+        cmd.instanceCount = 1u;
+        cmd.startIndexLocation = 0u;
+        cmd.baseVertexLocation = 0;
+        cmd.startInstanceLocation = index;
+    }
     uint metaBase = (ch == 0u ? range : (ch + 4u)) * limits.x;
     drawMeta[metaBase + index] = uint2(slot, start);
     if (ch == 0u) argsOpaque[index + range * limits.x] = cmd;
