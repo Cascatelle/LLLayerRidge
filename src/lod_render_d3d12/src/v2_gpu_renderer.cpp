@@ -235,6 +235,8 @@ struct VoxyGuard {
             if (!moved) return;
             const auto relative = XMMatrixTranspose(from)*to;
             const auto invProj = XMMatrixInverse(nullptr,proj);
+            float maxOvershoot = 0.0F;
+            Margins overshoots{};
             for (float x : {-1.0F,1.0F}) for (float y : {-1.0F,1.0F}) {
                 const auto ray = XMVector3TransformCoord(XMVectorSet(x,y,0.5F,1),invProj);
                 for (bool reverse : {false,true}) {
@@ -243,11 +245,18 @@ struct VoxyGuard {
                     XMStoreFloat4(&p,XMVector4Transform(XMVectorSetW(rotated,0),proj));
                     const float w = std::max(0.0001F,p.w);
                     const Margins sides{-p.x/w,p.x/w,-p.y/w,p.y/w};
+                    const float gain = incoming && !reverse ? 1.15F : 1.04F;
                     for (unsigned i=0; i<4; ++i) {
-                        const float gain = incoming && !reverse ? 1.15F : 1.04F;
-                        current[i] = std::max(current[i],0.06F+gain*std::max(0.0F,sides[i]-1));
+                        const float over = std::max(0.0F,sides[i]-1.0F);
+                        maxOvershoot = std::max(maxOvershoot,over);
+                        overshoots[i] = std::max(overshoots[i],gain*over);
                     }
                 }
+            }
+            // Scale the additive guard floor with angular velocity so gentle pans stay sharp while fast turns keep full 6% margin.
+            const float basePad = std::min(0.06F, 0.015F + 0.45F * maxOvershoot);
+            for (unsigned i=0; i<4; ++i) {
+                current[i] = std::max(current[i], basePad + overshoots[i]);
             }
         };
         include(previous,false);
@@ -3829,12 +3838,13 @@ struct V2GpuRenderer::Impl {
             }
 
             // Write Phase 2 CullConstants with fresh current-frame Reverse-Z Hi-Z (zero motion margin!).
+            // Use prevLodViewProj so Arke/Photon TAAU scaled viewports (raster[0] < 1) project into the exact rendered sub-rect.
             CullConstants cullCb2 = cullCb;
             cullCb2.cameraBlockAndFlags[3] = baseCamFlags | (2 << 1);
             cullCb2.configFlags[1] = 1u;
             cullCb2.configFlags[2] = 1u;
             cullCb2.configFlags[3] = surfaces.hiZMips;
-            cullCb2.hiZViewProj = lodViewProj;
+            cullCb2.hiZViewProj = prevLodViewProj;
             cullCb2.hiZSize = {static_cast<float>(lodWidth), static_cast<float>(lodHeight), 0.0F, 0.0F};
             std::memcpy(frameSlot.cbMapped + kCullPhase2Offset, &cullCb2, sizeof(cullCb2));
 

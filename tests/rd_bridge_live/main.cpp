@@ -3439,6 +3439,13 @@ void testV2B1B2B3() {
             }
             for (int i=0; i<2; ++i) projectionHeader(vSp.view);
             require(projectionHeader(vSp.view)[1][0] == vSp.proj[0], "Stationary guard returns to exactly 1:1 in three frames");
+            // WO-P10D: Gentle 0.5-degree pan tightens guard-band expansion well above legacy (~0.925X / ~0.932Y) while keeping corners inside.
+            const auto gentleHeader = projectionHeader(storeMatrix(XMMatrixRotationY(XMConvertToRadians(0.5F))));
+            const float gentleScaleX = gentleHeader[1][0] / vSp.proj[0];
+            const float gentleScaleY = gentleHeader[2][1] / vSp.proj[5];
+            require(gentleScaleX > 0.95F && gentleScaleX < 1.0F && gentleScaleY > 0.96F && gentleScaleY < 1.0F,
+                    "WO-P10D gentle pan guard must tighten well above the legacy 6% flat floor");
+            for (int i=0; i<3; ++i) projectionHeader(vSp.view);
             vSp = savedView;
             // Feed a completed Photon frame through a genuine 1x1 RT -> readback copy.
             ComPtr<ID3D12DescriptorHeap> timingHeap;
@@ -3491,6 +3498,23 @@ void testV2B1B2B3() {
             require(timed[5][0] == 0.75F && std::abs(timed[5][1]-expectedPhase(1.3247179572F)) < 1e-7F &&
                     std::abs(timed[5][2]-expectedPhase(1.7548776662F)) < 1e-7F,
                     "TAAU must rasterize the actual Photon frame in its scaled viewport");
+            // WO-P10D: Verify Two-Phase Hi-Z renders identically under Arke/Photon TAAU scaled viewport (0.75x + subpixel jitter).
+            {
+                auto oSpTwoPhase = oSp;
+                oSpTwoPhase.debugForceTwoPhaseHiZ = true;
+                auto savedOpts = oSp;
+                oSp = oSpTwoPhase;
+                // Invalidate prevDepthUsable via resourceGeneration bump so Two-Phase Hi-Z executes in TAAU mode.
+                ++attSp.resourceGeneration;
+                const auto taauTwoPhase = sampleTiming({serial + 1, 101, -0.75F, -8192});
+                require(taauTwoPhase[5][0] == 0.75F && taauTwoPhase[4][3] == -4096.0F,
+                        "WO-P10D Two-Phase Hi-Z must preserve TAAU scaled viewport and Voxy header");
+                unsigned taauBedPx{};
+                for (std::size_t i = 7; i < taauTwoPhase.size(); ++i)
+                    taauBedPx += (taauTwoPhase[i][3] > 0.0F);
+                require(taauBedPx > 0, "WO-P10D Two-Phase Hi-Z in TAAU mode must produce valid terrain depth");
+                oSp = savedOpts;
+            }
             sampleTiming({serial + 2,102,0,-8192},true);
             const auto measured = spRenderer.shaderpackCameraFeedback(17);
             require(measured.serial == static_cast<unsigned>(serial+2) && measured.forward[2] == -1 &&
