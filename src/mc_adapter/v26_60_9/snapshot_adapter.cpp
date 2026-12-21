@@ -268,7 +268,7 @@ private:
     const Block* previous_{};
     Material previousMaterial_;
     std::unordered_map<const Block*, std::optional<Material>> blocks_;
-    std::map<std::pair<std::string_view,std::uint8_t>, Material> materials_;
+    std::map<std::pair<std::string,std::uint8_t>, Material> materials_;
 };
 
 } // namespace

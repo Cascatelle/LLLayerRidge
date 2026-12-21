@@ -41,9 +41,9 @@ public:
         using enum render::v2::UploadBudgetMode;
         if (scopedBurst) {
             switch (mode) {
-            case Smooth: return {32, 2ULL * 1024 * 1024};
-            case Fast: return {160, 10ULL * 1024 * 1024};
-            default: return {80, 5ULL * 1024 * 1024};
+            case Smooth: return {128, 8ULL * 1024 * 1024};
+            case Fast: return {384, 24ULL * 1024 * 1024};
+            default: return {256, 16ULL * 1024 * 1024};
             }
         }
         switch (mode) {
@@ -257,7 +257,7 @@ public:
             out.generation = generation_;
             out.passOptions = passOptions_;
             const auto limits = uploadLimits(passOptions_.quality.uploadBudgetMode, scopedBurst);
-            const auto effMaxChanges = scopedBurst ? std::max(maxChanges, std::size_t{256}) : maxChanges;
+            const auto effMaxChanges = scopedBurst ? std::max(maxChanges, std::size_t{384}) : maxChanges;
             out.styleRevision = styleRevision_;
             out.atlasRevision = atlasRevision_;
             if (styleRevision_ != appliedStyleRevision) {

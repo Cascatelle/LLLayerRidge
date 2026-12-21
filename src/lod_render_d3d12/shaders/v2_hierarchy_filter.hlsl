@@ -213,7 +213,11 @@ void CSHierarchyStep(uint3 tid : SV_DispatchThreadID) {
                         float detailErr = scale * reach;
                         errPxSq = max(errPxSq, (detailErr * detailErr) / distanceSq);
                     }
-                    bool conservativeWantsSub = (flags & 16u) != 0u || (errPxSq > lodParams.y);
+                    uint childMask = node.hierarchy.y & 255u;
+                    uint readyMask = (node.hierarchy.y >> 8u) & 255u;
+                    bool coveredSubtree = childMask != 0u && (readyMask & childMask) == childMask;
+                    float effErrPxSq = (coveredSubtree && detailParams.z > 1.0) ? (errPxSq * detailParams.z) : errPxSq;
+                    bool conservativeWantsSub = (flags & 16u) != 0u || (effErrPxSq > lodParams.y);
                     uint totalQuads = node.channelCounts.x + node.channelCounts.y + node.channelCounts.z + node.channelCounts.w;
                     uint faceOctants = (node.hierarchy.y >> 24u) & 255u;
                     bool coversAllChildren = (limits.w != 0u) && (flags & 17u) == 1u && (flags & 2u) == 0u &&

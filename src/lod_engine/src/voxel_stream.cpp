@@ -12,7 +12,7 @@ constexpr std::array<std::array<int, 3>, 6> delta{
     {{-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}}};
 constexpr std::size_t maxAbsent = 65536;
 constexpr std::size_t batchCapacity = 24;
-constexpr std::size_t scopedBatchCapacity = 48;
+constexpr std::size_t scopedBatchCapacity = 96;
 
 NodeKey neighbor(NodeKey key, unsigned face) {
     key.x += delta[face][0];
@@ -534,7 +534,7 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         }
     }
     bool newFocusedDemand = false;
-    std::size_t scopedDescentBudget = (scoped && config_.prefetchCachedChildren) ? 96u : 0u;
+    std::size_t scopedDescentBudget = (scoped && config_.prefetchCachedChildren) ? 192u : 0u;
     if (config_.nodeRequests)
         for (auto key : config_.nodeRequests(config_.worldEpoch)) {
             if (key.lod > kMaxNodeLod || !roots_.contains(rootOf(key))) continue;
@@ -792,18 +792,27 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
                 bytes_ < budget - budget / 4 && resident_.size() + (resident_.size() / 8) < maxNodes &&
                 pending_.size() < 256) {
                 const auto mask = built ? built->page->mesh.childMask : node->childMask;
-                const double reach = std::min(radius, 128.0 * (1u << (key.lod - 1)));
+                const double baseReach = 128.0 * (1u << (key.lod - 1));
                 const double width = 32u << (key.lod - 1);
                 for (unsigned oct = 0; oct < 8; ++oct) {
                     if (pending_.size() >= 256) break;
                     if (!(mask & (1u << oct))) continue;
                     const auto child = childOf(key, static_cast<std::uint8_t>(oct));
                     if (resident_.contains(child) || absent_.contains(child) || deferred_.contains(child)) continue;
+                    const auto childRank = view.rank(child);
+                    if (childRank.outsideView) continue;
                     const auto origin = blockOrigin(child);
                     const auto gap = [width](double eye, double lo) { return eye - std::clamp(eye, lo, lo + width); };
                     const double dx = gap(camera.x, origin[0]), dy = gap(camera.y, origin[1]), dz = gap(camera.z, origin[2]);
+                    // Extend look-ahead prefetch slightly along the center sightline so raising a spyglass hits resident/hot detail.
+                    const double cx = origin[0] + width * 0.5 - camera.x, cy = origin[1] + width * 0.5 - camera.y, cz = origin[2] + width * 0.5 - camera.z;
+                    const double depth = view.forward > 0.01 ? (cx * camera.forwardX + cy * camera.forwardY + cz * camera.forwardZ) / view.forward : 0.0;
+                    const double perpSq = std::max(0.0, cx * cx + cy * cy + cz * cz - depth * depth);
+                    const double centerLim = std::max(0.0, depth) * view.coneScale * 0.30 + 0.8660254038 * width;
+                    const bool onSightline = depth > 0.0 && view.coneScale > 0.0 && perpSq <= centerLim * centerLim;
+                    const double reach = std::min(radius, baseReach * (onSightline ? 1.75 : 1.0));
                     // 父页交付即准备视锥内近处细页，不等 GPU 回传；身后与远端按实际屏幕误差请求。
-                    if (dx*dx + dy*dy + dz*dz <= reach*reach && !view.rank(child).outsideView) queue(child);
+                    if (dx*dx + dy*dy + dz*dz <= reach*reach) queue(child);
                 }
             }
         }

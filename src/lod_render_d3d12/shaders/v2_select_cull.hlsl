@@ -153,6 +153,11 @@ bool wantsSubdivide(GpuNodeRecord node, uint slot, float errPxSq, out bool outNe
     bool wasSubdivided = (prevHysteresis[slot] & 1u) != 0u;
     float threshold = wasSubdivided ? lodParams.y : lodParams.x;
     bool wanted = noFallback || (errPxSq > threshold);
+    // Voxy-style post-spyglass retention: keep rendering already-resident fine subtrees without popping
+    // back to coarse LODs when lowering the spyglass, while never requesting new missing pages.
+    if (!wanted && coveredSubtree && detailParams.z > 1.0) {
+        wanted = (errPxSq * detailParams.z) > lodParams.y;
+    }
     outNextSubdivided = (limits.w != 0u) && wanted && coveredSubtree;
     return wanted;
 }

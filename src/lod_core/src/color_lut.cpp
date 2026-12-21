@@ -52,6 +52,7 @@ ColorLut::ColorLut()
         {"minecraft:oak_leaves", style(0x648f36, 0x4a702f)},
         {"minecraft:water", style(0x4380cf, 0x366bb6, SpanFlags::Water, 0.65F)},
         {"minecraft:flowing_water", style(0x4380cf, 0x366bb6, SpanFlags::Water, 0.65F)},
+        {"minecraft:bubble_column", style(0x4380cf, 0x366bb6, SpanFlags::Water, 0.65F)},
         {"minecraft:glass", style(0xb4dae5, 0x98c1c9, SpanFlags::Translucent, 0.32F)},
         {"minecraft:tinted_glass", style(0x302c31, 0x29252b, SpanFlags::Translucent, 0.65F)},
         {"minecraft:stained_glass", style(0xdadada, 0xc4c4c4, SpanFlags::Translucent, 0.42F)},
@@ -399,7 +400,7 @@ std::uint64_t ColorLut::meshFingerprint() const {
     };
 
     // Mesh generation revision. Rebuild derived pages while retaining recorded voxels.
-    add(std::uint32_t{24});
+    add(std::uint32_t{25});
     add(v2::photonMaterialFingerprint());
     add(lilyPadTint_);
     size(emissions_);

@@ -510,7 +510,15 @@ std::map<std::string, PackBlock> bakePackBlocks(std::span<const fs::path> resour
                             baker.cube(cube, *bone, parents);
                 }
             }
-            if (!baker.polygons.empty()) result.emplace(id,baker.finish(store,resolve));
+            if (!baker.polygons.empty()) {
+                result.emplace(id, baker.finish(store, resolve));
+            } else {
+                // Add-On block explicitly defined a geometry with zero visible polygons (e.g. hidden bones/invisible zone block).
+                PackBlock invisible{};
+                invisible.style.surface = SpanFlags::None;
+                invisible.style.alpha = 0.0F;
+                result.emplace(id, std::move(invisible));
+            }
         } catch (const Json::exception&) {
         } catch (const std::logic_error&) {
         }

@@ -98,7 +98,7 @@ inline bool isTallFlower(std::string_view name) noexcept {
            name == "minecraft:peony" || name == "minecraft:pitcher_plant" || name == "minecraft:double_plant";
 }
 inline bool isWaterBlock(std::string_view name) noexcept {
-    return name == "minecraft:water" || name == "minecraft:flowing_water";
+    return name == "minecraft:water" || name == "minecraft:flowing_water" || name == "minecraft:bubble_column";
 }
 inline std::uint8_t lightBlockEmission(std::string_view name) noexcept {
     if (!name.starts_with("minecraft:light_block_")) return 0;
@@ -115,13 +115,21 @@ inline bool isInvisibleTechnicalBlock(std::string_view name) noexcept {
     return name == "minecraft:barrier" ||
            name == "minecraft:structure_void" ||
            name == "minecraft:invisible_bedrock" ||
+           name == "minecraft:invisibleBedrock" ||
            name == "minecraft:light_block" ||
            name == "minecraft:light_block_0" ||
            lightBlockEmission(name) != 0 ||
            name == "minecraft:moving_block" ||
            name == "minecraft:movingBlock" ||
            name == "minecraft:piston_arm_collision" ||
-           name == "minecraft:sticky_piston_arm_collision";
+           name == "minecraft:pistonArmCollision" ||
+           name == "minecraft:sticky_piston_arm_collision" ||
+           name == "minecraft:stickyPistonArmCollision" ||
+           name == "minecraft:client_request_placeholder_block" ||
+           name == "minecraft:unknown" ||
+           name == "minecraft:reserved6" ||
+           name == "minecraft:info_update" ||
+           name == "minecraft:info_update2";
 }
 inline std::uint8_t waterShape(int level) noexcept {
     return level > 0 && level <= 15 ? static_cast<std::uint8_t>(0xf0 | level) : 0;

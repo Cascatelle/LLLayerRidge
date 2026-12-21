@@ -501,7 +501,7 @@ struct RecordInputs {
 
 // A menu change can withdraw an opaque parent even when the camera is stationary.
 struct HistoryCut {
-    float terrainRadius, maxRadius, subdivide, coarsen, detailDistance, innerNativeRelax;
+    float terrainRadius, maxRadius, subdivide, coarsen, detailDistance, innerNativeRelax, retainedFocalScaleSq;
     bool waitForFineCoverage, projectedError;
     bool operator==(const HistoryCut&) const = default;
 };
@@ -1126,6 +1126,8 @@ struct V2GpuRenderer::Impl {
     float previousExportRadius{};
     // 首个真实帧的垂直投影作为"正常 FOV"基准，避免猜一个固定视角导致阈值整体偏移。
     float referenceProjY{};
+    // Voxy-style post-spyglass focal retention: keeps already-resident fine subtrees rendered after zooming out.
+    float retainedFocalPx{};
     std::array<float,4> timingPacket{};
     std::array<float,4> timingCamera{};
     VoxyGuard voxyGuard;
@@ -2088,6 +2090,7 @@ struct V2GpuRenderer::Impl {
         fullNodeUpload = true;
         treeDirty = true;
         hasPrevVisible = false;
+        retainedFocalPx = 0.0F;
         hysteresisNeedsClear = true;
         totalChannelDrawBudget.fill(0);
         maxChannelDraws.fill(0);
@@ -3058,9 +3061,29 @@ struct V2GpuRenderer::Impl {
         const float nativeDist = std::max(view.classicFogDistance, view.shadedFogDistance);
         const float innerNativeRelaxRadius = (!scopedView && options.enableLodSelection && nativeDist >= 256.0F)
             ? std::min(nativeDist * 0.55F, nativeDist - 96.0F) : 0.0F;
+        const float projY = std::abs(view.lodProjReverseZ[5]);
+        const float focalLengthPx = projY * std::min(view.viewport.Height, 1080.0F) * 0.5F;
+        if (!options.enableLodSelection || options.debugLegacyProjectedError) {
+            retainedFocalPx = 0.0F;
+        } else if (scopedView) {
+            retainedFocalPx = std::max(retainedFocalPx, focalLengthPx);
+        } else if (retainedFocalPx > focalLengthPx * 1.05F) {
+            if (effErrorScale > 1.05F) {
+                retainedFocalPx = std::max(focalLengthPx, retainedFocalPx * 0.85F);
+            } else if (moved > 0.0F) {
+                retainedFocalPx = std::max(focalLengthPx, retainedFocalPx * std::exp(-moved / 256.0F));
+            }
+            if (retainedFocalPx <= focalLengthPx * 1.05F) retainedFocalPx = 0.0F;
+        } else {
+            retainedFocalPx = 0.0F;
+        }
+        const float retainedFocalScaleSq = (!scopedView && retainedFocalPx > focalLengthPx * 1.05F && focalLengthPx > 1.0F)
+            ? std::min(256.0F, (retainedFocalPx / focalLengthPx) * (retainedFocalPx / focalLengthPx))
+            : 0.0F;
         const HistoryCut currentCut{view.terrainRadius, options.maxRadiusBlocks,
             options.subdividePxSq * effErrorScale, options.coarsenPxSq * effErrorScale,
-            effBlockDetail, innerNativeRelaxRadius, options.waitForFineCoverage, options.debugLegacyProjectedError};
+            effBlockDetail, innerNativeRelaxRadius, std::round(retainedFocalScaleSq),
+            options.waitForFineCoverage, options.debugLegacyProjectedError};
         const bool prevDepthUsable = canSaveDepth && hasPrevFrameDepth && reusableDepth && continuous &&
             prevMode == activeMode && previousCut == currentCut && prevGeneration == attachments.resourceGeneration &&
             prevPackIdentity == attachments.shaderpackIdentity && moved < 8.0f && fDot > 0.96f &&
@@ -3254,8 +3277,6 @@ struct V2GpuRenderer::Impl {
             camBlock[axis] = static_cast<std::int32_t>(floored);
             camFrac[axis] = static_cast<float>(view.cameraPosDouble[axis] - floored);
         }
-        const float projY = std::abs(view.lodProjReverseZ[5]);
-        const float focalLengthPx = projY * std::min(view.viewport.Height, 1080.0F) * 0.5F;
 
         // Write CullConstants & DrawFrameConstants into frame ring CB upload buffer.
         CullConstants cullCb{};
@@ -3291,7 +3312,7 @@ struct V2GpuRenderer::Impl {
         };
         cullCb.cameraBlockAndFlags = {camBlock[0], camBlock[1], camBlock[2], options.debugLegacyProjectedError ? 1 : 0};
         cullCb.cameraFracAndFocal = {camFrac[0], camFrac[1], camFrac[2], focalLengthPx};
-        cullCb.detailParams = {effBlockDetail, innerNativeRelaxRadius, 0.0F, 0.0F};
+        cullCb.detailParams = {effBlockDetail, innerNativeRelaxRadius, retainedFocalScaleSq, 0.0F};
         const auto nodeCount = cullCb.configFlags[0];
         if (useHierarchy) {
             syncResidentTree(list, fence);
@@ -4415,6 +4436,7 @@ struct V2GpuRenderer::Impl {
         fullNodeUpload = true;
         treeDirty = true;
         hasPrevVisible = false;
+        retainedFocalPx = 0.0F;
         hysteresisNeedsClear = true;
         totalChannelDrawBudget.fill(0);
         maxChannelDraws.fill(0);
