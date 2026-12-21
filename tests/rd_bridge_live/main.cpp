@@ -3875,6 +3875,33 @@ void testV2BridgeQueueAndFeedback() {
                     merged[0].priorityPxSq == 1.F, "Promoting a page must use the on-screen error and retain both children");
     }
 
+    // WO-P9B: Express Lane preemption + scoped burst limits + duplicate suppression.
+    {
+        V2TransferQueue expressQ;
+        expressQ.setActive(true);
+        expressQ.setEpoch(1);
+        auto m = fixture.meshes.front();
+        m.channels[0].resize(1);
+        for (int i = 0; i < 40; ++i) {
+            m.key = {0x7777ULL, 0, 0, i, 0, 0};
+            require(expressQ.tryEnqueueNode(1, m), "Queue normal FIFO backlog");
+        }
+        const NodeKey expressKey{0x7777ULL, 0, 0, 999, 0, 0};
+        m.key = expressKey;
+        require(expressQ.tryEnqueueUpdate(1, V2NodeUpdate{.key = expressKey, .mesh = m}, true),
+                "Queue high-priority Express spyglass mesh");
+        // Also promote an existing FIFO key to Express without double-upload.
+        const NodeKey promotedKey{0x7777ULL, 0, 0, 10, 0, 0};
+        m.key = promotedKey;
+        require(expressQ.tryEnqueueUpdate(1, V2NodeUpdate{.key = promotedKey, .mesh = m}, true),
+                "Promote queued FIFO key to Express Lane");
+        const auto drained = expressQ.drainForFrame(1, 0, 0, std::nullopt, 128, std::nullopt, 1, false, true);
+        require(drained.updates.size() == 41, "Scoped burst Balanced must drain all 41 unique meshes in 1 frame (no duplicate)");
+        require(drained.updates[0].key == expressKey && drained.updates[1].key == promotedKey,
+                "Express Lane spyglass meshes must preempt normal FIFO backlog");
+        std::cout << "PASS WO-P9B Express Lane preemption, dedup, and scoped burst upload\n";
+    }
+
     // 1) D3d12RenderBridge public v2 API contract (inactive/stale-epoch rejection & diagnostics).
     {
         D3d12RenderBridge bridge;

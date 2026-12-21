@@ -1721,9 +1721,10 @@ struct D3d12RenderBridge::Impl {
             std::size_t v2ResidentNow{};
             if (useV2ThisFrame) {
                 auto& v2 = ctx.ensureV2Renderer(plan->mode);
+                const bool scopedBurst = std::abs(cam.proj[5]) > 3.0F;
                 v2Opts = state->v2Queue.consumeToRenderer(
                     cmd, v2, cam.worldEpoch, completed, nextFenceValue,
-                    ctx.v2Generation, ctx.v2StyleRevision, ctx.v2AtlasRevision, queue, present);
+                    ctx.v2Generation, ctx.v2StyleRevision, ctx.v2AtlasRevision, queue, present, scopedBurst);
                 v2ResidentNow = v2.residentNodeCount();
             } else {
                 for (const auto& item : toUpload) {
@@ -2366,7 +2367,8 @@ render::v2::V2PassOptions D3d12RenderBridge::v2PassOptions() const {
 
 bool D3d12RenderBridge::deliverV2Mesh(std::int64_t epoch, lod::v2::NodeKey key,
                                      std::shared_ptr<const lod::v2::NodeQuadMesh> mesh,
-                                     std::span<const lod::v2::GpuQuadStyle> styles) {
+                                     std::span<const lod::v2::GpuQuadStyle> styles,
+                                     bool highPriority) {
     impl_->v2Queue.setEpoch(impl_->requestedEpoch.load());
     if (!impl_->v2Queue.canAccept(epoch)) return false;
     if (!mesh) return impl_->v2Queue.removeNode(epoch, key);
@@ -2402,7 +2404,7 @@ bool D3d12RenderBridge::deliverV2Mesh(std::int64_t epoch, lod::v2::NodeKey key,
             impl_->v2StyleSynced = true;
         }
     }
-    return impl_->v2Queue.tryEnqueueUpdate(epoch, std::move(update));
+    return impl_->v2Queue.tryEnqueueUpdate(epoch, std::move(update), highPriority);
 }
 
 std::vector<lod::v2::NodeKey> D3d12RenderBridge::takeV2RequestedChildren(std::int64_t epoch) {

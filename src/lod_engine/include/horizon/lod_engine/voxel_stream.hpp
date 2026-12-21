@@ -68,6 +68,7 @@ class VoxelStream {
         double distanceInCellsSq;
         bool requested{};
         bool committedDemand{};
+        bool focusCenter{};
     };
     struct CandidateOrder {
         bool operator()(const Candidate& a, const Candidate& b) const;
@@ -84,6 +85,7 @@ class VoxelStream {
     void traceWatched(Key key, std::string_view stage) const;
     void queue(Key key);
     void prioritize(Key key, bool committedDemand = false);
+    void descendScopedFocus(const RankingView& view, Key seed, std::size_t& budget);
     Candidate rankPending(const RankingView& view, Key key) const;
     bool savedMissBefore(const RankingView& view, Key a, Key b) const;
     void offerSavedMiss(const RankingView& view, Key key);

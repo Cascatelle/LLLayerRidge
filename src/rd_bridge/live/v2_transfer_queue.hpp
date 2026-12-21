@@ -37,8 +37,15 @@ public:
 
     struct UploadLimits { std::size_t meshes; std::uint64_t bytes; };
 
-    static constexpr UploadLimits uploadLimits(render::v2::UploadBudgetMode mode) {
+    static constexpr UploadLimits uploadLimits(render::v2::UploadBudgetMode mode, bool scopedBurst = false) {
         using enum render::v2::UploadBudgetMode;
+        if (scopedBurst) {
+            switch (mode) {
+            case Smooth: return {32, 2ULL * 1024 * 1024};
+            case Fast: return {160, 10ULL * 1024 * 1024};
+            default: return {80, 5ULL * 1024 * 1024};
+            }
+        }
         switch (mode) {
         case Smooth: return {12, 768ULL * 1024};
         case Fast: return {64, 4ULL * 1024 * 1024};
@@ -172,9 +179,10 @@ public:
         return queueSingleLocked(epoch, {key, std::move(mesh)});
     }
 
-    [[nodiscard]] bool tryEnqueueUpdate(std::int64_t epoch, V2NodeUpdate update) {
+    [[nodiscard]] bool tryEnqueueUpdate(std::int64_t epoch, V2NodeUpdate update, bool highPriority = false) {
         std::lock_guard lock(mutex_);
-        return queueSingleLocked(epoch, std::move(update));
+        return highPriority ? queueExpressLocked(epoch, std::move(update))
+                            : queueSingleLocked(epoch, std::move(update));
     }
 
     [[nodiscard]] bool removeNode(std::int64_t epoch, const lod::v2::NodeKey& key) {
@@ -222,7 +230,8 @@ public:
                                            std::size_t maxChanges = kDefaultChangesPerFrame,
                                            std::optional<std::uint64_t> maxBytes = std::nullopt,
                                            std::optional<std::uint64_t> present = std::nullopt,
-                                           bool reuseStorage = false) {
+                                           bool reuseStorage = false,
+                                           bool scopedBurst = false) {
         DrainBatch out{};
         bool wokeProducers = false;
         {
@@ -234,7 +243,8 @@ public:
             out.epoch = epoch_;
             out.generation = generation_;
             out.passOptions = passOptions_;
-            const auto limits = uploadLimits(passOptions_.quality.uploadBudgetMode);
+            const auto limits = uploadLimits(passOptions_.quality.uploadBudgetMode, scopedBurst);
+            const auto effMaxChanges = scopedBurst ? std::max(maxChanges, std::size_t{256}) : maxChanges;
             out.styleRevision = styleRevision_;
             out.atlasRevision = atlasRevision_;
             if (styleRevision_ != appliedStyleRevision) {
@@ -266,8 +276,39 @@ public:
                 frameUploads_ = frameChanges_ = 0;
                 frameBytes_ = 0;
             }
+            // 1. Drain high-priority Express Lane (spyglass/zoom targets) BEFORE normal FIFO backlog.
+            while (expressHead_ < express_.size()) {
+                auto& item = express_[expressHead_];
+                const std::size_t itemUploads = item.data() ? 1u : 0u;
+                const std::uint64_t itemBytes = item.data()
+                    ? static_cast<std::uint64_t>((item.data()->uploadSlots() + (item.palette.size() + 1) / 2)) * sizeof(lod::v2::CompactQuad)
+                    : 0ULL;
+                if (frameChanges_ > 0 &&
+                    (frameUploads_ + itemUploads > maxUploads.value_or(limits.meshes) ||
+                     frameChanges_ + 1 > effMaxChanges ||
+                     frameBytes_ + itemBytes > maxBytes.value_or(limits.bytes))) {
+                    break;
+                }
+                frameUploads_ += itemUploads;
+                ++frameChanges_;
+                frameBytes_ += itemBytes;
+                pendingCount_ = pendingCount_ >= 1 ? pendingCount_ - 1 : 0;
+                const auto it = expressTrailing_.find(item.key);
+                if (it != expressTrailing_.end() && it->second == expressHead_) expressTrailing_.erase(it);
+                out.updates.push_back(std::move(item));
+                ++expressHead_;
+            }
+            if (expressHead_ == express_.size()) {
+                express_.clear();
+                expressHead_ = 0;
+            }
+            // 2. Drain normal FIFO queue with remaining frame budget.
             while (pendingHead_ < pending_.size()) {
                 const auto size = pending_[pendingHead_].batchSize;
+                if (size == 0) {
+                    ++pendingHead_;
+                    continue;
+                }
                 std::size_t batchUploads = 0;
                 std::uint64_t batchBytes = 0;
                 for (std::size_t i = 0; i < size; ++i) {
@@ -280,7 +321,7 @@ public:
                 // An indivisible oversized first batch gets one frame to itself.
                 if (frameChanges_ > 0 &&
                     (frameUploads_ + batchUploads > maxUploads.value_or(limits.meshes) ||
-                     frameChanges_ + size > maxChanges ||
+                     frameChanges_ + size > effMaxChanges ||
                      frameBytes_ + batchBytes > maxBytes.value_or(limits.bytes))) {
                     break;
                 }
@@ -374,10 +415,11 @@ public:
         std::uint64_t& appliedGeneration,
         std::uint64_t& appliedStyleRevision,
         std::uint64_t& appliedAtlasRevision,
-        ID3D12CommandQueue* budgetQueue = nullptr, std::optional<std::uint64_t> present = std::nullopt) {
+        ID3D12CommandQueue* budgetQueue = nullptr, std::optional<std::uint64_t> present = std::nullopt,
+        bool scopedBurst = false) {
         renderer.collectCompleted(completedFence);
         auto drained = drainForFrame(expectedEpoch, appliedStyleRevision, appliedAtlasRevision,
-            std::nullopt, kDefaultChangesPerFrame, std::nullopt, present, true);
+            std::nullopt, kDefaultChangesPerFrame, std::nullopt, present, true, scopedBurst);
         const auto completedEpoch = renderer.worldEpoch();
         const auto requests = renderer.takePageRequests();
         const auto frameStats = renderer.lastFrameStats();
@@ -434,7 +476,9 @@ public:
                 if (retry && !retry->empty()) {
                     // A producer may have replaced or removed the same node during recording.
                     // Newer queued changes take precedence over a budget-limited retry.
-                    for (std::size_t i = pendingHead_; i < pending_.size(); ++i) retry->erase(pending_[i].update.key);
+                    for (std::size_t i = expressHead_; i < express_.size(); ++i) retry->erase(express_[i].key);
+                    for (std::size_t i = pendingHead_; i < pending_.size(); ++i)
+                        if (pending_[i].batchSize != 0) retry->erase(pending_[i].update.key);
                     for (auto& [key, update] : *retry) {
                         appendSingleLocked(std::move(update));
                         ++pendingCount_;
@@ -594,6 +638,9 @@ private:
         trailing_.clear();
         pendingHead_ = 0;
         pending_.clear();
+        expressTrailing_.clear();
+        expressHead_ = 0;
+        express_.clear();
         pendingCount_ = 0;
         pendingCountAtomic_.store(0, std::memory_order_release);
         budgetPresent_.reset();
@@ -629,8 +676,55 @@ private:
         }
     }
 
+    void compactExpressLocked() {
+        if (expressHead_ < 128 || expressHead_ < express_.size() - expressHead_) return;
+        express_.erase(express_.begin(), express_.begin() + expressHead_);
+        for (auto& [key, index] : expressTrailing_) index -= expressHead_;
+        expressHead_ = 0;
+    }
+
+    bool queueExpressLocked(std::int64_t epoch, V2NodeUpdate update) {
+        if (!active_ || failed_ || epoch != epoch_) return false;
+        // Supersede any older normal FIFO entry for this key so Express wins cleanly without duplicate upload.
+        if (const auto it = trailing_.find(update.key); it != trailing_.end()) {
+            const auto idx = it->second;
+            trailing_.erase(it);
+            if (idx >= pendingHead_ && idx < pending_.size() && pending_[idx].batchSize == 1) {
+                pending_[idx].update = {};
+                pending_[idx].batchSize = 0;
+                pendingCount_ = pendingCount_ >= 1 ? pendingCount_ - 1 : 0;
+            }
+        }
+        if (const auto it = expressTrailing_.find(update.key); it != expressTrailing_.end()) {
+            express_[it->second] = std::move(update);
+            pendingCountAtomic_.store(pendingCount_, std::memory_order_release);
+            hasV2Activity_.store(true, std::memory_order_release);
+            return true;
+        }
+        const std::size_t limit = update.data() ? kPendingNodes : (kPendingNodes + kRemovalHeadroom);
+        if (pendingCount_ >= limit) return false;
+        compactExpressLocked();
+        const auto index = express_.size();
+        express_.push_back(std::move(update));
+        try {
+            expressTrailing_.emplace(express_[index].key, index);
+        } catch (...) {
+            express_.pop_back();
+            throw;
+        }
+        ++pendingCount_;
+        pendingCountAtomic_.store(pendingCount_, std::memory_order_release);
+        hasV2Activity_.store(true, std::memory_order_release);
+        return true;
+    }
+
     bool queueSingleLocked(std::int64_t epoch, V2NodeUpdate update) {
         if (!active_ || failed_ || epoch != epoch_) return false;
+        if (const auto it = expressTrailing_.find(update.key); it != expressTrailing_.end()) {
+            express_[it->second] = std::move(update);
+            hasV2Activity_.store(true, std::memory_order_release);
+            return true;
+        }
         if (auto* existing = findTrailingSingleLocked(update.key)) {
             *existing = std::move(update);
             hasV2Activity_.store(true, std::memory_order_release);
@@ -673,6 +767,9 @@ private:
     std::vector<PendingSlot> pending_;
     std::size_t pendingHead_{};
     std::unordered_map<lod::v2::NodeKey, std::size_t> trailing_;
+    std::vector<V2NodeUpdate> express_;
+    std::size_t expressHead_{};
+    std::unordered_map<lod::v2::NodeKey, std::size_t> expressTrailing_;
     std::size_t pendingCount_{};
     std::atomic<std::size_t> pendingCountAtomic_{};
     std::optional<std::uint64_t> budgetPresent_;

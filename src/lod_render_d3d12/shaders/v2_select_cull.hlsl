@@ -42,6 +42,7 @@ struct CullStats {
     uint watchedFlags;
     uint watchedChildren;
     uint focusedMissCount;
+    uint centerMissCount;
 };
 
 cbuffer CullConstants : register(b0) {
@@ -61,7 +62,9 @@ cbuffer CullConstants : register(b0) {
     uint squareTerrainRadius;
     uint traceSelectedKeys;
     uint focusedRequestLimit;
-    uint2 _pad;
+    uint centerRequestLimit;
+    uint _pad;
+    float4 crosshairRay;        // xyz = unit camera forward, w = cos(centerConeHalfAngle)
 };
 
 bool insideCullRadius(float2 nearestXZ) {
@@ -327,9 +330,19 @@ uint selectNode(uint slot, GpuNodeRecord node, out float3 bmin, out float3 bmax,
                 : configFlags.x - requestWindowStart + slot;
             const bool mayRequest = !coveredByAncestor || (flags & 16u) == 0u;
             if (mayRequest) {
-                if (windowOffset < requestWindowSize) {
+                bool isCenter = false;
+                if (centerRequestLimit != 0u && inView) {
+                    float3 mid = 0.5 * (bmin + bmax);
+                    float len = max(1e-3, length(mid));
+                    float cosAng = dot(mid, crosshairRay.xyz) / len;
+                    float sinRad = min(1.0, 0.8660254 * length(bmax - bmin) / len);
+                    isCenter = (cosAng + sinRad) >= crosshairRay.w;
+                }
+                if (isCenter) {
+                    missing = (childMask & (~readyMask)) | 1024u;
+                } else if (windowOffset < requestWindowSize) {
                     missing = (childMask & (~readyMask)) | (inView ? 0u : 256u);
-                } else if (focusedRequestLimit != 0u && inView) {
+                } else if (focusedRequestLimit > centerRequestLimit && inView) {
                     missing = (childMask & (~readyMask)) | 512u;
                 }
             }
@@ -382,8 +395,9 @@ void countSelection(uint slot, float errPxSq, uint result, uint missing) {
     WAVE_ADD(frustumCulled, uint(result == kFrustum));
     WAVE_ADD(lodSkipped, uint(result == kLod));
     WAVE_ADD(hiZCulled, uint(result == kHiZ));
+    const bool center = (missing & 1024u) != 0u;
     const bool focused = (missing & 512u) != 0u;
-    const bool regular = missing != 0u && !focused;
+    const bool regular = missing != 0u && !center && !focused;
     const uint regularLimit = limits.y - focusedRequestLimit;
     uint requests = WaveActiveCountBits(regular);
     if (requests) {
@@ -395,15 +409,28 @@ void countSelection(uint slot, float errPxSq, uint result, uint missing) {
             pageRequests[index] = req;
         }
     }
-    if (focusedRequestLimit != 0u) {
+    if (centerRequestLimit != 0u) {
+        requests = WaveActiveCountBits(center);
+        if (requests) {
+            uint base = 0u;
+            if (WaveIsFirstLane()) InterlockedAdd(cullStats[0].centerMissCount, requests, base);
+            uint index = WaveReadLaneFirst(base) + WavePrefixCountBits(center);
+            if (center && index < centerRequestLimit) {
+                PageMissRequest req = { slot, missing & 255u, asuint(errPxSq * 16.0), limits.z };
+                pageRequests[regularLimit + index] = req;
+            }
+        }
+    }
+    const uint peripheralLimit = focusedRequestLimit - centerRequestLimit;
+    if (peripheralLimit != 0u) {
         requests = WaveActiveCountBits(focused);
         if (requests) {
             uint base = 0u;
             if (WaveIsFirstLane()) InterlockedAdd(cullStats[0].focusedMissCount, requests, base);
             uint index = WaveReadLaneFirst(base) + WavePrefixCountBits(focused);
-            if (focused && index < focusedRequestLimit) {
+            if (focused && index < peripheralLimit) {
                 PageMissRequest req = { slot, missing & 255u, asuint(errPxSq), limits.z };
-                pageRequests[regularLimit + index] = req;
+                pageRequests[regularLimit + centerRequestLimit + index] = req;
             }
         }
     }

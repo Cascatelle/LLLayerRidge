@@ -107,7 +107,8 @@ public:
     // 网格工作线程交付已生成的页；空指针退役该页，回压时返回 false。
     [[nodiscard]] bool deliverV2Mesh(std::int64_t epoch, lod::v2::NodeKey key,
                                      std::shared_ptr<const lod::v2::NodeQuadMesh> mesh,
-                                     std::span<const lod::v2::GpuQuadStyle> styles);
+                                     std::span<const lod::v2::GpuQuadStyle> styles,
+                                     bool highPriority = false);
     // Production feedback getter matching WorldSessionConfig::nodeRequests.
     // Drains epoch-matched GPU page-miss requests and expands them into prioritized missing child NodeKeys.
     [[nodiscard]] std::vector<lod::v2::NodeKey> takeV2RequestedChildren(std::int64_t epoch);

@@ -76,7 +76,8 @@ constexpr UINT kTotalSrvHeapSize = kFrameRingCount * kMaxDescriptorsPerFrame;
 constexpr UINT kInitialIndirectPerChannel = 65536;
 constexpr UINT kMaxIndirectPerChannel = 262144;
 constexpr UINT kMaxPageMissRequests = 512;
-constexpr UINT kFocusedPageMissRequests = 64;
+constexpr UINT kFocusedPageMissRequests = 256;
+constexpr UINT kCenterPageMissRequests = 160;
 constexpr float kScopedProjectionScale = 3.0F;
 constexpr UINT kTimestampCount = 5; // start, after Hi-Z/uploads, cull, geometry and composite
 
@@ -333,9 +334,9 @@ struct GpuCullStats {
     std::array<std::uint32_t, 4> drawnQuads{};
     std::array<std::uint32_t, 10> selectedNodesByLod{};
     std::array<std::uint32_t, 2> selectedKeyFingerprint{};
-    std::uint32_t watchedFlags{}, watchedChildren{}, focusedMissCount{};
+    std::uint32_t watchedFlags{}, watchedChildren{}, focusedMissCount{}, centerMissCount{};
 };
-static_assert(sizeof(GpuCullStats) == 116);
+static_assert(sizeof(GpuCullStats) == 120);
 
 struct alignas(256) CullConstants {
     Matrix4 hiZViewProj{};
@@ -353,7 +354,8 @@ struct alignas(256) CullConstants {
     std::uint32_t waitForFineCoverage{};
     std::uint32_t squareTerrainRadius{};
     std::uint32_t traceSelectedKeys{}, focusedRequestLimit{};
-    std::array<std::uint32_t, 2> _pad{};
+    std::uint32_t centerRequestLimit{}, _pad{};
+    std::array<float, 4> crosshairRay{};
 };
 static_assert(sizeof(CullConstants) == 512);
 
@@ -509,7 +511,7 @@ struct FrameReadbackSlot {
     bool usedOpaqueHistory{};
     bool hasTimestamps{};
     bool traceSelectedKeys{}, retainCaptureStats{};
-    std::uint32_t focusedRequestLimit{};
+    std::uint32_t focusedRequestLimit{}, centerRequestLimit{};
     std::optional<std::array<std::int32_t, 5>> watchedNode;
 };
 
@@ -2973,9 +2975,21 @@ struct V2GpuRenderer::Impl {
         cullCb.cameraFracAndFocal = {camFrac[0], camFrac[1], camFrac[2], focalLengthPx};
         cullCb.detailParams = {effBlockDetail, innerNativeRelaxRadius, 0.0F, 0.0F};
         const auto nodeCount = cullCb.configFlags[0];
-        cullCb.focusedRequestLimit = nodeCount > kMaxPageMissRequests &&
-            std::abs(view.proj[5]) > kScopedProjectionScale ? kFocusedPageMissRequests : 0;
+        cullCb.focusedRequestLimit = nodeCount > kMaxPageMissRequests && scopedView ? kFocusedPageMissRequests : 0;
+        cullCb.centerRequestLimit = cullCb.focusedRequestLimit ? kCenterPageMissRequests : 0;
+        if (cullCb.centerRequestLimit != 0u) {
+            const float fSign = std::copysign(1.0F, view.lodProjReverseZ[11]);
+            float fx = view.view[2] * fSign;
+            float fy = view.view[6] * fSign;
+            float fz = view.view[10] * fSign;
+            const float fLen = std::hypot(fx, fy, fz);
+            if (fLen > 1e-4F) { fx /= fLen; fy /= fLen; fz /= fLen; }
+            const float tanCenter = 0.35F / std::max(1.0F, projY);
+            const float cosCenter = 1.0F / std::sqrt(1.0F + tanCenter * tanCenter);
+            cullCb.crosshairRay = {fx, fy, fz, cosCenter};
+        }
         frameSlot.focusedRequestLimit = cullCb.focusedRequestLimit;
+        frameSlot.centerRequestLimit = cullCb.centerRequestLimit;
         lastRequestWindowLimit = kMaxPageMissRequests - cullCb.focusedRequestLimit;
         cullCb.requestWindowSize = std::min(nodeCount, lastRequestWindowLimit);
         cullCb.waitForFineCoverage = options.waitForFineCoverage ? 1u : 0u;
@@ -3641,8 +3655,10 @@ struct V2GpuRenderer::Impl {
             parsed.drawnNodes = gpuStats.drawnNodes;
             const auto regularLimit = kMaxPageMissRequests - slot.focusedRequestLimit;
             const auto regularCount = std::min(gpuStats.pageMissCount, regularLimit);
-            const auto focusedCount = std::min(gpuStats.focusedMissCount, slot.focusedRequestLimit);
-            parsed.pageMissCount = regularCount + focusedCount;
+            const auto centerCount = std::min(gpuStats.centerMissCount, slot.centerRequestLimit);
+            const auto peripheralLimit = slot.focusedRequestLimit - slot.centerRequestLimit;
+            const auto focusedCount = std::min(gpuStats.focusedMissCount, peripheralLimit);
+            parsed.pageMissCount = regularCount + centerCount + focusedCount;
             parsed.indirectDraws = gpuStats.indirectDraws;
             parsed.drawnQuads = gpuStats.drawnQuads;
             parsed.selectedNodesByLod = gpuStats.selectedNodesByLod;
@@ -3718,7 +3734,8 @@ struct V2GpuRenderer::Impl {
                                         (raw[i].missingChildMask & 256U) != 0);
                     }
                 };
-                consume(regularLimit, focusedCount);
+                consume(regularLimit, centerCount);
+                consume(regularLimit + slot.centerRequestLimit, focusedCount);
                 consume(0, regularCount);
             }
             slot.clearedSlotKeys.clear();

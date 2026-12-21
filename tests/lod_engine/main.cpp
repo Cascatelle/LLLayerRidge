@@ -948,6 +948,32 @@ void testScopedResidency(const fs::path& path) {
     for(int i=0;i<8;++i) scoped.publish(camera,colors);
     check(live.contains(farLeaf) && !live.contains(behindCoarse),
           "A coarser off-cone request must not evict the finer, aimed leaf");
+
+    // WO-P9B: Voxy-style direct descent from coarse LOD2 -> LOD0 in 1 GPU request without extra round-trips.
+    {
+        WorldSessionConfig descentCfg;
+        descentCfg.worldHash = kWorld;
+        descentCfg.worldEpoch = 1;
+        descentCfg.lodRadiusChunks = 64;
+        descentCfg.prefetchCachedChildren = true;
+        std::set<NodeKey> descendedLive;
+        descentCfg.nodeOutput = [&](auto, NodeKey key, const VoxelNode* n, const auto&, const auto&) {
+            if (n) descendedLive.insert(key);
+            else descendedLive.erase(key);
+            return true;
+        };
+        const auto coarseSeed = parentKey(parentKey(farLeaf));
+        bool sentOnce = false;
+        descentCfg.nodeRequests = [&](auto) {
+            if (sentOnce) return std::vector<NodeKey>{};
+            sentOnce = true;
+            return std::vector{coarseSeed};
+        };
+        VoxelStream descentStream(store, descentCfg);
+        for (int i = 0; i < 8; ++i) descentStream.publish(camera, colors);
+        check(descendedLive.contains(farLeaf),
+              "Scoped direct descent must queue and deliver aimed LOD0 leaf from a single coarse LOD2 GPU miss");
+    }
 }
 
 void testSavedSourceMisses(const fs::path& path) {

@@ -12,6 +12,7 @@ constexpr std::array<std::array<int, 3>, 6> delta{
     {{-1, 0, 0}, {1, 0, 0}, {0, -1, 0}, {0, 1, 0}, {0, 0, -1}, {0, 0, 1}}};
 constexpr std::size_t maxAbsent = 65536;
 constexpr std::size_t batchCapacity = 24;
+constexpr std::size_t scopedBatchCapacity = 48;
 
 NodeKey neighbor(NodeKey key, unsigned face) {
     key.x += delta[face][0];
@@ -94,7 +95,15 @@ VoxelStream::Candidate VoxelStream::RankingView::rank(Key key) const {
         const double depth = (x*camera.forwardX + y*camera.forwardY + z*camera.forwardZ) / forward;
         const double sphere = 0.8660254038 * focusWidth;
         const double cone = std::max(0.0, depth + sphere) * coneScale + sphere;
-        candidate.outsideView = depth < -sphere || x*x + y*y + z*z - depth*depth > cone*cone;
+        const double perpSq = std::max(0.0, x*x + y*y + z*z - depth*depth);
+        candidate.outsideView = depth < -sphere || perpSq > cone*cone;
+        if (scoped && !candidate.outsideView) {
+            const double edgeOffset = std::max(0.0, std::sqrt(perpSq) - sphere);
+            const double centerCone = std::max(0.0, depth) * coneScale * 0.30;
+            candidate.focusCenter = edgeOffset <= centerCone;
+            const double denom = std::max(1.0, depth * depth * coneScale * coneScale);
+            candidate.distanceInCellsSq *= (1.0 + 24.0 * (edgeOffset * edgeOffset) / denom);
+        }
     }
     return candidate;
 }
@@ -106,6 +115,7 @@ bool VoxelStream::CandidateOrder::operator()(const Candidate& a, const Candidate
     if (aRoot != bRoot) return aRoot;
     if (a.outsideView != b.outsideView) return !a.outsideView;
     if (a.requested != b.requested) return a.requested;
+    if (a.focusCenter != b.focusCenter) return a.focusCenter;
     if (a.distanceInCellsSq != b.distanceInCellsSq) return a.distanceInCellsSq < b.distanceInCellsSq;
     if (a.key.lod != b.key.lod) return a.key.lod > b.key.lod;
     // 同优先级的邻区先按父页成组，让工作线程合力完成一次接管。
@@ -164,6 +174,61 @@ void VoxelStream::prioritize(Key key, bool committedDemand) {
         entry.value().requested = true;
         entry.value().committedDemand = wasCommitted || boosted;
         waiting.insert(std::move(entry));
+    }
+}
+
+void VoxelStream::descendScopedFocus(const RankingView& view, Key seed, std::size_t& budget) {
+    if (!store_ || seed.lod == 0 || budget == 0 || pending_.size() >= 512) return;
+    const double focalPx = std::max(1.0, double(view.camera.verticalProjectionScale) * 540.0);
+    const double radius = config_.lodRadiusChunks * 16.0;
+    std::vector<Key> stack{seed};
+    while (!stack.empty() && budget > 0 && pending_.size() < 512) {
+        const auto cur = stack.back();
+        stack.pop_back();
+        if (cur.lod == 0) continue;
+        std::vector<Key> visibleChildren;
+        visibleChildren.reserve(8);
+        std::vector<Candidate> childRanks;
+        childRanks.reserve(8);
+        for (unsigned oct = 0; oct < 8; ++oct) {
+            const auto child = childOf(cur, static_cast<std::uint8_t>(oct));
+            if (corrupt_.contains(child) || deferred_.contains(child) || absent_.contains(child)) continue;
+            const auto r = view.rank(child);
+            if (r.outsideView) continue;
+            const auto lo = blockOrigin(child);
+            const double side = 32u << child.lod;
+            const double dx = view.camera.x - std::clamp(view.camera.x, double(lo[0]), lo[0] + side);
+            const double dy = view.camera.y - std::clamp(view.camera.y, double(lo[1]), lo[1] + side);
+            const double dz = view.camera.z - std::clamp(view.camera.z, double(lo[2]), lo[2] + side);
+            const double distSq = dx * dx + dy * dy + dz * dz;
+            if (distSq > radius * radius) continue;
+            visibleChildren.push_back(child);
+            childRanks.push_back(r);
+        }
+        if (visibleChildren.empty()) continue;
+        auto batch = store_->readBatch(visibleChildren);
+        for (std::size_t i = 0; i < visibleChildren.size() && budget > 0 && pending_.size() < 512; ++i) {
+            const auto child = visibleChildren[i];
+            if (!batch.stamp(child)) continue;
+            if (!resident_.contains(child)) {
+                prioritize(child);
+                --budget;
+            }
+            if (child.lod > 0) {
+                const auto lo = blockOrigin(child);
+                const double side = 32u << child.lod;
+                const double dx = view.camera.x - std::clamp(view.camera.x, double(lo[0]), lo[0] + side);
+                const double dy = view.camera.y - std::clamp(view.camera.y, double(lo[1]), lo[1] + side);
+                const double dz = view.camera.z - std::clamp(view.camera.z, double(lo[2]), lo[2] + side);
+                const double distSq = std::max(1.0, dx * dx + dy * dy + dz * dz);
+                const double scale = double(1u << child.lod);
+                const double errPxSq = (scale * focalPx) * (scale * focalPx) / distSq;
+                // Only continue descending when the zoomed screen error actually warrants finer detail.
+                if (errPxSq > 2.25 && (childRanks[i].focusCenter || child.lod >= 2)) {
+                    stack.push_back(child);
+                }
+            }
+        }
     }
 }
 
@@ -428,9 +493,11 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
     }
     const RankingView view(camera);
     bool newFocusedDemand = false;
+    std::size_t scopedDescentBudget = (scoped && config_.prefetchCachedChildren) ? 96u : 0u;
     if (config_.nodeRequests)
         for (auto key : config_.nodeRequests(config_.worldEpoch)) {
             if (key.lod > kMaxNodeLod || !roots_.contains(rootOf(key))) continue;
+            const auto initialKey = key;
             // 只记直接细页反馈；祖先与预取页仍可补读，但不能触发宿主生成。
             const bool newDirectLeaf = config_.savedColumnsWithoutRecords && savedSourceDemand_ && key.lod == 0 &&
                 !deferred_.contains(key) && directLeafRequests_.size() < maxAbsent &&
@@ -454,6 +521,11 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
                 }
                 if (key.lod == kMaxNodeLod) break;
                 key = parentKey(key);
+            }
+            // Voxy-style direct descent: when zoomed in with a spyglass, immediately descend
+            // down the crosshair cone in LMDB metadata so LOD4 -> LOD0 queues in 1 tick instead of 4 round-trips.
+            if (scopedDescentBudget > 0 && initialKey.lod > 0 && !view.rank(initialKey).outsideView) {
+                descendScopedFocus(view, initialKey, scopedDescentBudget);
             }
         }
     if (meshWorkers_) {
@@ -628,7 +700,8 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
             }
             if (built) {
                 const auto& page = *built->page;
-                if (!config_.deliverMesh(config_.worldEpoch, key, std::shared_ptr<const lod::v2::NodeQuadMesh>(built->page, &page.mesh), page.styles, colors)) {
+                const bool highPriority = scoped && !candidate.outsideView && (candidate.focusCenter || candidate.requested);
+                if (!config_.deliverMesh(config_.worldEpoch, key, std::shared_ptr<const lod::v2::NodeQuadMesh>(built->page, &page.mesh), page.styles, colors, highPriority)) {
                     traceWatched(key, "delivery-backpressure");
                     return false;
                 }
@@ -715,19 +788,21 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         out = std::copy_n(refresh.begin(), repairs, out);
         return static_cast<std::size_t>(out - batch.begin());
     };
-    std::array<Candidate, batchCapacity> batch;
+    const std::size_t activeBatchCap = scoped ? scopedBatchCapacity : batchCapacity;
+    std::array<Candidate, scopedBatchCapacity> batch;
     if (!deliveryBlocked && meshWorkers_ && !meshWorkers_->completed.empty()) {
         // 完成表独立且有界；即使提交槽满或下游拒绝，也不用重排等待队列。
-        std::array<Candidate, batchCapacity> missing, refresh;
-        std::size_t misses = 0, repairs = 0;
+        std::vector<Candidate> missing, refresh;
+        missing.reserve(meshWorkers_->completed.size());
+        refresh.reserve(meshWorkers_->completed.size());
         for (const auto& [key, _] : meshWorkers_->completed) {
-            if (resident_.contains(key)) refresh[repairs++] = rankPending(view, key);
-            else missing[misses++] = rankPending(view, key);
+            if (resident_.contains(key)) refresh.push_back(rankPending(view, key));
+            else missing.push_back(rankPending(view, key));
         }
         const auto order = CandidateOrder{};
-        std::sort(missing.begin(), missing.begin() + misses, order);
-        std::sort(refresh.begin(), refresh.begin() + repairs, order);
-        const auto count = select(std::span{missing}.first(misses), std::span{refresh}.first(repairs), batch, batch.size());
+        std::ranges::sort(missing, order);
+        std::ranges::sort(refresh, order);
+        const auto count = select(std::span{missing}, std::span{refresh}, batch, activeBatchCap);
         for (std::size_t i = 0; i < count; ++i) {
             if (!deliver(batch[i], &meshWorkers_->completed.at(batch[i].key))) {
                 // 回压阻止本轮继续交付，不应阻止空闲工作槽准备下一页。
@@ -737,7 +812,7 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         }
     }
 
-    const auto slots = meshWorkers_ ? meshWorkers_->jobSlots() : batch.size();
+    const auto slots = meshWorkers_ ? std::min(meshWorkers_->jobSlots(), activeBatchCap) : activeBatchCap;
     if (slots && hasWaiting()) {
         rankWaiting(camera);
         const auto count = select(waitingMissing_, waitingRefresh_, batch, slots);
@@ -759,6 +834,10 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
                 forgetWaiting(candidate);
             } else if (!deliver(candidate, nullptr)) return false;
         }
+    }
+    if (meshWorkers_) {
+        const bool burst = scoped && (!meshWorkers_->inFlight.empty() || !waitingMissing_.empty());
+        meshWorkers_->setBurstPriority(burst);
     }
     if (!meshWorkers_) return hasPendingWork();
     return meshWorkers_->ready() ||

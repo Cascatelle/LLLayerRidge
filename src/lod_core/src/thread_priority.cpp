@@ -12,4 +12,10 @@ void setCurrentThreadBelowNormal() noexcept {
 #endif
 }
 
+void setCurrentThreadNormal() noexcept {
+#ifdef _WIN32
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+#endif
+}
+
 } // namespace horizon

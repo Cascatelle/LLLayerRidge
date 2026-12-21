@@ -123,7 +123,45 @@ void VoxelStream::MeshWorkers::collect() {
     }
 }
 
+std::shared_ptr<const lod_storage::MeshPage> VoxelStream::MeshWorkers::lookupHotMesh(
+    Key key, std::uint64_t centerStamp, std::uint64_t hStamp) {
+    std::lock_guard lock{hotCacheMutex_};
+    const auto it = hotIndex_.find(key);
+    if (it == hotIndex_.end()) return nullptr;
+    if (it->second->centerStamp != centerStamp || it->second->haloStamp != hStamp) {
+        hotCacheBytes_ -= it->second->bytes;
+        hotLru_.erase(it->second);
+        hotIndex_.erase(it);
+        return nullptr;
+    }
+    hotLru_.splice(hotLru_.begin(), hotLru_, it->second);
+    return it->second->page;
+}
+
+void VoxelStream::MeshWorkers::storeHotMesh(
+    Key key, std::uint64_t centerStamp, std::uint64_t hStamp,
+    std::shared_ptr<const lod_storage::MeshPage> page, std::size_t bytes) {
+    constexpr std::size_t kMaxHotBytes = 64u << 20;
+    constexpr std::size_t kMaxHotEntries = 2048;
+    if (!page || bytes > kMaxHotBytes / 4) return;
+    std::lock_guard lock{hotCacheMutex_};
+    if (const auto it = hotIndex_.find(key); it != hotIndex_.end()) {
+        hotCacheBytes_ -= it->second->bytes;
+        hotLru_.erase(it->second);
+        hotIndex_.erase(it);
+    }
+    while ((!hotLru_.empty() && hotCacheBytes_ + bytes > kMaxHotBytes) || hotLru_.size() >= kMaxHotEntries) {
+        hotCacheBytes_ -= hotLru_.back().bytes;
+        hotIndex_.erase(hotLru_.back().key);
+        hotLru_.pop_back();
+    }
+    hotLru_.push_front({key, centerStamp, hStamp, std::move(page), bytes});
+    hotIndex_.emplace(key, hotLru_.begin());
+    hotCacheBytes_ += bytes;
+}
+
 void VoxelStream::MeshWorkers::run(std::stop_token stop) {
+    bool elevated = false;
     horizon::setCurrentThreadBelowNormal();
     while (!stop.stop_requested()) {
         Job job;
@@ -133,15 +171,34 @@ void VoxelStream::MeshWorkers::run(std::stop_token stop) {
             job = jobs_.front();
             jobs_.pop_front();
         }
+        const bool wantElevated = burstPriority_.load(std::memory_order_relaxed);
+        if (wantElevated != elevated) {
+            if (wantElevated) horizon::setCurrentThreadNormal();
+            else horizon::setCurrentThreadBelowNormal();
+            elevated = wantElevated;
+        }
         Result result{.key = job.key, .requested = job.requested};
         std::optional<lod_storage::MeshPageKey> cacheKey;
+        std::uint64_t hotCenterStamp{}, hotHaloStamp{};
+        bool canCacheHot = false;
         try {
             const auto readStart = Clock::now();
             const auto keys = meshKeys(job.key);
             auto batch = store_->readBatch(keys);
             if (const auto center = batch.stamp(job.key)) {
-                if (cache_ && job.key.lod >= 1) {
-                    cacheKey = lod_storage::MeshPageKey{job.key, *center, haloStamp(batch, std::span{keys}.subspan(1)), fingerprint_};
+                const auto hStamp = (job.key.lod <= 1 || cache_) ? haloStamp(batch, std::span{keys}.subspan(1)) : 0ULL;
+                if (job.key.lod <= 1) {
+                    hotCenterStamp = *center;
+                    hotHaloStamp = hStamp;
+                    canCacheHot = true;
+                    if (auto page = lookupHotMesh(job.key, hotCenterStamp, hotHaloStamp);
+                        page && waterSourcesCurrent(*store_, page->waterSources)) {
+                        result.page = std::move(page);
+                        result.cacheHit = true;
+                    }
+                }
+                if (!result.page && cache_ && job.key.lod >= 1) {
+                    cacheKey = lod_storage::MeshPageKey{job.key, *center, hStamp, fingerprint_};
                     if (auto page = cache_->get(*cacheKey); page && waterSourcesCurrent(*store_, page->waterSources)) {
                         result.page = std::make_shared<lod_storage::MeshPage>(std::move(*page));
                         result.cacheHit = true;
@@ -186,8 +243,13 @@ void VoxelStream::MeshWorkers::run(std::stop_token stop) {
                     result.page = std::make_shared<lod_storage::MeshPage>(std::move(page));
                     result.mesh = Clock::now() - meshStart;
                 }
-                if (result.page) result.bytes = sizeof(lod_storage::MeshPage) + result.page->mesh.totalQuads() * sizeof(CompactQuad)
-                    + result.page->styles.size() * sizeof(GpuQuadStyle) + result.page->waterSources.size() * sizeof(lod_storage::MeshSource);
+                if (result.page) {
+                    result.bytes = sizeof(lod_storage::MeshPage) + result.page->mesh.totalQuads() * sizeof(CompactQuad)
+                        + result.page->styles.size() * sizeof(GpuQuadStyle) + result.page->waterSources.size() * sizeof(lod_storage::MeshSource);
+                    if (canCacheHot && !result.cacheHit) {
+                        storeHotMesh(job.key, hotCenterStamp, hotHaloStamp, result.page, result.bytes);
+                    }
+                }
             }
         } catch (...) {
             result.error = std::current_exception();

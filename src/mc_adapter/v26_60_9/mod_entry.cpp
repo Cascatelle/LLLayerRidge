@@ -1550,15 +1550,15 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         }
         session.dbPath = location.empty() ? std::filesystem::path(":memory:") :
             worldsDir_ / "v2" / std::format("{:016x}-{:016x}.mdb",hash,lod_engine::hashWorldIdentity(location,hash));
-        session.sharedMeshOutput = [bridge = renderBridge_, initialized = false](
+        session.sharedMeshOutputPriority = [bridge = renderBridge_, initialized = false](
             std::int64_t epoch, lod::v2::NodeKey key, std::shared_ptr<const lod::v2::NodeQuadMesh> mesh,
-            std::span<const lod::v2::GpuQuadStyle> styles, const lod::ColorLut& colors) mutable {
+            std::span<const lod::v2::GpuQuadStyle> styles, const lod::ColorLut& colors, bool highPriority) mutable {
             if (!initialized) {
                 bridge->resetV2StyleTable();
                 bridge->setV2TextureAtlas(colors.atlas());
                 initialized = true;
             }
-            return bridge->deliverV2Mesh(epoch, key, std::move(mesh), styles);
+            return bridge->deliverV2Mesh(epoch, key, std::move(mesh), styles, highPriority);
         };
         session.nodeRequests = [bridge = renderBridge_](std::int64_t epoch) {
             return bridge->takeV2RequestedChildren(epoch);
@@ -1625,7 +1625,7 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
             session.sectionRange = lod::SectionRange{static_cast<std::int16_t>(first), static_cast<std::int16_t>(last)};
         }
         session.nativeModels = bakeNativeBlockModels(region,BlockPos{static_cast<int>(std::floor(view.cameraPos[0])),
-            static_cast<int>(std::floor(view.cameraPos[1])),static_cast<int>(std::floor(view.cameraPos[2]))},session.log, static_cast<bool>(session.sharedMeshOutput));
+            static_cast<int>(std::floor(view.cameraPos[1])),static_cast<int>(std::floor(view.cameraPos[2]))},session.log, session.hasMeshOutput());
         if (!engine_->openWorld(session)) {
             deferredOpenEpoch_ = newEpoch;
             deferredOpenDimension_ = dim;

@@ -71,10 +71,14 @@ struct WorldSessionConfig {
     // Queued consumers retain the worker page while the cache writer shares its geometry.
     using SharedMeshOutput = std::function<bool(std::int64_t, lod::v2::NodeKey,
         std::shared_ptr<const lod::v2::NodeQuadMesh>, std::span<const lod::v2::GpuQuadStyle>, const lod::ColorLut&)>;
+    using SharedMeshOutputPriority = std::function<bool(std::int64_t, lod::v2::NodeKey,
+        std::shared_ptr<const lod::v2::NodeQuadMesh>, std::span<const lod::v2::GpuQuadStyle>, const lod::ColorLut&, bool)>;
     SharedMeshOutput sharedMeshOutput;
-    bool hasMeshOutput() const noexcept { return bool(sharedMeshOutput) || bool(meshOutput); }
+    SharedMeshOutputPriority sharedMeshOutputPriority;
+    bool hasMeshOutput() const noexcept { return bool(sharedMeshOutputPriority) || bool(sharedMeshOutput) || bool(meshOutput); }
     bool deliverMesh(std::int64_t epoch, lod::v2::NodeKey key, std::shared_ptr<const lod::v2::NodeQuadMesh> mesh,
-                     std::span<const lod::v2::GpuQuadStyle> styles, const lod::ColorLut& colors) const {
+                     std::span<const lod::v2::GpuQuadStyle> styles, const lod::ColorLut& colors, bool highPriority = false) const {
+        if (sharedMeshOutputPriority) return sharedMeshOutputPriority(epoch, key, std::move(mesh), styles, colors, highPriority);
         if (sharedMeshOutput) return sharedMeshOutput(epoch, key, std::move(mesh), styles, colors);
         return meshOutput(epoch, key, mesh.get(), styles, colors);
     }
