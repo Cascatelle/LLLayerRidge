@@ -48,6 +48,7 @@ class NodeStore {
     [[nodiscard]] ReadBatch readBatch(std::span<const NodeKey> keys) const;
     [[nodiscard]] std::optional<NodeKey> firstLeaf(int dimension, std::optional<std::uint64_t> world = {}) const;
     [[nodiscard]] bool contains(NodeKey key) const;
+    [[nodiscard]] std::vector<NodeKey> existingKeys(std::span<const NodeKey> keys) const;
     [[nodiscard]] std::uint64_t count() const;
     struct DimensionSummary {
         std::uint64_t fileBytes{}, leaves{}, nodes{};

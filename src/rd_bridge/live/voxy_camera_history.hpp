@@ -64,16 +64,21 @@ struct VoxyCameraHistory {
             if (error(age) + 1e-7F < error(best)) best = age;
         // An intermediate mouse pose might match none of the available CPU samples.
         // Keep the established phase in that case. A stationary tie also preserves it.
-        if (error(best) > 1e-5F) {
+        const float bestErr = error(best);
+        if (!std::isfinite(bestErr) || bestErr > 1e-5F) {
             uncertainUntil = present+2;
             return;
         }
         lag = best;
         const auto& proj = at(stamp->present,lag)->clear->proj;
         for (unsigned i=0; i<2; ++i) {
+            if (!std::isfinite(proj[5*i]) || std::abs(proj[5*i]) < 1e-6F) {
+                focalScale[i] = 1.0F;
+                continue;
+            }
             const float ratio = feedback.focal[i] / proj[5*i];
             // Correct viewport rounding, never replay an old zoom or a broken projection.
-            focalScale[i] = std::abs(ratio-1) < 0.005F ? ratio : 1.0F;
+            focalScale[i] = std::isfinite(ratio) && std::abs(ratio-1) < 0.005F ? ratio : 1.0F;
         }
     }
 };

@@ -85,7 +85,7 @@ class VoxelStream {
     void traceWatched(Key key, std::string_view stage) const;
     void queue(Key key);
     void prioritize(Key key, bool committedDemand = false);
-    void descendScopedFocus(const RankingView& view, Key seed, std::size_t& budget);
+    void descendScopedFocus(const RankingView& view, Key seed, std::size_t& budget, bool& newFocusedDemand);
     Candidate rankPending(const RankingView& view, Key key) const;
     bool savedMissBefore(const RankingView& view, Key a, Key b) const;
     void offerSavedMiss(const RankingView& view, Key key);
@@ -102,7 +102,7 @@ class VoxelStream {
     bool savedSourceDemand_{};
     bool absenceOverflow_{}, singleSlotRefresh_{};
     std::optional<RankingView> rankingView_;
-    KeySet unranked_, requested_, committedDemand_, directLeafRequests_;
+    KeySet unranked_, requested_, committedDemand_, directLeafRequests_, scopedDescended_;
     Ranked waitingMissing_, waitingRefresh_;
     std::vector<Candidate> victimCache_;
     std::optional<Camera> victimView_;

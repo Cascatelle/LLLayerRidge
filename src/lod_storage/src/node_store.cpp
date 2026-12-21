@@ -168,11 +168,18 @@ VoxelNode decodeNode(NodeKey key, MDB_val value) {
         std::uint32_t hdrMagic{};
         std::memcpy(&hdrMagic, data, sizeof(hdrMagic));
         if (hdrMagic == kHbn3HeaderMagic || hdrMagic == kHbn2HeaderMagic) {
+            std::uint64_t storedHash{};
+            std::memcpy(&storedHash, data + 4, sizeof(storedHash));
             useDict = (hdrMagic == kHbn3HeaderMagic);
             data += kHbn2HeaderBytes;
             compSize -= kHbn2HeaderBytes;
+            if (fnv1a64(data, compSize) != storedHash)
+                throw std::runtime_error("Corrupt node header checksum");
         }
     }
+    const auto frameSize = ZSTD_findFrameCompressedSize(data, compSize);
+    if (ZSTD_isError(frameSize) || frameSize != compSize)
+        throw std::runtime_error("Invalid compressed node frame");
     const auto size = ZSTD_getFrameContentSize(data, compSize);
     if (size > maxRecord || size < 16)
         throw std::runtime_error("Invalid compressed node size");
@@ -377,6 +384,7 @@ struct NodeStore::Impl {
     std::map<std::pair<std::uint64_t, int>, std::unordered_map<NodeKey, unsigned, NodeKeyHash>> deferredCoarse; // guarded by writer
     mutable std::shared_mutex generatedMutex;
     mutable std::unordered_set<NodeKey, NodeKeyHash> generatedCache; // O(1) cache of known-generated columns
+    std::atomic<std::uint64_t> generatedEpoch{0};
     void observeTransaction(std::uint64_t revision) {
         // An external importer may have committed since our last local transaction.
         if (revision != summaryTxn) summaries.clear();
@@ -638,17 +646,30 @@ bool NodeStore::contains(NodeKey key) const {
     auto t = begin(impl_->env.get(), MDB_RDONLY);
     return exists(t.get(), impl_->nodes, key);
 }
+std::vector<NodeKey> NodeStore::existingKeys(std::span<const NodeKey> keys) const {
+    std::vector<NodeKey> out;
+    if (keys.empty()) return out;
+    out.reserve(keys.size());
+    std::shared_lock lock(impl_->mapping);
+    auto t = begin(impl_->env.get(), MDB_RDONLY);
+    for (const auto key : keys) {
+        if (exists(t.get(), impl_->nodes, key)) out.push_back(key);
+    }
+    return out;
+}
 bool NodeStore::generated(std::uint64_t world, int dim, int x, int z) const {
     const NodeKey colKey{world, dim, 0, x, 0, z};
     {
         std::shared_lock cacheLock(impl_->generatedMutex);
         if (impl_->generatedCache.contains(colKey)) return true;
     }
+    const auto epoch = impl_->generatedEpoch.load(std::memory_order_acquire);
     std::shared_lock lock(impl_->mapping);
     auto t = begin(impl_->env.get(), MDB_RDONLY);
     if (!exists(t.get(), impl_->columns, colKey)) return false;
     std::unique_lock cacheLock(impl_->generatedMutex);
-    if (impl_->generatedCache.size() < 262144) impl_->generatedCache.insert(colKey);
+    if (impl_->generatedEpoch.load(std::memory_order_acquire) == epoch && impl_->generatedCache.size() < 262144)
+        impl_->generatedCache.insert(colKey);
     return true;
 }
 std::uint64_t NodeStore::count() const {
@@ -724,6 +745,7 @@ void NodeStore::clearDimension(std::uint64_t world, int dim) {
     impl_->deferredCoarse.erase({world, dim});
     {
         std::unique_lock cacheLock(impl_->generatedMutex);
+        impl_->generatedEpoch.fetch_add(1, std::memory_order_acq_rel);
         std::erase_if(impl_->generatedCache, [&](const NodeKey& k) {
             return k.worldHash == world && k.dimension == dim;
         });
@@ -743,8 +765,7 @@ std::vector<NodeKey> NodeStore::flushDeferredCoarse(std::uint64_t world, int dim
         if (boundaries) boundaries->clear();
         return {};
     }
-    auto initialParents = std::move(defIt->second);
-    impl_->deferredCoarse.erase(defIt);
+    const auto& initialParents = defIt->second;
     BoundaryMasks masks;
     DimensionSummary added;
     auto result = impl_->write([&](MDB_txn* txn) {
@@ -795,6 +816,7 @@ std::vector<NodeKey> NodeStore::flushDeferredCoarse(std::uint64_t world, int dim
         }
         return changed;
     });
+    impl_->deferredCoarse.erase(defIt);
     if (auto it = impl_->summaries.find({world, dim}); it != impl_->summaries.end()) {
         it->second.nodes += added.nodes;
     }

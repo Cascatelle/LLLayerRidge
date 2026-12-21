@@ -618,7 +618,7 @@ void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
     uint slot = (cameraBlockAndFlags.w & 8) != 0 ? candidateSlots[tid.x] : tid.x;
     if (slot >= configFlags.x) return;
 
-    const bool phase2SkipOpaque = ((cameraBlockAndFlags.w & 4) != 0) && ((prevHysteresis[slot] & 2u) != 0u);
+    const bool phase2SkipOpaque = ((cameraBlockAndFlags.w & 4) != 0) && ((nextHysteresis[slot] & 4u) != 0u);
     GpuNodeRecord node = nodes[slot];
     float3 bmin, bmax;
     float errPxSq;
@@ -690,9 +690,35 @@ void CSSelectPhase1(uint3 tid : SV_DispatchThreadID) {
     const bool selfWantsSub = wantsSubdivide(node, slot, errPxSq, nextSub);
     uint childMask = node.hierarchy.y & 255u;
     uint readyMask = (node.hierarchy.y >> 8u) & 255u;
-    if (limits.w != 0u && childMask != 0u && selfWantsSub) {
-        if ((readyMask & childMask) == childMask || waitForFineCoverage != 0u) return;
-        yieldedOctants = (flags & 64u) != 0u ? (readyMask & childMask) : 0u;
+    if (limits.w != 0u) {
+        if (childMask != 0u && selfWantsSub) {
+            if ((readyMask & childMask) == childMask || waitForFineCoverage != 0u) return;
+            yieldedOctants = (flags & 64u) != 0u ? (readyMask & childMask) : 0u;
+        }
+        uint ancSlot = node.hierarchy.z;
+        uint ownOctant = (node.hierarchy.y >> 16u) & 255u;
+        [loop] for (uint hop = 0u; hop < 9u && ancSlot != 0xFFFFFFFFu && ancSlot < configFlags.x; ++hop) {
+            GpuNodeRecord anc = nodes[ancSlot];
+            if ((((anc.hierarchy.y >> 24u) & ownOctant) != 0u) && (anc.hierarchy.x & 17u) == 1u) {
+                float3 ancMin, ancMax;
+                float ancScale, aErr;
+                computeBoundsAndError(anc, ancMin, ancMax, ancScale, aErr);
+                if (insideCullRadius(clamp(float2(0.0, 0.0), ancMin.xz, ancMax.xz)) &&
+                    aabbInFrustum(ancMin, ancMax)) {
+                    uint aChildMask = anc.hierarchy.y & 255u;
+                    uint aReadyMask = (anc.hierarchy.y >> 8u) & 255u;
+                    bool dummyNext = false;
+                    const bool aWants = wantsSubdivide(anc, ancSlot, aErr, dummyNext);
+                    const bool retainsCoarse = aChildMask == 0u || !aWants;
+                    const bool needsFallback = waitForFineCoverage == 0u &&
+                        (aReadyMask & aChildMask) != aChildMask &&
+                        ((anc.hierarchy.x & 64u) == 0u || (aReadyMask & ownOctant) == 0u);
+                    if (retainsCoarse || needsFallback) return;
+                }
+            }
+            ownOctant = (anc.hierarchy.y >> 16u) & 255u;
+            ancSlot = anc.hierarchy.z;
+        }
     }
 
     uint range = opaqueRange(bmin, bmax);
@@ -705,6 +731,7 @@ void CSSelectPhase1(uint3 tid : SV_DispatchThreadID) {
         if (bin == range) cursor0 = offset;
     }
     if (span0 == 0u) return;
+    nextHysteresis[slot] = 4u;
     uint q0 = 0u;
     uint c0 = cursor0;
     emitOrCountSpans(true, 0u, slot, node, range, visibleFaceMask, yieldedOctants, c0, q0);

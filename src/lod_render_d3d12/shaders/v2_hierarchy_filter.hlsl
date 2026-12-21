@@ -217,7 +217,10 @@ void CSHierarchyStep(uint3 tid : SV_DispatchThreadID) {
                     uint totalQuads = node.channelCounts.x + node.channelCounts.y + node.channelCounts.z + node.channelCounts.w;
                     uint faceOctants = (node.hierarchy.y >> 24u) & 255u;
                     bool coversAllChildren = (limits.w != 0u) && (flags & 17u) == 1u && (flags & 2u) == 0u &&
-                        totalQuads > 0u && faceOctants == 255u && cellInView && aabbInFrustum(bmin, bmax) &&
+                        totalQuads > 0u && faceOctants == 255u && cellInView &&
+                        insideCullRadius(clamp(float2(0.0, 0.0), bmin.xz, bmax.xz)) &&
+                        aabbInFrustum(bmin, bmax) && !hiZOccluded(bmin, bmax) &&
+                        ((cameraBlockAndFlags.w & 1) == 0) &&
                         !conservativeWantsSub && (waitForFineCoverage == 0u);
                     if (!coversAllChildren) {
                         childStart = range.x;
@@ -230,13 +233,10 @@ void CSHierarchyStep(uint3 tid : SV_DispatchThreadID) {
         }
     }
 
-    uint twoPhaseMode = (uint(cameraBlockAndFlags.w) >> 1u) & 3u;
-    if (twoPhaseMode != 1u) {
-        WAVE_ADD(candidateNodes, prunedFrustum + prunedHiZ + prunedLod);
-        WAVE_ADD(frustumCulled, prunedFrustum);
-        WAVE_ADD(hiZCulled, prunedHiZ);
-        WAVE_ADD(lodSkipped, prunedLod);
-    }
+    WAVE_ADD(candidateNodes, prunedFrustum + prunedHiZ + prunedLod);
+    WAVE_ADD(frustumCulled, prunedFrustum);
+    WAVE_ADD(hiZCulled, prunedHiZ);
+    WAVE_ADD(lodSkipped, prunedLod);
 
     // Wave-aggregated append to candidateSlots[]
     uint candTotal = WaveActiveCountBits(emitCandidate);

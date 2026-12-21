@@ -135,11 +135,19 @@ void PreGeneration::cancel() {
     if (job) job->state.compare_exchange_strong(running,State::Cancelled);
 }
 void PreGeneration::clear() {
-    std::lock_guard lock(mutex_);
-    auto job = job_.load();
-    if (job) job->state = State::Cancelled;
-    job_.store(nullptr);
-    scanEpoch_ = 0;
+    {
+        std::lock_guard lock(mutex_);
+        auto job = job_.load();
+        if (job) job->state = State::Cancelled;
+        job_.store(nullptr);
+        scanEpoch_ = 0;
+    }
+    // Immediately drop LevelChunk references so integrated server shutdown never leaves dangling chunks.
+    std::lock_guard tickLock(tickMutex_);
+    sections_.clear();
+    neighbors_.reset();
+    samplingChunk_.reset();
+    active_.reset();
 }
 ui::GenerationProgress PreGeneration::progress() {
     const auto job = job_.load();
@@ -160,9 +168,12 @@ std::optional<PreGeneration::PipelineProgress> PreGeneration::pipelineProgress()
         job->serverTicks.load(), Clock::time_point{Clock::duration{job->lastServerTick.load()}}};
 }
 
-void PreGeneration::release(Level* level) {
-    if (level && level == owner_ && area_) level->getTickingAreasMgr().removeScopedAreas({*area_});
+void PreGeneration::release(Level* level, std::int64_t expectedEpoch) {
+    if (level && level == owner_ && area_ && (expectedEpoch == 0 || areaEpoch_ == expectedEpoch)) {
+        level->getTickingAreasMgr().removeScopedAreas({*area_});
+    }
     area_.reset();
+    areaEpoch_ = 0;
     sections_.clear();
     neighbors_.reset();
     samplingChunk_.reset();
@@ -171,6 +182,7 @@ void PreGeneration::release(Level* level) {
 }
 
 bool PreGeneration::retire(Level* currentServer) {
+    std::lock_guard tickLock(tickMutex_);
     if (currentServer && currentServer == owner_ && area_ && serverThread_ != std::this_thread::get_id()) return false;
     release(currentServer);
     return true;
@@ -197,14 +209,18 @@ void PreGeneration::ensureArea(Level& level, ChunkPos pos) {
     const auto bounds = chunkBounds(pos, last);
     const auto id = mce::UUID::random();
     const auto ticket = manager.addTransientScopedArea(active_->dimension,"LLLayerRidge",id.a,id,bounds);
-    if (static_cast<bool>(*ticket.mUuid)) area_ = *ticket.mUuid;
+    if (static_cast<bool>(*ticket.mUuid)) {
+        area_ = *ticket.mUuid;
+        areaEpoch_ = active_->epoch;
+    }
 }
 
 void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine& engine, std::atomic_uint64_t& revision,
                          Clock::duration hostWork) {
+    std::lock_guard tickLock(tickMutex_);
     const auto job = job_.load();
-    if (active_ && (owner_ != &level || job != active_ || !job || job->state != State::Running || job->epoch != epoch))
-        release(&level);
+    if ((active_ || area_) && (owner_ != &level || job != active_ || !job || job->state != State::Running || job->epoch != epoch))
+        release(&level, epoch);
     if (!job || job->server != &level || job->epoch != epoch || job->state != State::Running) return;
     const auto now = Clock::now();
     const auto previous = job->lastServerTick.exchange(now.time_since_epoch().count());

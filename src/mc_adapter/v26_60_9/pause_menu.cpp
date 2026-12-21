@@ -554,7 +554,7 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
             std::array{Choice{"1","1"}, Choice{"2","2"}, Choice{"3","3"}, Choice{"4","4"}, Choice{"6","6"}, Choice{"8","8"}},
             [workerChoices](auto& f) -> std::size_t {
                 const auto it = std::ranges::find(workerChoices, f.draft.meshWorkers);
-                return it != workerChoices.end() ? static_cast<std::size_t>(it - workerChoices.begin()) : 1u;
+                return it != workerChoices.end() ? static_cast<std::size_t>(it - workerChoices.begin()) : workerChoices.size();
             },
             [workerChoices](auto& f, auto i) { f.draft.meshWorkers = workerChoices[i]; });
         choice(quality, "fog", {"雾气范围", "Fog range"},

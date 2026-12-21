@@ -3957,7 +3957,39 @@ void testV2BridgeQueueAndFeedback() {
         require(drained.updates.size() == 41, "Scoped burst Balanced must drain all 41 unique meshes in 1 frame (no duplicate)");
         require(drained.updates[0].key == expressKey && drained.updates[1].key == promotedKey,
                 "Express Lane spyglass meshes must preempt normal FIFO backlog");
-        std::cout << "PASS WO-P9B Express Lane preemption, dedup, and scoped burst upload\n";
+        // Audit regression: Express Lane + enqueueBatch ordering & anti-starvation fairness.
+        {
+            const NodeKey b1{0x7778ULL, 0, 0, 1, 0, 0};
+            const NodeKey b2{0x7778ULL, 0, 0, 2, 0, 0};
+            auto mOld = m; mOld.key = b2; mOld.revision = 10;
+            auto mNew = m; mNew.key = b2; mNew.revision = 20;
+            auto mFirst = m; mFirst.key = b1; mFirst.revision = 10;
+            // (a) Express followed by atomic batch containing same key -> older Express is superseded.
+            require(expressQ.tryEnqueueUpdate(1, V2NodeUpdate{.key = b2, .mesh = mOld}, true), "Queue Express b2");
+            require(expressQ.enqueueBatch(1, {V2NodeUpdate{.key = b1, .mesh = mFirst},
+                                              V2NodeUpdate{.key = b2, .mesh = mNew}}), "Queue atomic batch {b1,b2}");
+            // (b) Subsequent Express update while atomic batch is pending stays strictly ordered AFTER batch.
+            auto mNewest = m; mNewest.key = b2; mNewest.revision = 30;
+            require(expressQ.tryEnqueueUpdate(1, V2NodeUpdate{.key = b2, .mesh = mNewest}, true),
+                    "Queue post-batch Express b2");
+            const auto ordered = expressQ.drainForFrame(1, 0, 0, 64, 64, std::nullopt, 2, false, true);
+            require(ordered.updates.size() == 3 &&
+                    ordered.updates[0].key == b1 &&
+                    ordered.updates[1].key == b2 && ordered.updates[1].data()->revision == 20 &&
+                    ordered.updates[2].key == b2 && ordered.updates[2].data()->revision == 30,
+                    "Atomic batch and Express updates must preserve strict chronological revision order");
+            // (c) Fairness: continuous Express uploads cannot starve pending removals.
+            for (int i = 0; i < 20; ++i) {
+                auto em = m; em.key = {0x7779ULL, 0, 0, i, 0, 0};
+                require(expressQ.tryEnqueueUpdate(1, V2NodeUpdate{.key = em.key, .mesh = em}, true), "Fill Express");
+            }
+            const NodeKey remKey{0x777AULL, 0, 0, 1, 0, 0};
+            require(expressQ.removeNode(1, remKey), "Queue pending removal");
+            const auto fair = expressQ.drainForFrame(1, 0, 0, 8, 16, std::nullopt, 3, false, false);
+            require(std::ranges::any_of(fair.updates, [&](const auto& u) { return u.key == remKey && !u.data(); }),
+                    "Express Lane must reserve frame budget so pending removals cannot starve");
+        }
+        std::cout << "PASS WO-P9B Express Lane preemption, dedup, ordering, fairness, and scoped burst upload\n";
     }
 
     // 1) D3d12RenderBridge public v2 API contract (inactive/stale-epoch rejection & diagnostics).

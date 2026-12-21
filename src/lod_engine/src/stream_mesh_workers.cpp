@@ -232,7 +232,7 @@ void VoxelStream::MeshWorkers::run(std::stop_token stop) {
                                     children[oct] = childOf(parent, static_cast<std::uint8_t>(oct));
                                 it = finer.emplace(parent, store_->readBatch(children)).first;
                             }
-                            if (cacheKey && !stamps.contains(key)) stamps.emplace(key, it->second.stamp(key).value_or(0));
+                            if ((cacheKey || canCacheHot) && !stamps.contains(key)) stamps.emplace(key, it->second.stamp(key).value_or(0));
                             return it->second.decode(key);
                         };
                     }

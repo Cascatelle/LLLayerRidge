@@ -528,6 +528,7 @@ private:
     std::jthread statusThread_;
     struct PauseRequest { ui::PauseMenuAction action; nlohmann::json changes; std::int64_t epoch; };
     std::mutex pauseMutex_;
+    std::condition_variable_any pauseWake_;
     ui::PanelSettings appliedPanel_;
     std::int64_t queuedMaintenanceEpoch_{}, rejectedMaintenanceEpoch_{}; // guarded by pauseMutex_
     lod_engine::CacheState queuedMaintenanceState_{}; // guarded by pauseMutex_
@@ -882,6 +883,7 @@ bool HorizonMod::enable() noexcept {
                         self.rejectedMaintenanceEpoch_ = 0;
                     }
                     self.pauseRequest_ = PauseRequest{action, action == ui::PauseMenuAction::Apply ? panelChanges(initial, draft) : nlohmann::json{}, epoch};
+                    self.pauseWake_.notify_one();
                     return true;
                 },
                 [](const ui::PauseMenuDebugOptions& options) {
@@ -891,6 +893,7 @@ bool HorizonMod::enable() noexcept {
                     std::lock_guard requests(self.pauseMutex_);
                     if (self.pauseDebugRequest_) return false;
                     self.pauseDebugRequest_ = options;
+                    self.pauseWake_.notify_one();
                     return true;
                 },
             });
@@ -901,9 +904,6 @@ bool HorizonMod::enable() noexcept {
         if (engine_ || d3d12Probe_ || renderBridge_) {
             statusThread_ = std::jthread([this, &logger](std::stop_token stop) {
                 horizon::setCurrentThreadBelowNormal();
-                std::mutex mutex;
-                std::condition_variable_any timer;
-                std::unique_lock lock(mutex);
                 bool shown = true;
                 unsigned ticks = 0;
                 std::shared_ptr<std::string const> hudDetail;
@@ -911,17 +911,17 @@ bool HorizonMod::enable() noexcept {
                 std::int64_t hudEpoch{};
                 auto lastHudSample = std::chrono::steady_clock::time_point{};
                 while (!stop.stop_requested()) {
-                    timer.wait_for(lock, stop, std::chrono::milliseconds(250), [] { return false; });
-                    if (stop.stop_requested()) break;
-    
-                    const auto now = std::chrono::steady_clock::now();
                     std::optional<PauseRequest> action;
                     std::optional<ui::PauseMenuDebugOptions> debug;
                     {
-                        std::lock_guard requests(pauseMutex_);
+                        std::unique_lock requests(pauseMutex_);
+                        pauseWake_.wait_for(requests, stop, std::chrono::milliseconds(250),
+                                            [&] { return pauseRequest_.has_value() || pauseDebugRequest_.has_value(); });
+                        if (stop.stop_requested()) break;
                         action = std::exchange(pauseRequest_, std::nullopt);
                         debug = std::exchange(pauseDebugRequest_, std::nullopt);
                     }
+                    const auto now = std::chrono::steady_clock::now();
                     if (debug) {
                         try {
                             saveLodSettings(configPath_, {

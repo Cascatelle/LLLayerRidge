@@ -82,7 +82,7 @@ constexpr UINT kMaxIndirectPerChannel = 262144;
 constexpr UINT kMaxPageMissRequests = 512;
 constexpr UINT kFocusedPageMissRequests = 256;
 constexpr UINT kCenterPageMissRequests = 160;
-constexpr float kScopedProjectionScale = 3.0F;
+constexpr float kScopedProjectionScale = 5.5F;
 constexpr UINT kTimestampCount = 5; // start, after Hi-Z/uploads, cull, geometry and composite
 
 void check(HRESULT hr, std::string_view op) {
@@ -907,7 +907,7 @@ struct V2GpuRenderer::Impl {
                     rt0.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
                     d.SampleMask = std::numeric_limits<UINT>::max();
                     d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-                    d.RasterizerState.CullMode = (ch == 1 || ch == 3) ? D3D12_CULL_MODE_NONE : D3D12_CULL_MODE_BACK;
+                    d.RasterizerState.CullMode = (ch == 1) ? D3D12_CULL_MODE_NONE : D3D12_CULL_MODE_BACK;
                     d.RasterizerState.FrontCounterClockwise = rightHanded ? TRUE : FALSE;
                     d.RasterizerState.DepthClipEnable = TRUE;
                     d.DepthStencilState.DepthEnable = TRUE;
@@ -1903,6 +1903,9 @@ struct V2GpuRenderer::Impl {
 
         auto& node = resident[slotIdx];
         const bool wasActive = node.active;
+        const auto oldChildMask = node.childMask;
+        const auto oldFaceOctants = node.faceOctants;
+        const bool oldHasQuads = node.quadCapacity > 0;
         if (wasActive) {
             adjustDrawBudget(node, -1);
             retireQuads(node, submissionFence);
@@ -1998,7 +2001,7 @@ struct V2GpuRenderer::Impl {
 
         for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
             const UINT maxRanges = (ch == 1)
-                ? (node.clustered ? 8U : 1U)
+                ? (node.clustered ? (node.faceBucketed ? 28U : 8U) : 1U)
                 : (!node.faceBucketed ? (node.clustered ? 8U : 1U) : (node.clustered ? 28U : 4U));
             node.drawBudget[ch] = std::min(maxRanges, node.channelCounts[ch]);
         }
@@ -2010,7 +2013,10 @@ struct V2GpuRenderer::Impl {
             const auto [enableLod, legacyReady] = *cachedHierarchyOptions;
             populateStaticRecord(slotIdx, enableLod, legacyReady, cachedTraceKeys, cachedWatchedNode);
             propagateHierarchyUp(node.link->parent);
-            if (!wasActive) propagateParentDown(node.link);
+            if (!wasActive || oldChildMask != node.childMask || oldFaceOctants != node.faceOctants ||
+                oldHasQuads != (node.quadCapacity > 0)) {
+                propagateParentDown(node.link);
+            }
         }
         return true;
     }
@@ -2562,6 +2568,13 @@ struct V2GpuRenderer::Impl {
                     const auto staging = stage(tailBytes, fence);
                     std::memset(staging.data, 0, tailBytes);
                     list->CopyBufferRegion(next.Get(), oldCap, staging.resource, staging.offset, tailBytes);
+                    // Preserve any pending per-slot hysteresis clears inside [0..oldCap).
+                    for (const auto slot : dirtyHysteresisClearSlots) {
+                        const auto off = static_cast<std::uint64_t>(slot) * sizeof(std::uint32_t);
+                        if (off + sizeof(std::uint32_t) <= oldCap) {
+                            list->CopyBufferRegion(next.Get(), off, zeroStatsUpload.Get(), 0, sizeof(std::uint32_t));
+                        }
+                    }
                 } else {
                     const auto staging = stage(grown, fence);
                     std::memset(staging.data, 0, grown);
@@ -2591,16 +2604,21 @@ struct V2GpuRenderer::Impl {
             hysteresisNeedsClear = false;
             dirtyHysteresisClearSlots.clear();
         } else if (!dirtyHysteresisClearSlots.empty()) {
-            const int prevIdx = hysteresisIndex;
-            if (hysteresisStates[prevIdx] != D3D12_RESOURCE_STATE_COPY_DEST) {
-                const auto b = transition(hysteresisBuffers[prevIdx].Get(), hysteresisStates[prevIdx], D3D12_RESOURCE_STATE_COPY_DEST);
-                list->ResourceBarrier(1, &b);
-                hysteresisStates[prevIdx] = D3D12_RESOURCE_STATE_COPY_DEST;
+            std::array<D3D12_RESOURCE_BARRIER, 2> bars{};
+            UINT nBars = 0;
+            for (int b = 0; b < 2; ++b) {
+                if (hysteresisStates[b] != D3D12_RESOURCE_STATE_COPY_DEST) {
+                    bars[nBars++] = transition(hysteresisBuffers[b].Get(), hysteresisStates[b], D3D12_RESOURCE_STATE_COPY_DEST);
+                    hysteresisStates[b] = D3D12_RESOURCE_STATE_COPY_DEST;
+                }
             }
+            if (nBars) list->ResourceBarrier(nBars, bars.data());
             for (const auto slot : dirtyHysteresisClearSlots) {
                 const auto off = static_cast<std::uint64_t>(slot) * sizeof(std::uint32_t);
                 if (off + sizeof(std::uint32_t) <= hysteresisCapacity) {
-                    list->CopyBufferRegion(hysteresisBuffers[prevIdx].Get(), off, zeroStatsUpload.Get(), 0, sizeof(std::uint32_t));
+                    for (int b = 0; b < 2; ++b) {
+                        list->CopyBufferRegion(hysteresisBuffers[b].Get(), off, zeroStatsUpload.Get(), 0, sizeof(std::uint32_t));
+                    }
                 }
             }
             dirtyHysteresisClearSlots.clear();
@@ -3021,7 +3039,8 @@ struct V2GpuRenderer::Impl {
         const bool hostDepthUsable = options.enableHiZ && options.useHostDepthForHiZ &&
             activeMode != RenderMode::VanillaClassicDx12 && !exportingShaderpack &&
             attachments.sceneDepthSrv.has_value() && attachments.sceneDepthComputeReadable &&
-            attachments.hostSampleCount == 1 && !attachments.hostDsv.has_value() && !view.scaledSceneDepth;
+            attachments.hostSampleCount == 1 && !attachments.hostDsv.has_value() && !view.scaledSceneDepth &&
+            lodWidth == width && lodHeight == height;
         const bool canSaveDepth = options.enableHiZ && !hostDepthUsable && !view.shaderpackUncertainView &&
             (!exportingShaderpack || (dualExport && attachments.shaderpackTiming && timingIdentity == attachments.shaderpackIdentity &&
                 timingPacket[3] == -8192.f && timingPacket[0] > 0 && float(exportSerial + 1) - timingPacket[0] >= 1.f &&
@@ -3161,7 +3180,14 @@ struct V2GpuRenderer::Impl {
             list->EndQuery(timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, tsBase + 1);
         }
 
-        // 2. Zero drawCounts and cullStats buffers before Compute Select & Cull.
+        const int prevHystIdx = hysteresisIndex;
+        const int nextHystIdx = hysteresisIndex ^ 1;
+        const bool useHierarchy = !resident.empty() && options.enableLodSelection &&
+            !options.traceSelectedKeys && !options.watchedNode.has_value() &&
+            (resident.size() >= 256 || options.debugForceHierarchicalTraversal);
+        const bool clearNextHysteresis = !resident.empty() && (useHierarchy || twoPhaseHiZ);
+
+        // 2. Zero drawCounts, cullStats (and nextHysteresis when sparse hierarchy/two-phase runs) before Compute Select & Cull.
         {
             std::vector<D3D12_RESOURCE_BARRIER> bars;
             if (drawCountsState != D3D12_RESOURCE_STATE_COPY_DEST) {
@@ -3172,13 +3198,21 @@ struct V2GpuRenderer::Impl {
                 bars.push_back(transition(cullStatsBuffer.Get(), cullStatsState, D3D12_RESOURCE_STATE_COPY_DEST));
                 cullStatsState = D3D12_RESOURCE_STATE_COPY_DEST;
             }
+            if (clearNextHysteresis && hysteresisStates[nextHystIdx] != D3D12_RESOURCE_STATE_COPY_DEST) {
+                bars.push_back(transition(hysteresisBuffers[nextHystIdx].Get(), hysteresisStates[nextHystIdx],
+                                          D3D12_RESOURCE_STATE_COPY_DEST));
+                hysteresisStates[nextHystIdx] = D3D12_RESOURCE_STATE_COPY_DEST;
+            }
             if (!bars.empty()) list->ResourceBarrier(static_cast<UINT>(bars.size()), bars.data());
             list->CopyBufferRegion(drawCountsBuffer.Get(), 0, zeroStatsUpload.Get(), 0, 8 * sizeof(UINT));
             list->CopyBufferRegion(cullStatsBuffer.Get(), 0, zeroStatsUpload.Get(), 0, sizeof(GpuCullStats));
+            if (clearNextHysteresis) {
+                const auto clearBytes = static_cast<std::uint64_t>(resident.size()) * sizeof(std::uint32_t);
+                const auto zeroHyst = stage(clearBytes, fence);
+                std::memset(zeroHyst.data, 0, clearBytes);
+                list->CopyBufferRegion(hysteresisBuffers[nextHystIdx].Get(), 0, zeroHyst.resource, zeroHyst.offset, clearBytes);
+            }
         }
-
-        const int prevHystIdx = hysteresisIndex;
-        const int nextHystIdx = hysteresisIndex ^ 1;
         {
             std::vector<D3D12_RESOURCE_BARRIER> bars;
             for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
@@ -3259,9 +3293,6 @@ struct V2GpuRenderer::Impl {
         cullCb.cameraFracAndFocal = {camFrac[0], camFrac[1], camFrac[2], focalLengthPx};
         cullCb.detailParams = {effBlockDetail, innerNativeRelaxRadius, 0.0F, 0.0F};
         const auto nodeCount = cullCb.configFlags[0];
-        const bool useHierarchy = !resident.empty() && options.enableLodSelection &&
-            !options.traceSelectedKeys && !options.watchedNode.has_value() &&
-            (resident.size() >= 256 || options.debugForceHierarchicalTraversal);
         if (useHierarchy) {
             syncResidentTree(list, fence);
         }
@@ -3439,13 +3470,17 @@ struct V2GpuRenderer::Impl {
                 const UINT srcQ = depth & 1u;
                 const UINT dstQ = (depth < maxTreeDepth) ? (srcQ ^ 1u) : 2u;
                 if (depth > 0) {
-                    const std::array<D3D12_RESOURCE_BARRIER, 3> stepBars{
-                        transition(dispatchArgsBuffer.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                        uavBarrier(hierCountersBuffer.Get()),
-                        uavBarrier(hierQueueBuffers[srcQ].Get()),
-                    };
+                    std::array<D3D12_RESOURCE_BARRIER, 4> stepBars{};
+                    UINT nStepBars = 0;
+                    stepBars[nStepBars++] = transition(dispatchArgsBuffer.Get(), D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                    stepBars[nStepBars++] = uavBarrier(hierCountersBuffer.Get());
+                    stepBars[nStepBars++] = uavBarrier(hierQueueBuffers[srcQ].Get());
+                    if (dstQ < 2u) {
+                        stepBars[nStepBars++] = uavBarrier(hierQueueBuffers[dstQ].Get());
+                    }
                     dispatchArgsState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                    list->ResourceBarrier(static_cast<UINT>(stepBars.size()), stepBars.data());
+                    list->ResourceBarrier(nStepBars, stepBars.data());
                 }
                 const std::array<UINT, 4> stepConsts{srcQ, dstQ, nodeCount, hierQueueCapacity};
                 list->SetPipelineState(hierarchyPrepPso.Get());
@@ -3797,7 +3832,7 @@ struct V2GpuRenderer::Impl {
             list->ResourceBarrier(static_cast<UINT>(endCap.size()), endCap.data());
             hiZBuiltFromOpaque = true;
         };
-        reusableDepth = canSaveDepth;
+        reusableDepth = captureOpaqueDepth;
         prevGeneration = attachments.resourceGeneration;
         prevPackIdentity = attachments.shaderpackIdentity;
         prevMode = activeMode;
@@ -3834,6 +3869,10 @@ struct V2GpuRenderer::Impl {
                 drawMetaState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                 bars.push_back(transition(drawCountsBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 drawCountsState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                D3D12_RESOURCE_BARRIER hystUav{};
+                hystUav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                hystUav.UAV.pResource = hysteresisBuffers[nextHystIdx].Get();
+                bars.push_back(hystUav);
                 list->ResourceBarrier(static_cast<UINT>(bars.size()), bars.data());
             }
 

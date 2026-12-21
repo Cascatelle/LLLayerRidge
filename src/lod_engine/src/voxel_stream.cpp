@@ -37,9 +37,11 @@ std::size_t nodeBytes(const VoxelNode& node) {
     return bytes;
 }
 
+constexpr float kScopedProjectionScale = 5.5F;
+
 bool priorityChanged(const Camera& old, const Camera& camera) {
-    const bool oldScoped = old.verticalProjectionScale > 3.0F;
-    const bool scoped = camera.verticalProjectionScale > 3.0F;
+    const bool oldScoped = old.verticalProjectionScale > kScopedProjectionScale;
+    const bool scoped = camera.verticalProjectionScale > kScopedProjectionScale;
     return oldScoped != scoped ||
         std::hypot(camera.x - old.x, camera.y - old.y, camera.z - old.z) > 8 ||
         std::abs(camera.verticalProjectionScale - old.verticalProjectionScale) > 0.1 ||
@@ -87,7 +89,7 @@ VoxelStream::Candidate VoxelStream::RankingView::rank(Key key) const {
     Candidate candidate{key, false, (dx*dx + dy*dy + dz*dz) / cellArea};
     if (coneScale > 0) {
         // 窄视角下按细页本身判定是否入镜；父页仍用于估计整组的细化收益。
-        const bool scoped = camera.verticalProjectionScale > 3.0F;
+        const bool scoped = camera.verticalProjectionScale > kScopedProjectionScale;
         const auto focusOrigin = scoped ? blockOrigin(key) : start;
         const double focusWidth = scoped ? double(32u << key.lod) : width;
         const double x = focusOrigin[0] + focusWidth*0.5 - camera.x, y = focusOrigin[1] + focusWidth*0.5 - camera.y;
@@ -177,17 +179,21 @@ void VoxelStream::prioritize(Key key, bool committedDemand) {
     }
 }
 
-void VoxelStream::descendScopedFocus(const RankingView& view, Key seed, std::size_t& budget) {
+void VoxelStream::descendScopedFocus(const RankingView& view, Key seed, std::size_t& budget, bool& newFocusedDemand) {
     if (!store_ || seed.lod == 0 || budget == 0 || pending_.size() >= 512) return;
     const double focalPx = std::max(1.0, double(view.camera.verticalProjectionScale) * 540.0);
     const double radius = config_.lodRadiusChunks * 16.0;
     std::vector<Key> stack{seed};
-    while (!stack.empty() && budget > 0 && pending_.size() < 512) {
+    unsigned steps = 0u;
+    while (!stack.empty() && budget > 0 && pending_.size() < 512 && steps < 64u) {
+        ++steps;
         const auto cur = stack.back();
         stack.pop_back();
         if (cur.lod == 0) continue;
         std::vector<Key> visibleChildren;
+        std::vector<Key> toProbe;
         visibleChildren.reserve(8);
+        toProbe.reserve(8);
         std::vector<Candidate> childRanks;
         childRanks.reserve(8);
         for (unsigned oct = 0; oct < 8; ++oct) {
@@ -204,14 +210,26 @@ void VoxelStream::descendScopedFocus(const RankingView& view, Key seed, std::siz
             if (distSq > radius * radius) continue;
             visibleChildren.push_back(child);
             childRanks.push_back(r);
+            if (!resident_.contains(child) && !pending_.contains(child)) {
+                toProbe.push_back(child);
+            }
         }
         if (visibleChildren.empty()) continue;
-        auto batch = store_->readBatch(visibleChildren);
+        std::unordered_set<Key, lod::v2::NodeKeyHash> existingSet;
+        if (!toProbe.empty()) {
+            const auto found = store_->existingKeys(toProbe);
+            existingSet.insert(found.begin(), found.end());
+        }
         for (std::size_t i = 0; i < visibleChildren.size() && budget > 0 && pending_.size() < 512; ++i) {
             const auto child = visibleChildren[i];
-            if (!batch.stamp(child)) continue;
-            if (!resident_.contains(child)) {
+            const bool isResident = resident_.contains(child);
+            const bool isPending = pending_.contains(child);
+            if (!isResident && !isPending) {
+                if (!existingSet.contains(child)) continue;
+                const bool wasRequested = requested_.contains(child);
                 prioritize(child);
+                if (!wasRequested) scopedDescended_.insert(child);
+                newFocusedDemand = true;
                 --budget;
             }
             if (child.lod > 0) {
@@ -480,18 +498,41 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         std::erase_if(requested_, outside);
         std::erase_if(directLeafRequests_, outside);
         std::erase_if(committedDemand_, outside);
+        std::erase_if(scopedDescended_, outside);
         for (auto* waiting : {&waitingMissing_, &waitingRefresh_})
             std::erase_if(*waiting, [&](const Candidate& candidate) { return outside(candidate.key); });
         if (meshWorkers_) meshWorkers_->discardQueuedOutside(roots_);
     }
     const auto now = std::chrono::steady_clock::now();
-    const bool scoped = camera.verticalProjectionScale > 3.0F;
+    const bool wasScoped = admissionView_.verticalProjectionScale > kScopedProjectionScale;
+    const bool scoped = camera.verticalProjectionScale > kScopedProjectionScale;
     const bool viewChanged = priorityChanged(admissionView_, camera);
     if (viewChanged) {
         deferred_.clear();
         admissionView_ = camera;
     }
     const RankingView view(camera);
+    // Prune stale spyglass-descended speculative pages when panning away or exiting spyglass.
+    if (!scopedDescended_.empty() && (!scoped || viewChanged)) {
+        for (auto it = scopedDescended_.begin(); it != scopedDescended_.end();) {
+            const auto key = *it;
+            const bool drop = !scoped || view.rank(key).outsideView;
+            if (!drop) { ++it; continue; }
+            if (pending_.contains(key) && !resident_.contains(key) &&
+                (!meshWorkers_ || (!meshWorkers_->inFlight.contains(key) && !meshWorkers_->completed.contains(key)))) {
+                if (rankingView_) forgetWaiting(rankPending(*rankingView_, key));
+                unranked_.erase(key);
+                pending_.erase(key);
+                requested_.erase(key);
+            } else if (!scoped) {
+                requested_.erase(key);
+            }
+            it = scopedDescended_.erase(it);
+        }
+        if (wasScoped && !scoped && meshWorkers_) {
+            meshWorkers_->returnQueuedJobs(unranked_);
+        }
+    }
     bool newFocusedDemand = false;
     std::size_t scopedDescentBudget = (scoped && config_.prefetchCachedChildren) ? 96u : 0u;
     if (config_.nodeRequests)
@@ -517,6 +558,7 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
                         offerSavedMiss(view, key);
                 } else if (!deferred_.contains(key)) {
                     newFocusedDemand |= scoped && !requested_.contains(key) && !view.rank(key).outsideView;
+                    scopedDescended_.erase(key);
                     prioritize(key);
                 }
                 if (key.lod == kMaxNodeLod) break;
@@ -525,7 +567,7 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
             // Voxy-style direct descent: when zoomed in with a spyglass, immediately descend
             // down the crosshair cone in LMDB metadata so LOD4 -> LOD0 queues in 1 tick instead of 4 round-trips.
             if (scopedDescentBudget > 0 && initialKey.lod > 0 && !view.rank(initialKey).outsideView) {
-                descendScopedFocus(view, initialKey, scopedDescentBudget);
+                descendScopedFocus(view, initialKey, scopedDescentBudget, newFocusedDemand);
             }
         }
     if (meshWorkers_) {
@@ -641,17 +683,26 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         const auto budget = config_.nodeStreamBudgetBytes;
         if (key.lod == kMaxNodeLod || resident_.contains(key) ||
             (bytes_ <= budget && size <= budget - bytes_ && resident_.size() < maxNodes)) return true;
-        ensureVictims();
         const auto incoming = view.rank(key);
-        auto projectedBytes = bytes_ + size;
-        auto projectedNodes = resident_.size() + 1;
-        for (auto victim = victimCache_.rbegin(); victim != victimCache_.rend(); ++victim) {
-            if (!evictionPriority(incoming, *victim)) break;
-            if (auto r = resident_.find(victim->key); r != resident_.end()) {
-                projectedBytes -= r->second;
-                --projectedNodes;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            ensureVictims();
+            auto projectedBytes = bytes_ + size;
+            auto projectedNodes = resident_.size() + 1;
+            bool stoppedEarly = false;
+            for (auto victim = victimCache_.rbegin(); victim != victimCache_.rend(); ++victim) {
+                if (!evictionPriority(incoming, *victim)) {
+                    stoppedEarly = true;
+                    break;
+                }
+                if (auto r = resident_.find(victim->key); r != resident_.end()) {
+                    projectedBytes -= r->second;
+                    --projectedNodes;
+                }
+                if (projectedBytes <= budget && projectedNodes <= maxNodes) return true;
             }
-            if (projectedBytes <= budget && projectedNodes <= maxNodes) return true;
+            // If we exhausted a shrunk victimCache_ without hitting a higher-priority node, rebuild once.
+            if (stoppedEarly || victimCache_.size() >= resident_.size()) break;
+            victimCache_.clear();
         }
         return false;
     };
@@ -661,6 +712,7 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         requested_.erase(key);
         committedDemand_.erase(key);
         directLeafRequests_.erase(key);
+        scopedDescended_.erase(key);
     };
     const auto hasWaiting = [&] { return !unranked_.empty() || !waitingMissing_.empty() || !waitingRefresh_.empty(); };
     if ((!meshWorkers_ || meshWorkers_->completed.empty()) &&
@@ -756,6 +808,7 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
             }
         }
         pending_.erase(key);
+        scopedDescended_.erase(key);
         if (built) meshWorkers_->completed.erase(key);
         else if (!node) forgetWaiting(candidate);
         committedDemand_.erase(key);

@@ -196,7 +196,7 @@ std::uint8_t blockShape(const Block& block, std::string_view name) {
 }
 
 struct CachedBlockMeta {
-    std::string_view name;
+    std::string name;
     std::uint8_t shape{};
     bool airOrInvisible{};
     bool placeholder{};
@@ -205,14 +205,17 @@ struct CachedBlockMeta {
 };
 
 const CachedBlockMeta& cachedBlockMeta(const Block& block) {
-    // Block permutations are process-lifetime immutable registry entries.
+    // Verify live block type name on hit and own the string so Add-On / custom-block reloads never dangle.
     thread_local std::unordered_map<const Block*, CachedBlockMeta> cache;
-    if (const auto it = cache.find(&block); it != cache.end()) {
+    const std::string_view name = block.getTypeName();
+    if (const auto it = cache.find(&block); it != cache.end() && it->second.name == name) {
         return it->second;
     }
-    const std::string_view name = block.getTypeName();
+    if (cache.size() >= 8192) {
+        cache.clear();
+    }
     CachedBlockMeta meta{};
-    meta.name = name;
+    meta.name.assign(name);
     meta.placeholder = name == "minecraft:client_request_placeholder_block";
     meta.airOrInvisible = block.isAir() || lod::isInvisibleTechnicalBlock(name);
     if (!meta.placeholder && !meta.airOrInvisible) {
@@ -222,7 +225,8 @@ const CachedBlockMeta& cachedBlockMeta(const Block& block) {
     if (!block.isAir()) {
         meta.emission = block.getBlockType().getLightEmission(block).mValue;
     }
-    return cache.emplace(&block, meta).first->second;
+    auto [it, inserted] = cache.insert_or_assign(&block, std::move(meta));
+    return it->second;
 }
 
 class SectionPalette {

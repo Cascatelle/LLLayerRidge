@@ -880,6 +880,7 @@ struct D3d12RenderBridge::Impl {
     void bind(ID3D12GraphicsCommandList* list, UINT count, const D3D12_CPU_DESCRIPTOR_HANDLE* handles,
               BOOL contiguous, const D3D12_CPU_DESCRIPTOR_HANDLE* depth) {
         tlsDraw.list = nullptr;
+        drawCacheGen.fetch_add(1, std::memory_order_relaxed);
         auto& record = recording(list);
         record.batchOpen = false;
         auto& pass = record.bindings;
@@ -904,6 +905,7 @@ struct D3d12RenderBridge::Impl {
                     float depth, UINT8, UINT rects, const D3D12_RECT*) {
         if (!(flags & D3D12_CLEAR_FLAG_DEPTH) || rects != 0) return;
         tlsDraw.list = nullptr;
+        drawCacheGen.fetch_add(1, std::memory_order_relaxed);
         const auto target = attachment(dsvs, handle);
         if (!target.resource) return;
         auto& record = recording(list);
@@ -1195,6 +1197,7 @@ struct D3d12RenderBridge::Impl {
 
     void endPass(ID3D12GraphicsCommandList4* list) {
         tlsDraw.list = nullptr;
+        drawCacheGen.fetch_add(1, std::memory_order_relaxed);
         auto& record = recording(list);
         clearPassBindings(record.bindings, 0);
         record.batchOpen = false;
@@ -1370,6 +1373,7 @@ struct D3d12RenderBridge::Impl {
                     std::erase_if(state->rtvs,stale);
                     std::erase_if(state->dsvs,stale);
                     state->recordings.clear();
+                    drawCacheGen.fetch_add(1, std::memory_order_relaxed);
                     std::erase_if(state->resources, [&](const auto& kv) { return kv.second.swap == swapPtr; });
                     ++state->resourceGeneration;
                 }
@@ -1536,9 +1540,17 @@ struct D3d12RenderBridge::Impl {
                     state->currentTranslucent.reset();
                 }
                 // 使用选中深度批次的矩阵，不从提交时正在录制的下一帧重新取样。
+                const auto finiteMatrices = [](const CameraState& c) {
+                    const auto ok = [](float v) { return std::isfinite(v); };
+                    return std::isfinite(c.proj[0]) && std::abs(c.proj[0]) >= 1e-6F &&
+                           std::isfinite(c.proj[5]) && std::abs(c.proj[5]) >= 1e-6F &&
+                           std::ranges::all_of(c.view, ok) && std::ranges::all_of(c.proj, ok) &&
+                           std::ranges::all_of(c.invProj, ok);
+                };
                 const auto paired = [&](const std::shared_ptr<const CameraState>& sample) {
                     return sample && sample->inLevel && sample->worldEpoch == cam.worldEpoch &&
-                           sample->qpc <= cam.qpc && cam.qpc - sample->qpc < state->frequency / 2;
+                           sample->qpc <= cam.qpc && cam.qpc - sample->qpc < state->frequency / 2 &&
+                           finiteMatrices(*sample);
                 };
                 if (packTranslucent) {
                     auto& history = state->voxyCameras;
@@ -1721,7 +1733,7 @@ struct D3d12RenderBridge::Impl {
             std::size_t v2ResidentNow{};
             if (useV2ThisFrame) {
                 auto& v2 = ctx.ensureV2Renderer(plan->mode);
-                const bool scopedBurst = std::abs(cam.proj[5]) > 3.0F;
+                const bool scopedBurst = std::abs(cam.proj[5]) > 5.5F;
                 v2Opts = state->v2Queue.consumeToRenderer(
                     cmd, v2, cam.worldEpoch, completed, nextFenceValue,
                     ctx.v2Generation, ctx.v2StyleRevision, ctx.v2AtlasRevision, queue, present, scopedBurst);

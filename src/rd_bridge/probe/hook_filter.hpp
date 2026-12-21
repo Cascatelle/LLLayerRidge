@@ -34,7 +34,8 @@ bool observeHook(Predicate attachment, const Args&... args) noexcept {
         const auto* desc = std::get<2>(values);
         return desc && attachment(*desc);
     } else if constexpr (sameMethod<Method, &ID3D12Object::SetName>) {
-        return !Live || isArkeAttachmentLabel(std::get<0>(values));
+        // Allow non-Arke names through so pooled/recycled textures can reset stale AttachmentName::Other.
+        return true;
     } else if constexpr (sameMethod<Method, &List::ClearDepthStencilView>) {
         return std::get<0>(values).ptr && (!Live || ((std::get<1>(values) & D3D12_CLEAR_FLAG_DEPTH) && !std::get<4>(values)));
     } else if constexpr (sameMethod<Method, &List::ClearRenderTargetView>) {

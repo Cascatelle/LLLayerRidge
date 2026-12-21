@@ -237,11 +237,20 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
     if (config.pocMode != "off" && config.pocMode != "occlusion_ring" && config.pocMode != "sqlite_preview")
         throw std::invalid_argument("Unknown pocMode in config.json");
     config.pocWorldDbPath = json.value("pocWorldDbPath", config.pocWorldDbPath);
-    config.lodNear = std::clamp(json.value("lodNear", config.lodNear), 0.1F, 128.0F);
-    config.lodFar = std::clamp(json.value("lodFar", config.lodFar), 256.0F, 65536.0F);
-    config.lodFogStart = std::max(0.0F, json.value("lodFogStart", config.lodFogStart));
-    config.lodFogEnd = std::max(config.lodFogStart + 64.0F, json.value("lodFogEnd", config.lodFogEnd));
-    config.hdrRadianceScale = std::clamp(json.value("hdrRadianceScale", config.hdrRadianceScale), 0.005F, 4.0F);
+    const float lodNear = json.value("lodNear", config.lodNear);
+    const float lodFar = json.value("lodFar", config.lodFar);
+    const float lodFogStart = json.value("lodFogStart", config.lodFogStart);
+    const float lodFogEnd = json.value("lodFogEnd", config.lodFogEnd);
+    const float hdrRadianceScale = json.value("hdrRadianceScale", config.hdrRadianceScale);
+    if (!std::isfinite(lodNear) || !std::isfinite(lodFar) ||
+        !std::isfinite(lodFogStart) || !std::isfinite(lodFogEnd) || !std::isfinite(hdrRadianceScale)) {
+        throw std::invalid_argument("LOD clip, fog and HDR settings must be finite");
+    }
+    config.lodNear = std::clamp(lodNear, 0.1F, 128.0F);
+    config.lodFar = std::clamp(lodFar, 256.0F, 65536.0F);
+    config.lodFogStart = std::max(0.0F, lodFogStart);
+    config.lodFogEnd = std::max(config.lodFogStart + 64.0F, lodFogEnd);
+    config.hdrRadianceScale = std::clamp(hdrRadianceScale, 0.005F, 4.0F);
     config.maxSampledSubChunksPerCapture = static_cast<std::size_t>(std::min<std::uint64_t>(
         readUnsigned(json, "maxSampledSubChunksPerCapture", probe::kSubChunkCapacity), probe::kSubChunkCapacity));
     config.autoCaptureOnceAfterFrames = readUnsigned(json, "autoCaptureOnceAfterFrames", 0);

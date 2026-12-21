@@ -681,9 +681,25 @@ ImportStats importVoxelWorld(ImportOptions opts,std::stop_token stop) {
         if (batch.size()>=192) flush(true);
     };
     const auto start=std::chrono::steady_clock::now();
+    struct DeferredCoarseGuard {
+        const std::shared_ptr<horizon::lod_storage::NodeStore>& store;
+        std::uint64_t world;
+        int dim;
+        bool active{true};
+        ~DeferredCoarseGuard() {
+            if (active && store) {
+                try { store->flushDeferredCoarse(world, dim); } catch (...) {}
+            }
+        }
+    } coarseGuard{store, *opts.worldHash, opts.dimension};
     auto stats=importBedrockWorld(opts,stop);
-    if (!stop.stop_requested()) flush(false);
-    else store->flushDeferredCoarse(*opts.worldHash, opts.dimension);
+    if (!stop.stop_requested()) {
+        flush(false);
+        coarseGuard.active = false;
+    } else {
+        store->flushDeferredCoarse(*opts.worldHash, opts.dimension);
+        coarseGuard.active = false;
+    }
     stats.generated.tileCount=store->count();
     stats.elapsedMs=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-start).count();
     return stats;

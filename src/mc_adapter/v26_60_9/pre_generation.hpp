@@ -37,15 +37,17 @@ public:
 
 private:
     struct Job;
-    void release(Level* currentServer);
+    void release(Level* currentServer, std::int64_t expectedEpoch = 0);
     void ensureArea(Level& level, ChunkPos pos);
     std::mutex mutex_;
+    std::mutex tickMutex_;
     std::atomic<std::shared_ptr<Job>> job_;
     std::int64_t scanEpoch_{};
     ChunkPos scanCenter_{};
     unsigned scanSide_{}, scanInner_{}, scanCursor_{};
-    // Only the integrated server tick touches the active batch.
+    // Only the integrated server tick (or clear/retire under tickMutex_) touches the active batch.
     Level* owner_{};
+    std::int64_t areaEpoch_{};
     std::thread::id serverThread_{};
     std::shared_ptr<Job> active_;
     std::optional<mce::UUID> area_;
