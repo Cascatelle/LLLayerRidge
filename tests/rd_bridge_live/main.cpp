@@ -3664,6 +3664,61 @@ void testV2B1B2B3() {
                 if (px[i][2] < 0.0F && rim[i][2] >= 0.0F) ++removedWater;
             }
             require(removed && retained && removedWater, "A straddling page must export only in-range land and water");
+
+            // The provider writes separate integer surfaces and device depths without the legacy guard band.
+            {
+                check(gpu.alloc->Reset(), "Reset Arke provider allocator");
+                check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset Arke provider list");
+                auto hd = rtvHd;
+                hd.NumDescriptors = 4;
+                ComPtr<ID3D12DescriptorHeap> heap;
+                check(gpu.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&heap)), "Arke provider RTV heap");
+                std::array<ComPtr<ID3D12Resource>, 4> targets;
+                D3D12_CPU_DESCRIPTOR_HANDLE rtvs[4]{};
+                auto handle = heap->GetCPUDescriptorHandleForHeapStart();
+                for (unsigned i = 0; i < targets.size(); ++i) {
+                    D3D12_CLEAR_VALUE clear{};
+                    clear.Format = i % 2 ? DXGI_FORMAT_R32_FLOAT : DXGI_FORMAT_R32G32B32A32_UINT;
+                    targets[i] = makeTex(gpu.device.Get(), W, H, clear.Format, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                         D3D12_RESOURCE_STATE_RENDER_TARGET, &clear);
+                    rtvs[i] = handle;
+                    gpu.device->CreateRenderTargetView(targets[i].Get(), nullptr, handle);
+                    gpu.list->ClearRenderTargetView(handle, clear.Color, 0, nullptr);
+                    handle.ptr += gpu.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+                }
+                HostFrameAttachments provider{};
+                provider.arke = ArkeTargets{{rtvs[0], rtvs[1]}, {rtvs[2], rtvs[3]}, {}};
+                provider.submissionFence = gpu.nextFence + 1;
+                restoredSp = false;
+                provider.restoreBindings = attSp.restoreBindings;
+                provider.restoreContext = &restoredSp;
+                spRenderer.recordPass(gpu.list.Get(), vSp, provider, oSp, gpu.queue.Get());
+                gpu.runAndWait();
+                spRenderer.collectCompleted(provider.submissionFence);
+                require(restoredSp, "ArkeTargets must invoke restoreBindings");
+
+                const auto surface = readbackRgba(gpu, targets[0].Get(), W, H, D3D12_RESOURCE_STATE_RENDER_TARGET, 16);
+                const auto depth = readbackRgba(gpu, targets[1].Get(), W, H, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                const auto inv = XMMatrixInverse(nullptr, unguarded);
+                bool land{}, grassU{};
+                for (unsigned i = 0; i < W * H; ++i) {
+                    float z;
+                    std::memcpy(&z, depth.data() + i * sizeof(z), sizeof(z));
+                    if (z == 0) continue;
+                    const auto ndc = XMVectorSet((i % W + 0.5F) * 2 / W - 1, 1 - (i / W + 0.5F) * 2 / H, 1 - z, 1);
+                    const auto p = XMVector3TransformCoord(ndc, inv);
+                    require(std::hypot(XMVectorGetX(p), XMVectorGetZ(p)) <= vSp.terrainRadius + 0.5F,
+                            "ArkeTargets must clip opaque fragments beyond the terrain radius");
+                    std::array<std::uint32_t, 4> pixel;
+                    std::memcpy(pixel.data(), surface.data() + i * sizeof(pixel), sizeof(pixel));
+                    const auto key = pixel[2] & 65535u;
+                    if (key == 0) land = true;
+                    if (key == 2 && (pixel[3] & 65535u)) grassU = true;
+                }
+                require(land, "ArkeTargets must retain in-range opaque terrain");
+                require(grassU, "ArkeTargets must export nonzero U coordinates on short grass");
+                std::cout << "PASS B3 ArkeTargets opaque radius, grass UV and restoreBindings\n";
+            }
             const auto turned = viewM * XMMatrixRotationY(XMConvertToRadians(10.0F));
             XMStoreFloat4x4(&tmp, turned);
             std::memcpy(vSp.view.data(), tmp.m, sizeof(tmp));

@@ -45,6 +45,7 @@ ByteAddressBuffer megaBuffer : register(t1);
 StructuredBuffer<GpuQuadStyle> styleTable : register(t2);
 StructuredBuffer<uint2> faceMeta : register(t3);
 StructuredBuffer<uint2> drawMeta : register(t4);
+Texture2D<float2> arkeJitter : register(t37);
 
 struct VSOutput {
     float4 position : SV_Position;
@@ -199,6 +200,7 @@ void MSMain(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
                                  (faceId << 8u) | (preEncodeSrgb ? (1u << 11u) : 0u) |
                                  ((nodeLod & 15u) << 12u);
 
+    float2 jitter = ((renderFlags & 1024u) != 0u) ? arkeJitter.Load(int3(0, 0, 0)) : float2(0.0, 0.0);
     uint vBase = gtid * 4u;
     [unroll]
     for (uint c = 0u; c < 4u; ++c) {
@@ -237,6 +239,7 @@ void MSMain(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
         VSOutput o;
         o.relativePosition = local + originRel;
         o.position = mul(float4(o.relativePosition, 1.0), viewProjection);
+        o.position.xy += jitter * o.position.w;
         o.normal = outNormal;
         if (channelIndex == 1u && !model && (styleFlags & 1024u) && viewProjection[3][3] == 0.0 &&
             dot(o.normal, o.relativePosition) > 0.0) {

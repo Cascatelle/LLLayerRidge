@@ -46,6 +46,7 @@ StructuredBuffer<GpuQuadStyle> styleTable : register(t2);
 StructuredBuffer<uint2> faceMeta : register(t3);
 StructuredBuffer<uint2> drawMeta : register(t4);
 Texture2DArray<float4> faceAtlasPages[32] : register(t5);
+Texture2D<float2> arkeJitter : register(t37);
 SamplerState pointWrap : register(s0);
 SamplerState fastWrap : register(s1);
 SamplerState aniso4Wrap : register(s2);
@@ -212,6 +213,7 @@ VSOutput VSMain(uint vertexId : SV_VertexID, uint drawId : DRAW_INDEX) {
     VSOutput output;
     output.relativePosition = local + originRel;
     output.position = mul(float4(output.relativePosition, 1.0), viewProjection);
+    if ((renderFlags & 1024u) != 0u) output.position.xy += arkeJitter.Load(int3(0, 0, 0)) * output.position.w;
     output.normal = model ? modelNormal : !plant ? kFaceNormal[face] : head ? float3(-1, 0, 0) :
         float3(face == 5u ? -0.70710678 : 0.70710678, 0, 0.70710678);
     // Single-sided cube foliage is planar. All four vertices agree on the
@@ -301,10 +303,7 @@ float terrainNoise(float2 uv, uint period) {
                 lerp(terrainHash(cell + int2(0,1), period), terrainHash(cell + 1, period), t.x), t.y);
 }
 
-float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent, bool alphaClip,
-                        bool wantSrgbOut, out bool outIsSrgb, bool skipFarMicroDetail) {
-    outIsSrgb = false;
-    float4 albedo = input.color;
+float2 quadSurfaceUV(VSOutput input) {
     float3 n = input.normal;
     float3 p = input.voxelPosition;
     float2 uv = abs(n.y) > 0.5 ? float2(p.x, n.y > 0.0 ? p.z : -p.z) :
@@ -316,6 +315,14 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent, bool 
     if (turn == 1u) uv = float2(uv.y, 1.0 - uv.x);
     else if (turn == 2u) uv = float2(1.0 - uv.x, 1.0 - uv.y);
     else if (turn == 3u) uv = float2(1.0 - uv.y, uv.x);
+    return uv;
+}
+
+float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent, bool alphaClip,
+                        bool wantSrgbOut, out bool outIsSrgb, bool skipFarMicroDetail) {
+    outIsSrgb = false;
+    float4 albedo = input.color;
+    float2 uv = quadSurfaceUV(input);
     uint face = input.faceTexture & 65535u;
     if (face != 0u) {
         float2 dx = ddx(uv), dy = ddy(uv);
@@ -359,7 +366,10 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent, bool 
         if (isCutout) {
             const bool grass = (input.styleFlags & 256u) != 0u;
             const float alphaRef = grass ? lerp(0.45, 0.25, saturate((mip - 1.0) / 3.0)) : 0.35;
-            uint plane = uint(max(0.0, floor(dot(abs(n), p) + 0.01)));
+            // The paired leaf atlas marks transparent foliage. Preserve its filtered
+            // coverage at a distance even when a whole sprite occupies one pixel.
+            // Offset consecutive leaf planes so gaps don't line up through the whole canopy.
+            uint plane = uint(max(0.0, floor(dot(abs(input.normal), input.voxelPosition) + 0.01)));
             float2 phase = float2(plane & 3u, (plane >> 2u) & 3u);
             float ref = dense != 0u ? lerp(alphaRef, coverageThreshold(input.position.xy + phase), smoothstep(1.0, 3.0, mip)) : alphaRef;
             clip(tex.a - ref);
@@ -648,6 +658,68 @@ float4 PSShaderpackCutout(VSOutput input, bool front : SV_IsFrontFace) : SV_Targ
     if (!front && (input.styleFlags & 1024u) != 0u) discard;
     clipShaderpackRadius(input.relativePosition.xz);
     return packShaderpackSurface(input, true, true);
+}
+
+static const uint kArkeWaterKey = 256u;
+
+struct ArkeOutput {
+    uint4 surface : SV_Target0;
+    float depth : SV_Target1;
+};
+
+uint arkeFace(float3 n) {
+    float3 a = abs(n);
+    if (a.y >= a.x && a.y >= a.z) return n.y < 0.0 ? 0u : 1u;
+    if (a.z >= a.x) return n.z < 0.0 ? 2u : 3u;
+    return n.x < 0.0 ? 4u : 5u;
+}
+
+uint arkeColor(float4 c) {
+    uint4 b = uint4(round(saturate(c) * 255.0));
+    return b.x | (b.y << 8u) | (b.z << 16u) | (b.w << 24u);
+}
+
+ArkeOutput arkeSurface(VSOutput input, bool isCutout, bool alphaPass) {
+    bool water = (input.styleFlags & 1u) != 0u;
+    bool isTranslucent = alphaPass && (input.styleFlags & 4u) != 0u;
+    float4 sampled;
+    float4 tint = 1.0;
+    if (water) {
+        float3 color = saturate(toSrgb(input.color.rgb));
+        float value = max(color.r, max(color.g, color.b));
+        sampled = float4(value.xxx, input.color.a);
+        tint = float4(color / max(value, 1.0 / 255.0), 1.0);
+    } else {
+        bool alreadySrgb = false;
+        float4 albedo = sampleQuadAlbedo(input, isCutout, isTranslucent, alphaPass, true, alreadySrgb, false);
+        float3 srgb = saturate(alreadySrgb ? albedo.rgb : toSrgb(albedo.rgb)) * pow(saturate(1.0 - aoStrength * input.ao), 1.0 / 2.2);
+        sampled = float4(srgb, isTranslucent ? albedo.a : 1.0);
+    }
+    float3 n = normalize(input.normal);
+    uint2 uvBits = uint2(round(frac(quadSurfaceUV(input)) * 65535.0));
+    uint2 light = uint2(input.packedLightAndFace & 15u, (input.packedLightAndFace >> 4u) & 15u);
+    uint key = water ? kArkeWaterKey : (input.styleFlags >> 24u);
+    ArkeOutput output;
+    output.surface = uint4(arkeColor(sampled), arkeColor(tint),
+        key | (arkeFace(n) << 16u) | (light.y << 20u) | (light.x << 24u),
+        uvBits.x | (uvBits.y << 16u));
+    output.depth = 1.0 - input.position.z;
+    return output;
+}
+
+ArkeOutput PSArkeOpaque(VSOutput input) {
+    return arkeSurface(input, false, false);
+}
+
+ArkeOutput PSArkeCutout(VSOutput input, bool front : SV_IsFrontFace) {
+    if (!front && (input.styleFlags & 1024u) != 0u) discard;
+    clipShaderpackRadius(input.relativePosition.xz);
+    return arkeSurface(input, true, true);
+}
+
+ArkeOutput PSArkeAlpha(VSOutput input) {
+    clipShaderpackRadius(input.relativePosition.xz);
+    return arkeSurface(input, false, true);
 }
 
 // Only blue is written (D3D12_COLOR_WRITE_ENABLE_BLUE) so the submerged bed's R/G/A survive.

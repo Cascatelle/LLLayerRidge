@@ -25,6 +25,7 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 #include "section_read_lock.hpp"
 #include "horizon/lod_core/color_lut.hpp"
 #include "horizon/lod_core/mesher.hpp"
+#include "horizon/lod_core/v2_quad_mesher.hpp"
 #include "horizon/lod_engine/lod_engine.hpp"
 #include "horizon/lod_storage/tile_database.hpp"
 #include "rd_bridge/live/d3d12_render_bridge.hpp"
@@ -1265,9 +1266,27 @@ bool HorizonMod::unload() noexcept {
 }
 
 void HorizonMod::refreshEnvironment(std::string_view name, ModEvent event) {
-    std::lock_guard lock(environmentMutex_);
-    updateEnvironment(environment_, name, event);
-    probe_->setEnvironment(environment_);
+    bool arke = false;
+    bool arkeReady = false;
+    {
+        std::lock_guard lock(environmentMutex_);
+        updateEnvironment(environment_, name, event);
+        probe_->setEnvironment(environment_);
+        arke = name == "arke";
+        arkeReady = environment_.arkeEnabled && environment_.arkeDllLoaded;
+    }
+    if (!arke || !renderBridge_) return;
+    if (!arkeReady) {
+        renderBridge_->disconnectArke();
+        return;
+    }
+    constexpr std::uint32_t kArkeWaterKey = 256;
+    std::vector<std::pair<std::string, std::uint32_t>> blocks;
+    for (const auto& [material, id] : lod::v2::photonMaterialNames()) blocks.emplace_back("minecraft:" + std::string(material), id);
+    blocks.emplace_back("minecraft:water", kArkeWaterKey);
+    blocks.emplace_back("minecraft:flowing_water", kArkeWaterKey);
+    if (renderBridge_->connectArke(std::move(blocks)) && workerLogger_)
+        workerLogger_->info("LLLayerRidge: Arke draws distant terrain with the shader pack");
 }
 
 std::optional<probe::SampleStamp> HorizonMod::setupCameraStamp() noexcept {
