@@ -15,6 +15,7 @@ struct GpuQuadStyle {
     float4 topColor;
     float3 sideColor;
     uint textureTintRgb;
+    uint blockKey;
 };
 
 cbuffer DrawChannelConstants : register(b2) {
@@ -47,6 +48,7 @@ StructuredBuffer<uint2> faceMeta : register(t3);
 StructuredBuffer<uint2> drawMeta : register(t4);
 Texture2DArray<float4> faceAtlasPages[32] : register(t5);
 Texture2D<float2> arkeJitter : register(t37);
+Texture2D<float> arkeOcclusion : register(t38);
 SamplerState pointWrap : register(s0);
 SamplerState fastWrap : register(s1);
 SamplerState aniso4Wrap : register(s2);
@@ -61,6 +63,7 @@ struct VSOutput {
     nointerpolation uint styleFlags : TEXCOORD4;
     nointerpolation uint packedLightAndFace : TEXCOORD5; // bits 0..3 skyLight, 4..7 blockLight, 8..10 faceId (6=model/plant), 11=srgbVertexColor, 12..15=nodeLod
     float ao : TEXCOORD6;
+    nointerpolation uint blockKey : TEXCOORD7;
     float4 color : COLOR;
 };
 
@@ -114,7 +117,21 @@ static const uint kFacePos[6]  = { 0u, 1u, 0u, 1u, 0u, 1u };
 
 static const uint kFlipOrder[4] = {1u, 3u, 0u, 2u};
 
-VSOutput VSMain(uint vertexId : SV_VertexID, uint drawId : DRAW_INDEX) {
+struct QuadVertex {
+    float4 position;
+    float3 relativePosition;
+    float3 normal;
+    float2 light;
+    float3 voxelPosition;
+    uint faceTexture;
+    uint styleFlags;
+    uint blockKey;
+    float ao;
+    float4 color;
+    uint packedLightAndFace;
+};
+
+QuadVertex buildQuadVertex(uint vertexId, uint drawId) {
     uint2 meta = drawMeta[metaBaseOffset + drawId];
     uint nodeSlot = meta.x;
     uint firstQuad = meta.y;
@@ -210,21 +227,16 @@ VSOutput VSMain(uint vertexId : SV_VertexID, uint drawId : DRAW_INDEX) {
                     * (aux != 0u ? -1.0 / 127.0 : 1.0 / 127.0);
     }
 
-    VSOutput output;
+    QuadVertex output;
     output.relativePosition = local + originRel;
     output.position = mul(float4(output.relativePosition, 1.0), viewProjection);
     if ((renderFlags & 1024u) != 0u) output.position.xy += arkeJitter.Load(int3(0, 0, 0)) * output.position.w;
     output.normal = model ? modelNormal : !plant ? kFaceNormal[face] : head ? float3(-1, 0, 0) :
         float3(face == 5u ? -0.70710678 : 0.70710678, 0, 0.70710678);
-    // Single-sided cube foliage is planar. All four vertices agree on the
-    // signed distance to its face, so reject the back before pixel shading.
-    // Authored models keep the rasterizer's exact, per-triangle winding test.
-    if (channelIndex == 1u && !model && (styleFlags & 1024u) && viewProjection[3][3] == 0.0 &&
-        dot(output.normal, output.relativePosition) > 0.0)
-        output.position = float4(0, 0, -1, 1);
     uint effBlockLight = blockLight;
     if ((styleFlags & 16u) != 0u) effBlockLight = max(effBlockLight, (styleFlags >> 12u) & 15u);
     uint faceId = (model || plant) ? 6u : face;
+    output.light = float2(float(skyLight), float(effBlockLight)) / 15.0;
     output.voxelPosition = model ? float3(modelUv,0) : plant ? float3(cu, 1.0 - cv, 0) : local;
     if ((styleFlags & 262144u) != 0u) output.voxelPosition = local / scale; // Baked silhouette tiles per voxel.
     if ((styleFlags & 131072u) != 0u) {
@@ -241,6 +253,7 @@ VSOutput VSMain(uint vertexId : SV_VertexID, uint drawId : DRAW_INDEX) {
     // is free, including for models whose tint word is occupied by packed UVs.
     uint materialId = (model ? style.faceTextures[4] : style.textureTintRgb) >> 24u;
     output.styleFlags = styleFlags | (materialId << 24u);
+    output.blockKey = style.blockKey;
     output.ao = (styleFlags & 1u) != 0u ? float((hi >> 20u) & 255u) : float(cornerAo) / 3.0;
     if (plant) output.ao = aux == 0u && !head ? 0.4 * (1.0 - cv) : 0.0;
     output.color = float4((face == 3u) ? style.topColor.rgb : style.sideColor, style.topColor.a);
@@ -257,10 +270,26 @@ VSOutput VSMain(uint vertexId : SV_VertexID, uint drawId : DRAW_INDEX) {
     bool preEncodeSrgb = (output.faceTexture & 65535u) != 0u &&
                          (output.faceTexture & (1u << 16u)) != 0u &&
                          (styleFlags & (1u | 64u)) == 0u;
-    if (preEncodeSrgb) output.color.rgb = toSrgb(output.color.rgb);
     output.packedLightAndFace = (skyLight & 15u) | ((effBlockLight & 15u) << 4u) |
                                 (faceId << 8u) | (preEncodeSrgb ? (1u << 11u) : 0u) |
                                 ((nodeLod & 15u) << 12u);
+    return output;
+}
+
+VSOutput VSMain(uint vertexId : SV_VertexID, uint drawId : DRAW_INDEX) {
+    QuadVertex v = buildQuadVertex(vertexId, drawId);
+    VSOutput output;
+    output.position = v.position;
+    output.relativePosition = v.relativePosition;
+    output.normal = v.normal;
+    output.voxelPosition = v.voxelPosition;
+    output.faceTexture = v.faceTexture;
+    output.styleFlags = v.styleFlags;
+    output.packedLightAndFace = v.packedLightAndFace;
+    output.ao = v.ao;
+    output.blockKey = v.blockKey;
+    output.color = v.color;
+    if ((v.packedLightAndFace & (1u << 11u)) != 0u) output.color.rgb = toSrgb(output.color.rgb);
     return output;
 }
 
@@ -303,50 +332,99 @@ float terrainNoise(float2 uv, uint period) {
                 lerp(terrainHash(cell + int2(0,1), period), terrainHash(cell + 1, period), t.x), t.y);
 }
 
-float2 quadSurfaceUV(VSOutput input) {
-    float3 n = input.normal;
-    float3 p = input.voxelPosition;
+float2 surfaceUV(float3 n, float3 p, uint styleFlags, uint faceTexture) {
     float2 uv = abs(n.y) > 0.5 ? float2(p.x, n.y > 0.0 ? p.z : -p.z) :
                 abs(n.x) > 0.5 ? float2(n.x > 0.0 ? -p.z : p.z, -p.y) :
                                   float2(n.z > 0.0 ? p.x : -p.x, -p.y);
-    if ((input.styleFlags & (32u | 512u)) != 0u) uv = p.xy;
+    if ((styleFlags & (32u | 512u)) != 0u) uv = p.xy;
     // 横放原木的贴图随轴向转 90 度，转数在面纹理字 29..30 位。
-    uint turn = (input.faceTexture >> 29u) & 3u;
+    uint turn = (faceTexture >> 29u) & 3u;
     if (turn == 1u) uv = float2(uv.y, 1.0 - uv.x);
     else if (turn == 2u) uv = float2(1.0 - uv.x, 1.0 - uv.y);
     else if (turn == 3u) uv = float2(1.0 - uv.y, uv.x);
     return uv;
 }
 
+float2 quadSurfaceUV(VSOutput input) {
+    return surfaceUV(input.normal, input.voxelPosition, input.styleFlags, input.faceTexture);
+}
+
+struct FaceTexel {
+    float4 value;
+    float mip;
+};
+
+FaceTexel sampleFaceTexel(uint faceTexture, uint styleFlags, float2 uv, bool isCutout, bool isTranslucent, uint nodeLod) {
+    uint face = faceTexture & 65535u;
+    float2 dx = ddx(uv), dy = ddy(uv);
+    float footprint = 16.0 * max(length(dx), length(dy));
+    FaceTexel texel;
+    texel.mip = clamp(log2(max(1.0, footprint)), 0.0, 4.0);
+    bool terrain = !isCutout && !isTranslucent && (styleFlags & (1u | 32u)) == 0u;
+    float bias = terrain ? exp2(-0.72 * smoothstep(1.3, 3.5, footprint)) : 1.0;
+    dx *= bias;
+    dy *= bias;
+    float blend = 0.0;
+    uint next = face;
+    if (nodeLod < 2u && (faceTexture & (1u << 28u)) != 0u) {
+        uint anim = faceMeta[face - 1u].x;
+        uint count = max(1u, anim & 65535u);
+        uint duration = max(1u, (anim >> 16u) & 32767u);
+        uint frame = (animationTick / duration) % count;
+        next = face + (frame + 1u) % count;
+        face += frame;
+        if ((anim >> 31u) != 0u && ((renderFlags & 2u) == 0u || (styleFlags & 1u) == 0u)) blend = float(animationTick % duration) / float(duration);
+    }
+    texel.value = filteredFace(face, uv, dx, dy, footprint, nodeLod);
+    if (blend > 0.0) texel.value = lerp(texel.value, filteredFace(next, uv, dx, dy, footprint, nodeLod), blend);
+    return texel;
+}
+
+FaceTexel sampleQuadFace(VSOutput input, bool isCutout, bool isTranslucent) {
+    uint nodeLod = (input.packedLightAndFace >> 12u) & 15u;
+    return sampleFaceTexel(input.faceTexture, input.styleFlags, quadSurfaceUV(input), isCutout, isTranslucent, nodeLod);
+}
+
+uint quadPlane(float3 normal, float3 voxelPosition) {
+    return uint(max(0.0, floor(dot(abs(normal), voxelPosition) + 0.01)));
+}
+
+void clipFaceCutout(uint faceTexture, uint styleFlags, uint plane, float2 position, FaceTexel texel) {
+    uint dense = faceMeta[(faceTexture & 65535u) - 1u].y;
+    // Ease the grass cutoff with mip size while leaving gaps between distant blades.
+    const bool grass = (styleFlags & 256u) != 0u;
+    const float alphaRef = grass ? lerp(0.45, 0.25, saturate((texel.mip - 1.0) / 3.0)) : 0.35;
+    // The paired leaf atlas marks transparent foliage. Preserve its filtered
+    // coverage at a distance even when a whole sprite occupies one pixel.
+    // Offset consecutive leaf planes so gaps don't line up through the whole canopy.
+    float2 phase = float2(plane & 3u, (plane >> 2u) & 3u);
+    float ref = dense != 0u ? lerp(alphaRef, coverageThreshold(position + phase), smoothstep(1.0, 3.0, texel.mip)) : alphaRef;
+    clip(texel.value.a - ref);
+}
+
+void clipQuadCutout(VSOutput input, FaceTexel texel) {
+    clipFaceCutout(input.faceTexture, input.styleFlags, quadPlane(input.normal, input.voxelPosition), input.position.xy, texel);
+}
+
+float faceAlpha(uint faceTexture, float alpha, float texelAlpha, bool isTranslucent) {
+    // Textured glass has authored opacity (including opaque borders). The
+    // material's flat-color alpha is only the fallback for a missing atlas face.
+    if (isTranslucent && ((faceTexture & (1u << 19u)) != 0u)) return texelAlpha;
+    if (isTranslucent || ((faceTexture & (1u << 19u)) != 0u)) return alpha * texelAlpha;
+    return alpha;
+}
+
+float quadAlpha(VSOutput input, float alpha, float texelAlpha, bool isTranslucent) {
+    return faceAlpha(input.faceTexture, alpha, texelAlpha, isTranslucent);
+}
+
 float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent, bool alphaClip,
                         bool wantSrgbOut, out bool outIsSrgb, bool skipFarMicroDetail) {
     outIsSrgb = false;
     float4 albedo = input.color;
-    float2 uv = quadSurfaceUV(input);
-    uint face = input.faceTexture & 65535u;
-    if (face != 0u) {
-        float2 dx = ddx(uv), dy = ddy(uv);
-        float footprint = 16.0 * max(length(dx), length(dy));
-        float mip = clamp(log2(max(1.0, footprint)), 0.0, 4.0);
-        bool terrain = !isCutout && !isTranslucent && (input.styleFlags & (1u | 32u)) == 0u;
-        float bias = terrain ? exp2(-0.72 * smoothstep(1.3, 3.5, footprint)) : 1.0;
-        dx *= bias;
-        dy *= bias;
-        uint nodeLod = (input.packedLightAndFace >> 12u) & 15u;
-        uint dense = isCutout ? faceMeta[face - 1u].y : 0u;
-        float blend = 0.0;
-        uint next = face;
-        if (nodeLod < 2u && (input.faceTexture & (1u << 28u)) != 0u) {
-            uint anim = faceMeta[face - 1u].x;
-            uint count = max(1u, anim & 65535u);
-            uint duration = max(1u, (anim >> 16u) & 32767u);
-            uint frame = (animationTick / duration) % count;
-            next = face + (frame + 1u) % count;
-            face += frame;
-            if ((anim >> 31u) != 0u && ((renderFlags & 2u) == 0u || (input.styleFlags & 1u) == 0u)) blend = float(animationTick % duration) / float(duration);
-        }
-        float4 tex = filteredFace(face, uv, dx, dy, footprint, nodeLod);
-        if (blend > 0.0) tex = lerp(tex, filteredFace(next, uv, dx, dy, footprint, nodeLod), blend);
+    if ((input.faceTexture & 65535u) != 0u) {
+        FaceTexel texel = sampleQuadFace(input, isCutout, isTranslucent);
+        float4 tex = texel.value;
         bool maskedTint = (input.faceTexture & (1u << 17u)) != 0u;
         if ((input.faceTexture & (1u << 16u)) != 0u && (input.styleFlags & 1u) == 0u) {
             // Bedrock multiplies vegetation sprites and the (possibly masked) biome tint in sRGB.
@@ -363,22 +441,8 @@ float4 sampleQuadAlbedo(VSOutput input, bool isCutout, bool isTranslucent, bool 
         } else {
             albedo.rgb = tex.rgb * lerp(1.0, input.color.rgb, maskedTint ? tex.a : 1.0);
         }
-        if (isCutout) {
-            const bool grass = (input.styleFlags & 256u) != 0u;
-            const float alphaRef = grass ? lerp(0.45, 0.25, saturate((mip - 1.0) / 3.0)) : 0.35;
-            // The paired leaf atlas marks transparent foliage. Preserve its filtered
-            // coverage at a distance even when a whole sprite occupies one pixel.
-            // Offset consecutive leaf planes so gaps don't line up through the whole canopy.
-            uint plane = uint(max(0.0, floor(dot(abs(input.normal), input.voxelPosition) + 0.01)));
-            float2 phase = float2(plane & 3u, (plane >> 2u) & 3u);
-            float ref = dense != 0u ? lerp(alphaRef, coverageThreshold(input.position.xy + phase), smoothstep(1.0, 3.0, mip)) : alphaRef;
-            clip(tex.a - ref);
-        }
-        if (isTranslucent && ((input.faceTexture & (1u << 19u)) != 0u)) {
-            albedo.a = tex.a;
-        } else if (isTranslucent || ((input.faceTexture & (1u << 19u)) != 0u)) {
-            albedo.a *= tex.a;
-        }
+        if (isCutout) clipQuadCutout(input, texel);
+        albedo.a = quadAlpha(input, albedo.a, tex.a, isTranslucent);
     }
     if (!skipFarMicroDetail && (renderFlags & 128u) != 0u && (input.styleFlags & 65536u) != 0u) {
         float3 w = input.relativePosition + cameraPhase.xyz;
@@ -571,7 +635,7 @@ TerrainOutput terrainOutput(VSOutput input, bool cutout, bool water) {
 TerrainOutput PSOpaque(VSOutput input) { return terrainOutput(input, false, false); }
 
 TerrainOutput PSCutout(VSOutput input, bool front : SV_IsFrontFace) {
-    if (!front && (input.styleFlags & 1024u) != 0u) discard;
+    if (!front && (input.styleFlags & 1024u) != 0u) input.normal = -input.normal;
     return terrainOutput(input, true, false);
 }
 
@@ -655,16 +719,20 @@ float4 PSShaderpackEdge(VSOutput input) : SV_Target0 {
 }
 
 float4 PSShaderpackCutout(VSOutput input, bool front : SV_IsFrontFace) : SV_Target0 {
-    if (!front && (input.styleFlags & 1024u) != 0u) discard;
+    if (!front && (input.styleFlags & 1024u) != 0u) input.normal = -input.normal;
     clipShaderpackRadius(input.relativePosition.xz);
     return packShaderpackSurface(input, true, true);
 }
 
-static const uint kArkeWaterKey = 256u;
-
 struct ArkeOutput {
     uint4 surface : SV_Target0;
     float depth : SV_Target1;
+};
+
+struct ArkeOpaqueOutput {
+    uint4 surface : SV_Target0;
+    float depth : SV_Target1;
+    float nearest : SV_Target2;
 };
 
 uint arkeFace(float3 n) {
@@ -679,47 +747,190 @@ uint arkeColor(float4 c) {
     return b.x | (b.y << 8u) | (b.z << 16u) | (b.w << 24u);
 }
 
-ArkeOutput arkeSurface(VSOutput input, bool isCutout, bool alphaPass) {
-    bool water = (input.styleFlags & 1u) != 0u;
-    bool isTranslucent = alphaPass && (input.styleFlags & 4u) != 0u;
+struct ArkeAlbedo {
+    float4 colour;
+    float3 tint;
+};
+
+struct ArkeVertex {
+    float4 position : SV_Position;
+    float4 tintAo : TEXCOORD0;
+    float2 uv : TEXCOORD1;
+    nointerpolation uint4 data : TEXCOORD2;
+};
+
+struct ArkeRadialVertex {
+    float4 position : SV_Position;
+    float4 tintAo : TEXCOORD0;
+    float2 uv : TEXCOORD1;
+    nointerpolation uint4 data : TEXCOORD2;
+    float2 radial : TEXCOORD3;
+};
+
+ArkeVertex arkeVertex(QuadVertex v) {
+    float3 normal = v.normal;
+    if ((v.styleFlags & 1024u) != 0u && dot(normal, v.relativePosition) > 0.0) normal = -normal;
+    uint2 light = uint2(round(saturate(v.light) * 15.0));
+    uint nodeLod = (v.packedLightAndFace >> 12u) & 15u;
+    ArkeVertex output;
+    output.position = v.position;
+    output.tintAo = float4(v.color.rgb, v.ao);
+    output.uv = surfaceUV(normal, v.voxelPosition, v.styleFlags, v.faceTexture);
+    output.data = uint4(v.faceTexture,
+        (v.styleFlags & 0xFFFFFFu) | ((quadPlane(normal, v.voxelPosition) & 15u) << 24u),
+        (v.blockKey & 65535u) | (arkeFace(normalize(normal)) << 16u) | (light.y << 20u) | (light.x << 24u) |
+            ((nodeLod & 15u) << 28u),
+        asuint(v.color.a));
+    return output;
+}
+
+ArkeVertex VSArke(uint vertexId : SV_VertexID, uint drawId : DRAW_INDEX) {
+    return arkeVertex(buildQuadVertex(vertexId, drawId));
+}
+
+ArkeRadialVertex VSArkeRadial(uint vertexId : SV_VertexID, uint drawId : DRAW_INDEX) {
+    QuadVertex quad = buildQuadVertex(vertexId, drawId);
+    ArkeVertex v = arkeVertex(quad);
+    ArkeRadialVertex output;
+    output.position = v.position;
+    output.tintAo = v.tintAo;
+    output.uv = v.uv;
+    output.data = v.data;
+    output.radial = quad.relativePosition.xz;
+    return output;
+}
+
+ArkeVertex withoutRadius(ArkeRadialVertex input) {
+    ArkeVertex output;
+    output.position = input.position;
+    output.tintAo = input.tintAo;
+    output.uv = input.uv;
+    output.data = input.data;
+    return output;
+}
+
+ArkeAlbedo arkeAlbedo(ArkeVertex input, uint styleFlags, float alpha, bool isCutout, bool isTranslucent, bool alphaClip) {
+    uint faceTexture = input.data.x;
+    ArkeAlbedo albedo;
+    albedo.colour = float4(input.tintAo.rgb, alpha);
+    albedo.tint = 1.0;
+    if ((faceTexture & 65535u) != 0u) {
+        uint nodeLod = (input.data.z >> 28u) & 15u;
+        FaceTexel texel = sampleFaceTexel(faceTexture, styleFlags, input.uv, isCutout, isTranslucent, nodeLod);
+        float3 tint = 1.0;
+        [branch] if (any(input.tintAo.rgb != 1.0)) tint = toSrgb(input.tintAo.rgb);
+        if ((faceTexture & (1u << 17u)) != 0u) {
+            albedo.colour.rgb = texel.value.rgb * lerp(1.0, tint, texel.value.a);
+        } else {
+            albedo.colour.rgb = texel.value.rgb;
+            albedo.tint = tint;
+        }
+        if (isCutout) clipFaceCutout(faceTexture, styleFlags, (input.data.y >> 24u) & 15u, input.position.xy, texel);
+        albedo.colour.a = faceAlpha(faceTexture, albedo.colour.a, texel.value.a, isTranslucent);
+    } else {
+        albedo.colour.rgb = toSrgb(albedo.colour.rgb);
+    }
+    if (alphaClip) clip(albedo.colour.a - 0.5 / 255.0);
+    return albedo;
+}
+
+ArkeOutput arkeSurface(ArkeVertex input, bool isCutout, bool alphaPass) {
+    uint styleFlags = input.data.y & 0xFFFFFFu;
+    float alpha = asfloat(input.data.w);
+    bool water = (styleFlags & 1u) != 0u;
+    bool isTranslucent = alphaPass && (styleFlags & 4u) != 0u;
     float4 sampled;
     float4 tint = 1.0;
     if (water) {
-        float3 color = saturate(toSrgb(input.color.rgb));
+        float3 color = saturate(toSrgb(input.tintAo.rgb));
         float value = max(color.r, max(color.g, color.b));
-        sampled = float4(value.xxx, input.color.a);
+        sampled = float4(value.xxx, alpha);
         tint = float4(color / max(value, 1.0 / 255.0), 1.0);
     } else {
-        bool alreadySrgb = false;
-        float4 albedo = sampleQuadAlbedo(input, isCutout, isTranslucent, alphaPass, true, alreadySrgb, false);
-        float3 srgb = saturate(alreadySrgb ? albedo.rgb : toSrgb(albedo.rgb)) * pow(saturate(1.0 - aoStrength * input.ao), 1.0 / 2.2);
-        sampled = float4(srgb, isTranslucent ? albedo.a : 1.0);
+        ArkeAlbedo albedo = arkeAlbedo(input, styleFlags, alpha, isCutout, isTranslucent, alphaPass);
+        float shade = pow(saturate(1.0 - aoStrength * input.tintAo.a), 1.0 / 2.2);
+        sampled = float4(saturate(albedo.colour.rgb) * shade, isTranslucent ? albedo.colour.a : 1.0);
+        tint = float4(albedo.tint, 1.0);
     }
-    float3 n = normalize(input.normal);
-    uint2 uvBits = uint2(round(frac(quadSurfaceUV(input)) * 65535.0));
-    uint2 light = uint2(input.packedLightAndFace & 15u, (input.packedLightAndFace >> 4u) & 15u);
-    uint key = water ? kArkeWaterKey : (input.styleFlags >> 24u);
+    uint2 uvBits = uint2(round(frac(input.uv) * 65535.0));
     ArkeOutput output;
-    output.surface = uint4(arkeColor(sampled), arkeColor(tint),
-        key | (arkeFace(n) << 16u) | (light.y << 20u) | (light.x << 24u),
-        uvBits.x | (uvBits.y << 16u));
+    output.surface = uint4(arkeColor(sampled), arkeColor(tint), input.data.z & 0x0FFFFFFFu, uvBits.x | (uvBits.y << 16u));
     output.depth = 1.0 - input.position.z;
     return output;
 }
 
-ArkeOutput PSArkeOpaque(VSOutput input) {
-    return arkeSurface(input, false, false);
+ArkeOpaqueOutput arkeOpaque(ArkeOutput surface) {
+    ArkeOpaqueOutput output;
+    output.surface = surface.surface;
+    output.depth = surface.depth;
+    output.nearest = surface.depth;
+    return output;
 }
 
-ArkeOutput PSArkeCutout(VSOutput input, bool front : SV_IsFrontFace) {
-    if (!front && (input.styleFlags & 1024u) != 0u) discard;
-    clipShaderpackRadius(input.relativePosition.xz);
-    return arkeSurface(input, true, true);
+ArkeOpaqueOutput PSArkeOpaque(ArkeVertex input) {
+    return arkeOpaque(arkeSurface(input, false, false));
 }
 
-ArkeOutput PSArkeAlpha(VSOutput input) {
+ArkeOpaqueOutput PSArkeCutout(ArkeRadialVertex input) {
+    clipShaderpackRadius(input.radial);
+    return arkeOpaque(arkeSurface(withoutRadius(input), true, true));
+}
+
+ArkeOpaqueOutput PSArkeEdge(ArkeRadialVertex input) {
+    clipShaderpackRadius(input.radial);
+    return arkeOpaque(arkeSurface(withoutRadius(input), false, true));
+}
+
+ArkeOutput PSArkeAlpha(ArkeRadialVertex input) {
+    clipShaderpackRadius(input.radial);
+    return arkeSurface(withoutRadius(input), false, true);
+}
+
+ArkeVertex arkeVertexFromVS(VSOutput v) {
+    float3 normal = v.normal;
+    if ((v.styleFlags & 1024u) != 0u && dot(normal, v.relativePosition) > 0.0) normal = -normal;
+    uint2 light = uint2(v.packedLightAndFace & 15u, (v.packedLightAndFace >> 4u) & 15u);
+    uint nodeLod = (v.packedLightAndFace >> 12u) & 15u;
+    float3 color = v.color.rgb;
+    if ((v.packedLightAndFace & (1u << 11u)) != 0u) color = fromSrgb(color);
+    ArkeVertex output;
+    output.position = v.position;
+    output.tintAo = float4(color, v.ao);
+    output.uv = surfaceUV(normal, v.voxelPosition, v.styleFlags, v.faceTexture);
+    output.data = uint4(v.faceTexture,
+        (v.styleFlags & 0xFFFFFFu) | ((quadPlane(normal, v.voxelPosition) & 15u) << 24u),
+        (v.blockKey & 65535u) | (arkeFace(normalize(normal)) << 16u) | (light.y << 20u) | (light.x << 24u) |
+            ((nodeLod & 15u) << 28u),
+        asuint(v.color.a));
+    return output;
+}
+
+ArkeOpaqueOutput PSArkeOpaqueMesh(VSOutput input) {
+    return arkeOpaque(arkeSurface(arkeVertexFromVS(input), false, false));
+}
+
+ArkeOpaqueOutput PSArkeCutoutMesh(VSOutput input) {
     clipShaderpackRadius(input.relativePosition.xz);
-    return arkeSurface(input, false, true);
+    return arkeOpaque(arkeSurface(arkeVertexFromVS(input), true, true));
+}
+
+ArkeOpaqueOutput PSArkeEdgeMesh(VSOutput input) {
+    clipShaderpackRadius(input.relativePosition.xz);
+    return arkeOpaque(arkeSurface(arkeVertexFromVS(input), false, true));
+}
+
+ArkeOutput PSArkeAlphaMesh(VSOutput input) {
+    clipShaderpackRadius(input.relativePosition.xz);
+    return arkeSurface(arkeVertexFromVS(input), false, true);
+}
+
+float4 VSArkeOcclusion(uint vertexId : SV_VertexID) : SV_Position {
+    float2 corner = float2((vertexId << 1u) & 2u, vertexId & 2u);
+    return float4(corner * float2(2.0, -2.0) + float2(-1.0, 1.0), 1.0, 1.0);
+}
+
+void PSArkeOcclusion(float4 position : SV_Position) {
+    if (arkeOcclusion.Load(int3(position.xy, 0)) != 0.0) discard;
 }
 
 // Only blue is written (D3D12_COLOR_WRITE_ENABLE_BLUE) so the submerged bed's R/G/A survive.

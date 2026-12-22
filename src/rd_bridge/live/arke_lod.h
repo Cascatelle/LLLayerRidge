@@ -47,10 +47,8 @@ typedef struct ArkeLodFrame {
 	ArkeLodTarget opaqueDepth;
 	ArkeLodTarget translucentSurface;
 	ArkeLodTarget translucentDepth;
-	struct ID3D12Resource* sceneDepth;
-	uint64_t sceneDepthView;
-	uint32_t sceneWidth;
-	uint32_t sceneHeight;
+	struct ID3D12Resource* occlusion;
+	uint64_t occlusionView;
 } ArkeLodFrame;
 
 typedef struct ArkeLodProvider {

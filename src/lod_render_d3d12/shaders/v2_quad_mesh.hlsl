@@ -13,6 +13,7 @@ struct GpuQuadStyle {
     float4 topColor;
     float3 sideColor;
     uint textureTintRgb;
+    uint blockKey;
 };
 
 cbuffer DrawChannelConstants : register(b2) {
@@ -56,6 +57,7 @@ struct VSOutput {
     nointerpolation uint styleFlags : TEXCOORD4;
     nointerpolation uint packedLightAndFace : TEXCOORD5;
     float ao : TEXCOORD6;
+    nointerpolation uint blockKey : TEXCOORD7;
     float4 color : COLOR;
 };
 
@@ -241,10 +243,6 @@ void MSMain(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
         o.position = mul(float4(o.relativePosition, 1.0), viewProjection);
         o.position.xy += jitter * o.position.w;
         o.normal = outNormal;
-        if (channelIndex == 1u && !model && (styleFlags & 1024u) && viewProjection[3][3] == 0.0 &&
-            dot(o.normal, o.relativePosition) > 0.0) {
-            o.position = float4(0, 0, -1, 1);
-        }
         o.voxelPosition = model ? float3(modelUv, 0) : plant ? float3(cu, 1.0 - cv, 0) : local;
         if ((styleFlags & 262144u) != 0u) o.voxelPosition = local / scale;
         if ((styleFlags & 131072u) != 0u) {
@@ -253,6 +251,7 @@ void MSMain(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
         }
         o.faceTexture = outFaceTexture;
         o.styleFlags = outStyleFlags;
+        o.blockKey = style.blockKey;
         o.ao = (styleFlags & 1u) != 0u ? float((hi >> 20u) & 255u) : float(cornerAo) / 3.0;
         if (plant) o.ao = aux == 0u && !head ? 0.4 * (1.0 - cv) : 0.0;
         o.color = baseColor;
