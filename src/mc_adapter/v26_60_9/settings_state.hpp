@@ -1,6 +1,7 @@
 #pragma once
 
 #include "horizon/lod_render_d3d12/quality_options.hpp"
+#include "game_language.hpp"
 
 #include <array>
 #include <optional>
@@ -40,7 +41,9 @@ struct PanelSettings {
     bool hiZ{true};
     float subdividePxSq{detailLevels[1].first};
     float coarsenPxSq{detailLevels[1].second};
-    bool english{};
+    Language language{Language::Auto};
+    bool hideVanillaDistanceFog{true};
+    bool blendLodAtVanillaEdge{};
     LoadingHudPosition loadingHudPosition{LoadingHudPosition::UpperLeft};
     render::v2::QualityOptions quality{};
     LeavesMode leavesMode{LeavesMode::Follow};

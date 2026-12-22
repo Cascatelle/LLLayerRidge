@@ -55,6 +55,7 @@ struct BridgeSettings {
     bool allowLegacyComposite{false};
     bool allowArkeComposite{false};
     render::v2::UploadBudgetMode uploadBudgetMode{render::v2::UploadBudgetMode::Balanced};
+    bool blendLodAtVanillaEdge{};
 };
 
 void setTerrainFog(render::FrameViewContext& view, const BridgeSettings& settings,

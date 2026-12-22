@@ -372,6 +372,7 @@ struct alignas(256) CullConstants {
     std::uint32_t traceSelectedKeys{}, focusedRequestLimit{};
     std::uint32_t centerRequestLimit{}, _pad{};
     std::array<float, 4> crosshairRay{};
+    float nativeTerrainDistance{};
 };
 static_assert(sizeof(CullConstants) == 512);
 
@@ -418,6 +419,7 @@ constexpr std::uint32_t kCompOutputSrgbEncode = 16;
 constexpr std::uint32_t kCompUseHostSkyFog = 32;
 constexpr std::uint32_t kCompFlipHostTexturesY = 64;
 constexpr std::uint32_t kCompClassicSkyRemainder = 128;
+constexpr std::uint32_t kCompDisableNativeEdgeBlend = 65536;
 constexpr std::uint32_t kCompOutputHdr10 = 256;
 constexpr std::uint32_t kCompHostSkySrgb = 512;
 constexpr std::uint32_t kCompScaledSceneDepth = 1024;
@@ -3403,6 +3405,7 @@ struct V2GpuRenderer::Impl {
         cullCb.waitForFineCoverage = options.waitForFineCoverage ? 1u : 0u;
         cullCb.squareTerrainRadius = squareTerrainRadius ? 1u : 0u;
         cullCb.traceSelectedKeys = options.traceSelectedKeys ? 1u : 0u;
+        cullCb.nativeTerrainDistance = view.nativeTerrainDistance;
         if (nodeCount > cullCb.requestWindowSize) {
             cullCb.requestWindowStart = requestWindowCursor % nodeCount;
             requestWindowCursor = (cullCb.requestWindowStart + cullCb.requestWindowSize) % nodeCount;
@@ -4176,6 +4179,7 @@ struct V2GpuRenderer::Impl {
             if (hasSrvDepth) comp.depthFlags |= kCompHasSceneDepth;
             if (view.sceneDepthIsReverseZ) comp.depthFlags |= kCompSceneReverseZ;
             if (view.clearDepthOnly) comp.depthFlags |= kCompClearDepthOnly;
+            if (!view.blendLodAtVanillaEdge) comp.depthFlags |= kCompDisableNativeEdgeBlend;
             if (rightHanded) comp.depthFlags |= kCompRightHanded;
             if (view.outputSrgbEncode) comp.depthFlags |= kCompOutputSrgbEncode;
             if (view.outputHdr10) comp.depthFlags |= kCompOutputHdr10;
@@ -4314,9 +4318,7 @@ struct V2GpuRenderer::Impl {
             list->SetGraphicsRootConstantBufferView(0, frameSlot.cbUpload->GetGPUVirtualAddress() + kCompositeOffset);
             list->SetGraphicsRootDescriptorTable(1, gpuHandle(compSrvIdx));
             list->DrawInstanced(3, 1, 0, 0);
-            // Classic 2x MSAA HW-DSV two-pass composite: fill clear-sky remainder for samples
-            // inside [0, 0.97 * classicFogDistance] where Pass 1 applied partial or zero coverage.
-            if (hwDepth && view.clearDepthOnly && view.classicFogDistance > 0.0F) {
+            if (hwDepth && view.clearDepthOnly && view.blendLodAtVanillaEdge && comp.classicFogDistance > 0.0F) {
                 comp.depthFlags |= kCompClassicSkyRemainder;
                 std::memcpy(frameSlot.cbMapped + kCompositeOffset + kCompositeStride, &comp, sizeof(comp));
                 list->SetGraphicsRootConstantBufferView(0, frameSlot.cbUpload->GetGPUVirtualAddress() + kCompositeOffset + kCompositeStride);

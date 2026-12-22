@@ -148,6 +148,7 @@ constexpr std::uint32_t kOutputHdr10 = 256;
 constexpr std::uint32_t kHostSkySrgb = 512;
 constexpr std::uint32_t kScaledSceneDepth = 1024;
 constexpr std::uint32_t kShadedFogBand = 2048;
+constexpr std::uint32_t kDisableNativeEdgeBlend = 65536;
 
 D3D12_ROOT_PARAMETER constants(UINT shaderRegister, UINT count, D3D12_SHADER_VISIBILITY visibility) {
     D3D12_ROOT_PARAMETER parameter{};
@@ -837,6 +838,8 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
     const auto lodProjection = loadMatrix(view.lodProjReverseZ);
     CompositeConstants compositeConstants{};
     if (composite) {
+        const auto fogBandDistance = std::max(view.classicFogDistance, view.shadedFogDistance);
+        const bool blendNativeEdge = view.blendLodAtVanillaEdge && fogBandDistance > 0.0F;
         if (attachments.rtvFormat == DXGI_FORMAT_UNKNOWN) {
             throw std::invalid_argument("Composite pass requires the host RTV format");
         }
@@ -848,7 +851,7 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
         }
         if (scene && (!(view.sceneDepthClearValue >= 0.0F && view.sceneDepthClearValue <= 1.0F) ||
             !(view.depthEpsilon >= 0.0F) || !std::isfinite(view.depthEpsilon) ||
-            ((!view.clearDepthOnly || view.classicFogDistance > 0.0F) && !std::ranges::all_of(view.invProj, finite)))) {
+            ((!view.clearDepthOnly || blendNativeEdge) && !std::ranges::all_of(view.invProj, finite)))) {
             throw std::invalid_argument("Invalid host depth comparison parameters");
         }
         DirectX::XMVECTOR determinant;
@@ -863,7 +866,7 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
         compositeConstants.viewport = {view.viewport.TopLeftX, view.viewport.TopLeftY,
                                        view.viewport.Width, view.viewport.Height};
         compositeConstants.sceneClearValue = view.sceneDepthClearValue;
-        compositeConstants.classicFogDistance = std::max(view.classicFogDistance, view.shadedFogDistance);
+        compositeConstants.classicFogDistance = fogBandDistance;
         compositeConstants.skyLightScale = view.skyLightScale;
         compositeConstants.terrainRadius = view.terrainRadius;
         compositeConstants.worldXInView = {view.view[0],view.view[1],view.view[2],0.0F};
@@ -873,7 +876,8 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
             (rightHanded ? kRightHanded : 0U) | (view.outputSrgbEncode ? kOutputSrgbEncode : 0U) |
             (view.outputHdr10 ? kOutputHdr10 : 0U) | (view.hostSkySrgb ? kHostSkySrgb : 0U) |
             (view.scaledSceneDepth ? kScaledSceneDepth : 0U) | (view.shadedFogDistance > 0 ? kShadedFogBand : 0U) |
-            (hostColor ? kUseHostSkyFog : 0U) | (view.flipHostTexturesY ? kFlipHostTexturesY : 0U);
+            (hostColor ? kUseHostSkyFog : 0U) | (view.flipHostTexturesY ? kFlipHostTexturesY : 0U) |
+            (view.blendLodAtVanillaEdge ? 0U : kDisableNativeEdgeBlend);
         compositeConstants.fogEnd = view.fogEnd;
         compositeConstants.fogColorStart = {view.fogColor[0], view.fogColor[1], view.fogColor[2], view.fogStart};
         compositeConstants.outputRadianceScale =
@@ -1115,7 +1119,7 @@ void LodRendererD3D12::recordLodPass(ID3D12GraphicsCommandList* list, const Fram
         list->SetGraphicsRoot32BitConstants(0, rootDwords<CompositeConstants>, &compositeConstants, 0);
         list->SetGraphicsRootDescriptorTable(1, compositeTable);
         list->DrawInstanced(3, 1, 0, 0);
-        if (hardwareDepth && view.clearDepthOnly && view.classicFogDistance > 0.0F) {
+        if (hardwareDepth && view.clearDepthOnly && view.blendLodAtVanillaEdge && compositeConstants.classicFogDistance > 0.0F) {
             compositeConstants.depthFlags |= kClassicSkyRemainder;
             list->SetGraphicsRoot32BitConstant(0, compositeConstants.depthFlags,
                 offsetof(CompositeConstants, depthFlags) / sizeof(std::uint32_t));

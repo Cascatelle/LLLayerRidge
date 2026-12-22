@@ -1,0 +1,89 @@
+# LLLayerRidge (3LR)
+
+[English](README.md)
+
+面向 **Minecraft 基岩版（Bedrock）** 的 Direct3D 12 远景 LOD 渲染模组，在原版视距之外绘制持久化地形、水体与建筑。
+
+维护：**伊希娅** · 原作者与第三方贡献及许可保持不变。
+
+## 主要特性
+
+- **超远视距与持久化缓存**：默认 128 区块（可调 16–4,096 区块），基于 LMDB + Zstd 按世界与维度持久化存储；单人后台只读扫描存档并支持预生成，联机随已接收区块逐步累积。
+- **GPU 驱动多级 LOD**：32³ 调色板体素、LOD 0–9 八叉树、分页 Mega-Buffer 与 GPU 视锥 / Hi-Z 剔除（`ExecuteIndirect`）。
+- **原生暂停菜单设置**：按 `Esc` 进入 **3LR 远景设置**，内置低配 / 均衡 / 高画质 / 极致预设、画质细节滑块、预生成进度与缓存维护。
+- **原版渲染管线兼容**：支持原版 Classic DX12、灵动视效（Vibrant Visuals）与原版光追（DXR）；光影适配暂不在此分支提供，后续将通过独立分支发布。
+- **自然细节与自定义方块**：支持全群系草/叶/枯叶平滑过渡、积雪草侧面、地表薄层装饰，以及附加包复杂方块的离线 6 面软件模型烘焙。
+
+## 运行环境
+
+- **系统**：Windows x64（Direct3D 12）
+- **游戏**：Minecraft Bedrock `1.26.60.5`
+- **启动器**：LeviLauncher
+- **加载器**：LeviLamina Client `26.60.9`
+- **可选**：UtilityRenderDistanceExpansion（非必需）
+
+## 安装与使用
+
+### 方式一：通过 LeviLauncher 导入（推荐）
+
+1. 退出游戏，打开 **LeviLauncher**，选择已安装 **LeviLamina `26.60.9`** 的 `1.26.60.5` 实例。
+2. 进入实例的 **模组（Mods）** / **内容（Content）** 页面，点击 **导入（Import）** 或直接拖入发布包 `.zip`（压缩包根目录直接包含 `manifest.json`）。
+3. 确认 `LLLayerRidge` 已启用，启动游戏即可。
+
+### 方式二：通过 Lip 安装
+
+仓库根目录带 `tooth.json`，装到已安装客户端 LeviLamina `26.60.x` 的实例：
+
+```powershell
+lip install github.com/Cascatelle/LLLayerRidge
+```
+
+`tooth.json` 把发布包 `LLLayerRidge-<version>-Windows-x64.zip` 解压到 `mods/LLLayerRidge`，并保留已有 `config/config.json`。
+发版前跑一次 `python tools/check_tooth.py` 校验清单与构建版本/打包脚本一致。
+
+### 方式三：手动安装到实例目录
+
+在 LeviLauncher 中打开该实例目录，新建 `mods/LLLayerRidge/` 并将发布包内容解压到该目录下，保持以下结构：
+
+```text
+<实例目录>/mods/LLLayerRidge/
+├── manifest.json
+├── lllayerridge.dll
+└── resource_packs/
+    └── 3lr_pause/
+```
+
+> 请勿直接散装解压到 `mods/` 根目录或多套一层 `LLLayerRidge/LLLayerRidge/`，也不要只复制 `.dll` 或删除 `resource_packs/3lr_pause/`（暂停菜单 **3LR 远景设置** 依赖该目录）。
+
+### 使用说明
+
+- 进入世界后，按 `Esc` 打开 **3LR 远景设置** 调整预设、视距、预生成与缓存。
+- **`F9`**：隐藏 / 显示实时远景（隐藏期间仍会后台采集）。
+- **`F10`**：热重载 `mods/LLLayerRidge/config/config.json`。
+- 在 **3LR 远景设置 → 画质 → 界面语言** 中，可设置暂停按钮、菜单和 HUD 的语言。**自动**跟随 Minecraft 的语言，中文游戏语言显示简体中文，其他语言显示英语。`config.json` 中的 `uiLanguage` 可设为 `"auto"`、`"en-US"` 或 `"zh-CN"`。
+- **隐藏原版距离雾**在简单与精美画质下默认开启。绘制原版地形时，距离雾会移到当前视野之外，宽视野下也有效。可通过 **远景雾气范围** 单独调节远景雾。将 `hideVanillaDistanceFog` 设为 `false` 可恢复游戏的距离雾。灵动视效和光线追踪保留原版雾效。
+- **原版边缘混合**默认关闭。关闭时，3LR 会保留原版地形已写入深度的像素，并在可见空隙中绘制远景。此选项可在**画质**中独立调节，也可修改配置项 `blendLodAtVanillaEdge`。
+- 更新时请同时安装发布包中的 DLL 和新版 `resource_packs/3lr_pause/`，以更新暂停菜单。
+- 快速飞入尚未生成或未缓存的区域时，远景需要等到地形数据可用后才能填补空隙。
+- 缓存文件位于 `mods/LLLayerRidge/data/worlds/v2/`，与原版存档相互独立。
+
+## 从源码构建
+
+环境要求：Windows x64、xmake `3.1.1`、LLVM `clang-cl`、Visual Studio 2022 链接工具、Windows SDK `10.0.26100.0`（含 `dxc.exe`，可通过环境变量 `DXC_PATH` 自定义路径）。
+
+```powershell
+$env:Path = "C:\Program Files\LLVM\bin;$env:Path"
+xmake f -p windows -a x64 -m release --vs=2022 --vs_sdkver=10.0.26100.0 --with_bedrock=y --target_type=client
+xmake build -a
+.\tools\package_release.ps1
+```
+
+构建产物位于 `bin/LLLayerRidge/lllayerridge.dll`，仅编译独立库与测试时可使用 `--with_bedrock=n`。
+
+## 第三方依赖
+
+`LeviLamina`、`LMDB`、`Zstd`、`zlib`、`Snappy`、`SQLite`、`nlohmann/json`、`stb`、`glm`。
+
+## 许可协议
+
+本项目采用 **GNU Lesser General Public License v3.0（LGPL-3.0）** 开源，详见 [LICENSE](LICENSE)。原作者与第三方依赖的贡献及许可保持不变。

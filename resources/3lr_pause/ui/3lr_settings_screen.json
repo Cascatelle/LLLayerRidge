@@ -28,7 +28,7 @@
             "orientation": "vertical",
             "layer": 1,
             "controls": [
-              {"title": {"type": "label", "size": ["100%", 22], "text_alignment": "center", "color": [0.19, 0.19, 0.19], "localize": false, "text": "3LR Settings / 设置"}},
+              {"title@three_lr.debug_label": {"size": ["100%", 22], "$text_binding": "#3lr_settings_title"}},
               {"tabs": {
                 "type": "stack_panel",
                 "orientation": "horizontal",
@@ -99,7 +99,7 @@
                 "controls": [
                   {"apply@three_lr.debug_button": {"size": ["49%", 20], "$button_text": "#3lr_debug_apply", "$pressed_button_name": "button.3lr_debug_apply"}},
                   {"gap": {"type": "panel", "size": ["2%", 0]}},
-                  {"close@three_lr.debug_button": {"size": ["49%", 20], "$button_text": "Back / 返回", "$button_text_binding_type": "none", "$pressed_button_name": "button.3lr_debug_close"}}
+                  {"close@three_lr.debug_button": {"size": ["49%", 20], "$button_text": "#3lr_debug_close", "$pressed_button_name": "button.3lr_debug_close"}}
                 ]
               }}
             ]
@@ -161,6 +161,8 @@
     "controls": [
       {"path@three_lr.debug_label": {"size": ["100%", 20], "$text_binding": "#3lr_render_path"}},
       {"fog@three_lr.debug_button": {"$button_text": "#3lr_fog", "$pressed_button_name": "button.3lr_fog"}},
+      {"vanilla_fog@three_lr.debug_button": {"$button_text": "#3lr_vanilla_fog", "$pressed_button_name": "button.3lr_vanilla_fog"}},
+      {"edge_blend@three_lr.debug_button": {"$button_text": "#3lr_edge_blend", "$pressed_button_name": "button.3lr_edge_blend"}},
       {"ao@three_lr.debug_button": {"$button_text": "#3lr_ao", "$pressed_button_name": "button.3lr_ao"}},
       {"sun_shadows@three_lr.debug_button": {"$button_text": "#3lr_sun_shadows", "$pressed_button_name": "button.3lr_sun_shadows"}},
       {"leaves@three_lr.debug_button": {"$button_text": "#3lr_leaves", "$pressed_button_name": "button.3lr_leaves"}},
@@ -233,8 +235,8 @@
     "text_alignment": "center",
     "color": [0.19, 0.19, 0.19],
     "localize": false,
-    "text": "$text_binding",
-    "bindings": [{"binding_type": "global", "binding_name": "$text_binding", "binding_condition": "always"}]
+    "text": "#text",
+    "bindings": [{"binding_type": "global", "binding_name": "$text_binding", "binding_name_override": "#text", "binding_condition": "always"}]
   },
   "tab_button@three_lr.debug_button": {
     "visible": false,

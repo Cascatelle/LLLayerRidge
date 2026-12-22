@@ -9,3 +9,4 @@ __pycache__/
 *.wpix
 *.db-wal
 *.db-shm
+.idea
