@@ -1553,7 +1553,7 @@ struct D3d12RenderBridge::Impl {
     }
 
     static void arkeRecord(void*, ID3D12GraphicsCommandList* list, const ArkeLodFrame* frame) noexcept {
-        if (!list || !frame || frame->size < sizeof(ArkeLodFrame)) return;
+        if (!list || !frame) return;
         try {
             recordArke(list, *frame);
         } catch (const std::exception& e) {
@@ -1566,6 +1566,18 @@ struct D3d12RenderBridge::Impl {
     }
 
     static void recordArke(ID3D12GraphicsCommandList* list, const ArkeLodFrame& frame) {
+        if (frame.size != sizeof(ArkeLodFrame)) {
+            static std::atomic_bool sizeWarned{};
+            if (!sizeWarned.exchange(true, std::memory_order_relaxed)) {
+                std::lock_guard lock(gate);
+                if (auto* state = observer; state && state->onError) {
+                    state->onError(std::format(
+                        "Arke LOD frame ABI mismatch: received {} bytes, expected {} bytes; Arke and 3LR arke_lod.h do not match, skipping provider record",
+                        frame.size, sizeof(ArkeLodFrame)));
+                }
+            }
+            return;
+        }
         std::unique_lock submitLock(submissionGate);
         CameraState cam{};
         BridgeSettings cfg{};
@@ -1666,12 +1678,12 @@ struct D3d12RenderBridge::Impl {
         static std::atomic_bool stateLogged{};
         if (!stateLogged.exchange(true, std::memory_order_relaxed) && state->onError) {
             state->onError(std::format(
-                "Arke provider host state: heaps={} rootsig={} pso={} targets={} viewports={} scissors={} renderPass={} frame={}x{} views=[{:x},{:x},{:x},{:x}]",
+                "Arke provider host state: heaps={} rootsig={} pso={} targets={} viewports={} scissors={} renderPass={} frameSize={} frame={}x{} views=[{:x},{:x},{:x},{:x}]",
                 hostState.descriptorHeapsSet ? hostState.descriptorHeapCount : ~0U, hostState.rootSignatureSet,
                 hostState.pipelineSet, hostState.renderTargetsSet ? hostState.renderTargetCount : ~0U,
                 hostState.viewportsSet ? hostState.viewportCount : ~0U,
-                hostState.scissorsSet ? hostState.scissorCount : ~0U, hostState.renderPassOpen, frame.width,
-                frame.height, frame.opaqueSurface.view, frame.opaqueDepth.view, frame.translucentSurface.view,
+                hostState.scissorsSet ? hostState.scissorCount : ~0U, hostState.renderPassOpen, frame.size,
+                frame.width, frame.height, frame.opaqueSurface.view, frame.opaqueDepth.view, frame.translucentSurface.view,
                 frame.translucentDepth.view));
         }
         static std::atomic_bool renderPassWarned{};
