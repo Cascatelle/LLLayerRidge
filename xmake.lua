@@ -294,6 +294,7 @@ target("lllayerridge")
             "-Wno-ignored-qualifiers", "-Wno-missing-field-initializers", "-Wno-pragma-system-header-outside-header",
             {tools = {"clang_cl"}})
         add_defines('HORIZON_VERSION="' .. mod_version .. '"')
+        add_includedirs("third_party/tessera")
         add_shflags("/PDBALTPATH:%_PDB%", {force = true})
         add_syslinks("user32", "gdi32")
         add_files("src/mc_adapter/v26_60_9/*.cpp")

@@ -57,6 +57,21 @@ Open the instance folder from LeviLauncher. Extract the release so `manifest.jso
 - **F10** reloads `mods/LLLayerRidge/config/config.json`.
 - The LOD cache lives in `mods/LLLayerRidge/data/worlds/v2/`, separate from the Minecraft save.
 
+### Optional Tessera bridge
+
+- With a Tessera build that exposes API 5, 3LR calls `tessera_block_faces`,
+  `tessera_block_geometry` and `tessera_texture_png` directly at runtime through
+  `GetProcAddress`, asking for one block name (states empty for now, so block-level). Tessera is
+  not linked and remains optional.
+- Per-state rules (3LR must keep the state key) and full 3D models in the distance are left for a
+  later stage; the near view keeps using Tessera.
+- Connected textures (CTM) are resolved in the LOD mesh through Tessera API 6: the v2 mesher
+  selects faces by neighbour mask. Full-face methods (ctm / horizontal / vertical / fixed / random /
+  repeat / top) are supported; compact falls back only when all four quarters match; overlay is
+  not connected yet.
+- After resource packs or Tessera rules reload, 3LR reopens its current LOD session and rebuilds
+  the material atlas, including after `F3+R`.
+
 ## Build from source
 
 Use Windows x64, xmake `3.1.1`, LLVM `clang-cl`, Visual Studio 2022 linker tools, and Windows SDK `10.0.26100.0` with `dxc.exe`. Set the `DXC_PATH` environment variable if `dxc.exe` is installed elsewhere.

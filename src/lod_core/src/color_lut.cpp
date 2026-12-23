@@ -298,6 +298,48 @@ ColorLut::ColorLut()
     indexBlocks();
 }
 
+ColorLut::ColorLut(ColorLut const& other)
+    : nativeModels(other.nativeModels),
+      atlas_(other.atlas_),
+      waterColors_(other.waterColors_),
+      biomeColors_(other.biomeColors_),
+      snowyGrassFace_(other.snowyGrassFace_),
+      lilyPadTint_(other.lilyPadTint_),
+      wheatFaces_(other.wheatFaces_),
+      defaults_(other.defaults_),
+      overrides_(other.overrides_),
+      emissions_(other.emissions_),
+      models_(other.models_),
+      blockIndex_(other.blockIndex_),
+      tesseraVisuals_(other.tesseraVisuals_),
+      ctmTextureNames_(other.ctmTextureNames_),
+      ctmMaterials_(other.ctmMaterials_),
+      ctmFaces_(other.ctmFaces_),
+      fallback_(other.fallback_) {}
+
+ColorLut& ColorLut::operator=(ColorLut const& other) {
+    if (this == &other) return *this;
+    nativeModels    = other.nativeModels;
+    atlas_          = other.atlas_;
+    waterColors_    = other.waterColors_;
+    biomeColors_    = other.biomeColors_;
+    snowyGrassFace_ = other.snowyGrassFace_;
+    lilyPadTint_    = other.lilyPadTint_;
+    wheatFaces_     = other.wheatFaces_;
+    defaults_       = other.defaults_;
+    overrides_      = other.overrides_;
+    emissions_      = other.emissions_;
+    models_         = other.models_;
+    blockIndex_     = other.blockIndex_;
+    tesseraVisuals_ = other.tesseraVisuals_;
+    ctmTextureNames_ = other.ctmTextureNames_;
+    ctmMaterials_   = other.ctmMaterials_;
+    ctmFaces_       = other.ctmFaces_;
+    fallback_       = other.fallback_;
+    ctmCache_.clear();
+    return *this;
+}
+
 std::uint32_t ColorLut::blockKey(std::string_view material, std::uint8_t shape) const noexcept {
     const auto it = blockIndex_.find(material);
     return it == blockIndex_.end() ? 0u : it->second << kBlockVariantBits | blockVariant(blockFamily(material), shape);
@@ -381,6 +423,31 @@ MaterialStyle ColorLut::lookup(std::string_view material) const {
         else break;
     }
     return fallback_;
+}
+
+std::uint32_t ColorLut::ctmFace(std::string_view material, unsigned face, std::uint8_t neighbours,
+                                int x, int y, int z, bool aboveSame, std::uint32_t original) const {
+    if (!ctmEnabled() || !original || face >= 6) return 0;
+    constexpr std::uint32_t kMissing = 0xFFFFFFFFu;
+    const auto             key       = std::size_t(neighbours) | (aboveSame ? 256u : 0u);
+    {
+        std::shared_lock lock(ctmCacheMutex_);
+        const auto found = ctmCache_.find(material);
+        if (found != ctmCache_.end()) {
+            auto const index = found->second[face][key];
+            if (index != 0 && index != kMissing) return (original & ~0xFFFFU) | index;
+            if (index == kMissing) return 0;
+        }
+    }
+    std::string const name = tesseraVisuals_->ctm(material, face, neighbours, x, y, z, aboveSame);
+    const auto       found = name.empty() ? ctmFaces_.end() : ctmFaces_.find(name);
+    std::uint32_t    index = found == ctmFaces_.end() ? kMissing : found->second;
+    {
+        std::unique_lock lock(ctmCacheMutex_);
+        auto& table = ctmCache_.try_emplace(std::string(material)).first->second;
+        if (table[face][key] == 0) table[face][key] = index;
+    }
+    return index == kMissing ? 0 : (original & ~0xFFFFU) | index;
 }
 
 MaterialStyle ColorLut::tinted(std::string_view material, std::string_view biome) const {

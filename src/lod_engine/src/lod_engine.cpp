@@ -1487,15 +1487,18 @@ struct LodEngine::Impl {
                         indexPackFiles(files,overlays);
                         indexPackFiles(files,behaviors);
                         const bool rebake = pack != loadedPack || overlays != loadedOverlays ||
-                            behaviors != loadedBehaviors || files != loadedFiles || loadedTransparentLeaves != session->config.transparentLeaves;
+                            behaviors != loadedBehaviors || files != loadedFiles || loadedTransparentLeaves != session->config.transparentLeaves ||
+                            loadedTesseraRevision != session->config.tesseraRevision;
                         if (session->config.log && (!overlays.empty() || !behaviors.empty())) {
                             session->config.log(std::format("resource atlas {} ({} resource layers, {} behavior layers)",
                                 rebake ? "rebuild" : "reuse", overlays.size(), behaviors.size()));
                         }
                         if (rebake) {
                             resourceColors = lod::ColorLut{};
-                            resourceColors.loadResourcePack(pack, overlays, behaviors, session->config.transparentLeaves);
+                            resourceColors.loadResourcePack(pack, overlays, behaviors, session->config.transparentLeaves,
+                                                            session->config.tesseraVisuals);
                             loadedTransparentLeaves = session->config.transparentLeaves;
+                            loadedTesseraRevision = session->config.tesseraRevision;
                             loadedPack = pack;
                             loadedOverlays = std::move(overlays);
                             loadedBehaviors = std::move(behaviors);
@@ -1694,6 +1697,7 @@ struct LodEngine::Impl {
 
     fs::path loadedPack;
     bool loadedTransparentLeaves{true};
+    std::uint64_t loadedTesseraRevision{};
     std::vector<fs::path> loadedOverlays, loadedBehaviors;
     PackFiles loadedFiles;
     lod::ColorLut resourceColors;

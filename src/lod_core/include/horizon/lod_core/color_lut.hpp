@@ -3,15 +3,34 @@
 #include "horizon/lod_core/types.hpp"
 
 #include <array>
+#include <cstdint>
 #include <map>
 #include <filesystem>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <set>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
 namespace horizon::lod {
+
+// Optional visuals supplied by Tessera's API 5. 3LR asks for one block's six face
+// targets directly; Tessera resolves its rules and returns baked texture PNGs.
+struct TesseraVisuals {
+    using FaceQuery    = std::function<std::array<std::string, 6>(std::string_view)>;
+    using TextureQuery = std::function<std::vector<unsigned char>(std::string_view)>;
+    using CtmQuery     = std::function<std::string(std::string_view, unsigned, std::uint8_t, int, int, int, bool)>;
+    using CtmTextures  = std::function<std::vector<std::string>()>;
+    FaceQuery        faces;
+    TextureQuery     texture;
+    CtmQuery         ctm;
+    CtmTextures      ctmTextures;
+    std::uint64_t    revision{};
+};
 
 // Five mip levels per 16x16 face, stored largest first, with sRGB bytes and linear alpha.
 struct FaceTextureAtlas {
@@ -73,6 +92,8 @@ public:
     using Emissions = std::map<std::string, std::uint8_t, std::less<>>;
 
     ColorLut();
+    ColorLut(ColorLut const& other);
+    ColorLut& operator=(ColorLut const& other);
     [[nodiscard]] MaterialStyle lookup(std::string_view material) const;
     [[nodiscard]] bool blocksLight(std::string_view name) const {
         const auto style = lookup(name);
@@ -82,11 +103,19 @@ public:
     [[nodiscard]] MaterialStyle tinted(std::string_view material, std::string_view biome) const;
     [[nodiscard]] std::uint64_t meshFingerprint() const;
     [[nodiscard]] std::uint32_t blockKey(std::string_view material, std::uint8_t shape) const noexcept;
+    [[nodiscard]] bool ctmEnabled() const noexcept { return tesseraVisuals_ && tesseraVisuals_->ctm && !ctmFaces_.empty(); }
+    [[nodiscard]] bool ctmEnabledFor(std::string_view material) const noexcept { return ctmMaterials_.contains(material); }
+    [[nodiscard]] std::uint32_t ctmFace(std::string_view material, unsigned face, std::uint8_t neighbours,
+                                         int x, int y, int z, bool aboveSame, std::uint32_t original) const;
     [[nodiscard]] std::vector<std::pair<std::string, std::uint32_t>> blockKeys() const;
     // Returns the number of block definitions with usable texture samples.
     std::size_t loadResourcePack(const std::filesystem::path& root,
                                  std::span<const std::filesystem::path> overlays = {},
                                  std::span<const std::filesystem::path> behaviors = {}, bool transparentLeaves = true);
+    std::size_t loadResourcePack(const std::filesystem::path& root,
+                                 std::span<const std::filesystem::path> overlays,
+                                 std::span<const std::filesystem::path> behaviors, bool transparentLeaves,
+                                 std::shared_ptr<const TesseraVisuals> const& external);
     [[nodiscard]] const BlockModel* model(std::string_view name) const noexcept {
         const auto it = models_.find(name);
         return it == models_.end() ? nullptr : it->second.get();
@@ -116,6 +145,12 @@ private:
     Emissions emissions_;
     std::map<std::string, std::shared_ptr<const BlockModel>, std::less<>> models_;
     std::map<std::string, std::uint32_t, std::less<>> blockIndex_;
+    std::shared_ptr<const TesseraVisuals> tesseraVisuals_;
+    std::set<std::string> ctmTextureNames_;
+    std::set<std::string, std::less<>> ctmMaterials_;
+    mutable std::shared_mutex ctmCacheMutex_;
+    mutable std::map<std::string, std::array<std::array<std::uint32_t, 512>, 6>, std::less<>> ctmCache_;
+    std::map<std::string, std::uint32_t, std::less<>> ctmFaces_;
     MaterialStyle fallback_;
 };
 

@@ -729,6 +729,33 @@ SampledVoxel sampleAt(const VoxelNodeView& node, int x, int y, int z, const Mesh
     return out;
 }
 
+std::uint8_t ctmNeighbours(const VoxelNodeView& node, const MeshSamples& center, int x, int y, int z, int face,
+                           std::string_view material) {
+    const auto& u = kFaceU[face];
+    const auto& v = kFaceV[face];
+    auto same = [&](int nx, int ny, int nz) {
+        auto const other = sampleAt(node, nx, ny, nz, center);
+        return other.hasMain && other.owner &&
+               other.owner->materialPalette[other.mainMaterialId] == material;
+    };
+    struct Offset {
+        int          du, dv;
+        std::uint8_t bit;
+    };
+    static constexpr Offset offsets[8] = {
+        {-1, 0, 1}, {1, 0, 2}, {0, 1, 4}, {0, -1, 8},
+        {-1, 1, 16}, {1, 1, 32}, {-1, -1, 64}, {1, -1, 128},
+    };
+    std::uint8_t bits = 0;
+    for (auto const& o : offsets) {
+        const int nx = x + u[0] * o.du + v[0] * o.dv;
+        const int ny = y + u[1] * o.du + v[1] * o.dv;
+        const int nz = z + u[2] * o.du + v[2] * o.dv;
+        if (same(nx, ny, nz)) bits |= o.bit;
+    }
+    return bits;
+}
+
 // Assemble a post and non-overlapping arms. Each piece uses the normal compact quad format.
 void emitConnections(const VoxelNodeView& node, const MeshSamples& center, const SampledVoxel& cur,
                      int x, int y, int z, std::uint16_t base, QuadStyleTable& styles,
@@ -1802,6 +1829,21 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                             }
                             if (ch == MaterialChannel::Water && f != static_cast<std::size_t>(FaceDir::NegY))
                                 entry.styleId = waterStyle(entry.styleId, x, y, z);
+                            if (colors.ctmEnabledFor(matName)) {
+                                auto const neighbours = ctmNeighbours(node, center, x, y, z, int(f), matName);
+                                auto const above     = sampleAt(node, x, y + 1, z, center);
+                                bool const aboveSame = above.hasMain && above.owner &&
+                                                       above.owner->materialPalette[above.mainMaterialId] == matName;
+                                auto style = styles.entries()[entry.styleId];
+                                auto const original = style.faceTextures[f];
+                                if (auto const texture = colors.ctmFace(matName, unsigned(f), neighbours, x, y, z,
+                                                                        aboveSame, original);
+                                    texture) {
+                                    style.faceTextures[f] = texture;
+                                    entry.styleId         = styles.internRaw(style);
+                                    entry.mergeable       = false;
+                                }
+                            }
                             used[static_cast<std::size_t>(ch)] = true;
                             masks[static_cast<std::size_t>(ch)][static_cast<std::size_t>(v) * kNodeSize +
                                                                 static_cast<std::size_t>(u)] = entry;

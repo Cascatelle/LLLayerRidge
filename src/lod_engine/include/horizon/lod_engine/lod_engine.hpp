@@ -34,6 +34,9 @@ struct WorldSessionConfig {
     std::optional<lod_storage::CacheIdentity> cacheIdentity;
     bool transparentLeaves{true};
     std::shared_ptr<const lod::NativeBlockModels> nativeModels;
+    // Optional visuals resolved from Tessera (API 4); empty when Tessera is absent.
+    std::shared_ptr<const lod::TesseraVisuals> tesseraVisuals;
+    std::uint64_t tesseraRevision{};
 
     /**
      * @brief Delivers a meshed node on a worker thread.

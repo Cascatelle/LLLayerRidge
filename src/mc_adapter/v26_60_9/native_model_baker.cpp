@@ -1,4 +1,5 @@
 #include "native_model_baker.hpp"
+#include "tessera_bridge.hpp"
 
 #include "mc/client/renderer/Tessellator.h"
 #include "mc/client/renderer/block/BlockGraphics.h"
@@ -18,6 +19,11 @@
 
 namespace horizon::mc::v26_60_9 {
 namespace {
+struct SuppressTesseraRules {
+    SuppressTesseraRules() { tessera_bridge::suppress(true); }
+    ~SuppressTesseraRules() { tessera_bridge::suppress(false); }
+};
+
 // Work only on private CPU buffers. No engine-owned chunk mesh or GPU upload enters the LOD worker.
 lod::BlockModel readModel(BlockTessellator& baker, const Block& block, const BlockPos& pos,
                           int variant, bool plant) {
@@ -114,6 +120,7 @@ unsigned stairOccupancy(const lod::BlockModel& model, bool top) {
 
 std::shared_ptr<const lod::NativeBlockModels> bakeNativeBlockModels(
     BlockSource& region, const BlockPos& pos, const std::function<void(std::string_view)>& log, bool stairsOnly) {
+    SuppressTesseraRules const suppress;
     const auto start=std::chrono::steady_clock::now();
     auto models=std::make_shared<lod::NativeBlockModels>();
     auto baker=std::make_unique<BlockTessellator>(&region);

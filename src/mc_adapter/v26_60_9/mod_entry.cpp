@@ -26,6 +26,7 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 #include "mc/server/ServerLevel.h"
 #include "snapshot_adapter.hpp"
 #include "native_model_baker.hpp"
+#include "tessera_bridge.hpp"
 #include "section_read_lock.hpp"
 #include "horizon/lod_core/color_lut.hpp"
 #include "horizon/lod_core/mesher.hpp"
@@ -46,6 +47,8 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 #include "ll/api/service/Bedrock.h"
 #include "mc/client/game/IClientInstance.h"
 #include "mc/client/game/IMinecraftGame.h"
+#include "mc/client/game/MinecraftGame.h"
+#include "mc/resources/ResourcePackManager.h"
 #include "mc/deps/core/utility/FilePathManager.h"
 #include "mc/network/GameConnectionInfo.h"
 #include "mc/client/multiplayer/ClientLevel.h"
@@ -417,6 +420,7 @@ public:
     void onAreaChanged(BlockSource& source, const BlockPos& min, const BlockPos& max) noexcept;
     void onSubChunkLoaded(ClientLevel& level, ChunkSource& source, LevelChunk& chunk, short y) noexcept;
     void onLeaveGame(ClientLevel& level) noexcept;
+    void onResourcePacksChanged() noexcept;
     void onServerTick(Level& level, std::chrono::steady_clock::duration hostWork) noexcept {
         observe([&] {
             if (!engine_) return;
@@ -523,6 +527,7 @@ private:
     }
     std::filesystem::path configPath_;
     std::atomic_bool reloadRequested_{}, liveEnabled_{};
+    std::atomic_bool resourcePacksDirty_{};
     std::atomic_uint radiusChunks_{128};
     unsigned openedRadius_{};
     std::size_t openedStreamBudget_{};
@@ -599,6 +604,7 @@ private:
     std::atomic<std::int64_t> liveEpoch_{};
     std::atomic<std::int32_t> liveDimension_{};
     bool liveTransparentLeaves_{true};
+    std::uint64_t liveTesseraRevision_{};
     std::atomic_bool showLive_{true};
     std::atomic_uint debugStreamMask_{};
     bool toggleDown_{};
@@ -677,6 +683,13 @@ LL_TYPE_INSTANCE_HOOK(NativeTerrainBuildTrace, ll::memory::HookPriority::Highest
         }
     }
     origin(geometry, transparentLeaves, lightingType, forExport, lightingCapabilities);
+}
+
+LL_TYPE_INSTANCE_HOOK(ResourcePacksChangedHook, ll::memory::HookPriority::Normal, MinecraftGame,
+                      &MinecraftGame::_onActiveResourcePacksChanged, void, ResourcePackManager& packs, bool fullVanilla)
+{
+    origin(packs, fullVanilla);
+    HorizonMod::instance().onResourcePacksChanged();
 }
 
 LL_TYPE_INSTANCE_HOOK(SetupCameraHook, ll::memory::HookPriority::Normal, LevelRendererPlayer,
@@ -795,12 +808,13 @@ struct HookRegistrations {
         installed.push_back(&Hook::unhook);
     }
     void install(bool capture, bool sample, bool live, bool traceTerrain) {
-        installed.reserve(9);
+        installed.reserve(10);
         if (traceTerrain) {
             terrainBuildTraceCount.store(0, std::memory_order_relaxed);
             add<NativeTerrainBuildTrace>();
         }
         add<RenderLevelHook>(); add<SetupFogHook>(); add<DimensionHook>();
+        add<ResourcePacksChangedHook>();
         if (capture) add<SetupCameraHook>();
         if (sample) add<AreaChangedHook>();
         if (live) { add<SubChunkLoadedHook>(); add<LeaveGameHook>(); add<ServerTickHook>(); }
@@ -1565,6 +1579,10 @@ void HorizonMod::onLeaveGame(ClientLevel& level) noexcept {
     });
 }
 
+void HorizonMod::onResourcePacksChanged() noexcept {
+    if (engine_) resourcePacksDirty_.store(true, std::memory_order_release);
+}
+
 void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::ViewSample& view,
                                  rd::live::CameraState& camera) {
     if (!liveEnabled_) {
@@ -1575,6 +1593,10 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         camera.drawLod = false;
         camera.inLevel = false;
         return;
+    }
+    if (resourcePacksDirty_.exchange(false, std::memory_order_acq_rel)) {
+        closeLiveWorld();
+        if (renderBridge_) renderBridge_->setWorldEpoch(probe_->advanceWorldEpoch());
     }
     const unsigned radius = radiusChunks_.load();
     auto& level = renderer.mLevel;
@@ -1601,9 +1623,11 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         nextEngineRetry_ = now + std::chrono::seconds(5);
     }
     const bool reusedCache = liveEpoch_ && engine_->cacheReopenEpoch() == liveEpoch_.load();
+    const auto tesseraRevision = tessera_bridge::revision();
     const bool transparentLeaves = ui::transparentLeaves(leavesMode_.load(),
         renderer.mClientInstance.getOptions().getTransparentLeaves());
-    if (reusedCache || failedSession || liveLevel_ != &level || liveDimension_ != dim || liveEpoch_ != epoch || liveTransparentLeaves_ != transparentLeaves) {
+    if (reusedCache || failedSession || liveLevel_ != &level || liveDimension_ != dim || liveEpoch_ != epoch ||
+        liveTransparentLeaves_ != transparentLeaves || liveTesseraRevision_ != tesseraRevision) {
         if (deferredOpenEpoch_ == epoch && deferredOpenDimension_ == dim &&
             std::chrono::steady_clock::now() < retryOpenAt_) { camera.inLevel = false; return; }
         const auto oldEpoch = liveEpoch_.load();
@@ -1621,6 +1645,8 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         session.worldHash = hash;
         session.dimension = dim;
         session.transparentLeaves = transparentLeaves;
+        session.tesseraRevision = tesseraRevision;
+        session.tesseraVisuals = tessera_bridge::snapshot(tesseraRevision);
 
         std::string savePath;
         if (auto dbStorage = ll::service::getDBStorage()) {
@@ -1764,6 +1790,7 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         deferredOpenEpoch_ = 0;
         liveDimension_ = dim;
         liveTransparentLeaves_ = transparentLeaves;
+        liveTesseraRevision_ = tesseraRevision;
         liveLevel_ = &level;
         liveEpoch_ = newEpoch;
         const auto server = ll::service::getLevel();

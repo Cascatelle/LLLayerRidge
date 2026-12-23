@@ -175,6 +175,30 @@ std::vector<TextureSample> readTexture(std::span<const unsigned char> bytes, boo
     return frames;
 }
 
+void applyTesseraVisuals(std::map<std::string, std::array<std::string, 6>>& faces,
+                         std::map<std::string, std::string>& paths,
+                         std::map<std::string, std::vector<TextureSample>>& samples,
+                         TesseraVisuals const& visuals) {
+    if (!visuals.faces) return;
+    for (auto& [block, blockFaces] : faces) {
+        auto const targets = visuals.faces(block);
+        for (unsigned face = 0; face < 6; ++face) {
+            auto const& target = targets[face];
+            if (target.empty() || target == blockFaces[face]) continue;
+            if (!paths.contains(target)) {
+                auto png = visuals.texture ? visuals.texture(target) : std::vector<unsigned char>{};
+                if (png.empty()) continue;
+                std::string const key = "tessera/" + target;
+                auto frames = readTexture(png, false, false, nullptr);
+                if (frames.empty()) continue;
+                samples[key] = std::move(frames);
+                paths[target] = key;
+            }
+            blockFaces[face] = target;
+        }
+    }
+}
+
 // Keep a pack's own leaf colors when it supplies only the cutout texture.
 // Fill the gaps with shaded foliage before filtering so every mip stays opaque.
 auto denseLeafMips(const TextureSample& frame) {
@@ -339,7 +363,8 @@ std::vector<fs::path> activeWorldBehaviorPacks(const fs::path& world) {
 }
 
 std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs::path> overlays,
-                                       std::span<const fs::path> behaviors, bool transparentLeaves) {
+                                       std::span<const fs::path> behaviors, bool transparentLeaves,
+                                       std::shared_ptr<const TesseraVisuals> const& tesseraVisuals) {
     std::error_code ec;
     if (!fs::is_directory(root, ec)) return 0;
     std::map<std::vector<unsigned>, fs::path> versions{{{}, root}};
@@ -358,6 +383,11 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
     emissions_.clear();
     overrides_.clear();
     atlas_.reset();
+    tesseraVisuals_ = tesseraVisuals;
+    ctmTextureNames_.clear();
+    ctmMaterials_.clear();
+    ctmFaces_.clear();
+    ctmCache_.clear();
     std::map<std::string, std::array<std::string, 6>> faces;
     std::map<std::string, std::string> paths;
     std::map<std::string, std::string> opaquePaths;
@@ -452,6 +482,28 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
                 paths["horizon:wheat_" + std::to_string(i)] = stages==variantPaths.end() ? base->second :
                     stages->second[std::min<std::size_t>(i,stages->second.size()-1)];
             }
+        }
+    }
+    if (tesseraVisuals) applyTesseraVisuals(faces, paths, samples, *tesseraVisuals);
+    if (tesseraVisuals && tesseraVisuals->ctmTextures) {
+        for (auto const& name : tesseraVisuals->ctmTextures()) {
+            if (name.empty() || paths.contains(name)) continue;
+            auto png = tesseraVisuals->texture ? tesseraVisuals->texture(name) : std::vector<unsigned char>{};
+            if (png.empty()) continue;
+            std::string const key = "tessera/" + name;
+            auto frames = readTexture(png, false, false, nullptr);
+            if (frames.empty()) continue;
+            samples[key] = std::move(frames);
+            paths[name]  = key;
+            ctmTextureNames_.insert(name);
+        }
+    }
+    if (tesseraVisuals && tesseraVisuals->ctm) {
+        for (auto const& [id, _] : faces) {
+            bool has = false;
+            for (unsigned face = 0; face < 6 && !has; ++face)
+                has = !tesseraVisuals->ctm(id, face, 0xFF, 0, 0, 0, true).empty();
+            if (has) ctmMaterials_.insert(id);
         }
     }
     // Declarations and image overrides may come from different pack layers.
@@ -585,7 +637,8 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
             const TextureSample* opaqueSample = nullptr;
             if (leaves) {
                 opaquePath.emplace();
-                if (dense != samples.end() && sources.at(dense->first).layer >= sources.at(found->first).layer) {
+                if (dense != samples.end() && sources.contains(found->first) &&
+                    sources.at(dense->first).layer >= sources.at(found->first).layer) {
                     *opaquePath = dense->first;
                     opaqueSample = &dense->second.front();
                 }
@@ -744,6 +797,8 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
         auto face = resolve(key,pixels);
         return face ? face | kFaceModelUv : 0u;
     };
+    for (auto const& name : ctmTextureNames_)
+        if (auto index = resolve(name, {0, 0, 1, 1}); index) ctmFaces_[name] = index;
     for (unsigned stage = 0; stage < wheatFaces_.size(); ++stage) {
         const auto index = resolve("horizon:wheat_" + std::to_string(stage),{0,0,1,1});
         if (index) wheatFaces_[stage] = index | kFaceCutout;
@@ -806,5 +861,10 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
     replaceOverrides(std::move(table));
     if (!atlas->faces.empty()) atlas_ = std::move(atlas);
     return count;
+}
+
+std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs::path> overlays,
+                                       std::span<const fs::path> behaviors, bool transparentLeaves) {
+    return loadResourcePack(root, overlays, behaviors, transparentLeaves, {});
 }
 } // namespace horizon::lod

@@ -67,6 +67,19 @@ lip install github.com/Cascatelle/LLLayerRidge
 - 快速飞入尚未生成或未缓存的区域时，远景需要等到地形数据可用后才能填补空隙。
 - 缓存文件位于 `mods/LLLayerRidge/data/worlds/v2/`，与原版存档相互独立。
 
+### 与 Tessera 配合（可选）
+
+- 安装带 API 5 的 Tessera 后，3LR 在运行时通过 `GetProcAddress` 直接调用
+  `tessera_block_faces` / `tessera_block_geometry` / `tessera_texture_png`，按方块名（当前
+  `states` 传空，即块级）取得 Tessera 解析后的面材质、几何和烘焙贴图；没有 Tessera 时
+  行为不变，不需要在构建或加载时链接 Tessera。
+- 逐方块状态规则（3LR 需要保存状态键）和完整 3D 模型的远景表现仍由后续阶段处理；
+  近景继续由 Tessera 负责。
+- 连接纹理（CTM）通过 Tessera API 6 在 LOD 网格中按邻接重新选择贴图；当前覆盖全脸 CTM
+  方法（ctm / horizontal / vertical / fixed / random / repeat / top），compact 只有在四象限
+  一致时才能回退为单图，overlay 尚未接入。
+- 资源包或 Tessera 规则重载后，3LR 会重开当前 LOD 会话并重建材质；`F3+R` 后不会留下半旧图集。
+
 ## 从源码构建
 
 环境要求：Windows x64、xmake `3.1.1`、LLVM `clang-cl`、Visual Studio 2022 链接工具、Windows SDK `10.0.26100.0`（含 `dxc.exe`，可通过环境变量 `DXC_PATH` 自定义路径）。
