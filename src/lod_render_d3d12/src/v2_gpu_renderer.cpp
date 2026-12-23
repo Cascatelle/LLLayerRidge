@@ -19,10 +19,8 @@
 #include "v2_quad_arke_cutout_ps.hpp"
 #include "v2_quad_arke_edge_ps.hpp"
 #include "v2_quad_arke_opaque_ps.hpp"
-#include "v2_quad_arke_alpha_mesh_ps.hpp"
-#include "v2_quad_arke_cutout_mesh_ps.hpp"
-#include "v2_quad_arke_edge_mesh_ps.hpp"
-#include "v2_quad_arke_opaque_mesh_ps.hpp"
+#include "v2_quad_arke_ms.hpp"
+#include "v2_quad_arke_radial_ms.hpp"
 #include "v2_quad_arke_radial_vs.hpp"
 #include "v2_quad_arke_vs.hpp"
 #include "v2_arke_occlusion_vs.hpp"
@@ -1054,7 +1052,8 @@ struct V2GpuRenderer::Impl {
         T value{};
     };
 
-    ComPtr<ID3D12PipelineState> createMeshPso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& g) {
+    ComPtr<ID3D12PipelineState> createMeshPso(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& g,
+                                               const unsigned char* msBytes = nullptr, UINT msSize = 0) {
         if (!device2 || !meshDrawRoot) return {};
         struct MeshPsoStream {
             PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature*> rootSig;
@@ -1069,7 +1068,8 @@ struct V2GpuRenderer::Impl {
             PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC> sampleDesc;
         } stream{};
         stream.rootSig.value = meshDrawRoot.Get();
-        stream.ms.value = {horizon_v2_quad_ms, sizeof(horizon_v2_quad_ms)};
+        stream.ms.value = msBytes ? D3D12_SHADER_BYTECODE{msBytes, msSize}
+                                  : D3D12_SHADER_BYTECODE{horizon_v2_quad_ms, sizeof(horizon_v2_quad_ms)};
         stream.ps.value = g.PS;
         stream.blend.value = g.BlendState;
         stream.sampleMask.value = g.SampleMask;
@@ -1121,17 +1121,13 @@ struct V2GpuRenderer::Impl {
         desc.VS = kind == 0 ? D3D12_SHADER_BYTECODE{horizon_v2_quad_arke_vs, sizeof(horizon_v2_quad_arke_vs)}
                             : D3D12_SHADER_BYTECODE{horizon_v2_quad_arke_radial_vs, sizeof(horizon_v2_quad_arke_radial_vs)};
         if (kind == 0) {
-            desc.PS = useMesh ? D3D12_SHADER_BYTECODE{horizon_v2_quad_arke_opaque_mesh_ps, sizeof(horizon_v2_quad_arke_opaque_mesh_ps)}
-                              : D3D12_SHADER_BYTECODE{horizon_v2_quad_arke_opaque_ps, sizeof(horizon_v2_quad_arke_opaque_ps)};
+            desc.PS = {horizon_v2_quad_arke_opaque_ps, sizeof(horizon_v2_quad_arke_opaque_ps)};
         } else if (kind == 1 || kind >= 4) {
-            desc.PS = useMesh ? D3D12_SHADER_BYTECODE{horizon_v2_quad_arke_cutout_mesh_ps, sizeof(horizon_v2_quad_arke_cutout_mesh_ps)}
-                              : D3D12_SHADER_BYTECODE{horizon_v2_quad_arke_cutout_ps, sizeof(horizon_v2_quad_arke_cutout_ps)};
+            desc.PS = {horizon_v2_quad_arke_cutout_ps, sizeof(horizon_v2_quad_arke_cutout_ps)};
         } else if (kind == 2) {
-            desc.PS = useMesh ? D3D12_SHADER_BYTECODE{horizon_v2_quad_arke_edge_mesh_ps, sizeof(horizon_v2_quad_arke_edge_mesh_ps)}
-                              : D3D12_SHADER_BYTECODE{horizon_v2_quad_arke_edge_ps, sizeof(horizon_v2_quad_arke_edge_ps)};
+            desc.PS = {horizon_v2_quad_arke_edge_ps, sizeof(horizon_v2_quad_arke_edge_ps)};
         } else {
-            desc.PS = useMesh ? D3D12_SHADER_BYTECODE{horizon_v2_quad_arke_alpha_mesh_ps, sizeof(horizon_v2_quad_arke_alpha_mesh_ps)}
-                              : D3D12_SHADER_BYTECODE{horizon_v2_quad_arke_alpha_ps, sizeof(horizon_v2_quad_arke_alpha_ps)};
+            desc.PS = {horizon_v2_quad_arke_alpha_ps, sizeof(horizon_v2_quad_arke_alpha_ps)};
         }
         const UINT targets = kind == 3 ? 2U : 3U;
         for (UINT target = 0; target < targets; ++target) {
@@ -1158,7 +1154,9 @@ struct V2GpuRenderer::Impl {
         desc.SampleDesc = {1, 0};
 
         if (useMesh) {
-            cache[idx] = createMeshPso(desc);
+            cache[idx] = kind == 0
+                ? createMeshPso(desc, horizon_v2_quad_arke_ms, sizeof(horizon_v2_quad_arke_ms))
+                : createMeshPso(desc, horizon_v2_quad_arke_radial_ms, sizeof(horizon_v2_quad_arke_radial_ms));
             if (!cache[idx]) throw std::runtime_error("CreateV2ArkeMeshPSO failed");
             return cache[idx].Get();
         }

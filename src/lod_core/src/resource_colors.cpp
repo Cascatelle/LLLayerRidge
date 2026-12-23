@@ -385,9 +385,10 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
     atlas_.reset();
     tesseraVisuals_ = tesseraVisuals;
     ctmTextureNames_.clear();
-    ctmMaterials_.clear();
+    ctmIds_.clear();
+    ctmIdNames_.clear();
     ctmFaces_.clear();
-    ctmCache_.clear();
+    ctmCache_.reset();
     std::map<std::string, std::array<std::string, 6>> faces;
     std::map<std::string, std::string> paths;
     std::map<std::string, std::string> opaquePaths;
@@ -498,14 +499,20 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
             ctmTextureNames_.insert(name);
         }
     }
-    if (tesseraVisuals && tesseraVisuals->ctm) {
+    if (tesseraVisuals && tesseraVisuals->ctm && !ctmTextureNames_.empty()) {
         for (auto const& [id, _] : faces) {
             bool has = false;
             for (unsigned face = 0; face < 6 && !has; ++face)
                 has = !tesseraVisuals->ctm(id, face, 0xFF, 0, 0, 0, true).empty();
-            if (has) ctmMaterials_.insert(id);
+            if (has) {
+                const auto next = static_cast<std::uint16_t>(ctmIdNames_.size() + 1u);
+                ctmIds_.emplace(id, next);
+                ctmIdNames_.push_back(id);
+            }
         }
     }
+    if (!ctmIds_.empty())
+        ctmCache_ = std::make_shared<std::vector<std::uint32_t>>(ctmIds_.size() * 6u * 512u, 0u);
     // Declarations and image overrides may come from different pack layers.
     std::set<std::string> foliagePaths;
     std::map<std::string, std::vector<TextureSample>> foliageSamples;

@@ -110,10 +110,8 @@ rule("hlsl_dxc")
             {source = "v2_quad_render", stage = "ps", entry = "PSArkeCutout", name = "v2_quad_arke_cutout_ps"},
             {source = "v2_quad_render", stage = "ps", entry = "PSArkeEdge", name = "v2_quad_arke_edge_ps"},
             {source = "v2_quad_render", stage = "ps", entry = "PSArkeAlpha", name = "v2_quad_arke_alpha_ps"},
-            {source = "v2_quad_render", stage = "ps", entry = "PSArkeOpaqueMesh", name = "v2_quad_arke_opaque_mesh_ps"},
-            {source = "v2_quad_render", stage = "ps", entry = "PSArkeCutoutMesh", name = "v2_quad_arke_cutout_mesh_ps"},
-            {source = "v2_quad_render", stage = "ps", entry = "PSArkeEdgeMesh", name = "v2_quad_arke_edge_mesh_ps"},
-            {source = "v2_quad_render", stage = "ps", entry = "PSArkeAlphaMesh", name = "v2_quad_arke_alpha_mesh_ps"},
+            {source = "v2_quad_mesh", stage = "ms", sm = "6_5", entry = "MSMainArke", name = "v2_quad_arke_ms"},
+            {source = "v2_quad_mesh", stage = "ms", sm = "6_5", entry = "MSMainArkeRadial", name = "v2_quad_arke_radial_ms"},
             {source = "v2_quad_render", stage = "vs", entry = "VSArkeOcclusion", name = "v2_arke_occlusion_vs"},
             {source = "v2_quad_render", stage = "ps", entry = "PSArkeOcclusion", name = "v2_arke_occlusion_ps"},
         }

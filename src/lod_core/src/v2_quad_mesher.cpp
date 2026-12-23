@@ -598,6 +598,8 @@ inline std::uint8_t voxelBitflags(const SampledVoxel& s) noexcept {
 
 struct NodeBitmasks {
     std::array<std::uint8_t, kPaddedCount> flags{};
+    // Dense CTM material id per padded cell (zero for non-CTM materials) for O(1) neighbour masks.
+    std::array<std::uint16_t, kPaddedCount> ctmIds{};
     // 3 symmetric 34x34 bitmask planes so ALL 6 faces compute 32-voxel row candidates in 1 instruction!
     // YZ planes (bit = x): serves NegY (f=2) and PosZ (f=5).
     std::array<std::array<std::uint32_t, 34>, 34> opaqueYZ{}; // [y+1][z+1], bit x
@@ -616,6 +618,22 @@ struct NodeBitmasks {
 
 void buildPaddedFlags(const VoxelNodeView& node, const MeshSamples& center, NodeBitmasks& bm) {
     bm.flags.fill(0);
+    const bool ctm = center.colors.ctmEnabled();
+    if (ctm) bm.ctmIds.fill(0);
+    std::array<std::vector<std::uint16_t>, 7> ctmPalette;
+    if (ctm) {
+        for (unsigned slot = 0; slot < ctmPalette.size(); ++slot) {
+            const auto* view = slot ? node.neighbors[slot - 1] : &node;
+            if (!view) continue;
+            auto& mapping = ctmPalette[slot];
+            mapping.reserve(view->materialPalette.size());
+            for (const auto& name : view->materialPalette) mapping.push_back(center.colors.ctmId(name));
+        }
+    }
+    const auto ctmOf = [&](unsigned slot, const SampledVoxel& s) -> std::uint16_t {
+        if (!ctm || !s.hasMain || s.mainMaterialId >= ctmPalette[slot].size()) return 0;
+        return ctmPalette[slot][s.mainMaterialId];
+    };
     for (auto& plane : bm.opaqueYZ) plane.fill(0);
     for (auto& plane : bm.opaqueXY) plane.fill(0);
     for (auto& plane : bm.opaqueXZ) plane.fill(0);
@@ -637,8 +655,10 @@ void buildPaddedFlags(const VoxelNodeView& node, const MeshSamples& center, Node
             std::uint32_t rowOcc = 0U;
             std::uint32_t rowSpecAll = 0U;
             for (int x = 0; x < 32; ++x) {
-                const std::uint8_t fl = voxelBitflags(center.rawCenter(rowSrc + static_cast<unsigned>(x)));
+                const auto& sample = center.rawCenter(rowSrc + static_cast<unsigned>(x));
+                const std::uint8_t fl = voxelBitflags(sample);
                 bm.flags[rowDst + static_cast<unsigned>(x)] = fl;
+                if (ctm) bm.ctmIds[rowDst + static_cast<unsigned>(x)] = ctmOf(0, sample);
                 const std::uint32_t xBit = 1U << static_cast<unsigned>(x);
                 if (fl & 8U) {
                     rowOpaque |= xBit;
@@ -681,6 +701,7 @@ void buildPaddedFlags(const VoxelNodeView& node, const MeshSamples& center, Node
                 const auto s = center.rawNeighbor(face, voxelIndex(sp[0], sp[1], sp[2]));
                 const std::uint8_t fl = voxelBitflags(s);
                 bm.flags[paddedIndex(dp[0], dp[1], dp[2])] = fl;
+                if (ctm) bm.ctmIds[paddedIndex(dp[0], dp[1], dp[2])] = ctmOf(face + 1, s);
                 if (fl & 8U) {
                     if (axis == 0) {
                         bm.opaqueXY[dp[0] + 1][dp[1] + 1] |= (1U << static_cast<unsigned>(dp[2]));
@@ -729,15 +750,10 @@ SampledVoxel sampleAt(const VoxelNodeView& node, int x, int y, int z, const Mesh
     return out;
 }
 
-std::uint8_t ctmNeighbours(const VoxelNodeView& node, const MeshSamples& center, int x, int y, int z, int face,
-                           std::string_view material) {
+std::uint8_t ctmNeighbours(const std::array<std::uint16_t, kPaddedCount>& ctmIds, int x, int y, int z, int face,
+                           std::uint16_t material) noexcept {
     const auto& u = kFaceU[face];
     const auto& v = kFaceV[face];
-    auto same = [&](int nx, int ny, int nz) {
-        auto const other = sampleAt(node, nx, ny, nz, center);
-        return other.hasMain && other.owner &&
-               other.owner->materialPalette[other.mainMaterialId] == material;
-    };
     struct Offset {
         int          du, dv;
         std::uint8_t bit;
@@ -751,7 +767,7 @@ std::uint8_t ctmNeighbours(const VoxelNodeView& node, const MeshSamples& center,
         const int nx = x + u[0] * o.du + v[0] * o.dv;
         const int ny = y + u[1] * o.du + v[1] * o.dv;
         const int nz = z + u[2] * o.du + v[2] * o.dv;
-        if (same(nx, ny, nz)) bits |= o.bit;
+        if (ctmIds[paddedIndex(nx, ny, nz)] == material) bits |= o.bit;
     }
     return bits;
 }
@@ -1388,6 +1404,11 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
     // Build L1-friendly 34x34x34 bitflag grid + binary surface bitmasks in one linear pass.
     buildPaddedFlags(node, center, bm);
     const auto& flagsGrid = bm.flags;
+    std::vector<std::uint16_t> ctmPalette(node.materialPalette.size(), 0);
+    if (colors.ctmEnabled()) {
+        for (std::size_t i = 0; i < ctmPalette.size(); ++i)
+            ctmPalette[i] = colors.ctmId(node.materialPalette[i]);
+    }
 
     std::array<int, 3> lo{0, 0, 0}, hi{32, 32, 32};
     if (!std::ranges::all_of(center.classified[0], occupied)) {
@@ -1829,19 +1850,18 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                             }
                             if (ch == MaterialChannel::Water && f != static_cast<std::size_t>(FaceDir::NegY))
                                 entry.styleId = waterStyle(entry.styleId, x, y, z);
-                            if (colors.ctmEnabledFor(matName)) {
-                                auto const neighbours = ctmNeighbours(node, center, x, y, z, int(f), matName);
-                                auto const above     = sampleAt(node, x, y + 1, z, center);
-                                bool const aboveSame = above.hasMain && above.owner &&
-                                                       above.owner->materialPalette[above.mainMaterialId] == matName;
+                            const auto ctmId = cur.mainMaterialId < ctmPalette.size()
+                                                   ? ctmPalette[cur.mainMaterialId] : std::uint16_t{0};
+                            if (ctmId != 0) {
+                                auto const neighbours = ctmNeighbours(bm.ctmIds, x, y, z, int(f), ctmId);
+                                bool const aboveSame = bm.ctmIds[paddedIndex(x, y + 1, z)] == ctmId;
                                 auto style = styles.entries()[entry.styleId];
                                 auto const original = style.faceTextures[f];
-                                if (auto const texture = colors.ctmFace(matName, unsigned(f), neighbours, x, y, z,
-                                                                        aboveSame, original);
+                                if (auto const texture = colors.ctmFaceId(ctmId, unsigned(f), neighbours, x, y, z,
+                                                                          aboveSame, original);
                                     texture) {
                                     style.faceTextures[f] = texture;
                                     entry.styleId         = styles.internRaw(style);
-                                    entry.mergeable       = false;
                                 }
                             }
                             used[static_cast<std::size_t>(ch)] = true;

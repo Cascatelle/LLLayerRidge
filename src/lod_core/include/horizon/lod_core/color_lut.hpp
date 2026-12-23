@@ -8,9 +8,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <set>
-#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -104,7 +102,11 @@ public:
     [[nodiscard]] std::uint64_t meshFingerprint() const;
     [[nodiscard]] std::uint32_t blockKey(std::string_view material, std::uint8_t shape) const noexcept;
     [[nodiscard]] bool ctmEnabled() const noexcept { return tesseraVisuals_ && tesseraVisuals_->ctm && !ctmFaces_.empty(); }
-    [[nodiscard]] bool ctmEnabledFor(std::string_view material) const noexcept { return ctmMaterials_.contains(material); }
+    [[nodiscard]] bool ctmEnabledFor(std::string_view material) const noexcept { return ctmIds_.contains(material); }
+    // Dense, stable id of a material with CTM rules (zero when it has none).
+    [[nodiscard]] std::uint16_t ctmId(std::string_view material) const noexcept;
+    [[nodiscard]] std::uint32_t ctmFaceId(std::uint16_t ctmId, unsigned face, std::uint8_t neighbours,
+                                          int x, int y, int z, bool aboveSame, std::uint32_t original) const;
     [[nodiscard]] std::uint32_t ctmFace(std::string_view material, unsigned face, std::uint8_t neighbours,
                                          int x, int y, int z, bool aboveSame, std::uint32_t original) const;
     [[nodiscard]] std::vector<std::pair<std::string, std::uint32_t>> blockKeys() const;
@@ -147,9 +149,10 @@ private:
     std::map<std::string, std::uint32_t, std::less<>> blockIndex_;
     std::shared_ptr<const TesseraVisuals> tesseraVisuals_;
     std::set<std::string> ctmTextureNames_;
-    std::set<std::string, std::less<>> ctmMaterials_;
-    mutable std::shared_mutex ctmCacheMutex_;
-    mutable std::map<std::string, std::array<std::array<std::uint32_t, 512>, 6>, std::less<>> ctmCache_;
+    std::map<std::string, std::uint16_t, std::less<>> ctmIds_;
+    std::vector<std::string> ctmIdNames_;
+    // Immutable structure after load: one atomic slot per (ctm id, face, mask+above).
+    std::shared_ptr<std::vector<std::uint32_t>> ctmCache_;
     std::map<std::string, std::uint32_t, std::less<>> ctmFaces_;
     MaterialStyle fallback_;
 };

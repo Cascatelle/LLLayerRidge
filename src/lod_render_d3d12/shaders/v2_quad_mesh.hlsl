@@ -97,18 +97,72 @@ static const uint kFaceAxis[6] = { 0u, 0u, 1u, 1u, 2u, 2u };
 static const uint kFacePos[6]  = { 0u, 1u, 0u, 1u, 0u, 1u };
 static const uint kFlipOrder[4] = { 1u, 3u, 0u, 2u };
 
+struct ArkeVertex {
+    float4 position : SV_Position;
+    float4 tintAo : TEXCOORD0;
+    float2 uv : TEXCOORD1;
+    nointerpolation uint4 data : TEXCOORD2;
+};
+
+struct ArkeRadialVertex {
+    float4 position : SV_Position;
+    float4 tintAo : TEXCOORD0;
+    float2 uv : TEXCOORD1;
+    nointerpolation uint4 data : TEXCOORD2;
+    float2 radial : TEXCOORD3;
+};
+
+float3 fromSrgb(float3 v) {
+    return select(v <= 0.04045, v / 12.92, pow((v + 0.055) / 1.055, 2.4));
+}
+
+float2 surfaceUV(float3 n, float3 p, uint styleFlags, uint faceTexture) {
+    float2 uv = abs(n.y) > 0.5 ? float2(p.x, n.y > 0.0 ? p.z : -p.z) :
+                abs(n.x) > 0.5 ? float2(n.x > 0.0 ? -p.z : p.z, -p.y) :
+                                  float2(n.z > 0.0 ? p.x : -p.x, -p.y);
+    if ((styleFlags & (32u | 512u)) != 0u) uv = p.xy;
+    uint turn = (faceTexture >> 29u) & 3u;
+    if (turn == 1u) uv = float2(uv.y, 1.0 - uv.x);
+    else if (turn == 2u) uv = float2(1.0 - uv.x, 1.0 - uv.y);
+    else if (turn == 3u) uv = float2(1.0 - uv.y, uv.x);
+    return uv;
+}
+
+uint quadPlane(float3 normal, float3 voxelPosition) {
+    return uint(max(0.0, floor(dot(abs(normal), voxelPosition) + 0.01)));
+}
+
+uint arkeFace(float3 n) {
+    float3 a = abs(n);
+    if (a.y >= a.x && a.y >= a.z) return n.y < 0.0 ? 0u : 1u;
+    if (a.z >= a.x) return n.z < 0.0 ? 2u : 3u;
+    return n.x < 0.0 ? 4u : 5u;
+}
+
+ArkeVertex arkeVertexFromVS(VSOutput v) {
+    float3 normal = v.normal;
+    if ((v.styleFlags & 1024u) != 0u && dot(normal, v.relativePosition) > 0.0) normal = -normal;
+    uint2 light = uint2(v.packedLightAndFace & 15u, (v.packedLightAndFace >> 4u) & 15u);
+    uint nodeLod = (v.packedLightAndFace >> 12u) & 15u;
+    float3 color = v.color.rgb;
+    if ((v.packedLightAndFace & (1u << 11u)) != 0u) color = fromSrgb(color);
+    ArkeVertex output;
+    output.position = v.position;
+    output.tintAo = float4(color, v.ao);
+    output.uv = surfaceUV(normal, v.voxelPosition, v.styleFlags, v.faceTexture);
+    output.data = uint4(v.faceTexture,
+        (v.styleFlags & 0xFFFFFFu) | ((quadPlane(normal, v.voxelPosition) & 15u) << 24u),
+        (v.blockKey & 65535u) | (arkeFace(normalize(normal)) << 16u) | (light.y << 20u) | (light.x << 24u) |
+            ((nodeLod & 15u) << 28u),
+        asuint(v.color.a));
+    return output;
+}
+
 // WO-P10C: SM 6.5 Mesh Shader (32 quads = 128 verts, 64 tris per threadgroup).
 // Each thread unpacks 1 CompactQuad & 1 GpuQuadStyle ONCE (4x fewer memory loads & ALU than VS)
 // and emits all 4 vertices + 2 triangles directly to the rasterizer without an Index Buffer or IA!
-[numthreads(32, 1, 1)]
-[outputtopology("triangle")]
-void MSMain(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
-            out vertices VSOutput verts[128], out indices uint3 tris[64]) {
+void buildQuadOutputs(uint gtid, uint3 gid, out VSOutput outVerts[4]) {
     uint groupBase = gid.x * 32u;
-    uint quadsInGroup = (groupBase < meshQuadCount) ? min(32u, meshQuadCount - groupBase) : 0u;
-    SetMeshOutputCounts(quadsInGroup * 4u, quadsInGroup * 2u);
-    if (gtid >= quadsInGroup) return;
-
     uint2 meta = drawMeta[metaBaseOffset + meshDrawId];
     uint nodeSlot = meta.x;
     uint firstQuad = meta.y;
@@ -203,7 +257,6 @@ void MSMain(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
                                  ((nodeLod & 15u) << 12u);
 
     float2 jitter = ((renderFlags & 1024u) != 0u) ? arkeJitter.Load(int3(0, 0, 0)) : float2(0.0, 0.0);
-    uint vBase = gtid * 4u;
     [unroll]
     for (uint c = 0u; c < 4u; ++c) {
         uint cornerIdx = flip ? kFlipOrder[c] : c;
@@ -260,9 +313,63 @@ void MSMain(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
             o.color.rgb = float3(tint & 255u, (tint >> 8u) & 255u, (tint >> 16u) & 255u) / 255.0;
         }
         o.packedLightAndFace = outPackedLightAndFace;
-        verts[vBase + c] = o;
+        outVerts[c] = o;
     }
+}
 
+[numthreads(32, 1, 1)]
+[outputtopology("triangle")]
+void MSMain(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
+            out vertices VSOutput verts[128], out indices uint3 tris[64]) {
+    uint groupBase = gid.x * 32u;
+    uint quadsInGroup = (groupBase < meshQuadCount) ? min(32u, meshQuadCount - groupBase) : 0u;
+    SetMeshOutputCounts(quadsInGroup * 4u, quadsInGroup * 2u);
+    if (gtid >= quadsInGroup) return;
+    VSOutput quadVerts[4];
+    buildQuadOutputs(gtid, gid, quadVerts);
+    uint vBase = gtid * 4u;
+    [unroll] for (uint c = 0u; c < 4u; ++c) verts[vBase + c] = quadVerts[c];
+    tris[gtid * 2u + 0u] = uint3(vBase + 0u, vBase + 1u, vBase + 2u);
+    tris[gtid * 2u + 1u] = uint3(vBase + 2u, vBase + 1u, vBase + 3u);
+}
+
+[numthreads(32, 1, 1)]
+[outputtopology("triangle")]
+void MSMainArke(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
+                out vertices ArkeVertex verts[128], out indices uint3 tris[64]) {
+    uint groupBase = gid.x * 32u;
+    uint quadsInGroup = (groupBase < meshQuadCount) ? min(32u, meshQuadCount - groupBase) : 0u;
+    SetMeshOutputCounts(quadsInGroup * 4u, quadsInGroup * 2u);
+    if (gtid >= quadsInGroup) return;
+    VSOutput quadVerts[4];
+    buildQuadOutputs(gtid, gid, quadVerts);
+    uint vBase = gtid * 4u;
+    [unroll] for (uint c = 0u; c < 4u; ++c) verts[vBase + c] = arkeVertexFromVS(quadVerts[c]);
+    tris[gtid * 2u + 0u] = uint3(vBase + 0u, vBase + 1u, vBase + 2u);
+    tris[gtid * 2u + 1u] = uint3(vBase + 2u, vBase + 1u, vBase + 3u);
+}
+
+[numthreads(32, 1, 1)]
+[outputtopology("triangle")]
+void MSMainArkeRadial(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
+                      out vertices ArkeRadialVertex verts[128], out indices uint3 tris[64]) {
+    uint groupBase = gid.x * 32u;
+    uint quadsInGroup = (groupBase < meshQuadCount) ? min(32u, meshQuadCount - groupBase) : 0u;
+    SetMeshOutputCounts(quadsInGroup * 4u, quadsInGroup * 2u);
+    if (gtid >= quadsInGroup) return;
+    VSOutput quadVerts[4];
+    buildQuadOutputs(gtid, gid, quadVerts);
+    uint vBase = gtid * 4u;
+    [unroll] for (uint c = 0u; c < 4u; ++c) {
+        ArkeVertex v = arkeVertexFromVS(quadVerts[c]);
+        ArkeRadialVertex r;
+        r.position = v.position;
+        r.tintAo = v.tintAo;
+        r.uv = v.uv;
+        r.data = v.data;
+        r.radial = quadVerts[c].relativePosition.xz;
+        verts[vBase + c] = r;
+    }
     tris[gtid * 2u + 0u] = uint3(vBase + 0u, vBase + 1u, vBase + 2u);
     tris[gtid * 2u + 1u] = uint3(vBase + 2u, vBase + 1u, vBase + 3u);
 }

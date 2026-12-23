@@ -886,44 +886,6 @@ ArkeOutput PSArkeAlpha(ArkeRadialVertex input) {
     return arkeSurface(withoutRadius(input), false, true);
 }
 
-ArkeVertex arkeVertexFromVS(VSOutput v) {
-    float3 normal = v.normal;
-    if ((v.styleFlags & 1024u) != 0u && dot(normal, v.relativePosition) > 0.0) normal = -normal;
-    uint2 light = uint2(v.packedLightAndFace & 15u, (v.packedLightAndFace >> 4u) & 15u);
-    uint nodeLod = (v.packedLightAndFace >> 12u) & 15u;
-    float3 color = v.color.rgb;
-    if ((v.packedLightAndFace & (1u << 11u)) != 0u) color = fromSrgb(color);
-    ArkeVertex output;
-    output.position = v.position;
-    output.tintAo = float4(color, v.ao);
-    output.uv = surfaceUV(normal, v.voxelPosition, v.styleFlags, v.faceTexture);
-    output.data = uint4(v.faceTexture,
-        (v.styleFlags & 0xFFFFFFu) | ((quadPlane(normal, v.voxelPosition) & 15u) << 24u),
-        (v.blockKey & 65535u) | (arkeFace(normalize(normal)) << 16u) | (light.y << 20u) | (light.x << 24u) |
-            ((nodeLod & 15u) << 28u),
-        asuint(v.color.a));
-    return output;
-}
-
-ArkeOpaqueOutput PSArkeOpaqueMesh(VSOutput input) {
-    return arkeOpaque(arkeSurface(arkeVertexFromVS(input), false, false));
-}
-
-ArkeOpaqueOutput PSArkeCutoutMesh(VSOutput input) {
-    clipShaderpackRadius(input.relativePosition.xz);
-    return arkeOpaque(arkeSurface(arkeVertexFromVS(input), true, true));
-}
-
-ArkeOpaqueOutput PSArkeEdgeMesh(VSOutput input) {
-    clipShaderpackRadius(input.relativePosition.xz);
-    return arkeOpaque(arkeSurface(arkeVertexFromVS(input), false, true));
-}
-
-ArkeOutput PSArkeAlphaMesh(VSOutput input) {
-    clipShaderpackRadius(input.relativePosition.xz);
-    return arkeSurface(arkeVertexFromVS(input), false, true);
-}
-
 float4 VSArkeOcclusion(uint vertexId : SV_VertexID) : SV_Position {
     float2 corner = float2((vertexId << 1u) & 2u, vertexId & 2u);
     return float4(corner * float2(2.0, -2.0) + float2(-1.0, 1.0), 1.0, 1.0);

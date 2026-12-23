@@ -4,6 +4,7 @@
 #include "photon_material.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <span>
@@ -313,7 +314,9 @@ ColorLut::ColorLut(ColorLut const& other)
       blockIndex_(other.blockIndex_),
       tesseraVisuals_(other.tesseraVisuals_),
       ctmTextureNames_(other.ctmTextureNames_),
-      ctmMaterials_(other.ctmMaterials_),
+      ctmIds_(other.ctmIds_),
+      ctmIdNames_(other.ctmIdNames_),
+      ctmCache_(other.ctmCache_),
       ctmFaces_(other.ctmFaces_),
       fallback_(other.fallback_) {}
 
@@ -333,10 +336,11 @@ ColorLut& ColorLut::operator=(ColorLut const& other) {
     blockIndex_     = other.blockIndex_;
     tesseraVisuals_ = other.tesseraVisuals_;
     ctmTextureNames_ = other.ctmTextureNames_;
-    ctmMaterials_   = other.ctmMaterials_;
+    ctmIds_         = other.ctmIds_;
+    ctmIdNames_     = other.ctmIdNames_;
+    ctmCache_       = other.ctmCache_;
     ctmFaces_       = other.ctmFaces_;
     fallback_       = other.fallback_;
-    ctmCache_.clear();
     return *this;
 }
 
@@ -425,29 +429,34 @@ MaterialStyle ColorLut::lookup(std::string_view material) const {
     return fallback_;
 }
 
-std::uint32_t ColorLut::ctmFace(std::string_view material, unsigned face, std::uint8_t neighbours,
-                                int x, int y, int z, bool aboveSame, std::uint32_t original) const {
-    if (!ctmEnabled() || !original || face >= 6) return 0;
+std::uint16_t ColorLut::ctmId(std::string_view material) const noexcept {
+    const auto it = ctmIds_.find(material);
+    return it == ctmIds_.end() ? 0u : it->second;
+}
+
+std::uint32_t ColorLut::ctmFaceId(std::uint16_t ctmId, unsigned face, std::uint8_t neighbours,
+                                  int x, int y, int z, bool aboveSame, std::uint32_t original) const {
+    if (!ctmEnabled() || !original || face >= 6 || ctmId == 0 || ctmId > ctmIdNames_.size() || !ctmCache_) return 0;
     constexpr std::uint32_t kMissing = 0xFFFFFFFFu;
-    const auto             key       = std::size_t(neighbours) | (aboveSame ? 256u : 0u);
-    {
-        std::shared_lock lock(ctmCacheMutex_);
-        const auto found = ctmCache_.find(material);
-        if (found != ctmCache_.end()) {
-            auto const index = found->second[face][key];
-            if (index != 0 && index != kMissing) return (original & ~0xFFFFU) | index;
-            if (index == kMissing) return 0;
-        }
-    }
-    std::string const name = tesseraVisuals_->ctm(material, face, neighbours, x, y, z, aboveSame);
-    const auto       found = name.empty() ? ctmFaces_.end() : ctmFaces_.find(name);
-    std::uint32_t    index = found == ctmFaces_.end() ? kMissing : found->second;
-    {
-        std::unique_lock lock(ctmCacheMutex_);
-        auto& table = ctmCache_.try_emplace(std::string(material)).first->second;
-        if (table[face][key] == 0) table[face][key] = index;
+    const auto key = (static_cast<std::size_t>(ctmId) - 1u) * 6u * 512u + face * 512u +
+                     (std::size_t(neighbours) | (aboveSame ? 256u : 0u));
+    if (key >= ctmCache_->size()) return 0;
+    std::atomic_ref<std::uint32_t> slot{(*ctmCache_)[key]};
+    auto index = slot.load(std::memory_order_acquire);
+    if (index == 0) {
+        std::string const name = tesseraVisuals_->ctm(ctmIdNames_[ctmId - 1], face, neighbours, x, y, z, aboveSame);
+        const auto found = name.empty() ? ctmFaces_.end() : ctmFaces_.find(name);
+        index = found == ctmFaces_.end() ? kMissing : found->second;
+        std::uint32_t expected = 0;
+        if (!slot.compare_exchange_strong(expected, index, std::memory_order_acq_rel, std::memory_order_acquire))
+            index = expected;
     }
     return index == kMissing ? 0 : (original & ~0xFFFFU) | index;
+}
+
+std::uint32_t ColorLut::ctmFace(std::string_view material, unsigned face, std::uint8_t neighbours,
+                                int x, int y, int z, bool aboveSame, std::uint32_t original) const {
+    return ctmFaceId(ctmId(material), face, neighbours, x, y, z, aboveSame, original);
 }
 
 MaterialStyle ColorLut::tinted(std::string_view material, std::string_view biome) const {

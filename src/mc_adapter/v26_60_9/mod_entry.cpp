@@ -605,6 +605,10 @@ private:
     std::atomic<std::int32_t> liveDimension_{};
     bool liveTransparentLeaves_{true};
     std::uint64_t liveTesseraRevision_{};
+    std::uint64_t polledTesseraRevision_{};
+    std::uint64_t tesseraRevisionStable_{};
+    bool tesseraRevisionInit_{};
+    std::chrono::steady_clock::time_point nextTesseraPoll_{};
     std::atomic_bool showLive_{true};
     std::atomic_uint debugStreamMask_{};
     bool toggleDown_{};
@@ -1598,6 +1602,23 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         closeLiveWorld();
         if (renderBridge_) renderBridge_->setWorldEpoch(probe_->advanceWorldEpoch());
     }
+    const auto tesseraNow = std::chrono::steady_clock::now();
+    if (!tesseraRevisionInit_ || tesseraNow >= nextTesseraPoll_) {
+        nextTesseraPoll_ = tesseraNow + std::chrono::milliseconds(250);
+        const auto revision = tessera_bridge::revision();
+        if (!tesseraRevisionInit_) {
+            tesseraRevisionInit_ = true;
+            polledTesseraRevision_ = revision;
+            tesseraRevisionStable_ = revision;
+        } else if (revision == polledTesseraRevision_) {
+            if (revision != tesseraRevisionStable_ && workerLogger_) {
+                workerLogger_->info("LLLayerRidge: Tessera revision {} -> {}", tesseraRevisionStable_, revision);
+            }
+            tesseraRevisionStable_ = revision;
+        } else {
+            polledTesseraRevision_ = revision;
+        }
+    }
     const unsigned radius = radiusChunks_.load();
     auto& level = renderer.mLevel;
     const auto* player = renderer.mClientInstance.getLocalPlayer();
@@ -1623,7 +1644,7 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         nextEngineRetry_ = now + std::chrono::seconds(5);
     }
     const bool reusedCache = liveEpoch_ && engine_->cacheReopenEpoch() == liveEpoch_.load();
-    const auto tesseraRevision = tessera_bridge::revision();
+    const auto tesseraRevision = tesseraRevisionStable_;
     const bool transparentLeaves = ui::transparentLeaves(leavesMode_.load(),
         renderer.mClientInstance.getOptions().getTransparentLeaves());
     if (reusedCache || failedSession || liveLevel_ != &level || liveDimension_ != dim || liveEpoch_ != epoch ||

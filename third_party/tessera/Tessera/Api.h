@@ -29,6 +29,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -155,11 +156,15 @@ public:
     }
     std::vector<unsigned char> texturePng(char const* name) {
         if (!resolve() || !mTexturePng || !name) return {};
-        int const n = mTexturePng(name, nullptr, 0);
-        if (n <= 0) return {};
-        std::vector<unsigned char> out(static_cast<size_t>(n));
-        int const written = mTexturePng(name, out.data(), n);
-        out.resize(size_t(std::min(written, n)));
+        // Tessera builds/copies the whole encoded image per call: try to finish in one call.
+        std::vector<unsigned char> out(64 * 1024);
+        int written = mTexturePng(name, out.data(), static_cast<int>(out.size()));
+        if (written <= 0) return {};
+        if (written > static_cast<int>(out.size())) {
+            out.resize(static_cast<size_t>(written));
+            written = mTexturePng(name, out.data(), written);
+        }
+        out.resize(static_cast<size_t>(std::min(written, static_cast<int>(out.size()))));
         return out;
     }
     std::uint64_t revision() { return resolve() && mRevision ? mRevision() : 0; }
@@ -177,11 +182,14 @@ public:
     }
     std::vector<std::string> ctmTextures() {
         if (!resolve() || !mCtmTextures) return {};
-        int const n = mCtmTextures(nullptr, 0);
-        if (n <= 0) return {};
-        std::string out(size_t(n), '\0');
-        int const written = mCtmTextures(out.data(), n);
-        out.resize(size_t(std::min(written, n)));
+        std::string out(64 * 1024, '\0');
+        int written = mCtmTextures(out.data(), static_cast<int>(out.size()));
+        if (written <= 0) return {};
+        if (written > static_cast<int>(out.size())) {
+            out.resize(static_cast<size_t>(written));
+            written = mCtmTextures(out.data(), written);
+        }
+        out.resize(size_t(std::min(written, static_cast<int>(out.size()))));
         std::vector<std::string> result;
         size_t start = 0;
         while (start < out.size()) {
@@ -196,11 +204,14 @@ public:
     std::string ctmFace(char const* block, char const* states, int face, unsigned neighbours,
                         int x, int y, int z, bool aboveSame = false) {
         if (!resolve() || !mCtmFace || !block) return {};
-        int const n = mCtmFace(block, states, face, neighbours, x, y, z, aboveSame ? 1 : 0, nullptr, 0);
+        char buffer[128]{};
+        int n = mCtmFace(block, states, face, neighbours, x, y, z, aboveSame ? 1 : 0, buffer,
+                         static_cast<int>(sizeof(buffer)));
         if (n <= 0) return {};
-        std::string out(size_t(n), '\0');
-        int const written = mCtmFace(block, states, face, neighbours, x, y, z, aboveSame ? 1 : 0, out.data(), n);
-        out.resize(size_t(std::min(written, n)));
+        if (n <= static_cast<int>(sizeof(buffer))) return std::string(buffer, static_cast<size_t>(n));
+        std::string out(static_cast<size_t>(n), '\0');
+        n = mCtmFace(block, states, face, neighbours, x, y, z, aboveSame ? 1 : 0, out.data(), n);
+        out.resize(static_cast<size_t>(std::min(n, static_cast<int>(out.size()))));
         return out;
     }
 
@@ -208,6 +219,9 @@ private:
     bool resolve() {
         if (mSetInt) return true;
 #ifdef _WIN32
+        const auto now = std::chrono::steady_clock::now();
+        if (mNextResolve != std::chrono::steady_clock::time_point{} && now < mNextResolve) return false;
+        mNextResolve = now + std::chrono::seconds(2);
         HMODULE dll = GetModuleHandleW(L"Tessera.dll");
         if (!dll) return false;
         auto version = reinterpret_cast<tessera_api_version_fn>(GetProcAddress(dll, "tessera_api_version"));
@@ -231,6 +245,7 @@ private:
         auto setInt = reinterpret_cast<tessera_set_int_fn>(GetProcAddress(dll, "tessera_set_state_int"));
         if (!mSetBool || !mSetString || !mClear || !setInt) return false;
         mSetInt = setInt;
+        mNextResolve = {};
         return true;
 #else
         return false;
@@ -253,6 +268,7 @@ private:
     tessera_block_geometry_fn         mBlockGeometry{};
     tessera_ctm_texture_names_fn      mCtmTextures{};
     tessera_ctm_face_fn               mCtmFace{};
+    std::chrono::steady_clock::time_point mNextResolve{};
 };
 
 } // namespace tessera::api

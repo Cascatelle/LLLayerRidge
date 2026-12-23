@@ -2205,10 +2205,92 @@ static void meshBenchmark(bool verify) {
     }
 }
 
+static void testTesseraCtm() {
+    namespace fs = std::filesystem;
+    using namespace horizon::lod::v2;
+    const auto root =
+        fs::temp_directory_path() /
+        ("horizon-ctm-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+        }
+    } cleanup{root};
+    const auto rp = root / "resources";
+    fs::create_directories(rp / "textures" / "blocks");
+    std::ofstream(rp / "blocks.json") << R"({"stone":{"textures":"plain"}})";
+    std::ofstream(rp / "textures" / "terrain_texture.json")
+        << R"({"texture_data":{"plain":{"textures":"textures/blocks/plain"}}})";
+    const auto makeTga = [](std::array<unsigned char, 16> rgba) {
+        std::vector<unsigned char> bytes(18 + rgba.size());
+        const std::array<unsigned char, 18> header{0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 32, 40};
+        std::copy(header.begin(), header.end(), bytes.begin());
+        for (int i = 0; i < 4; ++i) std::swap(rgba[4 * i], rgba[4 * i + 2]);
+        std::copy(rgba.begin(), rgba.end(), bytes.begin() + 18);
+        return bytes;
+    };
+    const auto writeTga = [&](const char* name, std::array<unsigned char, 16> rgba) {
+        const auto bytes = makeTga(rgba);
+        std::ofstream out(rp / "textures" / "blocks" / (std::string(name) + ".tga"), std::ios::binary);
+        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    };
+    writeTga("plain", {120, 120, 120, 255, 120, 120, 120, 255, 120, 120, 120, 255, 120, 120, 120, 255});
+    const auto ctmA = makeTga({200, 60, 20, 255, 200, 60, 20, 255, 200, 60, 20, 255, 200, 60, 20, 255});
+    const auto ctmB = makeTga({20, 60, 200, 255, 20, 60, 200, 255, 20, 60, 200, 255, 20, 60, 200, 255});
+    auto visuals = std::make_shared<TesseraVisuals>();
+    visuals->ctmTextures = [] { return std::vector<std::string>{"ctm_a", "ctm_b"}; };
+    visuals->texture = [ctmA, ctmB](std::string_view name) -> std::vector<unsigned char> {
+        if (name == "ctm_a") return ctmA;
+        if (name == "ctm_b") return ctmB;
+        return {};
+    };
+    visuals->faces = [](std::string_view) { return std::array<std::string, 6>{}; };
+    visuals->ctm = [](std::string_view block, unsigned face, std::uint8_t neighbours, int, int, int,
+                      bool) -> std::string {
+        if (block != "minecraft:stone") return {};
+        return face == 3u && neighbours == 0xFFu ? "ctm_a" : "ctm_b";
+    };
+    ColorLut colors;
+    colors.loadResourcePack(rp, {}, {}, true, visuals);
+    const auto base = colors.lookup("minecraft:stone");
+    check(colors.ctmEnabled() && colors.ctmId("minecraft:stone") != 0 && base.faces[3] != 0,
+          "CTM materials are indexed and textured");
+    OwnedVoxelNode node;
+    node.materialPalette = {"minecraft:air", "minecraft:stone"};
+    node.voxels.resize(kNodeVoxelCount);
+    for (int z = 4; z < 8; ++z) {
+        for (int x = 4; x < 8; ++x) {
+            auto& cell = node.voxels[voxelIndex(x, 16, z)];
+            cell.materialId = 1;
+            cell.skyLight = 15;
+        }
+    }
+    QuadStyleTable styles;
+    const auto mesh = buildNodeQuadMesh(node.view(), colors, styles);
+    const auto plain = base.faces[3];
+    const auto textureA = colors.ctmFace("minecraft:stone", 3, 0xFF, 5, 16, 5, false, plain);
+    const auto textureB = colors.ctmFace("minecraft:stone", 3, 0x00, 5, 16, 5, false, plain);
+    check(textureA && textureB && textureA != textureB, "CTM selects per-mask textures");
+    int mergedInterior = 0, boundary = 0, other = 0;
+    for (auto packed : mesh.channels[unsigned(MaterialChannel::Opaque)]) {
+        const auto quad = unpackQuad(packed);
+        if (quad.face != FaceDir::PosY) continue;
+        const auto& style = styles.entries()[quad.styleId];
+        if (style.faceTextures[3] == textureA) ++mergedInterior;
+        else if (style.faceTextures[3] == textureB) ++boundary;
+        else ++other;
+    }
+    check(other == 0 && boundary > 0 && mergedInterior == 1,
+          "CTM neighbour masks and greedy merging agree: the 2x2 interior top merges to one quad");
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--mesh-benchmark") { meshBenchmark(false); return 0; }
     try {
         meshBenchmark(true);
+        testTesseraCtm();
         testInvisibleTechnicalBlocks();
         testLayerCoverageAndWaterDepth();
         testPhotonMaterials();
