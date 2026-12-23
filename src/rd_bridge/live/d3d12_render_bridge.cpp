@@ -1663,6 +1663,17 @@ struct D3d12RenderBridge::Impl {
         // V2 pass switches heaps, root signature, PSO, targets and depth, so
         // restore the host's shadowed state after the pass (or on failure).
         const auto hostState = arke_state::snapshot();
+        static std::atomic_bool stateLogged{};
+        if (!stateLogged.exchange(true, std::memory_order_relaxed) && state->onError) {
+            state->onError(std::format(
+                "Arke provider host state: heaps={} rootsig={} pso={} targets={} viewports={} scissors={} renderPass={} frame={}x{} views=[{:x},{:x},{:x},{:x}]",
+                hostState.descriptorHeapsSet ? hostState.descriptorHeapCount : ~0U, hostState.rootSignatureSet,
+                hostState.pipelineSet, hostState.renderTargetsSet ? hostState.renderTargetCount : ~0U,
+                hostState.viewportsSet ? hostState.viewportCount : ~0U,
+                hostState.scissorsSet ? hostState.scissorCount : ~0U, hostState.renderPassOpen, frame.width,
+                frame.height, frame.opaqueSurface.view, frame.opaqueDepth.view, frame.translucentSurface.view,
+                frame.translucentDepth.view));
+        }
         static std::atomic_bool renderPassWarned{};
         if (hostState.renderPassOpen && !renderPassWarned.exchange(true, std::memory_order_relaxed) &&
             state->onError) {
