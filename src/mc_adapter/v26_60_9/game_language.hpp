@@ -1,28 +1,51 @@
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <string_view>
 
 namespace horizon::ui {
 
-enum class Language { Auto, English, Chinese };
+enum class Language : std::uint8_t {
+    Auto,
+    English,
+    Chinese,
+    TraditionalChinese,
+    Japanese,
+    Korean,
+    German,
+    French,
+    Spanish,
+    Portuguese,
+    Russian,
+};
 
-constexpr bool isChineseLocale(std::string_view locale) noexcept {
-    return locale.size() >= 2 && (locale[0] == 'z' || locale[0] == 'Z') &&
-        (locale[1] == 'h' || locale[1] == 'H') &&
-        (locale.size() == 2 || locale[2] == '_' || locale[2] == '-');
-}
+inline constexpr std::size_t languageCount = 11;
+static_assert(static_cast<std::size_t>(Language::Russian) + 1 == languageCount);
 
-inline std::atomic_bool gameUsesEnglish{true};
+inline constexpr std::array<char const*, languageCount> languageCodes{
+    "auto", "en-US", "zh-CN", "zh-TW", "ja-JP", "ko-KR", "de-DE", "fr-FR", "es-ES", "pt-BR", "ru-RU",
+};
+
+// 已解析的游戏语言（永不为 Auto），在每次渲染帧发布 UI 快照前从 Minecraft I18n 更新。
+inline std::atomic<Language> gameLanguage{Language::English};
 inline std::atomic<Language> panelLanguage{Language::Auto};
 
-inline void updateGameLanguage(std::string_view locale) noexcept {
-    gameUsesEnglish.store(!isChineseLocale(locale), std::memory_order_relaxed);
+inline Language effectiveLanguage(Language selection) noexcept {
+    return selection == Language::Auto ? gameLanguage.load(std::memory_order_relaxed) : selection;
 }
 
+Language languageFromLocale(std::string_view locale) noexcept;
+void updateGameLanguage(std::string_view locale) noexcept;
+
+// 翻译键使用简体中文原文，因此 "High" 这类一词多义在不同上下文中不会混淆。
+std::string_view localize(Language language, std::string_view zh, std::string_view en) noexcept;
+std::string_view localize(std::string_view zh, std::string_view en) noexcept;
+
 inline bool usesEnglish(Language language) noexcept {
-    return language == Language::English ||
-        (language == Language::Auto && gameUsesEnglish.load(std::memory_order_relaxed));
+    return effectiveLanguage(language) == Language::English;
 }
 
 inline bool usesEnglish() noexcept {

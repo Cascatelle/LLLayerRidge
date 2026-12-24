@@ -188,6 +188,14 @@ target("pre_generation_path_tests")
     add_files("tests/pre_generation/path_test.cpp")
 target_end()
 
+target("localization_tests")
+    set_kind("binary")
+    set_languages("c++20")
+    add_files("tests/localization/main.cpp", "src/mc_adapter/v26_60_9/game_language.cpp",
+              "src/mc_adapter/v26_60_9/translation_*.cpp")
+    add_includedirs("src/mc_adapter/v26_60_9")
+target_end()
+
 target("lod_shaders")
     set_kind("phony")
     set_default(false)
@@ -263,7 +271,8 @@ target("rd_bridge_live_tests")
     set_kind("binary")
     add_deps("rd_bridge_live", "lod_render_d3d12", "lod_core", "lod_engine")
     add_syslinks("d3d12", "dxgi", "d3dcompiler")
-    add_files("tests/rd_bridge_live/main.cpp", "src/mc_adapter/v26_60_9/client_config.cpp")
+    add_files("tests/rd_bridge_live/main.cpp", "src/mc_adapter/v26_60_9/client_config.cpp",
+              "src/mc_adapter/v26_60_9/game_language.cpp", "src/mc_adapter/v26_60_9/translation_*.cpp")
 target_end()
 
 target("lllayerridge")

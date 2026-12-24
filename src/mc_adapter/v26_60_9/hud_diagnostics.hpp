@@ -23,8 +23,9 @@ struct HudMetrics {
     bool bootstrapping{};
 };
 
-inline std::shared_ptr<std::string const> formatHudDetails(Config const& c, HudMetrics const& m, bool english) {
-    auto tr = [&](char const* zh, char const* en) { return english ? en : zh; };
+inline std::shared_ptr<std::string const> formatHudDetails(Config const& c, HudMetrics const& m,
+                                                           ui::Language language) {
+    auto tr = [&](char const* zh, char const* en) { return ui::localize(language, zh, en); };
     auto text = std::format("{} · #{}", tr("3LR 诊断", "3LR diagnostics"), m.epoch);
     auto const active = m.engine.worldEpoch == m.epoch;
     auto const frame = m.gpu.worldEpoch == m.epoch && m.gpu.submissionFence;

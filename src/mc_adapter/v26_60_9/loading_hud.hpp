@@ -11,13 +11,14 @@ namespace horizon::ui {
 
 struct LoadingHudSnapshot {
     LoadingHudPosition position{LoadingHudPosition::Off};
-    bool english{}, worldActive{}, bootstrapping{};
+    Language language{Language::English};
+    bool worldActive{}, bootstrapping{};
     std::size_t activeTiles{}, queuedSnapshots{};
     GenerationProgress generation{};
     std::optional<std::size_t> drawnNodes; // 当前世界已完成的 GPU 回读，不是像素覆盖率。
     std::shared_ptr<const std::string> detailText{}; // 生产方预格式化的分组诊断；空值时保留普通加载提示。
     bool operator==(const LoadingHudSnapshot& other) const noexcept {
-        return position == other.position && english == other.english && worldActive == other.worldActive &&
+        return position == other.position && language == other.language && worldActive == other.worldActive &&
                bootstrapping == other.bootstrapping && activeTiles == other.activeTiles &&
                queuedSnapshots == other.queuedSnapshots && generation == other.generation &&
                drawnNodes == other.drawnNodes &&

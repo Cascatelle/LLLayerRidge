@@ -49,7 +49,7 @@ Open the instance folder from LeviLauncher. Extract the release so `manifest.jso
 ## Usage
 
 - Press **Esc** in a world and open **3LR Settings** to adjust quality, LOD distance, pre-generation, and the cache.
-- **Language** in **3LR Settings → Quality** controls the pause button, settings and HUD. **Auto** follows Minecraft's language, with Simplified Chinese for Chinese locales and English for other locales. The config key `uiLanguage` accepts `"auto"`, `"en-US"` or `"zh-CN"`.
+- **Language** in **3LR Settings → Quality** controls the pause button, settings, HUD and loading text. **Auto** follows Minecraft's language. Supported UI languages: English, Simplified Chinese, Traditional Chinese, Japanese, Korean, German, French, Spanish, Portuguese (Brazil) and Russian; unsupported game languages fall back to English. The config key `uiLanguage` accepts `"auto"`, `"en-US"`, `"zh-CN"`, `"zh-TW"`, `"ja-JP"`, `"ko-KR"`, `"de-DE"`, `"fr-FR"`, `"es-ES"`, `"pt-BR"` or `"ru-RU"`.
 - **Hide vanilla distance fog** defaults to **On** in Simple and Fancy graphics. It moves native terrain fog beyond the visible view during rendering, including at wide field of view. **LOD fog range** controls distant terrain separately. Set `"hideVanillaDistanceFog": false` in the config to restore the game's distance fog. Vibrant Visuals and ray tracing keep their native fog.
 - **Vanilla edge blending** defaults to **Off**. With it off, 3LR protects pixels where vanilla terrain wrote depth and fills open gaps with distant terrain. This setting can be changed separately from fog in **Quality** or with `blendLodAtVanillaEdge` in the config.
 - When updating, install both the DLL and the new `resource_packs/3lr_pause/` from the release ZIP to refresh the pause menu.

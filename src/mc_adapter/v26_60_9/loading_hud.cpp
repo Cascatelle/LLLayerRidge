@@ -43,23 +43,24 @@ bool isVisible(LoadingHudSnapshot const& state) noexcept {
 std::string loadingText(const LoadingHudSnapshot& state) {
     if (!isVisible(state)) return {};
     if (hasDetail(state)) return *state.detailText;
-    std::string text = state.english ? "3LR Loading" : "3LR 加载中";
+    std::string text(localize(state.language, "3LR 加载中", "3LR Loading"));
     text += '\n';
-    text += state.english ? "Active streamed LOD pages: " : "当前流送活动页: ";
+    text += localize(state.language, "当前流送活动页: ", "Active streamed LOD pages: ");
     text += std::to_string(state.activeTiles);
-    text += state.english ? "  |  Queued snapshots: " : "  |  排队快照: ";
+    text += localize(state.language, "  |  排队快照: ", "  |  Queued snapshots: ");
     text += std::to_string(state.queuedSnapshots);
     if (state.drawnNodes) {
-        text += state.english ? "\nLOD nodes (last GPU frame): " : "\n最近 GPU 帧远景节点: ";
+        text += localize(state.language, "\n最近 GPU 帧远景节点: ", "\nLOD nodes (last GPU frame): ");
         text += std::to_string(*state.drawnNodes);
     }
     if (state.generation.state == GenerationState::Running && state.generation.total != 0) {
-        text += state.english ? "\nColumns committed or reused (3LR cache): " : "\n3LR 缓存已提交或复用的列: ";
+        text += localize(state.language, "\n3LR 缓存已提交或复用的列: ",
+                         "\nColumns committed or reused (3LR cache): ");
         text += std::to_string(state.generation.completed);
         text += '/';
         text += std::to_string(state.generation.total);
         if (state.generation.waitingForSimulation)
-            text += state.english ? "\nWaiting for the game to resume simulation" : "\n等待游戏恢复模拟";
+            text += localize(state.language, "\n等待游戏恢复模拟", "\nWaiting for the game to resume simulation");
     }
     return text;
 }

@@ -31,7 +31,7 @@ constexpr std::array vramNames{"low", "auto", "high", "ultra"};
 constexpr std::array uploadNames{"smooth", "balanced", "fast"};
 constexpr std::array leavesNames{"follow", "transparent", "opaque"};
 constexpr std::array renderScaleNames{"native", "quality75", "performance50"};
-constexpr std::array languageNames{"auto", "en-US", "zh-CN"};
+constexpr auto& languageNames = ui::languageCodes;
 
 template<class Enum, std::size_t N>
 Enum readMode(const Json& json, const char* key, Enum fallback, const std::array<const char*, N>& names) {

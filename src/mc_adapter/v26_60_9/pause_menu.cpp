@@ -113,7 +113,7 @@ struct ControlForm {
     bool registered{}, open{}, queuedAny{}, radiusValid{true}, openedByHotkey{};
     std::optional<bool> lastVisibility;
 
-    static const char* tr(const char* zh, const char* en) { return usesEnglish() ? en : zh; }
+    static const char* tr(const char* zh, const char* en) { return localize(zh, en).data(); }
     const char* onOff(bool value) const { return value ? tr("开", "On") : tr("关", "Off"); }
     bool available() const { return registered && callbacks.read && (callbacks.submit || callbacks.submitDebug); }
     bool active(Section target) const { return available() && open && section == target; }
@@ -292,7 +292,7 @@ struct ControlForm {
         if (snapshot && snapshot->pipeline) {
             using enum render::RenderMode;
             switch (*snapshot->pipeline) {
-            case VanillaClassicDx12: name = "Classic DX12"; break;
+            case VanillaClassicDx12: name = tr("经典 DX12", "Classic DX12"); break;
             case VanillaDeferredHdr: name = tr("灵动视效", "Vibrant Visuals"); break;
             case VanillaRayTracedComposite: name = tr("原版光追", "Vanilla ray tracing"); break;
             case ArkeShaderpack: name = tr("Arke 适配包", "Arke shaderpack"); break;
@@ -309,8 +309,10 @@ struct ControlForm {
         if (!snapshot || !snapshot->generationEpoch || snapshot->progress.state != GenerationState::Running) return {};
         const auto secs = snapshot->progress.etaSeconds();
         if (!secs) return tr("预计剩余：估算中", "ETA: estimating");
-        return usesEnglish() ? std::format("ETA: ~{}m {}s", *secs / 60, *secs % 60) :
-                               std::format("预计剩余：约 {} 分 {} 秒", *secs / 60, *secs % 60);
+        const auto minutes = *secs / 60;
+        const auto seconds = *secs % 60;
+        return std::vformat(tr("预计剩余：约 {} 分 {} 秒", "ETA: ~{}m {}s"),
+                            std::make_format_args(minutes, seconds));
     }
 
     std::string cacheSummary(bool counts) const {
@@ -318,8 +320,8 @@ struct ControlForm {
         const auto& snapshot = generationRead();
         if (!snapshot || snapshot->cache.state == lod_engine::CacheState::NoSession) return {};
         const auto& c = snapshot->cache;
-        if (counts) return usesEnglish() ? std::format("Dimension: {} leaves / {} nodes", c.leaves, c.nodes) :
-                                          std::format("当前维度：{} 个叶节点 / 共 {} 个节点", c.leaves, c.nodes);
+        if (counts) return std::vformat(tr("当前维度：{} 个叶节点 / 共 {} 个节点", "Dimension: {} leaves / {} nodes"),
+                                        std::make_format_args(c.leaves, c.nodes));
         return std::string(tr("世界节点库：", "World node file: ")) + std::format("{:.1f} MiB", c.fileBytes / 1048576.0);
     }
 
@@ -612,7 +614,10 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
             [](auto& f) { return unsigned(f.draft.blendLodAtVanillaEdge); },
             [](auto& f, auto i) { f.draft.blendLodAtVanillaEdge = i != 0; });
         choice(quality, "language", {"界面语言", "Language"},
-            std::array{Choice{"自动", "Auto"}, Choice{"英语", "English"}, Choice{"简体中文", "Simplified Chinese"}},
+            std::array{Choice{"自动", "Auto"}, Choice{"English", "English"}, Choice{"简体中文", "简体中文"},
+                       Choice{"繁體中文", "繁體中文"}, Choice{"日本語", "日本語"}, Choice{"한국어", "한국어"},
+                       Choice{"Deutsch", "Deutsch"}, Choice{"Français", "Français"}, Choice{"Español", "Español"},
+                       Choice{"Português", "Português"}, Choice{"Русский", "Русский"}},
             [](auto& f) { return unsigned(f.draft.language); },
             [](auto& f, auto i) { f.draft.language = Language(i); });
         const auto hudStep = [state](std::size_t step) {

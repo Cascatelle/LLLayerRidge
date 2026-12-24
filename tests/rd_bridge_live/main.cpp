@@ -3966,7 +3966,8 @@ void testPanelQualitySettings() {
     metrics.gpu.worldEpoch = 3;
     metrics.gpu.submissionFence = 1;
     metrics.gpu.gpuTotalMs = 4.5;
-    const auto detail = horizon::mc::v26_60_9::formatHudDetails(hudConfig, metrics, usesEnglish(hudConfig.language));
+    const auto detail = horizon::mc::v26_60_9::formatHudDetails(
+        hudConfig, metrics, horizon::ui::Language::English);
     require(detail->find("Queued 13") != std::string::npos && detail->find("GPU timings: unavailable") != std::string::npos &&
             detail->find("4.50") == std::string::npos, "HUD must hide stale GPU frame timing");
     saveLodSettings(path, {{"uploadBudgetMode","invalid"}});

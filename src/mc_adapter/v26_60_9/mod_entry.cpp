@@ -896,6 +896,8 @@ bool HorizonMod::enable() noexcept {
     auto& logger = mod->getLogger();
     workerLogger_ = &logger;
     try {
+        const auto language = getI18n().getCurrentLanguage();
+        ui::updateGameLanguage(language->mCode.get());
         std::filesystem::create_directories(captureDir_);
         frameSeq_ = 0;
         nextSampleFrame_ = 0;
@@ -1010,7 +1012,7 @@ bool HorizonMod::enable() noexcept {
                 std::shared_ptr<std::string const> hudDetail;
                 std::shared_ptr<Config const> hudConfig;
                 std::int64_t hudEpoch{};
-                bool hudEnglish{};
+                ui::Language hudLanguage{ui::Language::English};
                 auto lastHudSample = std::chrono::steady_clock::time_point{};
                 while (!stop.stop_requested()) {
                     std::optional<PauseRequest> action;
@@ -1199,10 +1201,10 @@ bool HorizonMod::enable() noexcept {
                             const auto draw = renderBridge_->v2FrameStats();
                             if (draw.worldEpoch == epoch && draw.submissionFence) drawnNodes = draw.drawnNodes;
                         }
-                        const bool english = ui::usesEnglish(cfg->language);
+                        const auto language = ui::effectiveLanguage(cfg->language);
                         const bool collectDetails = detail || (menuDetail && epoch != 0);
                         if (!collectDetails) hudDetail.reset();
-                        else if (!hudDetail || hudEpoch != epoch || hudConfig != cfg || hudEnglish != english ||
+                        else if (!hudDetail || hudEpoch != epoch || hudConfig != cfg || hudLanguage != language ||
                                  now - lastHudSample >=
                                  std::chrono::milliseconds(cfg->hudSlowRefresh ? 1000 : 250)) {
                             try {
@@ -1222,16 +1224,16 @@ bool HorizonMod::enable() noexcept {
                                         metrics.processPrivate = memory.PrivateUsage;
                                     }
                                 }
-                                hudDetail = formatHudDetails(*cfg, metrics, english);
+                                hudDetail = formatHudDetails(*cfg, metrics, language);
                                 lastHudSample = now;
                                 hudEpoch = epoch;
-                                hudEnglish = english;
+                                hudLanguage = language;
                                 hudConfig = cfg;
                             } catch (const std::exception&) { hudDetail.reset(); }
                         }
                         if (liveEpoch_.load() == epoch) {
                             if (menuDetail) menuDiagnostics_.store(hudDetail);
-                            if (loadingHudInstalled_) ui::publishLoadingHud({cfg->loadingHudPosition, english, active,
+                            if (loadingHudInstalled_) ui::publishLoadingHud({cfg->loadingHudPosition, language, active,
                                 bootstrapping, currentStats ? stats.activeTiles : 0, currentStats ? stats.queuedSnapshots : 0,
                                 progress, drawnNodes, detail ? hudDetail : nullptr});
                         }
@@ -1399,6 +1401,8 @@ std::optional<probe::SampleStamp> HorizonMod::setupCameraStamp() noexcept {
 float HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRenderObject& frame) noexcept {
     float drawFogLimit{};
     observe([&] {
+        const auto language = getI18n().getCurrentLanguage();
+        ui::updateGameLanguage(language->mCode.get());
         const auto now = std::chrono::steady_clock::now();
         if (now >= nextReloadPoll_) {
             nextReloadPoll_ = now + std::chrono::milliseconds(40);
@@ -1440,10 +1444,6 @@ float HorizonMod::onRenderLevel(const LevelRenderer& renderer, const FrameRender
         }
         if (renderBridge_ && sample.camera && main) {
             const auto* localPlayer = renderer.mClientInstance.getLocalPlayer();
-            if (localPlayer) {
-                const auto language = getI18n().getCurrentLanguage();
-                ui::updateGameLanguage(language->mCode.get());
-            }
             const auto& mainView = *main;
             const auto& player = *renderer.mLevelRendererPlayer;
             const auto& rendering = *player.mRenderingParameters;
