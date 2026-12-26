@@ -1117,6 +1117,8 @@ bool HorizonMod::enable() noexcept {
                             applyLiveConfig(next);
 
                             logger.info("LLLayerRidge reloaded config: {}", panelValues(panelSettings(next)).dump());
+                            logger.info("LLLayerRidge GPU debug: debugDisableMeshShaders={} lodHiZ={}",
+                                        next.debugDisableMeshShaders, next.lodHiZ);
                         } catch (const std::exception& e) {
                             logger.error("LLLayerRidge config reload failed: {}", e.what());
                         }
@@ -1277,6 +1279,8 @@ bool HorizonMod::enable() noexcept {
                     ll::getLoaderVersion().to_string(), environment_.arkeInstalled, environment_.arkeEnabled, environment_.arkeDllLoaded,
                     environment_.arkeVersion, config_.hotkeyVk == VK_F8 ? "F8" : std::to_string(config_.hotkeyVk),
                     d3d12Probe_ != nullptr, utf8Path(captureDir_), utf8Path(triggerFile_));
+        logger.info("LLLayerRidge GPU debug: debugDisableMeshShaders={} lodHiZ={}",
+                    config_.debugDisableMeshShaders, config_.lodHiZ);
         if (d3d12Probe_) {
             logger.info("LLLayerRidge GPU probe enable diag: {}", d3d12Probe_->diagnostics());
         }

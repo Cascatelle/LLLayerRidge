@@ -38,6 +38,7 @@ struct Config {
     bool allowArkeComposite = true;
     bool lodHiZ = true;
     bool debugLegacyProjectedError{};
+    bool debugDisableMeshShaders{};
     bool debugDisableCachedPrefetch{};
     bool debugDisableDemandImport{};
     bool hudDetails{};

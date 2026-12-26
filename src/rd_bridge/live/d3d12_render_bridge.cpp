@@ -213,7 +213,27 @@ struct DrawFastCache {
     UINT count{};
 };
 
-enum class Timing { RecordBefore, RecordAfter, Before, After, HotBefore, HotAfter, HotVoidAfter, Factory, Execute, Present, Resize, State };
+enum class Timing { RecordBefore, RecordAfter, Before, After, HotBefore, HotAfter, HotVoidAfter, Factory, Execute, Present, Resize, State, ResultAfter };
+
+constexpr char const* hresultName(HRESULT hr) noexcept {
+    switch (hr) {
+    case DXGI_ERROR_DEVICE_REMOVED: return "DXGI_ERROR_DEVICE_REMOVED";
+    case DXGI_ERROR_DEVICE_HUNG: return "DXGI_ERROR_DEVICE_HUNG";
+    case DXGI_ERROR_DEVICE_RESET: return "DXGI_ERROR_DEVICE_RESET";
+    case DXGI_ERROR_DRIVER_INTERNAL_ERROR: return "DXGI_ERROR_DRIVER_INTERNAL_ERROR";
+    case DXGI_ERROR_INVALID_CALL: return "DXGI_ERROR_INVALID_CALL";
+    case DXGI_ERROR_UNSUPPORTED: return "DXGI_ERROR_UNSUPPORTED";
+    case E_OUTOFMEMORY: return "E_OUTOFMEMORY";
+    case E_INVALIDARG: return "E_INVALIDARG";
+#ifdef D3D12_ERROR_ADAPTER_NOT_FOUND
+    case D3D12_ERROR_ADAPTER_NOT_FOUND: return "D3D12_ERROR_ADAPTER_NOT_FOUND";
+#endif
+#ifdef D3D12_ERROR_DRIVER_VERSION_MISMATCH
+    case D3D12_ERROR_DRIVER_VERSION_MISMATCH: return "D3D12_ERROR_DRIVER_VERSION_MISMATCH";
+#endif
+    default: return "unknown";
+    }
+}
 
 namespace {
 
@@ -364,6 +384,10 @@ struct D3d12RenderBridge::Impl {
                     return Impl::present(origin, self, args...);
                 } else if constexpr (When == Timing::Resize) {
                     return Impl::resize(origin, self, args...);
+                } else if constexpr (When == Timing::ResultAfter) {
+                    const auto result = origin(self, args...);
+                    observe([&](Impl& state) { (state.*Callback)(self, args..., result); });
+                    return result;
                 } else {
                     auto& level = When == Timing::Factory ? factoryDepth : depth;
                     if (level != 0) return origin(self, args...);
@@ -539,6 +563,7 @@ struct D3d12RenderBridge::Impl {
         std::int64_t clearDepthEpoch{}, clearDepthQpc{};
         std::array<std::uint64_t, 5> clearDepthCounts{};
     } diagGpu;
+    bool deviceLossLogged{};
     std::atomic_bool drawPermitted{};
     std::atomic<std::size_t> uploaded{};
     enum class TerrainWork { None, Draw, Clear };
@@ -628,6 +653,44 @@ struct D3d12RenderBridge::Impl {
         }
     }
 
+    // 在持有 gate 时调用。DXGI/D3D12 设备丢失的详细原因只在这里落日志，
+    // 并保留第一次结果，避免后续 Present/GetDeviceRemovedReason 反复刷屏。
+    void logDeviceLoss(HRESULT result, HRESULT reason, char const* source) noexcept {
+        if (deviceLossLogged || (SUCCEEDED(result) && SUCCEEDED(reason))) return;
+        deviceLossLogged = true;
+        diagGpu.removed = FAILED(reason) ? reason : result;
+        if (!onError) return;
+        try {
+            onError(std::format(
+                "D3D12 device lost ({}) result=0x{:08X} ({}), deviceRemovedReason=0x{:08X} ({})",
+                source, static_cast<std::uint32_t>(result), hresultName(result),
+                static_cast<std::uint32_t>(reason), hresultName(reason)));
+        } catch (...) {
+        }
+    }
+
+    // 游戏或 Arke 调用 ID3D12Device::GetDeviceRemovedReason 时记录真实原因。
+    void getDeviceRemovedReason(ID3D12Device*, HRESULT result) {
+        if (FAILED(result)) logDeviceLoss(result, result, "GetDeviceRemovedReason");
+    }
+
+    // Present/Present1 失败时，即使游戏还没主动查询 reason，也主动读取一次。
+    void presentFailed(IDXGISwapChain* chain, HRESULT result) {
+        HRESULT reason = result;
+        InternalScope scope;
+        if (auto* key = canonicalSwap(chain)) {
+            const auto& swap = swaps.at(key);
+            if (swap.queue) {
+                ComPtr<ID3D12Device> device;
+                if (SUCCEEDED(swap.queue->GetDevice(IID_PPV_ARGS(&device)))) {
+                    const auto removed = device->GetDeviceRemovedReason();
+                    if (FAILED(removed)) reason = removed;
+                }
+            }
+        }
+        logDeviceLoss(result, reason, "Present");
+    }
+
     void deviceHooks(ID3D12Device* device) {
         descriptorSteps[device] = {device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
                                    device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV)};
@@ -639,6 +702,8 @@ struct D3d12RenderBridge::Impl {
         hook<&ID3D12Device::CopyDescriptorsSimple, &Impl::copySimple, Timing::Before>("CopyDescriptorsSimple", device, 24);
         hook<&ID3D12Device::CreateCommittedResource, &Impl::committed, Timing::After>("CreateCommittedResource", device, 27);
         hook<&ID3D12Device::CreatePlacedResource, &Impl::placed, Timing::After>("CreatePlacedResource", device, 29);
+        hook<&ID3D12Device::GetDeviceRemovedReason, &Impl::getDeviceRemovedReason, Timing::ResultAfter>(
+            "GetDeviceRemovedReason", device, 37);
         ComPtr<ID3D12Device4> device4;
         device->QueryInterface(IID_PPV_ARGS(&device4));
         hook<&ID3D12Device4::CreateCommandList1, &Impl::createdList1, Timing::After>(
@@ -1438,6 +1503,7 @@ struct D3d12RenderBridge::Impl {
         if (flags & DXGI_PRESENT_TEST) return origin(chain, interval, flags, extra...);
         const auto result = origin(chain, interval, flags, extra...);
         if (SUCCEEDED(result)) observe([&](Impl& state) { state.presented(chain, interval, flags); });
+        else observe([&](Impl& state) { state.presentFailed(chain, result); });
         return result;
     }
     void createSwapHwnd(IDXGIFactory2*, IUnknown* device, HWND, const DXGI_SWAP_CHAIN_DESC1*,
@@ -1566,17 +1632,30 @@ struct D3d12RenderBridge::Impl {
     }
 
     static void recordArke(ID3D12GraphicsCommandList* list, const ArkeLodFrame& frame) {
-        if (frame.size != sizeof(ArkeLodFrame)) {
+        // 12-20 06:17 的临时 Arke 使用旧尾部 sceneDepth/sceneDepthView/sceneWidth/sceneHeight，
+        // 旧结构为 440 字节，当前 occlusion/occlusionView 结构为 432 字节。
+        // 旧尾部字段与当前 occlusion/occlusionView 的偏移相同；为捕获设备丢失原因，
+        // 这里继续走 provider 绘制，而不是把旧包直接短路掉。
+        constexpr std::uint32_t legacyFrameSize = 440;
+        const bool currentFrame = frame.size == sizeof(ArkeLodFrame);
+        const bool legacyFrame = frame.size == legacyFrameSize;
+        if (!currentFrame) {
             static std::atomic_bool sizeWarned{};
             if (!sizeWarned.exchange(true, std::memory_order_relaxed)) {
                 std::lock_guard lock(gate);
                 if (auto* state = observer; state && state->onError) {
-                    state->onError(std::format(
-                        "Arke LOD frame ABI mismatch: received {} bytes, expected {} bytes; Arke and 3LR arke_lod.h do not match, skipping provider record",
-                        frame.size, sizeof(ArkeLodFrame)));
+                    if (legacyFrame) {
+                        state->onError(std::format(
+                            "Arke LOD frame ABI: received {} bytes, expected {} bytes; treating it as the legacy sceneDepth layout and continuing",
+                            frame.size, sizeof(ArkeLodFrame)));
+                    } else {
+                        state->onError(std::format(
+                            "Arke LOD frame ABI mismatch: received {} bytes, expected {} bytes; unknown layout, skipping provider record",
+                            frame.size, sizeof(ArkeLodFrame)));
+                    }
                 }
             }
-            return;
+            if (!legacyFrame) return;
         }
         std::unique_lock submitLock(submissionGate);
         CameraState cam{};
@@ -2368,6 +2447,7 @@ struct D3d12RenderBridge::Impl {
                 state->clearCaptureReady.store(false, std::memory_order_release);
                 std::lock_guard lock(gate);
                 state->diagGpu.removed = removedHr;
+                state->logDeviceLoss(removedHr, removedHr, "LOD splice");
                 state->uploaded = 0;
                 state->v2Queue.resetUploadedCounter();
                 state->vanillaMode = false;
@@ -2522,6 +2602,7 @@ void D3d12RenderBridge::start(probe::HookOps ops, BridgeSettings settings,
     state.clearCaptureReady.store(false, std::memory_order_release);
     Impl::mainSwapQueue.store(nullptr, std::memory_order_release);
     state.diagGpu = {};
+    state.deviceLossLogged = false;
     state.v2Queue.setFailed(false);
     state.v2Queue.setActive(false);
     Impl::observer = &state;

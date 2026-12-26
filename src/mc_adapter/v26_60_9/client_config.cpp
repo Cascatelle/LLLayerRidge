@@ -112,6 +112,7 @@ render::v2::V2PassOptions passSettings(const Config& config, render::v2::V2PassO
     // 缺页仍优先加载；移动触发细化时不能在细页到齐前撤掉已有地表。
     pass.waitForFineCoverage = false;
     pass.debugLegacyProjectedError = config.debugLegacyProjectedError;
+    pass.debugDisableMeshShaders = config.debugDisableMeshShaders;
     pass.traceSelectedKeys = config.traceLodStreaming;
     pass.watchedNode = config.debugWatchedLodNode;
     pass.subdividePxSq = config.lodSubdividePxSq;
@@ -211,6 +212,7 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
     config.allowArkeComposite = json.value("allowArkeComposite", config.allowArkeComposite);
     // 旧版本自动写入 false；不能把那个默认值迁移成主动启用实验。
     config.debugLegacyProjectedError = json.value("debugLegacyProjectedError", false);
+    config.debugDisableMeshShaders = json.value("debugDisableMeshShaders", config.debugDisableMeshShaders);
     config.debugDisableCachedPrefetch = json.value("debugDisableCachedPrefetch", false);
     config.debugDisableDemandImport = json.value("debugDisableDemandImport", false);
     config.hudDetails = json.value("hudDetails", config.hudDetails);
@@ -322,6 +324,7 @@ Config loadConfig(const std::filesystem::path& path, bool reload) {
     json.erase("debugLegacyReady");
     json.erase("experimentalCoverageReadiness");
     json["debugLegacyProjectedError"] = config.debugLegacyProjectedError;
+    json["debugDisableMeshShaders"] = config.debugDisableMeshShaders;
     json["debugDisableCachedPrefetch"] = config.debugDisableCachedPrefetch;
     json["debugDisableDemandImport"] = config.debugDisableDemandImport;
     json["hudDetails"] = config.hudDetails;
