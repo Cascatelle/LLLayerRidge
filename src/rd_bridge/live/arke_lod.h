@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define ARKE_LOD_VERSION 1u
+#define ARKE_LOD_VERSION 2u
 
 #define ARKE_LOD_STATUS_REGISTERED 1u
 #define ARKE_LOD_STATUS_CONSUMED 2u
