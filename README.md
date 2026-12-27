@@ -11,7 +11,7 @@ Maintained by **伊希娅**. Original authorship, third-party contributions, and
 - **Extended render distance and persistent caching.** Starts at 128 chunks and supports 16–4,096 chunks. LMDB and Zstd store terrain by world and dimension. Singleplayer can scan saves in the background with read-only access and pre-generate terrain. On multiplayer, the cache grows as the server sends chunks.
 - **GPU-driven LOD.** Uses 32³-voxel palettes, an octree with levels 0–9, a paged GPU buffer, and GPU frustum and Hi-Z culling with `ExecuteIndirect`.
 - **In-game settings.** Open **3LR Settings** from the pause menu for Low, Balanced, High, and Ultra presets, quality controls, pre-generation progress, and cache maintenance.
-- **Vanilla rendering support.** Works with Classic DX12, Vibrant Visuals, and vanilla ray tracing (DXR). Shader pack integrations are planned for a separate branch.
+- **Vanilla and Arke rendering.** Works with Classic DX12, Vibrant Visuals, and vanilla ray tracing (DXR). To render distant terrain with shader packs, install an Arke build that supports the LOD provider v2 interface.
 - **Terrain detail and custom blocks.** Includes smooth grass and leaf colors across biomes, snowy grass sides, thin surface decorations, and offline model baking for complex add-on blocks.
 
 ## Requirements
