@@ -94,7 +94,9 @@ rule("hlsl_dxc")
             {source = "v2_hierarchy_filter", stage = "cs", entry = "CSHierarchyStep", name = "v2_hierarchy_step_cs"},
             {source = "v2_select_cull", stage = "cs", entry = "CSSelectAndCull", name = "v2_select_cull_cs"},
             {source = "v2_select_cull", stage = "cs", entry = "CSSelectPhase1", name = "v2_select_phase1_cs"},
+            {source = "v2_select_cull", stage = "cs", entry = "CSMeshDispatch", name = "v2_mesh_dispatch_cs"},
             {source = "v2_quad_render", stage = "vs", entry = "VSMain", name = "v2_quad_vs"},
+            {source = "v2_quad_mesh", stage = "as", sm = "6_5", entry = "ASMain", name = "v2_quad_as"},
             {source = "v2_quad_mesh", stage = "ms", sm = "6_5", entry = "MSMain", name = "v2_quad_ms"},
             {source = "v2_quad_render", stage = "ps", entry = "PSOpaque", name = "v2_quad_opaque_ps"},
             {source = "v2_quad_render", stage = "ps", entry = "PSCutout", name = "v2_quad_cutout_ps"},
@@ -119,6 +121,9 @@ rule("hlsl_dxc")
             local source = path.join(root, "src", "lod_render_d3d12", "shaders", item.source .. ".hlsl")
             local header = path.join(output, item.name .. ".hpp")
             local inputs = {source, dxc, path.join(root, "xmake.lua")}
+            if item.source == "v2_select_cull" or item.source == "v2_quad_mesh" then
+                table.insert(inputs, path.join(path.directory(source), "mesh_dispatch.hlsli"))
+            end
             if item.source == "v2_quad_render" or item.source == "lod_composite" or item.source == "v2_sun_shadow" then
                 table.insert(inputs, path.join(path.directory(source), "terrain_fog.hlsli"))
             end

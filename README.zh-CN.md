@@ -60,7 +60,7 @@ lip install github.com/Cascatelle/LLLayerRidge
 - 进入世界后，按 `Esc` 打开 **3LR 远景设置** 调整预设、视距、预生成与缓存。
 - **`F9`**：隐藏 / 显示实时远景（隐藏期间仍会后台采集）。
 - **`F10`**：热重载 `mods/LLLayerRidge/config/config.json`。
-- 用于 GPU 对照排查：将 `"debugDisableMeshShaders": true` 写入配置可强制走非 mesh shader 路径（按 F10 重载或重启）；`"lodHiZ": false` 可关闭 Hi-Z。发生 D3D12 设备丢失时，LOD bridge 会记录失败结果和 `GetDeviceRemovedReason` 的值。
+- GPU 对照测试：`"debugDisableMeshShaders": true` 强制使用 `DrawIndexed`，`false` 允许在支持的设备上使用批量网格派发。按 F10 重载或重启，首次完成远景绘制后在日志中确认 `path=MeshShader-Batched` 或 `path=DrawIndexed`。`"lodHiZ": false` 单独关闭 Hi-Z。发生 D3D12 设备丢失时，LOD bridge 会记录失败结果和 `GetDeviceRemovedReason` 的值。
 - 在 **3LR 远景设置 → 画质 → 界面语言** 中，可设置暂停按钮、菜单、HUD 和加载文字的语言。**自动**跟随 Minecraft 的语言，支持 English、简体中文、繁體中文、日本語、한국어、Deutsch、Français、Español、Português (Brasil) 和 Русский；游戏语言不在列表内时回退到英语。`config.json` 中的 `uiLanguage` 可设为 `"auto"`、`"en-US"`、`"zh-CN"`、`"zh-TW"`、`"ja-JP"`、`"ko-KR"`、`"de-DE"`、`"fr-FR"`、`"es-ES"`、`"pt-BR"` 或 `"ru-RU"`。
 - **隐藏原版距离雾**在简单与精美画质下默认开启。绘制原版地形时，距离雾会移到当前视野之外，宽视野下也有效。可通过 **远景雾气范围** 单独调节远景雾。将 `hideVanillaDistanceFog` 设为 `false` 可恢复游戏的距离雾。灵动视效和光线追踪保留原版雾效。
 - **原版边缘混合**默认关闭。关闭时，3LR 会保留原版地形已写入深度的像素，并在可见空隙中绘制远景。此选项可在**画质**中独立调节，也可修改配置项 `blendLodAtVanillaEdge`。

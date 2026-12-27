@@ -1,3 +1,5 @@
+#include "mesh_dispatch.hlsli"
+
 struct GpuNodeRecord {
     int4 originBlockAndLod;   // xyz = world origin in blocks, w = lod (0..9)
     uint4 boundsAndRanges;    // x = minX|(minY<<8)|(minZ<<16), y = maxX|(maxY<<8)|(maxZ<<16),
@@ -84,11 +86,11 @@ RWStructuredBuffer<DrawIndexedArgs> argsOpaque : register(u0);
 RWStructuredBuffer<DrawIndexedArgs> argsCutout : register(u1);
 RWStructuredBuffer<DrawIndexedArgs> argsWater : register(u2);
 RWStructuredBuffer<DrawIndexedArgs> argsTranslucent : register(u3);
-RWByteAddressBuffer drawCounts : register(u4);          // Channels 0..3, Arke edge at 4, other opaque distance bins at 5..7.
+RWByteAddressBuffer drawCounts : register(u4);          // 前 8 个 uint 为计数，其后是 8 组 {X,Y,Z,有效区间数}。
 RWStructuredBuffer<PageMissRequest> pageRequests : register(u5);
 RWStructuredBuffer<CullStats> cullStats : register(u6);
 RWStructuredBuffer<uint> nextHysteresis : register(u7);
-RWStructuredBuffer<uint2> drawMeta : register(u8);      // [0..5*cap) opaque, [5*cap..6*cap) cutout, [6*cap..7*cap) water, [7*cap..8*cap) translucent
+RWStructuredBuffer<uint3> drawMeta : register(u8);      // slot、首个四边形、四边形数量；不透明 5 桶，其余各 1 桶。
 
 void computeBoundsAndError(GpuNodeRecord node, out float3 bmin, out float3 bmax, out float scale, out float errPxSq) {
     uint lod = uint(node.originBlockAndLod.w);
@@ -399,24 +401,19 @@ uint selectNode(uint slot, GpuNodeRecord node, bool skipHiZ, out float3 bmin, ou
     return kDraw;
 }
 
+// 只在选择阶段写完计数后执行。每桶仅一条不带根参数的间接命令，
+// 不再让驱动根据所有驻留页的最坏情况预留数十万条命令。
+[numthreads(kDrawBins, 1, 1)]
+void CSMeshDispatch(uint bin : SV_GroupIndex) {
+    uint spans = min(drawCounts.Load(bin * 4u), limits.x);
+    drawCounts.Store4(meshDispatchOffset(bin), uint4(meshGrid(spans), spans));
+}
+
 void writeDraw(uint ch, uint slot, uint start, uint count, uint index, uint range) {
-    DrawIndexedArgs cmd;
-    if ((cameraBlockAndFlags.w & 16) != 0) {
-        // WO-P10C: 20-byte Mesh Shader Indirect Command {drawId, quadCount, gx, gy, gz}.
-        cmd.indexCountPerInstance = index;
-        cmd.instanceCount = count;
-        cmd.startIndexLocation = (count + 31u) >> 5u;
-        cmd.baseVertexLocation = 1;
-        cmd.startInstanceLocation = 1u;
-    } else {
-        cmd.indexCountPerInstance = count * 6u;
-        cmd.instanceCount = 1u;
-        cmd.startIndexLocation = 0u;
-        cmd.baseVertexLocation = 0;
-        cmd.startInstanceLocation = index;
-    }
     uint metaBase = (ch == 0u ? range : (ch + 4u)) * limits.x;
-    drawMeta[metaBase + index] = uint2(slot, start);
+    drawMeta[metaBase + index] = uint3(slot, start, count);
+    if ((cameraBlockAndFlags.w & 16) != 0) return;
+    DrawIndexedArgs cmd = {count * 6u, 1u, 0u, 0, index};
     if (ch == 0u) argsOpaque[index + range * limits.x] = cmd;
     else if (ch == 1u) argsCutout[index] = cmd;
     else if (ch == 2u) argsWater[index] = cmd;

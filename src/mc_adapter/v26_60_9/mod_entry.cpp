@@ -32,6 +32,7 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 #include "horizon/lod_core/mesher.hpp"
 #include "horizon/lod_engine/lod_engine.hpp"
 #include "horizon/lod_storage/tile_database.hpp"
+#include "lod_render_d3d12/src/geometry_path.hpp"
 #include "rd_bridge/live/d3d12_render_bridge.hpp"
 #include "rd_bridge/probe/d3d12_topology_probe.hpp"
 
@@ -876,7 +877,10 @@ bool HorizonMod::load() noexcept {
                     return ll::memory::unhook(target, detour, suspendThreads);
                 },
                 .detachWhenIdle = &detachWhenIdle,
-            }, settings, [mod](std::string_view message) { mod->getLogger().error("LLLayerRidge LOD bridge: {}", message); });
+            }, settings, [mod](std::string_view message) {
+                if (message.starts_with("Arke provider host state:")) mod->getLogger().info("LLLayerRidge LOD bridge: {}", message);
+                else mod->getLogger().error("LLLayerRidge LOD bridge: {}", message);
+            });
             applyLiveConfig(config_);
         }
         return true;
@@ -1187,6 +1191,11 @@ bool HorizonMod::enable() noexcept {
                     }
                     const auto stats = engine_->stats();
                     const auto epoch = liveEpoch_.load();
+                    auto const sample = render::v2::detail::completedGeometry.exchange({});
+                    if (sample.path != render::v2::detail::GeometryPath::None && sample.epoch == epoch) {
+                        logger.info("LLLayerRidge GPU 已完成绘制: path={} epoch={} fence={} drawnNodes={}",
+                                    render::v2::detail::pathName(sample.path), sample.epoch, sample.fence, sample.drawnNodes);
+                    }
                     const auto gen = generation_.pipelineProgress();
                     const bool currentGen = gen && epoch != 0 && gen->epoch == epoch;
                     const bool menuDetail = ui::settingsDiagnosticsVisible();

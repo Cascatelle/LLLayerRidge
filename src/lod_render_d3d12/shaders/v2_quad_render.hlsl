@@ -45,7 +45,7 @@ StructuredBuffer<GpuNodeRecord> nodes : register(t0);
 ByteAddressBuffer megaBuffer : register(t1);
 StructuredBuffer<GpuQuadStyle> styleTable : register(t2);
 StructuredBuffer<uint2> faceMeta : register(t3);
-StructuredBuffer<uint2> drawMeta : register(t4);
+StructuredBuffer<uint3> drawMeta : register(t4);
 Texture2DArray<float4> faceAtlasPages[32] : register(t5);
 Texture2D<float2> arkeJitter : register(t37);
 Texture2D<float> arkeOcclusion : register(t38);
@@ -132,7 +132,7 @@ struct QuadVertex {
 };
 
 QuadVertex buildQuadVertex(uint vertexId, uint drawId) {
-    uint2 meta = drawMeta[metaBaseOffset + drawId];
+    uint2 meta = drawMeta[metaBaseOffset + drawId].xy;
     uint nodeSlot = meta.x;
     uint firstQuad = meta.y;
     GpuNodeRecord node = nodes[nodeSlot];

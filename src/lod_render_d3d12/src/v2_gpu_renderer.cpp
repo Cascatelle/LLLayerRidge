@@ -1,6 +1,7 @@
 #include "horizon/lod_render_d3d12/v2_gpu_renderer.hpp"
 
 #include "composite_constants.hpp"
+#include "geometry_path.hpp"
 #include "history_projection.hpp"
 #include "v2_composite_hwdepth_ps.hpp"
 #include "v2_sun_opaque_ps.hpp"
@@ -33,8 +34,10 @@
 #include "v2_quad_shaderpack_water_ps.hpp"
 #include "v2_quad_translucent_ps.hpp"
 #include "v2_quad_vs.hpp"
+#include "v2_quad_as.hpp"
 #include "v2_quad_ms.hpp"
 #include "v2_quad_water_ps.hpp"
+#include "v2_mesh_dispatch_cs.hpp"
 #include "v2_select_cull_cs.hpp"
 #include "v2_select_phase1_cs.hpp"
 
@@ -89,6 +92,13 @@ constexpr UINT kMaxDescriptorsPerFrame = 384;
 constexpr UINT kTotalSrvHeapSize = kFrameRingCount * kMaxDescriptorsPerFrame;
 constexpr UINT kInitialIndirectPerChannel = 65536;
 constexpr UINT kMaxIndirectPerChannel = 262144;
+// 与 CSMeshDispatch 一致：8 个原始计数，后接每桶一条 DispatchMesh 和有效区间数。
+constexpr UINT kDrawBins = 8;
+constexpr UINT kDrawCountBytes = kDrawBins * sizeof(UINT);
+constexpr UINT kDispatchStride = sizeof(D3D12_DISPATCH_MESH_ARGUMENTS) + sizeof(UINT);
+constexpr UINT kDrawBufferBytes = kDrawCountBytes + kDrawBins * kDispatchStride;
+static_assert(kDispatchStride == 16 && kDrawBufferBytes == 160);
+static_assert(kMaxMegaBufferBytes / kQuadBytes <= 32ULL * (1ULL << 22)); // 每组 32 个四边形，DispatchMesh 总组数上限。
 constexpr UINT kMaxPageMissRequests = 512;
 constexpr UINT kFocusedPageMissRequests = 256;
 constexpr UINT kCenterPageMissRequests = 160;
@@ -334,8 +344,9 @@ static_assert(sizeof(GpuNodeRecord) == 80);
 struct GpuDrawMeta {
     std::uint32_t nodeSlot{};
     std::uint32_t firstQuad{};
+    std::uint32_t quadCount{};
 };
-static_assert(sizeof(GpuDrawMeta) == 8);
+static_assert(sizeof(GpuDrawMeta) == 12);
 static_assert(sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) == 20);
 
 struct GpuPageMissRequest {
@@ -446,7 +457,7 @@ constexpr std::uint32_t kMicroDetail = 128;
 constexpr std::uint32_t kShaderpackMaterialIds = 256;
 constexpr std::uint32_t kShaderpackDualLayers = 512;
 constexpr std::uint32_t kArkeJitter = 1024;
-constexpr UINT kDrawDescriptors = 5 + kAtlasPageCount + 2;
+constexpr UINT kDrawDescriptors = 5 + kAtlasPageCount + 3; // t37 抖动，t38 遮挡，t39 网格派发参数。
 
 struct FreeSpan {
     std::uint32_t offsetQuads{};
@@ -537,6 +548,7 @@ struct FrameReadbackSlot {
     std::array<double, 3> cameraPosition{};
     std::vector<NodeKey> clearedSlotKeys; // Populated only if clearNodes() runs while readbacks are in flight.
     bool hasPendingReadback{};
+    detail::GeometryPath geometryPath{};
     bool usedOpaqueHistory{};
     bool hasTimestamps{};
     bool traceSelectedKeys{}, retainCaptureStats{};
@@ -790,30 +802,29 @@ struct V2GpuRenderer::Impl {
             check(device->CreateCommandSignature(&csDesc, nullptr, IID_PPV_ARGS(commandSig.GetAddressOf())),
                   "CreateCommandSignature");
 
-            // WO-P10C: Optional SM 6.5 Mesh Shader Root Signature, 20-byte Indirect Command Signature & PSOs
-            // (active automatically on RTX 20/30/40/50+, RDNA2+, Arc; older GPUs/WARP keep DrawIndexed fallback).
+            // 一桶一条纯 DispatchMesh；AS 按实际区间读取元数据，不用驱动展开逐条根参数修改。
             D3D12_FEATURE_DATA_D3D12_OPTIONS7 opts7{};
+            D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_5};
             if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(device2.GetAddressOf()))) &&
+                SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
+                sm.HighestShaderModel >= D3D_SHADER_MODEL_6_5 &&
                 SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &opts7, sizeof(opts7))) &&
                 opts7.MeshShaderTier >= D3D12_MESH_SHADER_TIER_1) {
                 auto meshParams = params;
-                meshParams[0].Constants = {2, 0, 4}; // b2: channelIndex, metaBaseOffset, meshDrawId, meshQuadCount
+                meshParams[0].Constants = {2, 0, 3}; // b2: channelIndex, metaBaseOffset, meshBin
                 meshParams[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
                 meshDrawRoot = makeRootSig(device, {static_cast<UINT>(meshParams.size()), meshParams.data(),
                     static_cast<UINT>(samplers.size()), samplers.data(), D3D12_ROOT_SIGNATURE_FLAG_NONE});
 
-                std::array<D3D12_INDIRECT_ARGUMENT_DESC, 2> meshArgs{};
-                meshArgs[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
-                meshArgs[0].Constant = {0u, 2u, 2u}; // root param 0, dest offset 2, 2 uints (meshDrawId, meshQuadCount)
-                meshArgs[1].Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
-                D3D12_COMMAND_SIGNATURE_DESC meshCsDesc{};
-                meshCsDesc.ByteStride = sizeof(D3D12_DRAW_INDEXED_ARGUMENTS); // exact 20 bytes (8B const + 12B DispatchMesh)
-                meshCsDesc.NumArgumentDescs = static_cast<UINT>(meshArgs.size());
-                meshCsDesc.pArgumentDescs = meshArgs.data();
-                if (SUCCEEDED(device->CreateCommandSignature(&meshCsDesc, meshDrawRoot.Get(),
-                                                             IID_PPV_ARGS(meshCommandSig.GetAddressOf())))) {
-                    meshShadersAvailable = true;
-                }
+                D3D12_INDIRECT_ARGUMENT_DESC meshArg{};
+                meshArg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH;
+                D3D12_COMMAND_SIGNATURE_DESC meshCsDesc{sizeof(D3D12_DISPATCH_MESH_ARGUMENTS), 1, &meshArg, 0};
+                D3D12_COMPUTE_PIPELINE_STATE_DESC prep{};
+                prep.pRootSignature = selectRoot.Get();
+                prep.CS = {horizon_v2_mesh_dispatch_cs, sizeof(horizon_v2_mesh_dispatch_cs)};
+                meshShadersAvailable = SUCCEEDED(device->CreateCommandSignature(&meshCsDesc, nullptr,
+                    IID_PPV_ARGS(meshCommandSig.GetAddressOf()))) && SUCCEEDED(device->CreateComputePipelineState(
+                    &prep, IID_PPV_ARGS(meshDispatchPso.GetAddressOf())));
             }
 
             static constexpr D3D12_INPUT_ELEMENT_DESC kDrawIdInput{
@@ -1057,6 +1068,7 @@ struct V2GpuRenderer::Impl {
         if (!device2 || !meshDrawRoot) return {};
         struct MeshPsoStream {
             PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, ID3D12RootSignature*> rootSig;
+            PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_AS, D3D12_SHADER_BYTECODE> amplification;
             PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE> ms;
             PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE> ps;
             PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, D3D12_BLEND_DESC> blend;
@@ -1068,6 +1080,7 @@ struct V2GpuRenderer::Impl {
             PsoSubobject<D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC> sampleDesc;
         } stream{};
         stream.rootSig.value = meshDrawRoot.Get();
+        stream.amplification.value = {horizon_v2_quad_as, sizeof(horizon_v2_quad_as)};
         stream.ms.value = msBytes ? D3D12_SHADER_BYTECODE{msBytes, msSize}
                                   : D3D12_SHADER_BYTECODE{horizon_v2_quad_ms, sizeof(horizon_v2_quad_ms)};
         stream.ps.value = g.PS;
@@ -1388,10 +1401,10 @@ struct V2GpuRenderer::Impl {
             argStates[ch] = D3D12_RESOURCE_STATE_COMMON;
         }
         drawMetaBuffer = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
-                                    sizeof(GpuDrawMeta) * indirectCapacity * 8ULL,
+                                    sizeof(GpuDrawMeta) * indirectCapacity * kDrawBins,
                                     D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         drawMetaState = D3D12_RESOURCE_STATE_COMMON;
-        drawCountsBuffer = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT, 256,
+        drawCountsBuffer = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT, kDrawBufferBytes,
                                       D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
         drawCountsState = D3D12_RESOURCE_STATE_COMMON;
         pageRequestsBuffer = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
@@ -1524,7 +1537,7 @@ struct V2GpuRenderer::Impl {
             if (!replacements[ch]) return;
         }
         auto nextMeta = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT,
-                                   sizeof(GpuDrawMeta) * capacity * 8ULL,
+                                   sizeof(GpuDrawMeta) * capacity * kDrawBins,
                                    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, true);
         if (!nextMeta) return;
         for (auto& buffer : argBuffers) deferredResources.push_back({std::move(buffer), fence});
@@ -2916,7 +2929,7 @@ struct V2GpuRenderer::Impl {
             D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
             u.Format = DXGI_FORMAT_R32_TYPELESS;
             u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-            u.Buffer.NumElements = 8;
+            u.Buffer.NumElements = kDrawBufferBytes / sizeof(UINT);
             u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
             device->CreateUnorderedAccessView(drawCountsBuffer.Get(), nullptr, &u, staticViewHandle(4));
 
@@ -2944,7 +2957,7 @@ struct V2GpuRenderer::Impl {
             D3D12_UNORDERED_ACCESS_VIEW_DESC dmUav{};
             dmUav.Format = DXGI_FORMAT_UNKNOWN;
             dmUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-            dmUav.Buffer.NumElements = indirectCapacity * 8U;
+            dmUav.Buffer.NumElements = indirectCapacity * kDrawBins;
             dmUav.Buffer.StructureByteStride = sizeof(GpuDrawMeta);
             device->CreateUnorderedAccessView(drawMetaBuffer.Get(), nullptr, &dmUav, staticViewHandle(9));
 
@@ -2952,7 +2965,7 @@ struct V2GpuRenderer::Impl {
             dmSrv.Format = DXGI_FORMAT_UNKNOWN;
             dmSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
             dmSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            dmSrv.Buffer.NumElements = indirectCapacity * 8U;
+            dmSrv.Buffer.NumElements = indirectCapacity * kDrawBins;
             dmSrv.Buffer.StructureByteStride = sizeof(GpuDrawMeta);
             device->CreateShaderResourceView(drawMetaBuffer.Get(), &dmSrv, staticViewHandle(13));
             cachedIndirectCap = indirectCapacity;
@@ -3073,7 +3086,9 @@ struct V2GpuRenderer::Impl {
         const bool squareTerrainRadius = !attachments.shaderpackTarget && !attachments.arke.has_value() && options.compositeToHost &&
             attachments.rtvFormat != DXGI_FORMAT_UNKNOWN && view.terrainRadius > 0.0F;
         uploadNodeRecords(list, view, options, fence, squareTerrainRadius);
-        ensureDrawIdBuffer(list, fence);
+        const bool useMeshShaders = meshShadersAvailable && !options.debugDisableMeshShaders;
+        frameSlot.geometryPath = useMeshShaders ? detail::GeometryPath::MeshBatched : detail::GeometryPath::Indexed;
+        if (!useMeshShaders) ensureDrawIdBuffer(list, fence);
 
         if (megaBufferState != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
             const auto b = transition(megaBuffer.Get(), megaBufferState,
@@ -3325,7 +3340,7 @@ struct V2GpuRenderer::Impl {
                 hysteresisStates[nextHystIdx] = D3D12_RESOURCE_STATE_COPY_DEST;
             }
             if (!bars.empty()) list->ResourceBarrier(static_cast<UINT>(bars.size()), bars.data());
-            list->CopyBufferRegion(drawCountsBuffer.Get(), 0, zeroStatsUpload.Get(), 0, 8 * sizeof(UINT));
+            list->CopyBufferRegion(drawCountsBuffer.Get(), 0, zeroStatsUpload.Get(), 0, kDrawCountBytes);
             list->CopyBufferRegion(cullStatsBuffer.Get(), 0, zeroStatsUpload.Get(), 0, sizeof(GpuCullStats));
             if (clearNextHysteresis) {
                 const auto clearBytes = static_cast<std::uint64_t>(resident.size()) * sizeof(std::uint32_t);
@@ -3417,7 +3432,6 @@ struct V2GpuRenderer::Impl {
             syncResidentTree(list, fence);
         }
         const bool activeHierarchy = useHierarchy && rootSlotCount > 0;
-        const bool useMeshShaders = meshShadersAvailable && !options.debugDisableMeshShaders;
         const int baseCamFlags = (options.debugLegacyProjectedError ? 1 : 0) |
                                  (activeHierarchy ? 8 : 0) |
                                  (useMeshShaders ? 16 : 0);
@@ -3647,6 +3661,8 @@ struct V2GpuRenderer::Impl {
             list->ResourceBarrier(static_cast<UINT>(postFinal.size()), postFinal.data());
         };
 
+        const auto drawReadState = useMeshShaders ? D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT |
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
         const auto dispatchSelectPass = [&](D3D12_GPU_VIRTUAL_ADDRESS cbAddr, bool hiZBound, bool phase1 = false) {
             const UINT selSrvIdx = allocDesc(6);
             {
@@ -3722,6 +3738,15 @@ struct V2GpuRenderer::Impl {
                 const UINT count = static_cast<UINT>(resident.size()), groups = (count + 63u) / 64u;
                 list->Dispatch(groups, 1, 1);
             }
+            if (useMeshShaders) {
+                // 复用选择阶段的 b0/u4。两阶段 Hi-Z 的每次选择都需要重新生成派发参数。
+                D3D12_RESOURCE_BARRIER ready{};
+                ready.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                ready.UAV.pResource = drawCountsBuffer.Get();
+                list->ResourceBarrier(1, &ready);
+                list->SetPipelineState(meshDispatchPso.Get());
+                list->Dispatch(1, 1, 1);
+            }
         };
 
         if (!resident.empty()) {
@@ -3749,9 +3774,8 @@ struct V2GpuRenderer::Impl {
             bars.push_back(transition(drawMetaBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
             drawMetaState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            bars.push_back(transition(drawCountsBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                      D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT));
-            drawCountsState = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+            bars.push_back(transition(drawCountsBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, drawReadState));
+            drawCountsState = drawReadState;
             if (!twoPhaseHiZ) {
                 bars.push_back(transition(cullStatsBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                           D3D12_RESOURCE_STATE_COPY_SOURCE));
@@ -3888,30 +3912,42 @@ struct V2GpuRenderer::Impl {
                 occlusionSrv.Texture2D.MipLevels = 1;
                 device->CreateShaderResourceView(nullptr, &occlusionSrv, occlusionHandle);
             }
+            D3D12_SHADER_RESOURCE_VIEW_DESC dispatchSrv{};
+            dispatchSrv.Format = DXGI_FORMAT_R32_TYPELESS;
+            dispatchSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            dispatchSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            dispatchSrv.Buffer.NumElements = kDrawBufferBytes / sizeof(UINT);
+            dispatchSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+            device->CreateShaderResourceView(useMeshShaders ? drawCountsBuffer.Get() : nullptr, &dispatchSrv,
+                                             cpuHandle(drawSrvIdx + kDrawDescriptors - 1));
         }
 
         const bool rightHanded = view.rightHanded.value_or(mode != RenderMode::StandaloneViewer);
         const auto& psos = useMeshShaders ? (rightHanded ? meshChannelPsoRh : meshChannelPsoLh)
                                           : (rightHanded ? channelPsoRh : channelPsoLh);
         auto* activeDrawRoot = useMeshShaders ? meshDrawRoot.Get() : drawRoot.Get();
-        auto* activeCmdSig = useMeshShaders ? meshCommandSig.Get() : commandSig.Get();
 
         list->SetGraphicsRootSignature(activeDrawRoot);
         list->SetGraphicsRootConstantBufferView(1, frameSlot.cbUpload->GetGPUVirtualAddress() + sizeof(CullConstants));
         list->SetGraphicsRootDescriptorTable(2, gpuHandle(drawSrvIdx));
-        const auto drawChannel = [&](UINT ch) {
+        const auto drawRange = [&](UINT ch, UINT range) {
             if (maxChannelDraws[ch] == 0) return;
-            constexpr UINT ranges[]{0,2,3,4};
-            for (UINT bucket = 0; bucket < (ch == 0 ? 4u : 1u); ++bucket) {
-                const UINT range = ranges[bucket];
-                const UINT counter = range == 0 ? ch : range + 3;
-                const UINT metaBase = (ch == 0 ? range : (ch + 4u)) * indirectCapacity;
-                const std::array<UINT, 2> chMeta{ch, metaBase};
-                list->SetGraphicsRoot32BitConstants(0, 2, chMeta.data(), 0);
-                list->ExecuteIndirect(activeCmdSig, maxChannelDraws[ch], argBuffers[ch].Get(),
+            const UINT counter = range == 0 ? ch : range + 3;
+            const UINT metaBase = (ch == 0 ? range : (ch + 4u)) * indirectCapacity;
+            const std::array<UINT, 3> chMeta{ch, metaBase, counter};
+            list->SetGraphicsRoot32BitConstants(0, useMeshShaders ? 3 : 2, chMeta.data(), 0);
+            if (useMeshShaders) {
+                list->ExecuteIndirect(meshCommandSig.Get(), 1, drawCountsBuffer.Get(),
+                                      kDrawCountBytes + counter * kDispatchStride, nullptr, 0);
+            } else {
+                list->ExecuteIndirect(commandSig.Get(), maxChannelDraws[ch], argBuffers[ch].Get(),
                     UINT64(range) * sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) * indirectCapacity,
                     drawCountsBuffer.Get(), counter * sizeof(UINT));
             }
+        };
+        const auto drawChannel = [&](UINT ch) {
+            drawRange(ch, 0);
+            if (ch == 0) for (UINT range : {2u, 3u, 4u}) drawRange(ch, range);
         };
 
         // Direct half-res Hi-Z capture from lodDepth right after Opaque (no full-res D32 CopyResource!).
@@ -4005,7 +4041,7 @@ struct V2GpuRenderer::Impl {
                 bars.push_back(transition(drawCountsBuffer.Get(), drawCountsState, D3D12_RESOURCE_STATE_COPY_DEST));
                 drawCountsState = D3D12_RESOURCE_STATE_COPY_DEST;
                 list->ResourceBarrier(static_cast<UINT>(bars.size()), bars.data());
-                list->CopyBufferRegion(drawCountsBuffer.Get(), 0, zeroStatsUpload.Get(), 0, 8 * sizeof(UINT));
+                list->CopyBufferRegion(drawCountsBuffer.Get(), 0, zeroStatsUpload.Get(), 0, kDrawCountBytes);
 
                 bars.clear();
                 for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
@@ -4047,9 +4083,8 @@ struct V2GpuRenderer::Impl {
                 bars.push_back(transition(drawMetaBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
                 drawMetaState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                bars.push_back(transition(drawCountsBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                          D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT));
-                drawCountsState = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+                bars.push_back(transition(drawCountsBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, drawReadState));
+                drawCountsState = drawReadState;
                 bars.push_back(transition(cullStatsBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                           D3D12_RESOURCE_STATE_COPY_SOURCE));
                 cullStatsState = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -4095,10 +4130,7 @@ struct V2GpuRenderer::Impl {
                     drawChannel(0U);
                     if (maxChannelDraws[0] && cullCb.lodParams[3] > 0) {
                         list->SetPipelineState(getArkePso(2, rightHanded, useMeshShaders));
-                        const std::array<UINT, 2> edgeMeta{0u, indirectCapacity};
-                        list->SetGraphicsRoot32BitConstants(0, 2, edgeMeta.data(), 0);
-                        list->ExecuteIndirect(activeCmdSig, maxChannelDraws[0], argBuffers[0].Get(),
-                            sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) * indirectCapacity, drawCountsBuffer.Get(), 4 * sizeof(UINT));
+                        drawRange(0, 1);
                     }
                 };
                 drawArkeOpaque();
@@ -4124,10 +4156,7 @@ struct V2GpuRenderer::Impl {
                     drawChannel(0U);
                     if (maxChannelDraws[0] && cullCb.lodParams[3] > 0) {
                         list->SetPipelineState(getShaderpackPso(3, rightHanded, useMeshShaders));
-                        const std::array<UINT, 2> edgeMeta{0u, indirectCapacity};
-                        list->SetGraphicsRoot32BitConstants(0, 2, edgeMeta.data(), 0);
-                        list->ExecuteIndirect(activeCmdSig, maxChannelDraws[0], argBuffers[0].Get(),
-                            sizeof(D3D12_DRAW_INDEXED_ARGUMENTS) * indirectCapacity, drawCountsBuffer.Get(), 4 * sizeof(UINT));
+                        drawRange(0, 1);
                     }
                 };
                 drawPackOpaque();
@@ -4543,6 +4572,11 @@ struct V2GpuRenderer::Impl {
             if (slot.fence >= latestReadbackFence) {
                 latestReadbackFence = slot.fence;
                 lastStats = parsed;
+                if (slot.epoch == worldEpoch && slot.geometryPath != reportedPath &&
+                    std::ranges::any_of(parsed.indirectDraws, [](auto n) { return n != 0; })) {
+                    reportedPath = slot.geometryPath;
+                    detail::completedGeometry.store({slot.epoch, slot.fence, parsed.drawnNodes, reportedPath});
+                }
             }
 
             // Only emit page-miss requests matching the current live worldEpoch (drop stale epochs).
@@ -4672,6 +4706,7 @@ struct V2GpuRenderer::Impl {
 
     ComPtr<ID3D12RootSignature> hiZRoot, selectRoot, hierarchyRoot, drawRoot, meshDrawRoot, compositeRoot, sunShadowRoot;
     ComPtr<ID3D12CommandSignature> commandSig, meshCommandSig, dispatchCommandSig;
+    ComPtr<ID3D12PipelineState> meshDispatchPso;
     ComPtr<ID3D12PipelineState> hiZCopyPso, hiZCapturePso, hiZFilterPso, hiZReducePso, selectPso, selectPhase1Pso, hierarchyPrepPso, hierarchyStepPso, sunShadowPso;
     std::array<ComPtr<ID3D12PipelineState>, kChannelCount> channelPsoLh, channelPsoRh, meshChannelPsoLh, meshChannelPsoRh;
     std::array<ComPtr<ID3D12PipelineState>, 8> shaderpackPsos, meshShaderpackPsos; // [opaque/cutout/legacy water/edge or alpha][lh/rh]
@@ -4771,6 +4806,7 @@ struct V2GpuRenderer::Impl {
     std::int64_t worldEpoch{1};
     std::uint64_t latestSubmission{}, completed{}, latestReadbackFence{};
     GpuFrameStats lastStats{};
+    detail::GeometryPath reportedPath{};
     std::optional<GpuFrameStats> captureStats;
     std::vector<PageMissRequest> pendingRequests;
     bool traceCut{};
@@ -4804,6 +4840,7 @@ V2GpuRenderer::~V2GpuRenderer() = default;
 void V2GpuRenderer::setWorldEpoch(std::int64_t epoch) {
     if (impl_->worldEpoch != epoch) {
         impl_->worldEpoch = epoch;
+        impl_->reportedPath = detail::GeometryPath::None;
         impl_->timingIdentity = 0;
         impl_->previousExportRadius = 0;
         impl_->pendingRequests.clear();

@@ -55,7 +55,7 @@ Open the instance folder from LeviLauncher. Extract the release so `manifest.jso
 - When updating, install both the DLL and the new `resource_packs/3lr_pause/` from the release ZIP to refresh the pause menu.
 - **F9** toggles LOD visibility. Chunk collection continues in the background.
 - **F10** reloads `mods/LLLayerRidge/config/config.json`.
-- For GPU A/B testing, set `"debugDisableMeshShaders": true` in the config to force the non-mesh shader path (reload with F10 or restart), and `"lodHiZ": false` to disable Hi-Z. If D3D12 is lost, the LOD bridge logs the failed result and the `GetDeviceRemovedReason` value.
+- For GPU A/B testing, `"debugDisableMeshShaders": true` forces `DrawIndexed`; `false` allows batched mesh dispatch on supported devices. Reload with F10 or restart. Check the first completed terrain draw in the log for `path=MeshShader-Batched` or `path=DrawIndexed`. `"lodHiZ": false` disables Hi-Z independently. If D3D12 is lost, the LOD bridge logs the failed result and the `GetDeviceRemovedReason` value.
 - The LOD cache lives in `mods/LLLayerRidge/data/worlds/v2/`, separate from the Minecraft save.
 
 ### Optional Tessera bridge

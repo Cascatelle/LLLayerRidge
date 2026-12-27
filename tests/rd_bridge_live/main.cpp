@@ -9,6 +9,7 @@
 #include "rd_bridge/live/clear_depth_probe.hpp"
 #include "rd_bridge/live/metadata_budget.hpp"
 #include "rd_bridge/live/lod_projection.hpp"
+#include "lod_render_d3d12/src/geometry_path.hpp"
 #include "lod_render_d3d12/src/history_projection.hpp"
 #include "rd_bridge/live/voxy_camera_history.hpp"
 #include "rd_bridge/probe/hook_activity.hpp"
@@ -372,6 +373,12 @@ struct GpuHarness {
     explicit GpuHarness(UINT& nextAdapter) {
         ComPtr<ID3D12Debug> dbg;
         if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dbg)))) dbg->EnableDebugLayer();
+        if (GetEnvironmentVariableW(L"LLLAYER_MESH_INDIRECT", nullptr, 0) &&
+            GetEnvironmentVariableW(L"LLLAYER_MESH_GBV", nullptr, 0)) {
+            ComPtr<ID3D12Debug1> validation;
+            check(D3D12GetDebugInterface(IID_PPV_ARGS(&validation)), "GPU validation interface");
+            validation->SetEnableGPUBasedValidation(TRUE);
+        }
         ComPtr<IDXGIFactory4> factory;
         check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
         while (nextAdapter != UINT_MAX) {
@@ -566,6 +573,8 @@ std::vector<std::uint8_t> readbackRgba(GpuHarness& gpu, ID3D12Resource* tex, UIN
     rb->Unmap(0, &none);
     return out;
 }
+
+#include "mesh_indirect.hpp"
 
 void testGpuRhWindingAndOcclusion(UINT& nextAdapter) {
     GpuHarness gpu(nextAdapter);
@@ -1884,6 +1893,7 @@ void testV2B1B2B3() {
     // --- B2 & B3: Run on primary hardware GPU AND forced WARP software fallback ---
     for (UINT adapterIdx = 0; ;) {
     GpuHarness gpu(adapterIdx);
+    if (adapterIdx == 1) mesh_indirect::run(gpu);
     constexpr UINT W = 256, H = 256;
     {
         V2GpuRenderer renderer(gpu.device.Get(), RenderMode::StandaloneViewer, 4ULL * 1024ULL * 1024ULL);
@@ -4604,6 +4614,13 @@ void testPredictionOverlapPolicy() {
 int main() {
     try {
         testPredictionOverlapPolicy();
+        if (GetEnvironmentVariableW(L"LLLAYER_MESH_INDIRECT", nullptr, 0)) {
+            UINT adapter = 0;
+            GpuHarness gpu(adapter);
+            mesh_indirect::run(gpu);
+            gpu.checkDebugClean();
+            return 0;
+        }
         if (GetEnvironmentVariableW(L"LLLAYER_P2_HOOKS",nullptr,0)) {
             for (unsigned n : {4u, 8u}) recording_stress::run(n, 20000);
             return 0;

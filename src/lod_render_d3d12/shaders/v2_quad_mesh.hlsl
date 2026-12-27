@@ -1,3 +1,5 @@
+#include "mesh_dispatch.hlsli"
+
 struct GpuNodeRecord {
     int4 originBlockAndLod;
     uint4 boundsAndRanges;
@@ -19,8 +21,7 @@ struct GpuQuadStyle {
 cbuffer DrawChannelConstants : register(b2) {
     uint channelIndex;
     uint metaBaseOffset;
-    uint meshDrawId;
-    uint meshQuadCount;
+    uint meshBin;
 };
 
 cbuffer FrameConstants : register(b1) {
@@ -45,8 +46,30 @@ StructuredBuffer<GpuNodeRecord> nodes : register(t0);
 ByteAddressBuffer megaBuffer : register(t1);
 StructuredBuffer<GpuQuadStyle> styleTable : register(t2);
 StructuredBuffer<uint2> faceMeta : register(t3);
-StructuredBuffer<uint2> drawMeta : register(t4);
+StructuredBuffer<uint3> drawMeta : register(t4);
 Texture2D<float2> arkeJitter : register(t37);
+ByteAddressBuffer meshDispatches : register(t39);
+
+struct MeshSpan {
+    uint slot;
+    uint first;
+    uint count;
+};
+
+// 每个放大着色器组对应一个连续区间；组间保留绘制顺序。只在此处读取区间表。
+groupshared MeshSpan spanPayload;
+[numthreads(1, 1, 1)]
+void ASMain(uint3 gid : SV_GroupID) {
+    uint index = meshGroupIndex(gid);
+    uint spans = meshDispatches.Load(meshDispatchOffset(meshBin) + kSpanCountOffset);
+    uint3 span = 0u;
+    [branch] if (index < spans) span = drawMeta[metaBaseOffset + index];
+    spanPayload.slot = span.x;
+    spanPayload.first = span.y;
+    spanPayload.count = span.z;
+    uint3 grid = meshGrid((span.z + kQuadsPerGroup - 1u) / kQuadsPerGroup);
+    DispatchMesh(grid.x, grid.y, grid.z, spanPayload);
+}
 
 struct VSOutput {
     float4 position : SV_Position;
@@ -161,12 +184,8 @@ ArkeVertex arkeVertexFromVS(VSOutput v) {
 // WO-P10C: SM 6.5 Mesh Shader (32 quads = 128 verts, 64 tris per threadgroup).
 // Each thread unpacks 1 CompactQuad & 1 GpuQuadStyle ONCE (4x fewer memory loads & ALU than VS)
 // and emits all 4 vertices + 2 triangles directly to the rasterizer without an Index Buffer or IA!
-void buildQuadOutputs(uint gtid, uint3 gid, out VSOutput outVerts[4]) {
-    uint groupBase = gid.x * 32u;
-    uint2 meta = drawMeta[metaBaseOffset + meshDrawId];
-    uint nodeSlot = meta.x;
-    uint firstQuad = meta.y;
-    GpuNodeRecord node = nodes[nodeSlot];
+void buildQuadOutputs(MeshSpan span, uint localQuad, out VSOutput outVerts[4]) {
+    GpuNodeRecord node = nodes[span.slot];
     uint nodeLod = uint(node.originBlockAndLod.w);
     float scale = float(1u << nodeLod);
     float3 originRel = float3(node.originBlockAndLod.xyz - cameraBlock.xyz) - cameraFrac.xyz;
@@ -174,7 +193,7 @@ void buildQuadOutputs(uint gtid, uint3 gid, out VSOutput outVerts[4]) {
                     channelIndex == 1u ? node.channelOffsets.y :
                     channelIndex == 2u ? node.channelOffsets.z :
                                          node.channelOffsets.w;
-    uint quadIdx = baseQuad + firstQuad + groupBase + gtid;
+    uint quadIdx = baseQuad + span.first + localQuad;
     uint2 packed = megaBuffer.Load2(quadIdx * 8u);
     uint lo = packed.x;
     uint hi = packed.y;
@@ -317,48 +336,48 @@ void buildQuadOutputs(uint gtid, uint3 gid, out VSOutput outVerts[4]) {
     }
 }
 
-[numthreads(32, 1, 1)]
+[numthreads(kQuadsPerGroup, 1, 1)]
 [outputtopology("triangle")]
-void MSMain(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
+void MSMain(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, in payload MeshSpan span,
             out vertices VSOutput verts[128], out indices uint3 tris[64]) {
-    uint groupBase = gid.x * 32u;
-    uint quadsInGroup = (groupBase < meshQuadCount) ? min(32u, meshQuadCount - groupBase) : 0u;
+    uint groupBase = meshGroupIndex(gid) * kQuadsPerGroup;
+    uint quadsInGroup = meshGroupSize(span.count, groupBase);
     SetMeshOutputCounts(quadsInGroup * 4u, quadsInGroup * 2u);
     if (gtid >= quadsInGroup) return;
     VSOutput quadVerts[4];
-    buildQuadOutputs(gtid, gid, quadVerts);
+    buildQuadOutputs(span, groupBase + gtid, quadVerts);
     uint vBase = gtid * 4u;
     [unroll] for (uint c = 0u; c < 4u; ++c) verts[vBase + c] = quadVerts[c];
     tris[gtid * 2u + 0u] = uint3(vBase + 0u, vBase + 1u, vBase + 2u);
     tris[gtid * 2u + 1u] = uint3(vBase + 2u, vBase + 1u, vBase + 3u);
 }
 
-[numthreads(32, 1, 1)]
+[numthreads(kQuadsPerGroup, 1, 1)]
 [outputtopology("triangle")]
-void MSMainArke(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
+void MSMainArke(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, in payload MeshSpan span,
                 out vertices ArkeVertex verts[128], out indices uint3 tris[64]) {
-    uint groupBase = gid.x * 32u;
-    uint quadsInGroup = (groupBase < meshQuadCount) ? min(32u, meshQuadCount - groupBase) : 0u;
+    uint groupBase = meshGroupIndex(gid) * kQuadsPerGroup;
+    uint quadsInGroup = meshGroupSize(span.count, groupBase);
     SetMeshOutputCounts(quadsInGroup * 4u, quadsInGroup * 2u);
     if (gtid >= quadsInGroup) return;
     VSOutput quadVerts[4];
-    buildQuadOutputs(gtid, gid, quadVerts);
+    buildQuadOutputs(span, groupBase + gtid, quadVerts);
     uint vBase = gtid * 4u;
     [unroll] for (uint c = 0u; c < 4u; ++c) verts[vBase + c] = arkeVertexFromVS(quadVerts[c]);
     tris[gtid * 2u + 0u] = uint3(vBase + 0u, vBase + 1u, vBase + 2u);
     tris[gtid * 2u + 1u] = uint3(vBase + 2u, vBase + 1u, vBase + 3u);
 }
 
-[numthreads(32, 1, 1)]
+[numthreads(kQuadsPerGroup, 1, 1)]
 [outputtopology("triangle")]
-void MSMainArkeRadial(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID,
+void MSMainArkeRadial(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, in payload MeshSpan span,
                       out vertices ArkeRadialVertex verts[128], out indices uint3 tris[64]) {
-    uint groupBase = gid.x * 32u;
-    uint quadsInGroup = (groupBase < meshQuadCount) ? min(32u, meshQuadCount - groupBase) : 0u;
+    uint groupBase = meshGroupIndex(gid) * kQuadsPerGroup;
+    uint quadsInGroup = meshGroupSize(span.count, groupBase);
     SetMeshOutputCounts(quadsInGroup * 4u, quadsInGroup * 2u);
     if (gtid >= quadsInGroup) return;
     VSOutput quadVerts[4];
-    buildQuadOutputs(gtid, gid, quadVerts);
+    buildQuadOutputs(span, groupBase + gtid, quadVerts);
     uint vBase = gtid * 4u;
     [unroll] for (uint c = 0u; c < 4u; ++c) {
         ArkeVertex v = arkeVertexFromVS(quadVerts[c]);
