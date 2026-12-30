@@ -118,6 +118,7 @@ struct GpuFrame {
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;
     std::uint64_t fence{};
+    std::array<ComPtr<ID3D12Resource>, 3> spliceTextures;
 };
 
 struct GpuContext {
@@ -197,20 +198,36 @@ struct GpuContext {
         }
     }
 
+    void retireSpliceTextures(std::uint64_t completed) {
+        for (auto& frame : frames)
+            if (frame.fence <= completed) frame.spliceTextures = {};
+    }
+
     bool drain(bool allowWait = true) {
-        if (!lastExecuted || fence->GetCompletedValue() >= lastExecuted) return true;
+        if (!lastExecuted || fence->GetCompletedValue() >= lastExecuted) {
+            retireSpliceTextures(lastExecuted);
+            return true;
+        }
         if (lastSignalled < lastExecuted) {
             if (FAILED(queue->Signal(fence.Get(), lastExecuted))) return FAILED(device->GetDeviceRemovedReason());
             lastSignalled = lastExecuted;
         }
-        return allowWait ? wait(lastExecuted) : fence->GetCompletedValue() >= lastExecuted;
+        const bool done = allowWait ? wait(lastExecuted) : fence->GetCompletedValue() >= lastExecuted;
+        if (done) retireSpliceTextures(lastExecuted);
+        return done;
     }
+};
+
+struct alignas(64) DrawBatchEpoch {
+    std::atomic_uint32_t value{};
 };
 
 struct DrawFastCache {
     const void* list{};
+    // Keep only the epoch alive after a Recording is evicted or the bridge stops.
+    std::shared_ptr<DrawBatchEpoch> batch;
     std::uint64_t generation{};
-    UINT count{};
+    std::uint32_t epoch{};
 };
 
 enum class Timing { RecordBefore, RecordAfter, Before, After, HotBefore, HotAfter, HotVoidAfter, Factory, Execute, Present, Resize, State, StateAfter, ResultAfter };
@@ -331,8 +348,9 @@ struct D3d12RenderBridge::Impl {
                     if (!tracking.load(std::memory_order_relaxed) || depth) return origin(self,args...);
                     if constexpr (std::is_same_v<decltype(Method), decltype(&ID3D12GraphicsCommandList::DrawInstanced)> ||
                                   std::is_same_v<decltype(Method), decltype(&ID3D12GraphicsCommandList::DrawIndexedInstanced)>) {
-                        if (tlsDraw.list == self && tlsDraw.count >= 4U &&
-                            tlsDraw.generation == drawCacheGen.load(std::memory_order_relaxed)) {
+                        if (tlsDraw.list == self && tlsDraw.batch &&
+                            tlsDraw.generation == drawCacheGen.load(std::memory_order_relaxed) &&
+                            tlsDraw.epoch == tlsDraw.batch->value.load(std::memory_order_relaxed)) {
                             return origin(self, args...);
                         }
                     }
@@ -461,6 +479,26 @@ struct D3d12RenderBridge::Impl {
         bool closed{};
         bool submitted{};
         std::uint64_t lastUse{};
+        std::shared_ptr<DrawBatchEpoch> batchEpoch;
+
+        void invalidateDrawBatch() noexcept {
+            if (batchEpoch) batchEpoch->value.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        void releaseAttachments() noexcept {
+            timing = {};
+            translucent.reset();
+            shaderpack.reset();
+            shaderpackCamera.reset();
+            summary.shaderpackTranslucent.reset();
+            summary.shaderpackInput.reset();
+            summary.resolvedHdrWidth = summary.resolvedHdrHeight = 0;
+            summary.passes.clear();
+            summary.endStates.clear();
+            summary.suspendsRenderPass = summary.resumesRenderPass = false;
+            bindings = {};
+            consumesInput = consumesTranslucent = batchOpen = false;
+        }
     };
     struct Swap {
         IDXGISwapChain3* chain3{}; // Non-owning alias, valid during calls on this swap.
@@ -703,7 +741,10 @@ struct D3d12RenderBridge::Impl {
         if (list7 && list7.Get() != list.Get()) listAliases[list7.Get()] = list.Get();
 #endif
         listAliases.erase(list.Get());
-        recordings.erase(list.Get());
+        if (const auto old = recordings.find(list.Get()); old != recordings.end()) {
+            old->second.invalidateDrawBatch();
+            recordings.erase(old);
+        }
         auto& record = recording(list.Get());
         const auto found = descriptorSteps.find(device);
         record.rtvStep = found != descriptorSteps.end() ? found->second[0] :
@@ -735,7 +776,7 @@ struct D3d12RenderBridge::Impl {
         // Host graphics state shadow, used only while the Arke provider is active.
         // These hooks must stay lightweight: their only work is a thread-local
         // copy of the last state setter call when Arke is connected.
-        using RootKind = arke_state::RootParameter::Kind;
+        using RootKind = arke_state::RootKind;
         hook<&List::Close, &arke_state::closeList, Timing::StateAfter>(
             "ArkeStateClose", list.Get(), 9);
         hook<&List::ClearState, &arke_state::resetForNewList, Timing::State>(
@@ -975,13 +1016,23 @@ struct D3d12RenderBridge::Impl {
         const auto key = listKey(list);
         auto found = recordings.find(key);
         if (found == recordings.end()) {
-            if (!makeMetadataRoom(recordings,4096,[](const Recording& rec) {
-                return rec.submitted || !rec.summary.complete;
-            }, [&](const void* victim) {
-                std::erase_if(listAliases,[&](const auto& alias){ return alias.second == victim; });
-            })) {
-                untrackedList = {};
-                return untrackedList;
+            constexpr std::size_t limit = 4096;
+            if (recordings.size() >= limit) {
+                std::array<const void*, limit / 8> victims;
+                std::size_t count{};
+                if (!makeMetadataRoom(recordings, limit, [](const Recording& rec) {
+                    return rec.submitted || !rec.summary.complete;
+                }, [&](const void* victim) { victims[count++] = victim; })) {
+                    untrackedList = {};
+                    return untrackedList;
+                }
+                const auto evicted = std::span{victims}.first(count);
+                const auto order = std::less<const void*>{};
+                std::ranges::sort(evicted, order);
+                std::erase_if(listAliases, [&](const auto& alias) {
+                    return std::ranges::binary_search(evicted, alias.second, order);
+                });
+                drawCacheGen.fetch_add(1, std::memory_order_relaxed);
             }
             found = recordings.try_emplace(key).first;
         }
@@ -990,25 +1041,12 @@ struct D3d12RenderBridge::Impl {
     }
 
     void reset(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator*, ID3D12PipelineState*) {
-        tlsDraw.list = nullptr;
-        drawCacheGen.fetch_add(1, std::memory_order_relaxed);
         auto& record = recording(list);
         if (&record == &untrackedList) return;
-        record.timing = {};
-        record.consumesTranslucent = false;
-        record.translucent.reset();
-        record.summary.shaderpackTranslucent.reset();
-        record.consumesInput = false;
-        record.shaderpack.reset();
-        record.summary.shaderpackInput.reset();
-        record.summary.resolvedHdrWidth = record.summary.resolvedHdrHeight = 0;
-        record.summary.passes.clear();
-        record.summary.endStates.clear();
+        record.invalidateDrawBatch();
+        record.releaseAttachments();
         record.summary.complete = true;
-        record.summary.suspendsRenderPass = record.summary.resumesRenderPass = false;
-        record.shaderpackCamera.reset();
-        record.bindings = {};
-        record.batchOpen = record.closed = record.submitted = false;
+        record.closed = record.submitted = false;
         if (arkeDriving.load(std::memory_order_relaxed)) record.summary.complete = false;
     }
 
@@ -1053,9 +1091,8 @@ struct D3d12RenderBridge::Impl {
 
     void bind(ID3D12GraphicsCommandList* list, UINT count, const D3D12_CPU_DESCRIPTOR_HANDLE* handles,
               BOOL contiguous, const D3D12_CPU_DESCRIPTOR_HANDLE* depth) {
-        tlsDraw.list = nullptr;
-        drawCacheGen.fetch_add(1, std::memory_order_relaxed);
         auto& record = recording(list);
+        record.invalidateDrawBatch();
         record.batchOpen = false;
         auto& pass = record.bindings;
         const UINT newCount = std::min<UINT>(count, static_cast<UINT>(pass.colors.size()));
@@ -1078,11 +1115,10 @@ struct D3d12RenderBridge::Impl {
     void clearDepth(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE handle, D3D12_CLEAR_FLAGS flags,
                     float depth, UINT8, UINT rects, const D3D12_RECT*) {
         if (!(flags & D3D12_CLEAR_FLAG_DEPTH) || rects != 0) return;
-        tlsDraw.list = nullptr;
-        drawCacheGen.fetch_add(1, std::memory_order_relaxed);
         const auto target = attachment(dsvs, handle);
         if (!target.resource) return;
         auto& record = recording(list);
+        record.invalidateDrawBatch();
         PassSummary event;
         event.depth = target;
         event.hasDepthBinding = true;
@@ -1091,11 +1127,18 @@ struct D3d12RenderBridge::Impl {
         record.batchOpen = false;
     }
 
+    void cacheDrawBatch(ID3D12GraphicsCommandList* list, Recording& record) {
+        if (&record == &untrackedList) return;
+        if (!record.batchEpoch) record.batchEpoch = std::make_shared<DrawBatchEpoch>();
+        tlsDraw = {list, record.batchEpoch, drawCacheGen.load(std::memory_order_relaxed),
+                   record.batchEpoch->value.load(std::memory_order_relaxed)};
+    }
+
     void draw(ID3D12GraphicsCommandList* list, UINT count, UINT instances, UINT, UINT) {
         if (!count || !instances) return;
         auto& record = recording(list);
         if (!record.summary.complete) {
-            tlsDraw = {list, drawCacheGen.load(std::memory_order_relaxed), 4U};
+            cacheDrawBatch(list, record);
             return;
         }
         if (!record.bindings.colorCount && !record.bindings.hasDepthBinding) return;
@@ -1107,14 +1150,14 @@ struct D3d12RenderBridge::Impl {
             }
             append(record, record.bindings);
             if (!record.summary.complete) {
-                tlsDraw = {list, drawCacheGen.load(std::memory_order_relaxed), 4U};
+                cacheDrawBatch(list, record);
                 return;
             }
             record.batchOpen = true;
         }
         auto& draws = record.summary.passes.back().draws;
         if (draws != UINT_MAX) ++draws;
-        if (draws >= 4U) tlsDraw = {list, drawCacheGen.load(std::memory_order_relaxed), 4U};
+        if (draws >= 4U) cacheDrawBatch(list, record);
     }
 
     void drawIndexed(ID3D12GraphicsCommandList* list, UINT count, UINT instances, UINT, INT, UINT) {
@@ -1149,13 +1192,18 @@ struct D3d12RenderBridge::Impl {
         heap.Type = D3D12_HEAP_TYPE_DEFAULT;
         D3D12_CLEAR_VALUE clear{};
         clear.Format = single.Format;
-        // A host may return to a previous texture while its older command lists are in flight.
-        UINT size = sizeof(ID3D12Resource*);
-        if (FAILED(spec.targetResource->GetPrivateData(storage, &size, input->texture.GetAddressOf()))) {
-            if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &single,
-                    D3D12_RESOURCE_STATE_RENDER_TARGET, &clear, IID_PPV_ARGS(&input->texture)))) return {};
-            // Retain the copy source for the same GPU lifetime as Arke's destination.
-            if (FAILED(spec.targetResource->SetPrivateDataInterface(storage, input->texture.Get()))) return {};
+        {
+            // Serialize the initial private-data binding so two recorders cannot
+            // publish different copy sources for the same host texture.
+            static std::mutex storageMutex;
+            std::lock_guard storageLock(storageMutex);
+            UINT size = sizeof(ID3D12Resource*);
+            if (FAILED(spec.targetResource->GetPrivateData(storage, &size, input->texture.GetAddressOf()))) {
+                if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &single,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET, &clear, IID_PPV_ARGS(&input->texture)))) return {};
+                // Retain the copy source for the same GPU lifetime as Arke's destination.
+                if (FAILED(spec.targetResource->SetPrivateDataInterface(storage, input->texture.Get()))) return {};
+            }
         }
         input->rtv = makeHeap(device.Get(), D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1);
         device->CreateRenderTargetView(input->texture.Get(), nullptr, input->rtv->GetCPUDescriptorHandleForHeapStart());
@@ -1339,7 +1387,9 @@ struct D3d12RenderBridge::Impl {
         // layout of any texture touched by an enhanced texture barrier.
         for (UINT i = 0; i < count; ++i) {
             if (groups[i].Type == D3D12_BARRIER_TYPE_TEXTURE && groups[i].NumBarriers) {
-                recording(list).summary.complete = false;
+                auto& record = recording(list);
+                record.invalidateDrawBatch();
+                record.summary.complete = false;
                 return;
             }
         }
@@ -1370,9 +1420,8 @@ struct D3d12RenderBridge::Impl {
     }
 
     void endPass(ID3D12GraphicsCommandList4* list) {
-        tlsDraw.list = nullptr;
-        drawCacheGen.fetch_add(1, std::memory_order_relaxed);
         auto& record = recording(list);
+        record.invalidateDrawBatch();
         clearPassBindings(record.bindings, 0);
         record.batchOpen = false;
     }
@@ -1710,6 +1759,7 @@ struct D3d12RenderBridge::Impl {
         }
         auto& slot = ctx.frames[ctx.nextFrame % kFrameSlots];
         if (slot.fence > completed) return;
+        ctx.retireSpliceTextures(completed);
         const auto nextFenceValue = ctx.lastExecuted + 1;
         auto& v2 = ctx.ensureV2Renderer(RenderMode::ArkeShaderpack);
         auto v2Opts = state->v2Queue.consumeToRenderer(list, v2, cam.worldEpoch, completed, nextFenceValue,
@@ -1790,6 +1840,38 @@ struct D3d12RenderBridge::Impl {
         ++state->spliceCount;
     }
 
+    Recording* markSubmitted(ID3D12CommandList* list) noexcept {
+        const auto it = recordings.find(listKey(list));
+        if (it == recordings.end()) return nullptr;
+        auto& record = it->second;
+        record.submitted = true;
+        record.lastUse = ++metadataUse;
+        record.invalidateDrawBatch();
+        return &record;
+    }
+
+    static void releaseSubmitted(UINT count, ID3D12CommandList* const* lists) noexcept {
+        std::unique_lock lock(gate);
+        if (!observer) return;
+        for (UINT i = 0; i < count; ++i) {
+            const auto it = observer->recordings.find(observer->listKey(lists[i]));
+            // A Reset after native submission belongs to the next recording.
+            if (it == observer->recordings.end() || !it->second.submitted) continue;
+            it->second.releaseAttachments();
+            it->second.summary.complete = false;
+        }
+    }
+
+    template <class Fn>
+    static void executeUnplanned(Fn origin, ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) {
+        {
+            std::unique_lock lock(gate);
+            if (observer) for (UINT i = 0; i < count; ++i) observer->markSubmitted(lists[i]);
+        }
+        origin(queue, count, lists);
+        releaseSubmitted(count, lists);
+    }
+
     template <class Fn>
     static void executeArke(Fn origin, ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) {
         std::unique_lock submitLock(submissionGate);
@@ -1802,14 +1884,12 @@ struct D3d12RenderBridge::Impl {
             for (UINT i = 0; i < count; ++i) {
                 if (!lists[i]) continue;
                 const auto key = state->listKey(lists[i]);
-                if (auto list = state->recordings.find(key); list != state->recordings.end()) {
-                    list->second.submitted = true;
-                    list->second.lastUse = ++state->metadataUse;
-                }
+                state->markSubmitted(lists[i]);
                 submitsPending = submitsPending || (ours && key == pending);
             }
         }
         origin(queue, count, lists);
+        releaseSubmitted(count, lists);
         if (submitsPending) {
             InternalScope scope;
             if (SUCCEEDED(queue->Signal(state->gpu->fence.Get(), state->arkePendingFence)))
@@ -1824,12 +1904,12 @@ struct D3d12RenderBridge::Impl {
             origin(queue, count, lists);
             return;
         }
+        DepthScope depth(executeDepth);
         if (const auto* swapQueue = mainSwapQueue.load(std::memory_order_acquire);
             swapQueue && queue != swapQueue) {
-            origin(queue, count, lists);
+            executeUnplanned(origin, queue, count, lists);
             return;
         }
-        DepthScope depth(executeDepth);
         const bool consuming = arkeConsumes();
         arkeDriving.store(consuming, std::memory_order_relaxed);
         if (consuming) {
@@ -1838,9 +1918,13 @@ struct D3d12RenderBridge::Impl {
         }
         std::unique_lock submitLock(submissionGate, std::try_to_lock);
         if (!submitLock) {
-            origin(queue, count, lists);
+            executeUnplanned(origin, queue, count, lists);
             return;
         }
+        const auto submit = [&](UINT submittedCount, ID3D12CommandList* const* submittedLists) {
+            origin(queue, submittedCount, submittedLists);
+            releaseSubmitted(count, lists);
+        };
 
         std::optional<SplicePlan> plan;
         std::shared_ptr<ShaderpackInput> packInput, packTranslucent;
@@ -1896,27 +1980,22 @@ struct D3d12RenderBridge::Impl {
                 }
             }
             if (!state || !state->active || state->failed || !state->mainSwap) {
+                if (state) for (UINT i = 0; i < count; ++i) state->markSubmitted(lists[i]);
                 lock.unlock();
-                origin(queue, count, lists);
+                submit(count, lists);
                 return;
             }
             auto& summaries = state->submissionSummaries;
             summaries.clear();
             summaries.reserve(count);
-            for (UINT i=0; i<count; ++i) {
-                if (auto list = state->recordings.find(state->listKey(lists[i])); list != state->recordings.end()) {
-                    list->second.submitted = true;
-                    list->second.lastUse = ++state->metadataUse;
-                    summaries.push_back(&list->second.summary);
-                } else {
-                    summaries.push_back(nullptr);
-                }
+            for (UINT i = 0; i < count; ++i) {
+                const auto* record = state->markSubmitted(lists[i]);
+                summaries.push_back(record ? &record->summary : nullptr);
             }
-            drawCacheGen.fetch_add(1, std::memory_order_relaxed);
             const auto swapIt = state->swaps.find(state->mainSwap);
             if (swapIt == state->swaps.end() || swapIt->second.queue != queue) {
                 lock.unlock();
-                origin(queue, count, lists);
+                submit(count, lists);
                 return;
             }
             present = state->mainPresentCount;
@@ -1933,7 +2012,7 @@ struct D3d12RenderBridge::Impl {
                 !std::isfinite(projection[5]) || std::abs(projection[5]) < 1e-6F ||
                 !std::ranges::all_of(cam.invProj,[](float v){ return std::isfinite(v); })) {
                 lock.unlock();
-                origin(queue, count, lists);
+                submit(count, lists);
                 return;
             }
 
@@ -2008,7 +2087,7 @@ struct D3d12RenderBridge::Impl {
                 }
                 if (!pairedCamera && plan->mode != RenderMode::ArkeShaderpack) {
                     lock.unlock();
-                    origin(queue, count, lists);
+                    submit(count, lists);
                     return;
                 }
                 if (pairedCamera) {
@@ -2037,7 +2116,7 @@ struct D3d12RenderBridge::Impl {
             }
             if (!plan || (!hasGeometry && !packInput)) {
                 lock.unlock();
-                origin(queue, count, lists);
+                submit(count, lists);
                 return;
             }
             cfg = state->settings;
@@ -2049,14 +2128,14 @@ struct D3d12RenderBridge::Impl {
         }
 
         if (!shouldSplice || !plan) {
-            origin(queue, count, lists);
+            submit(count, lists);
             return;
         }
 
             InternalScope scope;
             auto* state = observer;
             auto& patched = state->patchedLists;
-            if (count == UINT_MAX) { origin(queue, count, lists); return; }
+            if (count == UINT_MAX) { submit(count, lists); return; }
             // 先完成可能分配内存的步骤，不把未提交的命令写入 fence 账本。
             patched.resize(static_cast<std::size_t>(count) + 1);
             const auto split = std::min<std::size_t>(plan->insertBeforeIndex, count);
@@ -2065,9 +2144,9 @@ struct D3d12RenderBridge::Impl {
             if (!state->gpu || state->gpu->queue.Get() != queue) {
                 ComPtr<ID3D12Device> device;
                 if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || FAILED(device->GetDeviceRemovedReason())) {
-                    origin(queue,count,lists); return;
+                    submit(count, lists); return;
                 }
-                if (state->gpu && !state->gpu->drain(false)) { origin(queue,count,lists); return; }
+                if (state->gpu && !state->gpu->drain(false)) { submit(count, lists); return; }
                 auto replacement = std::make_unique<GpuContext>();
                 replacement->initialize(queue);
                 replacement->tileGeneration = curTileGen;
@@ -2081,7 +2160,7 @@ struct D3d12RenderBridge::Impl {
             if (ctx.lastSignalled < ctx.lastExecuted) {
                 if (FAILED(queue->Signal(ctx.fence.Get(),ctx.lastExecuted))) {
                     check(ctx.device->GetDeviceRemovedReason(),"Device removed while signalling LOD fence");
-                    origin(queue,count,lists); return;
+                    submit(count, lists); return;
                 }
                 ctx.lastSignalled = ctx.lastExecuted;
             }
@@ -2092,9 +2171,10 @@ struct D3d12RenderBridge::Impl {
             }
             // 不在宿主提交线程等待 GPU。Marker 消费端会拒绝无新生产者的数据。
             if (slot.fence > completed) {
-                origin(queue, count, lists);
+                submit(count, lists);
                 return;
             }
+            ctx.retireSpliceTextures(completed);
             if (ctx.clearDepthSample && ctx.clearDepthFence <= completed) {
                 try {
                     if (ctx.clearDepthEpoch == cam.worldEpoch) {
@@ -2465,7 +2545,14 @@ struct D3d12RenderBridge::Impl {
         if (recordedSlot) {
             auto& patched = observer->patchedLists;
             auto& ctx = *observer->gpu;
-            origin(queue, static_cast<UINT>(patched.size()), patched.data());
+            // The host texture owns the marker's copy source via private data.
+            // Keep additional references for our splice, including its timing read.
+            recordedSlot->spliceTextures = {
+                packInput ? packInput->texture : nullptr,
+                packTranslucent ? packTranslucent->texture : nullptr,
+                packTiming
+            };
+            submit(static_cast<UINT>(patched.size()), patched.data());
             recordedSlot->fence = nextFenceValue;
             ++ctx.nextFrame;
             ctx.lastExecuted = nextFenceValue;
@@ -2479,7 +2566,7 @@ struct D3d12RenderBridge::Impl {
                 }
             }
         } else {
-            origin(queue, count, lists);
+            submit(count, lists);
         }
     }
 
@@ -2650,6 +2737,7 @@ void D3d12RenderBridge::disconnectArke() noexcept {
     auto& state = *impl_;
     std::lock_guard lock(state.arkeMutex);
     Impl::arkeStateTracking.store(false, std::memory_order_release);
+    arke_state::clearOpenLists();
     if (!state.arkeApi.unregisterProvider) return;
     Impl::arkeStatus.store(nullptr, std::memory_order_release);
     state.arkeApi.unregisterProvider(&state);
@@ -2672,6 +2760,7 @@ bool D3d12RenderBridge::stop() noexcept {
         std::lock_guard lock(Impl::gate);
         if (Impl::observer == &state) {
             Impl::tracking.store(false, std::memory_order_release);
+            Impl::drawCacheGen.fetch_add(1, std::memory_order_relaxed);
             state.active = false;
             Impl::observer = nullptr;
         }

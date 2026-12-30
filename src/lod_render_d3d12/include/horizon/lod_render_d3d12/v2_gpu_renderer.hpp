@@ -44,7 +44,7 @@ public:
     void setTextureAtlas(std::shared_ptr<const lod::FaceTextureAtlas> atlas);
 
     // Optional DXGI budget override (in bytes) for simulating low/high VRAM pressure.
-    void setSimulatedBudgetBytes(std::optional<std::uint64_t> bytes);
+    void setSimulatedBudgetBytes(std::optional<std::uint64_t> bytes, std::optional<std::uint64_t> localUsage = {});
     // Query DXGI local video memory info (or simulated override) and update pressure feedback.
     BudgetFeedback refreshBudget(ID3D12CommandQueue* queue = nullptr);
     BudgetFeedback refreshBudget(ID3D12CommandQueue* queue, VramBudgetMode mode);

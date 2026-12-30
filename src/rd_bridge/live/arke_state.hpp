@@ -4,26 +4,34 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
-#include <new>
+#include <mutex>
 #include <optional>
+#include <shared_mutex>
+#include <unordered_map>
 
 namespace horizon::rd::live::arke_state {
 
-// State setters run on the host's recording threads. A bounded thread-local
-// table separates interleaved lists without taking the bridge metadata lock.
-struct RootParameter {
-    enum class Kind : std::uint8_t { None, ConstantBuffer, ShaderResource, UnorderedAccess, DescriptorTable, Constants };
-    Kind kind{};
-    std::uint64_t value{}, writtenConstants{};
-    std::array<std::uint32_t, 64> constants{};
-};
+enum class RootKind : std::uint8_t { ConstantBuffer, ShaderResource, UnorderedAccess, DescriptorTable, Constants };
 
 struct RootState {
     ID3D12RootSignature* signature{};
-    std::array<RootParameter, 64> parameters{};
+    std::uint64_t boundMask{}, constantSlots{};
+    std::array<std::uint64_t, 64> values{}; // GPU address, descriptor handle, or mask of written DWORD offsets
+    std::array<RootKind, 64> kinds{};
+    // Root signatures have a total budget of 64 DWORDs. Keep only the DWORDs
+    // actually set, ordered by parameter index and then by DWORD offset.
+    std::array<std::uint32_t, 64> constants{};
+
+    void reset(ID3D12RootSignature* next = nullptr) noexcept {
+        signature = next;
+        boundMask = constantSlots = 0;
+    }
 };
 
 struct GraphicsState {
@@ -46,55 +54,92 @@ struct GraphicsState {
     std::array<D3D12_VERTEX_BUFFER_VIEW, 2> vertexBuffers{};
 };
 
+static_assert(sizeof(GraphicsState) <= 2560, "Keep the Arke state shadow within 2.5 KiB");
+
 struct Entry {
-    ID3D12GraphicsCommandList* list{};
-    std::uint64_t lastUse{};
+    std::atomic_bool open{true};
     UINT rtvStep{};
     GraphicsState state{};
 };
 
-struct ListStates {
-    std::uint64_t use{};
-    std::array<Entry, 16> entries{};
+inline std::shared_mutex listMutex;
+inline std::unordered_map<IUnknown*, std::shared_ptr<Entry>> openLists;
+
+struct RecentList {
+    ID3D12GraphicsCommandList* list{};
+    std::shared_ptr<Entry> entry; // Pins the entry across concurrent close/eviction.
 };
+inline thread_local RecentList recentList;
 
-inline thread_local std::unique_ptr<ListStates> listStates;
-
-inline Entry* find(ID3D12GraphicsCommandList* list) noexcept {
-    if (!list || !listStates) return nullptr;
-    for (auto& entry : listStates->entries) {
-        if (entry.list == list) {
-            entry.lastUse = ++listStates->use;
-            return &entry;
-        }
+inline IUnknown* listIdentity(ID3D12GraphicsCommandList* list) noexcept {
+    IUnknown* identity{};
+    if (list && SUCCEEDED(list->QueryInterface(IID_PPV_ARGS(&identity)))) {
+        identity->Release(); // The host owns the command list.
+        return identity;
     }
     return nullptr;
 }
 
+inline Entry* find(ID3D12GraphicsCommandList* list) noexcept {
+    if (recentList.list == list && recentList.entry && recentList.entry->open.load(std::memory_order_acquire))
+        return recentList.entry.get();
+    const auto key = listIdentity(list);
+    std::shared_lock lock(listMutex);
+    const auto it = openLists.find(key);
+    recentList = {list, it == openLists.end() ? nullptr : it->second};
+    return recentList.entry.get();
+}
+
 inline void resetForNewList(ID3D12GraphicsCommandList* list, ID3D12PipelineState* initial) noexcept {
-    if (!list) return;
-    if (!listStates) listStates.reset(new (std::nothrow) ListStates);
-    if (!listStates) return;
-    auto* entry = find(list);
-    if (!entry) {
-        entry = &*std::ranges::min_element(listStates->entries, {}, &Entry::lastUse);
-        entry->list = list;
-        entry->lastUse = ++listStates->use;
-        entry->rtvStep = 0;
+    const auto key = listIdentity(list);
+    if (!key) return;
+    std::unique_lock lock(listMutex);
+    try {
+        auto it = openLists.find(key);
+        if (it == openLists.end()) it = openLists.emplace(key, std::make_shared<Entry>()).first;
+        auto& state = it->second->state;
+        state.descriptorHeapCount = state.viewportCount = state.scissorCount = state.renderTargetCount = 0;
+        state.graphics.reset();
+        state.compute.reset();
+        state.pipeline = initial;
+        state.renderTargetsSet = true;
+        state.hasDepthStencil = state.renderPassOpen = false;
+        state.topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+        state.indexBuffer.reset();
+        state.vertexBuffers = {};
+        recentList = {list, it->second};
+    } catch (const std::bad_alloc&) {
+        // Hook callbacks cannot throw into the host. An untracked list will not receive a splice.
+        recentList = {};
     }
-    entry->state = {};
-    entry->state.pipeline = initial;
 }
 
 inline void closeList(ID3D12GraphicsCommandList* list) noexcept {
-    if (auto* entry = find(list)) {
-        entry->list = nullptr;
-        entry->lastUse = 0;
+    const auto key = listIdentity(list);
+    if (!key) return;
+    std::unique_lock lock(listMutex);
+    if (const auto it = openLists.find(key); it != openLists.end()) {
+        it->second->open.store(false, std::memory_order_release);
+        if (recentList.entry == it->second) recentList = {};
+        openLists.erase(it);
     }
 }
 
+inline void clearOpenLists() noexcept {
+    std::unique_lock lock(listMutex);
+    for (const auto& [_, entry] : openLists) entry->open.store(false, std::memory_order_release);
+    openLists.clear();
+    recentList = {};
+}
+
 inline std::optional<GraphicsState> snapshot(ID3D12GraphicsCommandList* list) {
-    if (const auto* entry = find(list)) return entry->state;
+    const auto key = listIdentity(list);
+    std::shared_lock lock(listMutex);
+    if (const auto it = openLists.find(key); it != openLists.end()) {
+        // Recording and handoff of a single D3D12 list are externally serialized.
+        recentList = {list, it->second};
+        return it->second->state;
+    }
     return std::nullopt;
 }
 
@@ -167,9 +212,12 @@ inline void setDescriptorHeaps(ID3D12GraphicsCommandList* list, UINT count,
     if (count) std::copy_n(heaps, count, next.begin());
     if (state.descriptorHeapCount != count ||
         !std::is_permutation(state.descriptorHeaps.begin(), state.descriptorHeaps.begin() + count, next.begin())) {
-        for (auto* root : {&state.graphics, &state.compute})
-            for (auto& parameter : root->parameters)
-                if (parameter.kind == RootParameter::Kind::DescriptorTable) parameter.kind = RootParameter::Kind::None;
+        for (auto* root : {&state.graphics, &state.compute}) {
+            for (auto mask = root->boundMask; mask; mask &= mask - 1) {
+                const auto slot = std::countr_zero(mask);
+                if (root->kinds[slot] == RootKind::DescriptorTable) root->boundMask &= ~(std::uint64_t{1} << slot);
+            }
+        }
     }
     state.descriptorHeapCount = count;
     state.descriptorHeaps = next;
@@ -189,43 +237,83 @@ template <bool Compute>
 void setRootSignature(ID3D12GraphicsCommandList* list, ID3D12RootSignature* signature) noexcept {
     if (auto* entry = find(list)) {
         auto& bindings = root<Compute>(entry->state);
-        if (bindings.signature != signature) {
-            bindings.parameters = {};
-            bindings.signature = signature;
-        }
+        if (bindings.signature != signature) bindings.reset(signature);
     }
 }
 
-template <bool Compute>
-RootParameter* parameter(ID3D12GraphicsCommandList* list, UINT index) noexcept {
-    if (auto* entry = find(list)) {
-        auto& parameters = root<Compute>(entry->state).parameters;
-        if (index < parameters.size()) return &parameters[index];
-    }
-    return nullptr;
+inline std::uint64_t lowBits(UINT count) noexcept {
+    return count == 64 ? ~std::uint64_t{} : (std::uint64_t{1} << count) - 1;
 }
 
-template <bool Compute, RootParameter::Kind Kind>
+inline UINT constantOffset(const RootState& state, UINT index) noexcept {
+    UINT offset{};
+    for (auto mask = state.constantSlots & lowBits(index); mask; mask &= mask - 1)
+        offset += std::popcount(state.values[std::countr_zero(mask)]);
+    return offset;
+}
+
+template <bool Compute, RootKind Kind>
 void setRootAddress(ID3D12GraphicsCommandList* list, UINT index, D3D12_GPU_VIRTUAL_ADDRESS address) noexcept {
-    if (auto* p = parameter<Compute>(list, index)) {
-        p->kind = Kind;
-        p->value = address;
+    if (index >= 64) return;
+    if (auto* entry = find(list)) {
+        auto& state = root<Compute>(entry->state);
+        const auto bit = std::uint64_t{1} << index;
+        // A bound signature fixes each parameter's type.
+        if (state.constantSlots & bit) return;
+        state.kinds[index] = Kind;
+        state.values[index] = address;
+        state.boundMask |= bit;
     }
 }
 
 template <bool Compute>
 void setDescriptorTable(ID3D12GraphicsCommandList* list, UINT index, D3D12_GPU_DESCRIPTOR_HANDLE handle) noexcept {
-    setRootAddress<Compute, RootParameter::Kind::DescriptorTable>(list, index, handle.ptr);
+    setRootAddress<Compute, RootKind::DescriptorTable>(list, index, handle.ptr);
 }
 
 template <bool Compute>
 void setConstants(ID3D12GraphicsCommandList* list, UINT index, UINT count, const void* data, UINT offset) noexcept {
-    auto* p = parameter<Compute>(list, index);
-    if (!p || !data || offset >= p->constants.size()) return;
-    p->kind = RootParameter::Kind::Constants;
-    const auto copy = std::min<UINT>(count, static_cast<UINT>(p->constants.size()) - offset);
-    std::memcpy(p->constants.data() + offset, data, copy * sizeof(UINT));
-    for (UINT i = 0; i < copy; ++i) p->writtenConstants |= std::uint64_t{1} << (offset + i);
+    if (!data || !count || index >= 64 || offset >= 64) return;
+    auto* entry = find(list);
+    if (!entry) return;
+    auto& state = root<Compute>(entry->state);
+    const auto bit = std::uint64_t{1} << index;
+    auto previous = (state.constantSlots & bit) ? state.values[index] : 0;
+    count = std::min(count, 64 - offset);
+    const auto written = lowBits(count) << offset;
+    const auto base = constantOffset(state, index);
+    auto* values = state.constants.data();
+    if ((previous & written) == written) {
+        std::memcpy(values + base + std::popcount(previous & lowBits(offset)), data, count * sizeof(UINT));
+        return;
+    }
+
+    // Extend the packed slice only the first time new offsets are written.
+    const auto merged = previous | written;
+    const auto added = std::popcount(merged ^ previous);
+    const auto end = constantOffset(state, 64);
+    if (end + added > state.constants.size()) return;
+    const auto previousCount = std::popcount(previous);
+    std::move_backward(values + base + previousCount, values + end, values + end + added);
+    UINT oldPosition = base + previousCount;
+    UINT position = base + std::popcount(merged);
+    for (auto mask = merged; mask;) {
+        const UINT dword = 63u - std::countl_zero(mask);
+        const auto slotBit = std::uint64_t{1} << dword;
+        if (previous & slotBit) --oldPosition;
+        --position;
+        if (written & slotBit) {
+            const auto* source = static_cast<const std::byte*>(data) + (dword - offset) * sizeof(UINT);
+            std::memcpy(values + position, source, sizeof(UINT));
+        } else {
+            values[position] = values[oldPosition];
+        }
+        mask ^= slotBit;
+    }
+    state.kinds[index] = RootKind::Constants;
+    state.values[index] = merged;
+    state.constantSlots |= bit;
+    state.boundMask |= bit;
 }
 
 template <bool Compute>
@@ -276,39 +364,37 @@ void restoreRoot(ID3D12GraphicsCommandList* list, const RootState& rootState) {
     else list->SetGraphicsRootSignature(rootState.signature);
     if (!rootState.signature) return;
 
-    for (UINT i = 0; i < rootState.parameters.size(); ++i) {
-        const auto& parameter = rootState.parameters[i];
-        switch (parameter.kind) {
-        case RootParameter::Kind::DescriptorTable:
-            if constexpr (Compute) list->SetComputeRootDescriptorTable(i, {parameter.value});
-            else list->SetGraphicsRootDescriptorTable(i, {parameter.value});
+    UINT constantPosition{};
+    for (auto bound = rootState.boundMask; bound; bound &= bound - 1) {
+        const UINT i = std::countr_zero(bound);
+        const auto value = rootState.values[i];
+        switch (rootState.kinds[i]) {
+        case RootKind::DescriptorTable:
+            if constexpr (Compute) list->SetComputeRootDescriptorTable(i, {value});
+            else list->SetGraphicsRootDescriptorTable(i, {value});
             break;
-        case RootParameter::Kind::ConstantBuffer:
-            if constexpr (Compute) list->SetComputeRootConstantBufferView(i, parameter.value);
-            else list->SetGraphicsRootConstantBufferView(i, parameter.value);
+        case RootKind::ConstantBuffer:
+            if constexpr (Compute) list->SetComputeRootConstantBufferView(i, value);
+            else list->SetGraphicsRootConstantBufferView(i, value);
             break;
-        case RootParameter::Kind::ShaderResource:
-            if constexpr (Compute) list->SetComputeRootShaderResourceView(i, parameter.value);
-            else list->SetGraphicsRootShaderResourceView(i, parameter.value);
+        case RootKind::ShaderResource:
+            if constexpr (Compute) list->SetComputeRootShaderResourceView(i, value);
+            else list->SetGraphicsRootShaderResourceView(i, value);
             break;
-        case RootParameter::Kind::UnorderedAccess:
-            if constexpr (Compute) list->SetComputeRootUnorderedAccessView(i, parameter.value);
-            else list->SetGraphicsRootUnorderedAccessView(i, parameter.value);
+        case RootKind::UnorderedAccess:
+            if constexpr (Compute) list->SetComputeRootUnorderedAccessView(i, value);
+            else list->SetGraphicsRootUnorderedAccessView(i, value);
             break;
-        case RootParameter::Kind::Constants:
-            for (UINT begin = 0; begin < parameter.constants.size();) {
-                if (!(parameter.writtenConstants & (std::uint64_t{1} << begin))) {
-                    ++begin;
-                    continue;
-                }
-                UINT end = begin + 1;
-                while (end < parameter.constants.size() && (parameter.writtenConstants & (std::uint64_t{1} << end))) ++end;
-                if constexpr (Compute) list->SetComputeRoot32BitConstants(i, end - begin, parameter.constants.data() + begin, begin);
-                else list->SetGraphicsRoot32BitConstants(i, end - begin, parameter.constants.data() + begin, begin);
-                begin = end;
+        case RootKind::Constants:
+            for (auto remaining = value; remaining;) {
+                const UINT begin = std::countr_zero(remaining);
+                const UINT count = std::countr_one(remaining >> begin);
+                const auto* data = rootState.constants.data() + constantPosition;
+                if constexpr (Compute) list->SetComputeRoot32BitConstants(i, count, data, begin);
+                else list->SetGraphicsRoot32BitConstants(i, count, data, begin);
+                constantPosition += count;
+                remaining &= ~(lowBits(count) << begin);
             }
-            break;
-        case RootParameter::Kind::None:
             break;
         }
     }

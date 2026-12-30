@@ -13,6 +13,7 @@
 #include "lod_render_d3d12/src/history_projection.hpp"
 #include "rd_bridge/live/voxy_camera_history.hpp"
 #include "rd_bridge/probe/hook_activity.hpp"
+#include "rd_bridge/probe/hook_filter.hpp"
 #include <thread>
 #include "rd_bridge/live/d3d12_render_bridge.hpp"
 #include "rd_bridge/live/v2_transfer_queue.hpp"
@@ -620,14 +621,24 @@ void testArkeHostState(GpuHarness& gpu) {
         Output vs(float2 p : POSITION, float color : COLOR) {
             Output o; o.position = float4(p, 0.5, 1); o.color = color; return o;
         }
+        cbuffer Tint : register(b0) { float4 tint; };
+        cbuffer Control : register(b1) { float4 control; };
         struct Targets { float4 first : SV_Target0; float4 second : SV_Target1; };
         Targets ps(Output i) {
-            Targets o; o.first = float4(i.color,0,0,1); o.second = float4(0,i.color,0,1); return o;
+            float color = i.color * tint.y * control.w;
+            Targets o; o.first = float4(color,0,0,1); o.second = float4(0,color,0,1); return o;
         })";
     ComPtr<ID3DBlob> vs, ps, serialized;
     check(D3DCompile(shader, sizeof(shader)-1, nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vs, nullptr), "Host shadow VS");
     check(D3DCompile(shader, sizeof(shader)-1, nullptr, nullptr, nullptr, "ps", "ps_5_0", 0, 0, &ps, nullptr), "Host shadow PS");
+    std::array<D3D12_ROOT_PARAMETER, 2> params{};
+    for (UINT i = 0; i < params.size(); ++i) {
+        params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[i].Constants = {i, 0, 4};
+    }
     D3D12_ROOT_SIGNATURE_DESC sig{};
+    sig.NumParameters = static_cast<UINT>(params.size());
+    sig.pParameters = params.data();
     sig.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
     check(D3D12SerializeRootSignature(&sig, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr), "Host shadow signature blob");
     ComPtr<ID3D12RootSignature> root;
@@ -685,15 +696,26 @@ void testArkeHostState(GpuHarness& gpu) {
     constexpr D3D12_RECT scissor{0, 0, size, size};
 
     auto* list = gpu.list.Get();
-    check(gpu.alloc->Reset(), "Host shadow allocator A");
-    check(list->Reset(gpu.alloc.Get(), pso.Get()), "Host shadow Reset A");
-    resetForNewList(list, pso.Get());
     auto bind = [&] {
         require(!observeBeforeRecording(true, true, [&] { setRenderTargets(list, 2, rtvs.data(), TRUE, &dsv); }),
                 "Arke must bypass bridge metadata after tracking its attachments");
         list->OMSetRenderTargets(2, rtvs.data(), TRUE, &dsv);
     };
-    bind();
+    std::exception_ptr hostError;
+    {
+        std::jthread producer([&] {
+            try {
+                check(gpu.alloc->Reset(), "Host shadow allocator A");
+                check(list->Reset(gpu.alloc.Get(), pso.Get()), "Host shadow Reset A");
+                resetForNewList(list, pso.Get());
+                bind();
+            } catch (...) {
+                hostError = std::current_exception();
+            }
+        });
+        producer.join();
+    }
+    if (hostError) std::rethrow_exception(hostError);
     const auto bound = snapshot(list);
     require(bound && bound->renderTargetCount == 2 && bound->renderTargets[0].ptr == rtvs[0].ptr &&
             bound->renderTargets[1].ptr == rtvs[1].ptr && bound->depthStencil.ptr == dsv.ptr,
@@ -709,6 +731,18 @@ void testArkeHostState(GpuHarness& gpu) {
     list->RSSetScissorRects(1, &scissor);
     setRootSignature<false>(list, root.Get());
     setRootSignature<true>(list, root.Get());
+    constexpr UINT one = std::bit_cast<UINT>(1.0f);
+    // Write the high slot first, insert sparse values in the low slot, then
+    // overwrite one existing offset. Restore must retain both shader inputs.
+    list->SetGraphicsRoot32BitConstant(1, one, 3);
+    setConstant<false>(list, 1, one, 3);
+    list->SetGraphicsRoot32BitConstant(0, 13, 3);
+    setConstant<false>(list, 0, 13, 3);
+    list->SetGraphicsRoot32BitConstant(0, 0, 1);
+    setConstant<false>(list, 0, 0, 1);
+    list->SetGraphicsRoot32BitConstant(0, one, 1);
+    setConstant<false>(list, 0, one, 1);
+    require(snapshot(list)->graphics.constants[2] == one, "Packed constants lost the high slot");
     setTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     setIndexBuffer(list, &ib);
     setVertexBuffers(list, 0, 2, vbs);
@@ -755,7 +789,31 @@ void testArkeHostState(GpuHarness& gpu) {
     setPipeline(listB.Get(), pso.Get());
     setTopology(listB.Get(), D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
     const auto other = snapshot(listB.Get());
+    struct OpenList {
+        ComPtr<ID3D12CommandAllocator> alloc;
+        ComPtr<ID3D12GraphicsCommandList> commands;
+    };
+    std::array<OpenList, 24> open{};
+    for (std::size_t i = 0; i < open.size(); ++i) {
+        auto& entry = open[i];
+        check(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&entry.alloc)),
+              "Arke concurrent-list allocator");
+        check(gpu.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, entry.alloc.Get(), nullptr,
+                                             IID_PPV_ARGS(&entry.commands)), "Arke concurrent list");
+        resetForNewList(entry.commands.Get(), nullptr);
+        setRenderTargets(entry.commands.Get(), 1, &rtvs[i % rtvs.size()], FALSE, &dsv);
+    }
+    for (std::size_t i = 0; i < open.size(); ++i) {
+        const auto state = snapshot(open[i].commands.Get());
+        require(state && state->renderTargetCount == 1 && state->renderTargets[0].ptr == rtvs[i % rtvs.size()].ptr,
+                "More than 16 open lists must keep their own shadow");
+    }
     const auto host = snapshot(list);
+    for (auto& entry : open) {
+        check(entry.commands->Close(), "Close concurrent list");
+        closeList(entry.commands.Get());
+        require(!snapshot(entry.commands.Get()), "Close must remove the canonical list");
+    }
     require(other && other->pipeline == pso.Get() && other->renderTargetCount == 0 && host &&
             host->pipeline == pso.Get() && host->renderTargetCount == 2 && host->hasDepthStencil &&
             host->renderTargets[0].ptr == rtvs[0].ptr && host->renderTargets[1].ptr == rtvs[1].ptr &&
@@ -790,7 +848,8 @@ void testArkeHostState(GpuHarness& gpu) {
     frame.occlusionView = 0;
     require(!arkeFrameHasOcclusion(frame), "An occlusion resource without its view cannot be bound");
     gpu.checkDebugClean();
-    std::cout << "PASS Arke host state restoration, interleaved lists and legacy frame occlusion gate\n";
+    std::cout << "PASS Arke cross-thread restore, 26 open lists, packed root constants, legacy frame gate ("
+              << sizeof(GraphicsState) << " bytes)\n";
 }
 
 #include "mesh_indirect.hpp"
@@ -1852,6 +1911,140 @@ void testTexturedRidges(GpuHarness& gpu, bool benchmark) {
     gpu.checkDebugClean();
 }
 
+void testGpuMemoryMaintenance(GpuHarness& gpu) {
+    using namespace horizon::lod::v2;
+    using namespace horizon::render::v2;
+    constexpr std::uint64_t mib = 1ULL << 20;
+    V2GpuRenderer renderer(gpu.device.Get(), RenderMode::StandaloneViewer, 128 * mib);
+    renderer.setWorldEpoch(1);
+    renderer.setSimulatedBudgetBytes(8ULL << 30);
+    const bool meshCapable = renderer.megaBufferStats().indexedArgumentBytes == 1024;
+    const auto reset = [&] {
+        check(gpu.alloc->Reset(), "Reset memory regression allocator");
+        check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset memory regression list");
+    };
+    const auto wait = [&] {
+        const auto done = gpu.runAndWait();
+        renderer.collectCompleted(done);
+        return done;
+    };
+    NodeQuadMesh mesh{};
+    mesh.key = {19, 0, 0, 0, 0, 0};
+    mesh.revision = 1;
+    mesh.minCell = {0, 0, 0};
+    mesh.maxCell = {1, 1, 1};
+    const auto quad = packQuad(UnpackedQuad{.width=1, .height=1, .face=FaceDir::PosY});
+
+    reset();
+    const auto initialFence = gpu.nextFence + 1;
+    mesh.channels[0].assign(6 * mib / sizeof(CompactQuad), quad);
+    const auto firstBurst = mesh.key;
+    require(renderer.upsertNode(gpu.list.Get(), 1, mesh, initialFence), "Upload moderate burst");
+    const auto beforeLarge = renderer.megaBufferStats();
+    require(beforeLarge.uploadCapacityBytes >= 6 * mib && beforeLarge.uploadCapacityBytes <= 32 * mib,
+            "Moderate upload must remain in the capped ring");
+    ++mesh.key.x;
+    const auto secondBurst = mesh.key;
+    mesh.channels[0].resize(9 * mib / sizeof(CompactQuad), quad);
+    require(renderer.upsertNode(gpu.list.Get(), 1, mesh, initialFence), "Upload large temporary burst");
+    const auto afterLarge = renderer.megaBufferStats();
+    require(afterLarge.uploadCapacityBytes == beforeLarge.uploadCapacityBytes &&
+                afterLarge.temporaryUploads == beforeLarge.temporaryUploads + 1,
+            "Large node upload must use a fence-owned temporary resource");
+    mesh.channels[0].resize(2048);
+    for (int i = 0; i < 30; ++i) {
+        ++mesh.key.x;
+        require(renderer.upsertNode(gpu.list.Get(), 1, mesh, initialFence), "Seed compaction moves");
+    }
+    wait();
+    renderer.removeNode(1, firstBurst, initialFence);
+    renderer.removeNode(1, secondBurst, initialFence);
+    renderer.collectCompleted(initialFence);
+
+    auto view = mesh_indirect::camera();
+    view.viewport = {0, 0, 8, 8, 0, 1};
+    HostFrameAttachments attachments{};
+    V2PassOptions opts{};
+    opts.enableHiZ = opts.enableLodSelection = opts.compositeToHost = false;
+    const auto frame = [&] {
+        reset();
+        attachments.submissionFence = gpu.nextFence + 1;
+        renderer.recordPass(gpu.list.Get(), view, attachments, opts, gpu.queue.Get());
+        return wait();
+    };
+    auto done = frame();
+    const auto compacted = renderer.megaBufferStats();
+    require(compacted.compactedNodes == 24 && compacted.compactionBatches == 1 &&
+                compacted.pendingRecycleBytes == 0 && compacted.residentNodes == 30,
+            "Compaction must relocate one bounded batch and fence-recycle its old spans");
+    renderer.clearNodes(done);
+    renderer.collectCompleted(done);
+
+    for (unsigned i = 1; i <= 301; ++i) {
+        done = frame();
+        const auto stats = renderer.megaBufferStats();
+        if (i == 100) require(stats.capacityBytes == 128 * mib && stats.uploadCapacityBytes > 4 * mib,
+                              "Low-water maintenance must wait for the configured window");
+        if (i == 120) require(stats.capacityBytes == 64 * mib,
+                              "120 low-water frames must shrink the Mega-Buffer");
+    }
+    require(renderer.megaBufferStats().uploadCapacityBytes == 4 * mib, "Idle upload ring must return to 4 MiB");
+    if (meshCapable) {
+        require(renderer.megaBufferStats().indexedArgumentBytes == 1024,
+                "Mesh frames must retain only four 256 byte argument placeholders");
+        opts.debugDisableMeshShaders = true;
+        done = frame();
+        require(renderer.megaBufferStats().indexedArgumentBytes > mib, "Indexed fallback must allocate arguments on demand");
+        std::cout << "PASS indexed arguments stay at 1024 bytes until DrawIndexed fallback\n";
+    }
+    require(!renderer.releaseWorldResources(done - 1) && renderer.megaBufferStats().capacityBytes == 64 * mib,
+            "World release must reject an outstanding fence");
+    require(renderer.releaseWorldResources(done) && renderer.megaBufferStats().capacityBytes == 8 * mib,
+            "Drained world release must restore the 8 MiB pool");
+    std::cout << "PASS VRAM maintenance: compaction=24 moves, idle Mega=64 MiB, world release=8 MiB, upload=4 MiB\n";
+
+    if (!gpu.software) {
+        V2GpuRenderer growth(gpu.device.Get(), RenderMode::StandaloneViewer, 128 * mib);
+        growth.setWorldEpoch(1);
+        constexpr auto localBudget = 8ULL << 30;
+        growth.setSimulatedBudgetBytes(localBudget, 0);
+        reset();
+        const auto fence = gpu.nextFence + 1;
+        mesh.channels[0].resize(8 * mib / sizeof(CompactQuad), quad);
+        for (int i = 0; i < 16; ++i) {
+            ++mesh.key.x;
+            require(growth.upsertNode(gpu.list.Get(), 1, mesh, fence), "Fill the 128 MiB arena");
+        }
+        // The logical growth allowance is nonzero, but after the host reserve
+        // the full replacement cannot fit alongside the existing allocation.
+        growth.setSimulatedBudgetBytes(localBudget, localBudget - 300 * mib);
+        ++mesh.key.x;
+        require(!growth.upsertNode(gpu.list.Get(), 1, mesh, fence) && growth.megaBufferStats().capacityBytes == 128 * mib,
+                "Do not grow a committed arena without room for the full replacement");
+        growth.setSimulatedBudgetBytes(localBudget, 0);
+        require(growth.upsertNode(gpu.list.Get(), 1, mesh, fence) && growth.megaBufferStats().capacityBytes == 192 * mib,
+                "A 128 MiB arena should take a 64 MiB growth step");
+        growth.collectCompleted(gpu.runAndWait());
+        std::cout << "PASS Mega-Buffer 128 -> 192 MiB incremental growth and full replacement headroom\n";
+    }
+    gpu.checkDebugClean();
+}
+
+void testResourceBarrierFilter() {
+    using List = ID3D12GraphicsCommandList;
+    const auto attachment = [](const D3D12_RESOURCE_DESC&) { return false; };
+    const auto observeLive = [&](UINT count, const D3D12_RESOURCE_BARRIER* input) {
+        return horizon::rd::probe::observeHook<&List::ResourceBarrier, true>(attachment, count, input);
+    };
+    std::array<D3D12_RESOURCE_BARRIER, 3> barriers{};
+    barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    barriers[1].Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+    barriers[2].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    require(!observeLive(0, nullptr) && !observeLive(2, barriers.data()) && observeLive(3, barriers.data()) &&
+                horizon::rd::probe::observeHook<&List::ResourceBarrier, false>(attachment, 2U, barriers.data()),
+            "Live metadata should skip UAV/aliasing barriers without filtering them out of topology capture");
+}
+
 void testV2B1B2B3() {
     using namespace horizon::lod;
     using namespace horizon::lod::v2;
@@ -2113,6 +2306,7 @@ void testV2B1B2B3() {
     for (UINT adapterIdx = 0; ;) {
     GpuHarness gpu(adapterIdx);
     testArkeHostState(gpu);
+    if (adapterIdx == 1 || forceWarp()) testGpuMemoryMaintenance(gpu);
     if (adapterIdx == 1) mesh_indirect::run(gpu);
     constexpr UINT W = 256, H = 256;
     {
@@ -2177,22 +2371,31 @@ void testV2B1B2B3() {
         const auto shrunk = renderer.budget();
         require(shrunk.simulated && shrunk.underPressure && shrunk.errorScale > 1.0F,
                 "Simulated VRAM shrink must trigger pressure and relax distant errorScale");
-        renderer.setSimulatedBudgetBytes(256ULL * 1024 * 1024);
-        const auto autoBudget = renderer.budget();
-        const auto lowBudget = renderer.refreshBudget(nullptr, VramBudgetMode::Low);
-        const auto highBudget = renderer.refreshBudget(nullptr, VramBudgetMode::High);
-        require(lowBudget.poolTargetBytes < autoBudget.poolTargetBytes && autoBudget.poolTargetBytes < highBudget.poolTargetBytes &&
-                autoBudget.poolTargetBytes == (autoBudget.localBudgetBytes - autoBudget.localBudgetBytes / 3) / 2,
-                "VRAM strategies must bracket the original auto pool target");
-        const auto ultraBudget = renderer.refreshBudget(nullptr, VramBudgetMode::Ultra);
-        require(ultraBudget.poolTargetBytes > highBudget.poolTargetBytes &&
-                ultraBudget.poolTargetBytes < ultraBudget.localBudgetBytes, "Ultra leaves DXGI headroom");
-        renderer.setSimulatedBudgetBytes(24ULL << 30);
-        require(renderer.refreshBudget(nullptr,VramBudgetMode::Ultra).poolTargetBytes == (1ULL << 30),
-                "Ultra must respect the single raw SRV ceiling");
-        renderer.setSimulatedBudgetBytes(1ULL << 20);
-        require(renderer.refreshBudget(nullptr,VramBudgetMode::Ultra).poolTargetBytes <= (1ULL << 20),
-                "A DXGI budget smaller than a page still caps the Ultra target");
+        constexpr std::uint64_t mib = 1ULL << 20;
+        constexpr std::uint64_t budget = 8ULL << 30;
+        constexpr std::array modes{VramBudgetMode::Low, VramBudgetMode::Auto, VramBudgetMode::High, VramBudgetMode::Ultra};
+        constexpr std::array<std::uint64_t, 4> caps{192 * mib, 384 * mib, 640 * mib, 1024 * mib};
+        renderer.setSimulatedBudgetBytes(budget, 2ULL << 30);
+        for (std::size_t i = 0; i < modes.size(); ++i) {
+            require(renderer.refreshBudget(nullptr, modes[i]).poolTargetBytes == caps[i],
+                    "Each VRAM mode must apply its own pool ceiling");
+        }
+        constexpr auto freeBytes = 420 * mib;
+        renderer.setSimulatedBudgetBytes(budget, budget - freeBytes);
+        for (std::size_t i = 0; i < modes.size(); ++i) {
+            const auto reserve = (i < 2 ? 256 : 384) * mib;
+            const auto pressure = renderer.refreshBudget(nullptr, modes[i]);
+            require(pressure.poolTargetBytes == renderer.megaBufferStats().capacityBytes + (freeBytes - reserve) / 2 &&
+                        pressure.underPressure,
+                    "Every VRAM mode must respond to free bytes and preserve host reserve");
+        }
+        renderer.setSimulatedBudgetBytes(budget, budget);
+        for (const auto mode : modes)
+            require(renderer.refreshBudget(nullptr, mode).poolTargetBytes <= renderer.megaBufferStats().capacityBytes,
+                    "An exhausted local budget must prevent all new pool growth");
+        renderer.setSimulatedBudgetBytes(1 * mib, 0);
+        require(renderer.refreshBudget(nullptr, VramBudgetMode::Ultra).poolTargetBytes <= mib,
+                "A DXGI budget smaller than a page still caps the target");
         require(nodeStreamBudgetBytes(VramBudgetMode::Low) == (128u << 20) &&
                 nodeStreamBudgetBytes(VramBudgetMode::Auto) == (256u << 20) &&
                 nodeStreamBudgetBytes(VramBudgetMode::High) == (512u << 20) &&
@@ -4909,6 +5112,7 @@ int main() {
         testMaintenancePanel();
         testPanelQualitySettings();
         testTrackerLifetime();
+        testResourceBarrierFilter();
         testIndexedBatchBoundary();
         recording_stress::run(4, 512);
         testSplicePlannerAllModes();

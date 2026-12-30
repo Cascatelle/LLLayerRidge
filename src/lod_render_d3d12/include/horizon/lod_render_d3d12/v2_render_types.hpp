@@ -19,6 +19,8 @@ struct MegaBufferStats {
     std::uint64_t uploadedBytesTotal{};
     std::uint64_t stagingAllocations{};
     std::uint64_t recycledBytesTotal{};
+    std::uint64_t uploadCapacityBytes{}, indexedArgumentBytes{};
+    std::uint64_t temporaryUploads{}, compactedNodes{}, compactionBatches{};
     std::uint32_t pageCount{};
     std::uint32_t residentNodes{};
     std::uint32_t residentQuads{};
