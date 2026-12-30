@@ -2220,7 +2220,8 @@ static void testTesseraCtm() {
     } cleanup{root};
     const auto rp = root / "resources";
     fs::create_directories(rp / "textures" / "blocks");
-    std::ofstream(rp / "blocks.json") << R"({"stone":{"textures":"plain"}})";
+    std::ofstream(rp / "blocks.json")
+        << R"({"stone":{"textures":"plain"},"dirt":{"textures":"plain"},"deepslate":{"textures":"plain"}})";
     std::ofstream(rp / "textures" / "terrain_texture.json")
         << R"({"texture_data":{"plain":{"textures":"textures/blocks/plain"}}})";
     const auto makeTga = [](std::array<unsigned char, 16> rgba) {
@@ -2240,17 +2241,21 @@ static void testTesseraCtm() {
     const auto ctmA = makeTga({200, 60, 20, 255, 200, 60, 20, 255, 200, 60, 20, 255, 200, 60, 20, 255});
     const auto ctmB = makeTga({20, 60, 200, 255, 20, 60, 200, 255, 20, 60, 200, 255, 20, 60, 200, 255});
     auto visuals = std::make_shared<TesseraVisuals>();
-    visuals->ctmTextures = [] { return std::vector<std::string>{"ctm_a", "ctm_b"}; };
+    visuals->ctmTextures = [] { return std::vector<std::string>{"ctm_a", "ctm_b", "plain"}; };
     visuals->texture = [ctmA, ctmB](std::string_view name) -> std::vector<unsigned char> {
+        check(name != "plain", "An existing terrain texture must not be decoded through Tessera again");
         if (name == "ctm_a") return ctmA;
         if (name == "ctm_b") return ctmB;
         return {};
     };
     visuals->faces = [](std::string_view) { return std::array<std::string, 6>{}; };
-    visuals->ctm = [](std::string_view block, unsigned face, std::uint8_t neighbours, int, int, int,
-                      bool) -> std::string {
-        if (block != "minecraft:stone") return {};
-        return face == 3u && neighbours == 0xFFu ? "ctm_a" : "ctm_b";
+    visuals->ctm = [](std::string_view block, unsigned face, std::uint8_t neighbours, int x, int y, int z,
+                      bool aboveSame) -> std::string {
+        if (block == "minecraft:stone") return face == 3u && neighbours == 0xFFu ? "ctm_a" : "ctm_b";
+        if (block == "minecraft:dirt" && face == 3u && neighbours == 0 && !aboveSame) return "plain";
+        if (block == "minecraft:deepslate" && face == 3u)
+            return x < 0 && x % 8 == -4 && y == 320 && z == 400 ? "ctm_b" : "ctm_a";
+        return {};
     };
     ColorLut colors;
     colors.loadResourcePack(rp, {}, {}, true, visuals);
@@ -2284,6 +2289,56 @@ static void testTesseraCtm() {
     }
     check(other == 0 && boundary > 0 && mergedInterior == 1,
           "CTM neighbour masks and greedy merging agree: the 2x2 interior top merges to one quad");
+
+    const auto dirtFace = colors.lookup("minecraft:dirt").faces[3];
+    check(colors.ctmEnabledFor("minecraft:dirt") && dirtFace &&
+              colors.ctmFace("minecraft:dirt", 3, 0, 0, 0, 0, false, dirtFace) == dirtFace &&
+              !colors.ctmFace("minecraft:dirt", 3, 0, 0, 0, 0, true, dirtFace),
+          "An isolated and uncovered rule may resolve an already registered texture");
+
+    const auto deepFace = colors.lookup("minecraft:deepslate").faces[3];
+    const auto stationary = colors.ctmFace("minecraft:deepslate", 3, 0, -240, 320, 400, false, deepFace);
+    const auto positionVariant = colors.ctmFace("minecraft:deepslate", 3, 0, -236, 320, 400, false, deepFace);
+    check(stationary && positionVariant && stationary != positionVariant &&
+              colors.ctmFace("minecraft:deepslate", 3, 0, -240, 320, 400, false, deepFace) == stationary,
+          "A rule that matches at the load probes must still see the actual coordinates");
+    OwnedVoxelNode coarse;
+    coarse.key = {42, 0, 2, -2, 2, 3};
+    coarse.materialPalette = {"minecraft:air", "minecraft:deepslate"};
+    coarse.voxels.resize(kNodeVoxelCount);
+    for (auto x : {4, 5}) {
+        auto& cell = coarse.voxels[voxelIndex(x, 16, 4)];
+        cell.materialId = 1;
+        cell.skyLight = 15;
+    }
+    QuadStyleTable coarseStyles;
+    const auto coarseMesh = buildNodeQuadMesh(coarse.view(), colors, coarseStyles);
+    unsigned worldMatches = 0;
+    for (auto packed : coarseMesh.channels[unsigned(MaterialChannel::Opaque)]) {
+        const auto quad = unpackQuad(packed);
+        if (quad.face == FaceDir::PosY && (quad.x == 4 || quad.x == 5)) {
+            const auto variant = quad.x == 4 ? stationary : positionVariant;
+            check(coarseStyles.entries()[quad.styleId].faceTextures[3] == variant,
+                  "Mesher must account for negative node origins and LOD scale in CTM coordinates");
+            ++worldMatches;
+        }
+    }
+    check(worldMatches == 2, "Coordinate-sensitive CTM variants must remain separate quads");
+
+    const auto fingerprint = colors.meshFingerprint();
+    ColorLut reloaded;
+    auto revised = std::make_shared<TesseraVisuals>(*visuals);
+    ++revised->revision;
+    reloaded.loadResourcePack(rp, {}, {}, true, revised);
+    check(reloaded.meshFingerprint() != fingerprint, "Tessera revisions must invalidate persisted meshes");
+    auto remapped = std::make_shared<TesseraVisuals>(*visuals);
+    remapped->ctm = [ctm = visuals->ctm](std::string_view id, unsigned face, std::uint8_t mask,
+                                      int x, int y, int z, bool above) {
+        return id == "minecraft:dirt" ? std::string{} : ctm(id, face, mask, x, y, z, above);
+    };
+    reloaded.loadResourcePack(rp, {}, {}, true, remapped);
+    check(!reloaded.ctmEnabledFor("minecraft:dirt") && reloaded.meshFingerprint() != fingerprint,
+          "CTM material mappings must affect the fingerprint independently of Tessera's revision");
 }
 
 int main(int argc, char** argv) {

@@ -1,10 +1,27 @@
+import contextlib
+import io
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools'))
-from package_github import README_DROPS, clean_readme
+from package_github import README_DROPS, build, clean_readme
+
+
+class SourcePackageTests(unittest.TestCase):
+    def test_tessera_build_dependency_is_staged_and_archived(self):
+        relative = Path('third_party/tessera/Tessera/Api.h')
+        expected = (ROOT / relative).read_bytes()
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / 'package'
+            with contextlib.redirect_stdout(io.StringIO()):
+                build(output, overwrite=False)
+            self.assertEqual((output / 'LLLayerRidge' / relative).read_bytes(), expected)
+            with zipfile.ZipFile(output / 'LLLayerRidge-source.zip') as archive:
+                self.assertEqual(archive.read((Path('LLLayerRidge') / relative).as_posix()), expected)
 
 
 class SourceReadmeTests(unittest.TestCase):

@@ -113,7 +113,8 @@ struct ControlForm {
     bool registered{}, open{}, queuedAny{}, radiusValid{true}, openedByHotkey{};
     std::optional<bool> lastVisibility;
 
-    static const char* tr(const char* zh, const char* en) { return localize(zh, en).data(); }
+    const char* tr(const char* zh, const char* en) const { return localizePanel(open, draft.language, zh, en).data(); }
+    static const char* trLog(const char* zh, const char* en) { return localize(zh, en).data(); }
     const char* onOff(bool value) const { return value ? tr("开", "On") : tr("关", "Off"); }
     bool available() const { return registered && callbacks.read && (callbacks.submit || callbacks.submitDebug); }
     bool active(Section target) const { return available() && open && section == target; }
@@ -415,7 +416,7 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
             if (state->lastVisibility != visible) {
                 state->lastVisibility = visible;
                 if (auto mod = ll::mod::NativeMod::current()) {
-                    mod->getLogger().info("{}", std::vformat(ControlForm::tr("3LR 暂停设置可见：{}",
+                    mod->getLogger().info("{}", std::vformat(ControlForm::trLog("3LR 暂停设置可见：{}",
                         "3LR pause settings visible: {}"), std::make_format_args(visible)));
                 }
             }
@@ -491,8 +492,8 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
         button("button.3lr_generation_start", [state] { state->submitGeneration(PauseMenuAction::Generate); return refresh(); });
         button("button.3lr_generation_stop", [state] { state->submitGeneration(PauseMenuAction::Stop); return refresh(); });
         label("#3lr_debug_status", [state] { return state->status(); });
-        label("#3lr_settings_title", [] { return ControlForm::tr("3LR 远景设置", "3LR Settings"); });
-        label("#3lr_debug_close", [] { return ControlForm::tr("返回", "Back"); });
+        label("#3lr_settings_title", [state] { return state->tr("3LR 远景设置", "3LR Settings"); });
+        label("#3lr_debug_close", [state] { return state->tr("返回", "Back"); });
         label("#3lr_debug_apply", [state] { return state->tr("应用", "Apply"); });
         const auto lodToggle = [&button, state](const char* action, bool PanelSettings::*member) {
             button(action, [state, member] {
@@ -665,7 +666,7 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
             state->show();
             if (state->open) return refresh();
             if (auto mod = ll::mod::NativeMod::current()) {
-                mod->getLogger().warn("{}", ControlForm::tr("3LR 暂停设置当前不可用", "3LR pause settings are currently unavailable"));
+                mod->getLogger().warn("{}", ControlForm::trLog("3LR 暂停设置当前不可用", "3LR pause settings are currently unavailable"));
             }
             return ::ui::ViewRequest::None;
         });
@@ -697,7 +698,7 @@ LL_TYPE_INSTANCE_HOOK(ThreeLRPauseInit, ll::memory::HookPriority::Normal, PauseS
     } catch (std::exception const&) {
         // 原版暂停菜单仍可使用；本页绑定保持隐藏。
         if (auto mod = ll::mod::NativeMod::current()) {
-            mod->getLogger().warn("{}", ControlForm::tr("无法注册 3LR 暂停设置绑定", "Could not register 3LR pause settings bindings"));
+            mod->getLogger().warn("{}", ControlForm::trLog("无法注册 3LR 暂停设置绑定", "Could not register 3LR pause settings bindings"));
         }
     }
     return result;
@@ -750,7 +751,7 @@ bool installPauseMenu(PauseMenuCallbacks next) {
         initHooked = result == 0;
         if (!initHooked) {
             if (auto mod = ll::mod::NativeMod::current()) {
-                mod->getLogger().warn("{}", std::vformat(ControlForm::tr("无法连接 3LR 暂停控制器（错误 {}）",
+                mod->getLogger().warn("{}", std::vformat(ControlForm::trLog("无法连接 3LR 暂停控制器（错误 {}）",
                     "Could not attach the 3LR pause controller (error {})"), std::make_format_args(result)));
             }
             return false;

@@ -549,7 +549,7 @@ struct FrameReadbackSlot {
     std::vector<NodeKey> clearedSlotKeys; // Populated only if clearNodes() runs while readbacks are in flight.
     bool hasPendingReadback{};
     detail::GeometryPath geometryPath{};
-    bool usedOpaqueHistory{};
+    bool usedOpaqueHistory{}, usedTwoPhaseHiZ{};
     bool hasTimestamps{};
     bool traceSelectedKeys{}, retainCaptureStats{};
     std::uint32_t focusedRequestLimit{}, centerRequestLimit{};
@@ -3205,6 +3205,7 @@ struct V2GpuRenderer::Impl {
         const bool runHiZ = hostDepthUsable || prevDepthUsable;
         const bool twoPhaseHiZ = options.enableHiZ && !runHiZ && hasPrevVisible && !resident.empty() &&
             (resident.size() >= 1024 || options.debugForceTwoPhaseHiZ);
+        frameSlot.usedTwoPhaseHiZ = twoPhaseHiZ;
         const bool hiZIsReverseZ = hostDepthUsable ? view.sceneDepthIsReverseZ : true;
         const auto hiZViewProj = hostDepthUsable ? sceneViewProj :
             historyProjection(prevLodViewProj, view.cameraPosDouble, prevCameraPos);
@@ -4120,7 +4121,7 @@ struct V2GpuRenderer::Impl {
             const std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 3> opaqueTargets{arke.opaque[0], arke.opaque[1], arke.translucent[1]};
             list->OMSetRenderTargets(3, opaqueTargets.data(), FALSE, &dsv);
             if (!resident.empty()) {
-                const bool splitLeaves = !captureOpaqueDepth;
+                const bool splitLeaves = !captureOpaqueDepth && !twoPhaseHiZ;
                 if (splitLeaves) {
                     list->SetPipelineState(getArkePso(4, rightHanded, useMeshShaders));
                     drawChannel(1U);
@@ -4505,6 +4506,7 @@ struct V2GpuRenderer::Impl {
 
             GpuFrameStats parsed{};
             parsed.usedOpaqueHistory = slot.usedOpaqueHistory;
+            parsed.usedTwoPhaseHiZ = slot.usedTwoPhaseHiZ;
             parsed.submissionFence = slot.fence;
             parsed.worldEpoch = slot.epoch;
             parsed.depthCameraQpc = slot.depthCameraQpc;

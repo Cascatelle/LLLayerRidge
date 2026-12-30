@@ -1404,6 +1404,12 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
     // Build L1-friendly 34x34x34 bitflag grid + binary surface bitmasks in one linear pass.
     buildPaddedFlags(node, center, bm);
     const auto& flagsGrid = bm.flags;
+    const auto ctmOrigin = nodeOriginBlock(node.key);
+    const auto ctmScale = std::int64_t{1} << node.key.lod;
+    const auto ctmCoordinate = [&](unsigned axis, int cell) {
+        return static_cast<int>(std::clamp<std::int64_t>(ctmOrigin[axis] + cell * ctmScale,
+            std::numeric_limits<int>::min(), std::numeric_limits<int>::max()));
+    };
     std::vector<std::uint16_t> ctmPalette(node.materialPalette.size(), 0);
     if (colors.ctmEnabled()) {
         for (std::size_t i = 0; i < ctmPalette.size(); ++i)
@@ -1857,8 +1863,9 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                                 bool const aboveSame = bm.ctmIds[paddedIndex(x, y + 1, z)] == ctmId;
                                 auto style = styles.entries()[entry.styleId];
                                 auto const original = style.faceTextures[f];
-                                if (auto const texture = colors.ctmFaceId(ctmId, unsigned(f), neighbours, x, y, z,
-                                                                          aboveSame, original);
+                                if (auto const texture = colors.ctmFaceId(ctmId, unsigned(f), neighbours,
+                                        ctmCoordinate(0, x), ctmCoordinate(1, y), ctmCoordinate(2, z),
+                                        aboveSame, original);
                                     texture) {
                                     style.faceTextures[f] = texture;
                                     entry.styleId         = styles.internRaw(style);

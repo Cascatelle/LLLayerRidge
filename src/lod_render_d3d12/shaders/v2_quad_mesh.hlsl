@@ -135,10 +135,6 @@ struct ArkeRadialVertex {
     float2 radial : TEXCOORD3;
 };
 
-float3 fromSrgb(float3 v) {
-    return select(v <= 0.04045, v / 12.92, pow((v + 0.055) / 1.055, 2.4));
-}
-
 float2 surfaceUV(float3 n, float3 p, uint styleFlags, uint faceTexture) {
     float2 uv = abs(n.y) > 0.5 ? float2(p.x, n.y > 0.0 ? p.z : -p.z) :
                 abs(n.x) > 0.5 ? float2(n.x > 0.0 ? -p.z : p.z, -p.y) :
@@ -167,11 +163,9 @@ ArkeVertex arkeVertexFromVS(VSOutput v) {
     if ((v.styleFlags & 1024u) != 0u && dot(normal, v.relativePosition) > 0.0) normal = -normal;
     uint2 light = uint2(v.packedLightAndFace & 15u, (v.packedLightAndFace >> 4u) & 15u);
     uint nodeLod = (v.packedLightAndFace >> 12u) & 15u;
-    float3 color = v.color.rgb;
-    if ((v.packedLightAndFace & (1u << 11u)) != 0u) color = fromSrgb(color);
     ArkeVertex output;
     output.position = v.position;
-    output.tintAo = float4(color, v.ao);
+    output.tintAo = float4(v.color.rgb, v.ao);
     output.uv = surfaceUV(normal, v.voxelPosition, v.styleFlags, v.faceTexture);
     output.data = uint4(v.faceTexture,
         (v.styleFlags & 0xFFFFFFu) | ((quadPlane(normal, v.voxelPosition) & 15u) << 24u),
@@ -184,7 +178,7 @@ ArkeVertex arkeVertexFromVS(VSOutput v) {
 // WO-P10C: SM 6.5 Mesh Shader (32 quads = 128 verts, 64 tris per threadgroup).
 // Each thread unpacks 1 CompactQuad & 1 GpuQuadStyle ONCE (4x fewer memory loads & ALU than VS)
 // and emits all 4 vertices + 2 triangles directly to the rasterizer without an Index Buffer or IA!
-void buildQuadOutputs(MeshSpan span, uint localQuad, out VSOutput outVerts[4]) {
+void buildQuadOutputs(MeshSpan span, uint localQuad, bool encodeSrgb, out VSOutput outVerts[4]) {
     GpuNodeRecord node = nodes[span.slot];
     uint nodeLod = uint(node.originBlockAndLod.w);
     float scale = float(1u << nodeLod);
@@ -267,7 +261,7 @@ void buildQuadOutputs(MeshSpan span, uint localQuad, out VSOutput outVerts[4]) {
         baseColor.rgb = (outFaceTexture & (1u << 16u)) != 0u ?
             float3(tint & 255u, (tint >> 8u) & 255u, (tint >> 16u) & 255u) / 255.0 : 1.0;
     }
-    bool preEncodeSrgb = (outFaceTexture & 65535u) != 0u &&
+    bool preEncodeSrgb = encodeSrgb && (outFaceTexture & 65535u) != 0u &&
                          (outFaceTexture & (1u << 16u)) != 0u &&
                          (styleFlags & (1u | 64u)) == 0u;
     if (preEncodeSrgb) baseColor.rgb = toSrgb(baseColor.rgb);
@@ -345,7 +339,7 @@ void MSMain(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, in payload Mes
     SetMeshOutputCounts(quadsInGroup * 4u, quadsInGroup * 2u);
     if (gtid >= quadsInGroup) return;
     VSOutput quadVerts[4];
-    buildQuadOutputs(span, groupBase + gtid, quadVerts);
+    buildQuadOutputs(span, groupBase + gtid, true, quadVerts);
     uint vBase = gtid * 4u;
     [unroll] for (uint c = 0u; c < 4u; ++c) verts[vBase + c] = quadVerts[c];
     tris[gtid * 2u + 0u] = uint3(vBase + 0u, vBase + 1u, vBase + 2u);
@@ -361,7 +355,7 @@ void MSMainArke(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, in payload
     SetMeshOutputCounts(quadsInGroup * 4u, quadsInGroup * 2u);
     if (gtid >= quadsInGroup) return;
     VSOutput quadVerts[4];
-    buildQuadOutputs(span, groupBase + gtid, quadVerts);
+    buildQuadOutputs(span, groupBase + gtid, false, quadVerts);
     uint vBase = gtid * 4u;
     [unroll] for (uint c = 0u; c < 4u; ++c) verts[vBase + c] = arkeVertexFromVS(quadVerts[c]);
     tris[gtid * 2u + 0u] = uint3(vBase + 0u, vBase + 1u, vBase + 2u);
@@ -377,7 +371,7 @@ void MSMainArkeRadial(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, in p
     SetMeshOutputCounts(quadsInGroup * 4u, quadsInGroup * 2u);
     if (gtid >= quadsInGroup) return;
     VSOutput quadVerts[4];
-    buildQuadOutputs(span, groupBase + gtid, quadVerts);
+    buildQuadOutputs(span, groupBase + gtid, false, quadVerts);
     uint vBase = gtid * 4u;
     [unroll] for (uint c = 0u; c < 4u; ++c) {
         ArkeVertex v = arkeVertexFromVS(quadVerts[c]);

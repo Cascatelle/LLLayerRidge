@@ -44,6 +44,10 @@ void updateGameLanguage(std::string_view locale) noexcept;
 std::string_view localize(Language language, std::string_view zh, std::string_view en) noexcept;
 std::string_view localize(std::string_view zh, std::string_view en) noexcept;
 
+inline std::string_view localizePanel(bool open, Language draft, std::string_view zh, std::string_view en) noexcept {
+    return open ? localize(draft, zh, en) : localize(zh, en);
+}
+
 inline bool usesEnglish(Language language) noexcept {
     return effectiveLanguage(language) == Language::English;
 }

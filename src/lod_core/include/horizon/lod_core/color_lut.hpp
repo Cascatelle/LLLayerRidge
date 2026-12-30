@@ -152,7 +152,8 @@ private:
     std::map<std::string, std::uint16_t, std::less<>> ctmIds_;
     std::vector<std::string> ctmIdNames_;
     // Immutable structure after load: one atomic slot per (ctm id, face, mask+above).
-    std::shared_ptr<std::vector<std::uint32_t>> ctmCache_;
+    // Identifies the loaded atlas mappings across copies of the same LUT.
+    std::uint64_t ctmCacheGeneration_{};
     std::map<std::string, std::uint32_t, std::less<>> ctmFaces_;
     MaterialStyle fallback_;
 };

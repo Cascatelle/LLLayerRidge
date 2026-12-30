@@ -9,7 +9,7 @@
 #include "rd_bridge/live/metadata_budget.hpp"
 #include "rd_bridge/live/lod_projection.hpp"
 #include "rd_bridge/live/voxy_camera_history.hpp"
-#include "rd_bridge/live/arke_lod.h"
+#include "rd_bridge/live/arke_frame.hpp"
 #include "rd_bridge/live/arke_state.hpp"
 #include <unordered_set>
 
@@ -213,7 +213,7 @@ struct DrawFastCache {
     UINT count{};
 };
 
-enum class Timing { RecordBefore, RecordAfter, Before, After, HotBefore, HotAfter, HotVoidAfter, Factory, Execute, Present, Resize, State, ResultAfter };
+enum class Timing { RecordBefore, RecordAfter, Before, After, HotBefore, HotAfter, HotVoidAfter, Factory, Execute, Present, Resize, State, StateAfter, ResultAfter };
 
 constexpr char const* hresultName(HRESULT hr) noexcept {
     switch (hr) {
@@ -234,64 +234,6 @@ constexpr char const* hresultName(HRESULT hr) noexcept {
     default: return "unknown";
     }
 }
-
-namespace {
-
-void STDMETHODCALLTYPE arkeStateClearState(ID3D12GraphicsCommandList*, ID3D12PipelineState* pipeline) {
-    arke_state::resetForNewList(pipeline);
-}
-
-void STDMETHODCALLTYPE arkeStateSetDescriptorHeaps(ID3D12GraphicsCommandList*, UINT count,
-                                                    ID3D12DescriptorHeap* const* heaps) {
-    arke_state::setDescriptorHeaps(count, heaps);
-}
-
-void STDMETHODCALLTYPE arkeStateSetPipeline(ID3D12GraphicsCommandList*, ID3D12PipelineState* pipeline) {
-    arke_state::setPipeline(pipeline);
-}
-
-void STDMETHODCALLTYPE arkeStateSetRootSignature(ID3D12GraphicsCommandList*, ID3D12RootSignature* signature) {
-    arke_state::setRootSignature(signature);
-}
-
-void STDMETHODCALLTYPE arkeStateSetRootTable(ID3D12GraphicsCommandList*, UINT index, D3D12_GPU_DESCRIPTOR_HANDLE handle) {
-    arke_state::setDescriptorTable(index, handle);
-}
-
-void STDMETHODCALLTYPE arkeStateSetRootConstant(ID3D12GraphicsCommandList*, UINT index, UINT value, UINT offset) {
-    arke_state::setConstant(index, value, offset);
-}
-
-void STDMETHODCALLTYPE arkeStateSetRootConstants(ID3D12GraphicsCommandList*, UINT index, UINT count,
-                                                  void const* data, UINT offset) {
-    arke_state::setConstants(index, count, data, offset);
-}
-
-void STDMETHODCALLTYPE arkeStateSetRootCbv(ID3D12GraphicsCommandList*, UINT index,
-                                            D3D12_GPU_VIRTUAL_ADDRESS address) {
-    arke_state::setConstantBuffer(index, address);
-}
-
-void STDMETHODCALLTYPE arkeStateSetRootSrv(ID3D12GraphicsCommandList*, UINT index,
-                                            D3D12_GPU_VIRTUAL_ADDRESS address) {
-    arke_state::setShaderResource(index, address);
-}
-
-void STDMETHODCALLTYPE arkeStateSetRootUav(ID3D12GraphicsCommandList*, UINT index,
-                                            D3D12_GPU_VIRTUAL_ADDRESS address) {
-    arke_state::setUnorderedAccess(index, address);
-}
-
-void STDMETHODCALLTYPE arkeStateSetViewports(ID3D12GraphicsCommandList*, UINT count,
-                                               D3D12_VIEWPORT const* viewports) {
-    arke_state::setViewports(count, viewports);
-}
-
-void STDMETHODCALLTYPE arkeStateSetScissors(ID3D12GraphicsCommandList*, UINT count, D3D12_RECT const* rects) {
-    arke_state::setScissors(count, rects);
-}
-
-} // namespace
 
 } // namespace
 
@@ -340,7 +282,7 @@ struct D3d12RenderBridge::Impl {
 
     template <class Result, class Interface, class... Args>
     struct Signature<Result(STDMETHODCALLTYPE Interface::*)(Args...)> {
-        template <auto Method, auto Callback, Timing When>
+        template <auto Method, auto Callback, Timing When, auto HostState>
         struct Detours {
             using Fn = Result(STDMETHODCALLTYPE*)(Interface*, Args...);
             inline static std::array<Origin, kHookImplementations> origins{};
@@ -349,17 +291,37 @@ struct D3d12RenderBridge::Impl {
             template <std::size_t I>
             static Result STDMETHODCALLTYPE call(Interface* self, Args... args) {
                 const auto origin = reinterpret_cast<Fn>(origins[I].function);
+                const auto captureHostState = [] {
+                    return !internal && arkeStateTracking.load(std::memory_order_relaxed) &&
+                           tracking.load(std::memory_order_relaxed);
+                };
                 if constexpr (When == Timing::State) {
-                    if (!internal && arkeStateTracking.load(std::memory_order_relaxed) &&
-                        tracking.load(std::memory_order_relaxed)) {
-                        Callback(self, args...);
-                    }
+                    if (captureHostState()) Callback(self, args...);
                     return origin(self, args...);
+                } else if constexpr (When == Timing::StateAfter) {
+                    const auto result = origin(self, args...);
+                    if (SUCCEEDED(result) && captureHostState()) Callback(self, args...);
+                    return result;
+                } else if constexpr (When == Timing::RecordAfter && HostState != nullptr) {
+                    horizon::rd::probe::HookActivity activity;
+                    DepthScope scope(depth);
+                    const auto result = origin(self, args...);
+                    if (SUCCEEDED(result) && depth == 1) {
+                        if (captureHostState()) HostState(self, args...);
+                        if (!internal && tracking.load(std::memory_order_relaxed) &&
+                            horizon::rd::probe::observeHook<Method, true>(isAttachment, args...)) {
+                            observeRecording(self, [&](Impl& state) { (state.*Callback)(self, args...); });
+                        }
+                    }
+                    return result;
                 } else {
-                horizon::rd::probe::HookActivity activity;
-                if constexpr (When == Timing::RecordBefore || When == Timing::HotVoidAfter) {
+                if constexpr (When == Timing::RecordBefore && HostState != nullptr) {
+                    if (!arke_state::observeBeforeRecording(captureHostState(), arkeDriving.load(std::memory_order_relaxed),
+                                                            [&] { HostState(self, args...); })) return origin(self, args...);
+                } else if constexpr (When == Timing::RecordBefore || When == Timing::HotVoidAfter) {
                     if (arkeDriving.load(std::memory_order_relaxed)) return origin(self, args...);
                 }
+                horizon::rd::probe::HookActivity activity;
                 if (!horizon::rd::probe::observeHook<Method, true>(isAttachment, args...)) return origin(self, args...);
                 if (internal) return origin(self, args...);
                 if constexpr (When == Timing::HotBefore || When == Timing::HotAfter || When == Timing::HotVoidAfter || When == Timing::Execute) {
@@ -423,12 +385,12 @@ struct D3d12RenderBridge::Impl {
         };
     };
 
-    template <auto Method, auto Callback, Timing When>
+    template <auto Method, auto Callback, Timing When, auto HostState = nullptr>
     void hook(const char* name, const void* object, std::size_t slot) {
         if (!object) return;
         auto* target = (*reinterpret_cast<void* const* const*>(object))[slot];
         if (target && !attempted.contains(target)) {
-            Signature<decltype(Method)>::template Detours<Method, Callback, When>::install(*this, name, target);
+            Signature<decltype(Method)>::template Detours<Method, Callback, When, HostState>::install(*this, name, target);
         }
     }
 
@@ -720,7 +682,12 @@ struct D3d12RenderBridge::Impl {
         if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&queue)))) queueHooks(queue.Get());
     }
 
-    void registerList(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type, void** out) {
+    static void resetArkeState(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator*, ID3D12PipelineState* initial) {
+        arke_state::resetForNewList(list, initial);
+    }
+
+    void registerList(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type, void** out,
+                      bool initiallyOpen, ID3D12PipelineState* initial) {
         if (type != D3D12_COMMAND_LIST_TYPE_DIRECT || !out || !*out) return;
         ComPtr<ID3D12GraphicsCommandList> list;
         if (FAILED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&list)))) return;
@@ -741,19 +708,24 @@ struct D3d12RenderBridge::Impl {
         const auto found = descriptorSteps.find(device);
         record.rtvStep = found != descriptorSteps.end() ? found->second[0] :
             device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        if (active) reset(list.Get(),nullptr,nullptr);
+        if (active) reset(list.Get(), nullptr, initial);
+        if (arkeStateTracking.load(std::memory_order_relaxed)) {
+            if (initiallyOpen) arke_state::resetForNewList(list.Get(), initial);
+            else arke_state::closeList(list.Get());
+        }
 
         using List = ID3D12GraphicsCommandList;
-        hook<&List::Reset, &Impl::reset, Timing::RecordAfter>("Reset", list.Get(), 10);
+        hook<&List::Reset, &Impl::reset, Timing::RecordAfter, &resetArkeState>("Reset", list.Get(), 10);
         hook<&List::DrawInstanced, &Impl::draw, Timing::RecordBefore>("DrawInstanced", list.Get(), 12);
         hook<&List::DrawIndexedInstanced, &Impl::drawIndexed, Timing::RecordBefore>("DrawIndexedInstanced", list.Get(), 13);
         hook<&List::ResourceBarrier, &Impl::barriers, Timing::RecordBefore>("ResourceBarrier", list.Get(), 26);
-        hook<&List::OMSetRenderTargets, &Impl::bind, Timing::RecordBefore>("OMSetRenderTargets", list.Get(), 46);
+        hook<&List::OMSetRenderTargets, &Impl::bind, Timing::RecordBefore, &arke_state::setRenderTargets>(
+            "OMSetRenderTargets", list.Get(), 46);
         hook<&List::ClearRenderTargetView, &Impl::clearColor, Timing::HotVoidAfter>("ClearRenderTargetView", list.Get(), 48);
         hook<&List::ClearDepthStencilView, &Impl::clearDepth, Timing::RecordBefore>("ClearDepthStencilView", list.Get(), 47);
-        hook<&ID3D12GraphicsCommandList4::BeginRenderPass, &Impl::beginPass, Timing::RecordBefore>(
+        hook<&ID3D12GraphicsCommandList4::BeginRenderPass, &Impl::beginPass, Timing::RecordBefore, &arke_state::beginRenderPass>(
             "BeginRenderPass", list4.Get(), 68);
-        hook<&ID3D12GraphicsCommandList4::EndRenderPass, &Impl::endPass, Timing::RecordBefore>(
+        hook<&ID3D12GraphicsCommandList4::EndRenderPass, &Impl::endPass, Timing::RecordBefore, &arke_state::endRenderPass>(
             "EndRenderPass", list4.Get(), 69);
 #if defined(__ID3D12GraphicsCommandList7_INTERFACE_DEFINED__)
         hook<&ID3D12GraphicsCommandList7::Barrier, &Impl::enhancedBarriers, Timing::RecordBefore>(
@@ -763,27 +735,62 @@ struct D3d12RenderBridge::Impl {
         // Host graphics state shadow, used only while the Arke provider is active.
         // These hooks must stay lightweight: their only work is a thread-local
         // copy of the last state setter call when Arke is connected.
-        hook<&List::ClearState, &arkeStateClearState, Timing::State>("ArkeStateClearState", list.Get(), 11);
-        hook<&List::RSSetViewports, &arkeStateSetViewports, Timing::State>("ArkeStateRSSetViewports", list.Get(), 21);
-        hook<&List::RSSetScissorRects, &arkeStateSetScissors, Timing::State>("ArkeStateRSSetScissorRects", list.Get(), 22);
-        hook<&List::SetPipelineState, &arkeStateSetPipeline, Timing::State>("ArkeStateSetPipelineState", list.Get(), 25);
-        hook<&List::SetDescriptorHeaps, &arkeStateSetDescriptorHeaps, Timing::State>("ArkeStateSetDescriptorHeaps", list.Get(), 28);
-        hook<&List::SetGraphicsRootSignature, &arkeStateSetRootSignature, Timing::State>("ArkeStateSetGraphicsRootSignature", list.Get(), 30);
-        hook<&List::SetGraphicsRootDescriptorTable, &arkeStateSetRootTable, Timing::State>("ArkeStateSetGraphicsRootDescriptorTable", list.Get(), 32);
-        hook<&List::SetGraphicsRoot32BitConstant, &arkeStateSetRootConstant, Timing::State>("ArkeStateSetGraphicsRoot32BitConstant", list.Get(), 34);
-        hook<&List::SetGraphicsRoot32BitConstants, &arkeStateSetRootConstants, Timing::State>("ArkeStateSetGraphicsRoot32BitConstants", list.Get(), 36);
-        hook<&List::SetGraphicsRootConstantBufferView, &arkeStateSetRootCbv, Timing::State>("ArkeStateSetGraphicsRootConstantBufferView", list.Get(), 38);
-        hook<&List::SetGraphicsRootShaderResourceView, &arkeStateSetRootSrv, Timing::State>("ArkeStateSetGraphicsRootShaderResourceView", list.Get(), 40);
-        hook<&List::SetGraphicsRootUnorderedAccessView, &arkeStateSetRootUav, Timing::State>("ArkeStateSetGraphicsRootUnorderedAccessView", list.Get(), 42);
+        using RootKind = arke_state::RootParameter::Kind;
+        hook<&List::Close, &arke_state::closeList, Timing::StateAfter>(
+            "ArkeStateClose", list.Get(), 9);
+        hook<&List::ClearState, &arke_state::resetForNewList, Timing::State>(
+            "ArkeStateClearState", list.Get(), 11);
+        hook<&List::IASetPrimitiveTopology, &arke_state::setTopology, Timing::State>(
+            "ArkeStateIASetPrimitiveTopology", list.Get(), 20);
+        hook<&List::RSSetViewports, &arke_state::setViewports, Timing::State>(
+            "ArkeStateRSSetViewports", list.Get(), 21);
+        hook<&List::RSSetScissorRects, &arke_state::setScissors, Timing::State>(
+            "ArkeStateRSSetScissorRects", list.Get(), 22);
+        hook<&List::SetPipelineState, &arke_state::setPipeline, Timing::State>(
+            "ArkeStateSetPipelineState", list.Get(), 25);
+        hook<&List::SetDescriptorHeaps, &arke_state::setDescriptorHeaps, Timing::State>(
+            "ArkeStateSetDescriptorHeaps", list.Get(), 28);
+        hook<&List::SetComputeRootSignature, &arke_state::setRootSignature<true>, Timing::State>(
+            "ArkeStateSetComputeRootSignature", list.Get(), 29);
+        hook<&List::SetGraphicsRootSignature, &arke_state::setRootSignature<false>, Timing::State>(
+            "ArkeStateSetGraphicsRootSignature", list.Get(), 30);
+        hook<&List::SetComputeRootDescriptorTable, &arke_state::setDescriptorTable<true>, Timing::State>(
+            "ArkeStateSetComputeRootDescriptorTable", list.Get(), 31);
+        hook<&List::SetGraphicsRootDescriptorTable, &arke_state::setDescriptorTable<false>, Timing::State>(
+            "ArkeStateSetGraphicsRootDescriptorTable", list.Get(), 32);
+        hook<&List::SetComputeRoot32BitConstant, &arke_state::setConstant<true>, Timing::State>(
+            "ArkeStateSetComputeRoot32BitConstant", list.Get(), 33);
+        hook<&List::SetGraphicsRoot32BitConstant, &arke_state::setConstant<false>, Timing::State>(
+            "ArkeStateSetGraphicsRoot32BitConstant", list.Get(), 34);
+        hook<&List::SetComputeRoot32BitConstants, &arke_state::setConstants<true>, Timing::State>(
+            "ArkeStateSetComputeRoot32BitConstants", list.Get(), 35);
+        hook<&List::SetGraphicsRoot32BitConstants, &arke_state::setConstants<false>, Timing::State>(
+            "ArkeStateSetGraphicsRoot32BitConstants", list.Get(), 36);
+        hook<&List::SetComputeRootConstantBufferView, &arke_state::setRootAddress<true, RootKind::ConstantBuffer>, Timing::State>(
+            "ArkeStateSetComputeRootConstantBufferView", list.Get(), 37);
+        hook<&List::SetGraphicsRootConstantBufferView, &arke_state::setRootAddress<false, RootKind::ConstantBuffer>, Timing::State>(
+            "ArkeStateSetGraphicsRootConstantBufferView", list.Get(), 38);
+        hook<&List::SetComputeRootShaderResourceView, &arke_state::setRootAddress<true, RootKind::ShaderResource>, Timing::State>(
+            "ArkeStateSetComputeRootShaderResourceView", list.Get(), 39);
+        hook<&List::SetGraphicsRootShaderResourceView, &arke_state::setRootAddress<false, RootKind::ShaderResource>, Timing::State>(
+            "ArkeStateSetGraphicsRootShaderResourceView", list.Get(), 40);
+        hook<&List::SetComputeRootUnorderedAccessView, &arke_state::setRootAddress<true, RootKind::UnorderedAccess>, Timing::State>(
+            "ArkeStateSetComputeRootUnorderedAccessView", list.Get(), 41);
+        hook<&List::SetGraphicsRootUnorderedAccessView, &arke_state::setRootAddress<false, RootKind::UnorderedAccess>, Timing::State>(
+            "ArkeStateSetGraphicsRootUnorderedAccessView", list.Get(), 42);
+        hook<&List::IASetIndexBuffer, &arke_state::setIndexBuffer, Timing::State>(
+            "ArkeStateIASetIndexBuffer", list.Get(), 43);
+        hook<&List::IASetVertexBuffers, &arke_state::setVertexBuffers, Timing::State>(
+            "ArkeStateIASetVertexBuffers", list.Get(), 44);
     }
 
     void createdList(ID3D12Device* device, UINT, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator*,
-                     ID3D12PipelineState*, REFIID, void** out) {
-        registerList(device, type, out);
+                     ID3D12PipelineState* initial, REFIID, void** out) {
+        registerList(device, type, out, true, initial);
     }
 
     void createdList1(ID3D12Device4* device, UINT, D3D12_COMMAND_LIST_TYPE type, D3D12_COMMAND_LIST_FLAGS, REFIID, void** out) {
-        registerList(device, type, out);
+        registerList(device, type, out, false, nullptr);
     }
 
     auto recordedAttachments() const {
@@ -982,10 +989,7 @@ struct D3d12RenderBridge::Impl {
         return found->second;
     }
 
-    void reset(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator*, ID3D12PipelineState* initial) {
-        if (arkeStateTracking.load(std::memory_order_relaxed)) {
-            arke_state::resetForNewList(initial);
-        }
+    void reset(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator*, ID3D12PipelineState*) {
         tlsDraw.list = nullptr;
         drawCacheGen.fetch_add(1, std::memory_order_relaxed);
         auto& record = recording(list);
@@ -1069,17 +1073,6 @@ struct D3d12RenderBridge::Impl {
         }
         pass.hasDepthBinding = depth != nullptr;
         if (depth) pass.depth = attachment(dsvs, *depth);
-        if (arkeStateTracking.load(std::memory_order_relaxed)) {
-            std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 8> shadow{};
-            const UINT shadowCount = std::min<UINT>(newCount, static_cast<UINT>(shadow.size()));
-            if (handles) {
-                for (UINT i = 0; i < shadowCount; ++i) {
-                    shadow[i] = contiguous ? D3D12_CPU_DESCRIPTOR_HANDLE{handles->ptr + i * step} : handles[i];
-                }
-            }
-            arke_state::setRenderTargets(shadowCount, shadow.data(), depth != nullptr,
-                                         depth ? *depth : D3D12_CPU_DESCRIPTOR_HANDLE{});
-        }
     }
 
     void clearDepth(ID3D12GraphicsCommandList* list, D3D12_CPU_DESCRIPTOR_HANDLE handle, D3D12_CLEAR_FLAGS flags,
@@ -1359,7 +1352,6 @@ struct D3d12RenderBridge::Impl {
         count = std::min<UINT>(count, static_cast<UINT>(handles.size()));
         for (UINT i = 0; i < count; ++i) handles[i] = colors[i].cpuDescriptor;
         bind(list, count, handles.data(), FALSE, depth ? &depth->cpuDescriptor : nullptr);
-        if (arkeStateTracking.load(std::memory_order_relaxed)) arke_state::setRenderPassOpen(true);
         auto& record = recording(list);
         record.summary.suspendsRenderPass |= (flags & D3D12_RENDER_PASS_FLAG_SUSPENDING_PASS) != 0;
         record.summary.resumesRenderPass |= (flags & D3D12_RENDER_PASS_FLAG_RESUMING_PASS) != 0;
@@ -1378,7 +1370,6 @@ struct D3d12RenderBridge::Impl {
     }
 
     void endPass(ID3D12GraphicsCommandList4* list) {
-        if (arkeStateTracking.load(std::memory_order_relaxed)) arke_state::setRenderPassOpen(false);
         tlsDraw.list = nullptr;
         drawCacheGen.fetch_add(1, std::memory_order_relaxed);
         auto& record = recording(list);
@@ -1657,6 +1648,19 @@ struct D3d12RenderBridge::Impl {
             }
             if (!legacyFrame) return;
         }
+        const auto hostState = arke_state::snapshot(list);
+        if (!hostState || hostState->renderPassOpen) {
+            static std::atomic_bool unknownStateWarned{}, renderPassWarned{};
+            auto& warned = hostState ? renderPassWarned : unknownStateWarned;
+            if (!warned.exchange(true, std::memory_order_relaxed)) {
+                std::lock_guard lock(gate);
+                if (auto* state = observer; state && state->onError) {
+                    state->onError(hostState ? "Arke provider skipped terrain inside an active render pass"
+                                             : "Arke provider skipped terrain because host command list state is unknown");
+                }
+            }
+            return;
+        }
         std::unique_lock submitLock(submissionGate);
         CameraState cam{};
         BridgeSettings cfg{};
@@ -1712,7 +1716,8 @@ struct D3d12RenderBridge::Impl {
             ctx.v2Generation, ctx.v2StyleRevision, ctx.v2AtlasRevision, queue, present);
         const float liveRadius = (cam.liveRadiusBlocks > 0.0F && std::isfinite(cam.liveRadiusBlocks)) ? cam.liveRadiusBlocks : 0.0F;
         if (liveRadius > 0.0F) v2Opts.maxRadiusBlocks = liveRadius;
-        v2Opts.useHostDepthForHiZ = frame.occlusion && frame.occlusionView;
+        const bool hasOcclusion = arkeFrameHasOcclusion(frame);
+        v2Opts.useHostDepthForHiZ = hasOcclusion;
         render::FrameViewContext view{};
         std::copy_n(frame.view, view.view.size(), view.view.begin());
         std::copy_n(frame.projection, view.proj.size(), view.proj.begin());
@@ -1742,7 +1747,7 @@ struct D3d12RenderBridge::Impl {
         targets.translucent = {D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(frame.translucentSurface.view)},
                                D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(frame.translucentDepth.view)}};
         if (frame.jitter && frame.jitterView) targets.jitter = D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(frame.jitterView)};
-        if (v2Opts.useHostDepthForHiZ) {
+        if (hasOcclusion) {
             targets.occlusion = D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(frame.occlusionView)};
             att.sceneDepthSrv = targets.occlusion;
             att.sceneDepthComputeReadable = true;
@@ -1753,30 +1758,23 @@ struct D3d12RenderBridge::Impl {
         // Arke calls this provider in the middle of its own command list. The
         // V2 pass switches heaps, root signature, PSO, targets and depth, so
         // restore the host's shadowed state after the pass (or on failure).
-        const auto hostState = arke_state::snapshot();
         static std::atomic_bool stateLogged{};
         if (!stateLogged.exchange(true, std::memory_order_relaxed) && state->onError) {
             state->onError(std::format(
                 "Arke provider host state: heaps={} rootsig={} pso={} targets={} viewports={} scissors={} renderPass={} frameSize={} frame={}x{} views=[{:x},{:x},{:x},{:x}]",
-                hostState.descriptorHeapsSet ? hostState.descriptorHeapCount : ~0U, hostState.rootSignatureSet,
-                hostState.pipelineSet, hostState.renderTargetsSet ? hostState.renderTargetCount : ~0U,
-                hostState.viewportsSet ? hostState.viewportCount : ~0U,
-                hostState.scissorsSet ? hostState.scissorCount : ~0U, hostState.renderPassOpen, frame.size,
+                hostState->descriptorHeapCount, hostState->graphics.signature != nullptr,
+                hostState->pipeline != nullptr, hostState->renderTargetsSet ? hostState->renderTargetCount : ~0U,
+                hostState->viewportCount, hostState->scissorCount, hostState->renderPassOpen, frame.size,
                 frame.width, frame.height, frame.opaqueSurface.view, frame.opaqueDepth.view, frame.translucentSurface.view,
                 frame.translucentDepth.view));
-        }
-        static std::atomic_bool renderPassWarned{};
-        if (hostState.renderPassOpen && !renderPassWarned.exchange(true, std::memory_order_relaxed) &&
-            state->onError) {
-            state->onError("Arke provider callback entered with an active render pass; host render targets cannot be restored");
         }
         try {
             v2.recordPass(list, view, att, v2Opts, queue);
         } catch (...) {
-            arke_state::restore(list, hostState);
+            arke_state::restore(list, *hostState);
             throw;
         }
-        arke_state::restore(list, hostState);
+        arke_state::restore(list, *hostState);
         slot.fence = nextFenceValue;
         ++ctx.nextFrame;
         ctx.lastExecuted = nextFenceValue;

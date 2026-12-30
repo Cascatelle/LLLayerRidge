@@ -63,6 +63,12 @@ int main() {
         check(placeholderCount(eta) == 2, "translated ETA must keep both format placeholders");
 
         horizon::ui::panelLanguage.store(Language::German, std::memory_order_relaxed);
+        using horizon::ui::localizePanel;
+        check(localizePanel(true, Language::English, "3LR 远景设置", "3LR Settings") == "3LR Settings" &&
+                  localizePanel(true, Language::Chinese, "返回", "Back") == "返回" &&
+                  localizePanel(false, Language::Chinese, "返回", "Back") == horizon::ui::localize("返回", "Back") &&
+                  horizon::ui::panelLanguage.load(std::memory_order_relaxed) == Language::German,
+              "The open form must preview the draft language without applying it to the panel or logs");
         check(horizon::ui::localize("自动", "Auto") ==
                   horizon::ui::localize(Language::German, "自动", "Auto"),
               "the two-argument localize overload should use panelLanguage");

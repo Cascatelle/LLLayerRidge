@@ -1,234 +1,334 @@
 #pragma once
 
-// Shadow of the host's graphics command-list state for the Arke distant
-// terrain provider callback.
-//
-// Arke calls the provider's record callback in the middle of its own command
-// list. The LOD renderer uses its own descriptor heap, root signature, PSO,
-// depth buffer and render targets, so the host bindings must be restored after
-// the callback. D3D12 has no getters for this state, therefore the bridge
-// tracks the host's setter calls in a thread-local shadow while Arke is active.
-
 #include <d3d12.h>
 
 #include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <new>
+#include <optional>
 
 namespace horizon::rd::live::arke_state {
 
+// State setters run on the host's recording threads. A bounded thread-local
+// table separates interleaved lists without taking the bridge metadata lock.
 struct RootParameter {
-    enum class Kind : std::uint8_t {
-        None,
-        ConstantBuffer,
-        ShaderResource,
-        UnorderedAccess,
-        DescriptorTable,
-        Constants,
-    };
-
-    Kind kind{Kind::None};
-    std::uint64_t value{};
-    std::uint16_t constantCount{};
+    enum class Kind : std::uint8_t { None, ConstantBuffer, ShaderResource, UnorderedAccess, DescriptorTable, Constants };
+    Kind kind{};
+    std::uint64_t value{}, writtenConstants{};
     std::array<std::uint32_t, 64> constants{};
 };
 
-struct GraphicsState {
-    bool descriptorHeapsSet{};
-    std::array<ID3D12DescriptorHeap*, 2> descriptorHeaps{};
-    std::uint32_t descriptorHeapCount{};
-    bool rootSignatureSet{};
-    ID3D12RootSignature* rootSignature{};
-    bool pipelineSet{};
-    ID3D12PipelineState* pipeline{};
-    std::array<RootParameter, 64> rootParameters{};
-    bool renderTargetsSet{};
-    std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 8> renderTargets{};
-    std::uint32_t renderTargetCount{};
-    bool hasDepthStencil{};
-    D3D12_CPU_DESCRIPTOR_HANDLE depthStencil{};
-    bool viewportsSet{};
-    std::array<D3D12_VIEWPORT, 16> viewports{};
-    std::uint32_t viewportCount{};
-    bool scissorsSet{};
-    std::array<D3D12_RECT, 16> scissors{};
-    std::uint32_t scissorCount{};
-    bool renderPassOpen{};
+struct RootState {
+    ID3D12RootSignature* signature{};
+    std::array<RootParameter, 64> parameters{};
 };
 
-inline thread_local GraphicsState current{};
+struct GraphicsState {
+    std::array<ID3D12DescriptorHeap*, 2> descriptorHeaps{};
+    UINT descriptorHeapCount{};
+    RootState graphics, compute;
+    ID3D12PipelineState* pipeline{};
+    bool renderTargetsSet{true};
+    std::array<D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> renderTargets{};
+    UINT renderTargetCount{};
+    bool hasDepthStencil{};
+    D3D12_CPU_DESCRIPTOR_HANDLE depthStencil{};
+    std::array<D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> viewports{};
+    UINT viewportCount{};
+    std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> scissors{};
+    UINT scissorCount{};
+    bool renderPassOpen{};
+    D3D12_PRIMITIVE_TOPOLOGY topology{D3D_PRIMITIVE_TOPOLOGY_UNDEFINED};
+    std::optional<D3D12_INDEX_BUFFER_VIEW> indexBuffer;
+    std::array<D3D12_VERTEX_BUFFER_VIEW, 2> vertexBuffers{};
+};
 
-inline void resetForNewList(ID3D12PipelineState* initialPipeline) {
-    current = {};
-    // D3D12 Reset/ClearState leave the command list with a known empty state.
-    current.descriptorHeapsSet = true;
-    current.rootSignatureSet = true;
-    current.pipelineSet = true;
-    current.pipeline = initialPipeline;
-    current.renderTargetsSet = true;
-    current.viewportsSet = true;
-    current.scissorsSet = true;
-}
+struct Entry {
+    ID3D12GraphicsCommandList* list{};
+    std::uint64_t lastUse{};
+    UINT rtvStep{};
+    GraphicsState state{};
+};
 
-inline void setRenderPassOpen(bool open) {
-    current.renderPassOpen = open;
-}
+struct ListStates {
+    std::uint64_t use{};
+    std::array<Entry, 16> entries{};
+};
 
-inline void setDescriptorHeaps(std::uint32_t count, ID3D12DescriptorHeap* const* heaps) {
-    current.descriptorHeapsSet = true;
-    current.descriptorHeapCount = std::min<std::uint32_t>(count, 2);
-    current.descriptorHeaps = {};
-    for (std::uint32_t i = 0; i < current.descriptorHeapCount; ++i) {
-        current.descriptorHeaps[i] = heaps ? heaps[i] : nullptr;
-    }
-}
+inline thread_local std::unique_ptr<ListStates> listStates;
 
-inline void setRootSignature(ID3D12RootSignature* signature) {
-    if (current.rootSignature != signature) {
-        current.rootParameters = {};
-        current.rootSignature = signature;
-    }
-    current.rootSignatureSet = true;
-}
-
-inline void setPipeline(ID3D12PipelineState* pipeline) {
-    current.pipelineSet = true;
-    current.pipeline = pipeline;
-}
-
-inline RootParameter* parameter(std::uint32_t index) {
-    return index < current.rootParameters.size() ? &current.rootParameters[index] : nullptr;
-}
-
-inline void setDescriptorTable(std::uint32_t index, D3D12_GPU_DESCRIPTOR_HANDLE handle) {
-    if (auto* p = parameter(index)) {
-        p->kind = RootParameter::Kind::DescriptorTable;
-        p->value = handle.ptr;
-    }
-}
-
-inline void setConstantBuffer(std::uint32_t index, D3D12_GPU_VIRTUAL_ADDRESS address) {
-    if (auto* p = parameter(index)) {
-        p->kind = RootParameter::Kind::ConstantBuffer;
-        p->value = address;
-    }
-}
-
-inline void setShaderResource(std::uint32_t index, D3D12_GPU_VIRTUAL_ADDRESS address) {
-    if (auto* p = parameter(index)) {
-        p->kind = RootParameter::Kind::ShaderResource;
-        p->value = address;
-    }
-}
-
-inline void setUnorderedAccess(std::uint32_t index, D3D12_GPU_VIRTUAL_ADDRESS address) {
-    if (auto* p = parameter(index)) {
-        p->kind = RootParameter::Kind::UnorderedAccess;
-        p->value = address;
-    }
-}
-
-inline void setConstant(std::uint32_t index, std::uint32_t value, std::uint32_t offset) {
-    if (auto* p = parameter(index); p && offset < p->constants.size()) {
-        p->kind = RootParameter::Kind::Constants;
-        p->constants[offset] = value;
-        p->constantCount = std::max<std::uint16_t>(p->constantCount, static_cast<std::uint16_t>(offset + 1));
-    }
-}
-
-inline void setConstants(std::uint32_t index, std::uint32_t count, void const* data, std::uint32_t offset) {
-    auto* p = parameter(index);
-    if (!p || !data || offset >= p->constants.size()) return;
-    p->kind = RootParameter::Kind::Constants;
-    const auto copy = std::min<std::uint32_t>(count, static_cast<std::uint32_t>(p->constants.size()) - offset);
-    std::memcpy(p->constants.data() + offset, data, static_cast<std::size_t>(copy) * sizeof(std::uint32_t));
-    p->constantCount = std::max<std::uint16_t>(
-        p->constantCount, static_cast<std::uint16_t>(offset + copy));
-}
-
-inline void setViewports(std::uint32_t count, D3D12_VIEWPORT const* viewports) {
-    current.viewportsSet = true;
-    current.viewportCount = std::min<std::uint32_t>(count, current.viewports.size());
-    if (viewports) {
-        std::memcpy(current.viewports.data(), viewports, current.viewportCount * sizeof(D3D12_VIEWPORT));
-    }
-}
-
-inline void setScissors(std::uint32_t count, D3D12_RECT const* rects) {
-    current.scissorsSet = true;
-    current.scissorCount = std::min<std::uint32_t>(count, current.scissors.size());
-    if (rects) {
-        std::memcpy(current.scissors.data(), rects, current.scissorCount * sizeof(D3D12_RECT));
-    }
-}
-
-inline void setRenderTargets(std::uint32_t count, D3D12_CPU_DESCRIPTOR_HANDLE const* handles,
-                             bool hasDepth, D3D12_CPU_DESCRIPTOR_HANDLE depth) {
-    current.renderTargetsSet = true;
-    current.renderTargetCount = std::min<std::uint32_t>(count, current.renderTargets.size());
-    if (handles) {
-        std::memcpy(current.renderTargets.data(), handles, current.renderTargetCount * sizeof(D3D12_CPU_DESCRIPTOR_HANDLE));
-    }
-    current.hasDepthStencil = hasDepth;
-    current.depthStencil = depth;
-}
-
-inline GraphicsState snapshot() {
-    return current;
-}
-
-inline void restore(ID3D12GraphicsCommandList* list, GraphicsState const& state) {
-    if (!list) return;
-    if (state.descriptorHeapsSet) {
-        list->SetDescriptorHeaps(state.descriptorHeapCount,
-                                 state.descriptorHeapCount ? state.descriptorHeaps.data() : nullptr);
-    }
-    if (state.rootSignatureSet) {
-        list->SetGraphicsRootSignature(state.rootSignature);
-        // Root parameter values are restored only for the parameters the host
-        // explicitly set. Parameters it never set have undefined values after
-        // a root signature change; the host sets what it uses before drawing.
-        if (state.rootSignature) {
-            for (std::uint32_t i = 0; i < state.rootParameters.size(); ++i) {
-                const auto& parameter = state.rootParameters[i];
-                switch (parameter.kind) {
-                case RootParameter::Kind::DescriptorTable:
-                    list->SetGraphicsRootDescriptorTable(i, D3D12_GPU_DESCRIPTOR_HANDLE{parameter.value});
-                    break;
-                case RootParameter::Kind::ConstantBuffer:
-                    list->SetGraphicsRootConstantBufferView(i, parameter.value);
-                    break;
-                case RootParameter::Kind::ShaderResource:
-                    list->SetGraphicsRootShaderResourceView(i, parameter.value);
-                    break;
-                case RootParameter::Kind::UnorderedAccess:
-                    list->SetGraphicsRootUnorderedAccessView(i, parameter.value);
-                    break;
-                case RootParameter::Kind::Constants:
-                    list->SetGraphicsRoot32BitConstants(
-                        i, std::min<std::uint32_t>(parameter.constantCount, parameter.constants.size()),
-                        parameter.constants.data(), 0);
-                    break;
-                case RootParameter::Kind::None:
-                    break;
-                }
-            }
+inline Entry* find(ID3D12GraphicsCommandList* list) noexcept {
+    if (!list || !listStates) return nullptr;
+    for (auto& entry : listStates->entries) {
+        if (entry.list == list) {
+            entry.lastUse = ++listStates->use;
+            return &entry;
         }
     }
-    if (state.pipelineSet) {
-        list->SetPipelineState(state.pipeline);
+    return nullptr;
+}
+
+inline void resetForNewList(ID3D12GraphicsCommandList* list, ID3D12PipelineState* initial) noexcept {
+    if (!list) return;
+    if (!listStates) listStates.reset(new (std::nothrow) ListStates);
+    if (!listStates) return;
+    auto* entry = find(list);
+    if (!entry) {
+        entry = &*std::ranges::min_element(listStates->entries, {}, &Entry::lastUse);
+        entry->list = list;
+        entry->lastUse = ++listStates->use;
+        entry->rtvStep = 0;
     }
-    if (state.viewportsSet) {
-        list->RSSetViewports(state.viewportCount, state.viewportCount ? state.viewports.data() : nullptr);
+    entry->state = {};
+    entry->state.pipeline = initial;
+}
+
+inline void closeList(ID3D12GraphicsCommandList* list) noexcept {
+    if (auto* entry = find(list)) {
+        entry->list = nullptr;
+        entry->lastUse = 0;
     }
-    if (state.scissorsSet) {
-        list->RSSetScissorRects(state.scissorCount, state.scissorCount ? state.scissors.data() : nullptr);
+}
+
+inline std::optional<GraphicsState> snapshot(ID3D12GraphicsCommandList* list) {
+    if (const auto* entry = find(list)) return entry->state;
+    return std::nullopt;
+}
+
+// The provider owns terrain recording while it is driving Arke. The host
+// shadow still needs to observe the attachment commands before that short circuit.
+template <class Update>
+bool observeBeforeRecording(bool captureHostState, bool arkeDriving, Update&& update) {
+    if (captureHostState) update();
+    return !arkeDriving;
+}
+
+inline void setRenderTargets(ID3D12GraphicsCommandList* list, UINT count,
+                             const D3D12_CPU_DESCRIPTOR_HANDLE* handles, BOOL contiguous,
+                             const D3D12_CPU_DESCRIPTOR_HANDLE* depth) noexcept {
+    auto* entry = find(list);
+    if (!entry) return;
+    auto& state = entry->state;
+    state.renderTargetsSet = true;
+    state.renderTargetCount = handles ? std::min<UINT>(count, static_cast<UINT>(state.renderTargets.size())) : 0;
+    state.hasDepthStencil = depth != nullptr;
+    state.depthStencil = depth ? *depth : D3D12_CPU_DESCRIPTOR_HANDLE{};
+    if (contiguous && state.renderTargetCount > 1 && !entry->rtvStep) {
+        ID3D12Device* device{};
+        if (SUCCEEDED(list->GetDevice(IID_PPV_ARGS(&device)))) {
+            entry->rtvStep = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+            device->Release();
+        }
+        if (!entry->rtvStep) {
+            state.renderTargetsSet = false;
+            return;
+        }
     }
+    for (UINT i = 0; i < state.renderTargetCount; ++i) {
+        state.renderTargets[i] = contiguous
+            ? D3D12_CPU_DESCRIPTOR_HANDLE{handles[0].ptr + SIZE_T{i} * entry->rtvStep}
+            : handles[i];
+    }
+}
+
+inline void beginRenderPass(ID3D12GraphicsCommandList4* list, UINT count,
+                            const D3D12_RENDER_PASS_RENDER_TARGET_DESC* colors,
+                            const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC* depth,
+                            D3D12_RENDER_PASS_FLAGS) noexcept {
+    if (auto* entry = find(list)) {
+        std::array<D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> handles{};
+        count = colors ? std::min<UINT>(count, static_cast<UINT>(handles.size())) : 0;
+        for (UINT i = 0; i < count; ++i) handles[i] = colors[i].cpuDescriptor;
+        setRenderTargets(list, count, handles.data(), FALSE, depth ? &depth->cpuDescriptor : nullptr);
+        entry->state.renderPassOpen = true;
+    }
+}
+
+inline void endRenderPass(ID3D12GraphicsCommandList4* list) noexcept {
+    if (auto* entry = find(list)) {
+        entry->state.renderPassOpen = false;
+        // BeginRenderPass attachments are undefined on the command list after EndRenderPass.
+        entry->state.renderTargetsSet = false;
+        entry->state.renderTargetCount = 0;
+        entry->state.hasDepthStencil = false;
+    }
+}
+
+inline void setDescriptorHeaps(ID3D12GraphicsCommandList* list, UINT count,
+                               ID3D12DescriptorHeap* const* heaps) noexcept {
+    auto* entry = find(list);
+    if (!entry) return;
+    auto& state = entry->state;
+    std::array<ID3D12DescriptorHeap*, 2> next{};
+    count = heaps ? std::min<UINT>(count, 2) : 0;
+    if (count) std::copy_n(heaps, count, next.begin());
+    if (state.descriptorHeapCount != count ||
+        !std::is_permutation(state.descriptorHeaps.begin(), state.descriptorHeaps.begin() + count, next.begin())) {
+        for (auto* root : {&state.graphics, &state.compute})
+            for (auto& parameter : root->parameters)
+                if (parameter.kind == RootParameter::Kind::DescriptorTable) parameter.kind = RootParameter::Kind::None;
+    }
+    state.descriptorHeapCount = count;
+    state.descriptorHeaps = next;
+}
+
+inline void setPipeline(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pipeline) noexcept {
+    if (auto* entry = find(list)) entry->state.pipeline = pipeline;
+}
+
+template <bool Compute>
+RootState& root(GraphicsState& state) noexcept {
+    if constexpr (Compute) return state.compute;
+    else return state.graphics;
+}
+
+template <bool Compute>
+void setRootSignature(ID3D12GraphicsCommandList* list, ID3D12RootSignature* signature) noexcept {
+    if (auto* entry = find(list)) {
+        auto& bindings = root<Compute>(entry->state);
+        if (bindings.signature != signature) {
+            bindings.parameters = {};
+            bindings.signature = signature;
+        }
+    }
+}
+
+template <bool Compute>
+RootParameter* parameter(ID3D12GraphicsCommandList* list, UINT index) noexcept {
+    if (auto* entry = find(list)) {
+        auto& parameters = root<Compute>(entry->state).parameters;
+        if (index < parameters.size()) return &parameters[index];
+    }
+    return nullptr;
+}
+
+template <bool Compute, RootParameter::Kind Kind>
+void setRootAddress(ID3D12GraphicsCommandList* list, UINT index, D3D12_GPU_VIRTUAL_ADDRESS address) noexcept {
+    if (auto* p = parameter<Compute>(list, index)) {
+        p->kind = Kind;
+        p->value = address;
+    }
+}
+
+template <bool Compute>
+void setDescriptorTable(ID3D12GraphicsCommandList* list, UINT index, D3D12_GPU_DESCRIPTOR_HANDLE handle) noexcept {
+    setRootAddress<Compute, RootParameter::Kind::DescriptorTable>(list, index, handle.ptr);
+}
+
+template <bool Compute>
+void setConstants(ID3D12GraphicsCommandList* list, UINT index, UINT count, const void* data, UINT offset) noexcept {
+    auto* p = parameter<Compute>(list, index);
+    if (!p || !data || offset >= p->constants.size()) return;
+    p->kind = RootParameter::Kind::Constants;
+    const auto copy = std::min<UINT>(count, static_cast<UINT>(p->constants.size()) - offset);
+    std::memcpy(p->constants.data() + offset, data, copy * sizeof(UINT));
+    for (UINT i = 0; i < copy; ++i) p->writtenConstants |= std::uint64_t{1} << (offset + i);
+}
+
+template <bool Compute>
+void setConstant(ID3D12GraphicsCommandList* list, UINT index, UINT value, UINT offset) noexcept {
+    setConstants<Compute>(list, index, 1, &value, offset);
+}
+
+inline void setViewports(ID3D12GraphicsCommandList* list, UINT count, const D3D12_VIEWPORT* viewports) noexcept {
+    if (auto* entry = find(list)) {
+        auto& state = entry->state;
+        state.viewportCount = viewports ? std::min<UINT>(count, static_cast<UINT>(state.viewports.size())) : 0;
+        if (state.viewportCount) std::copy_n(viewports, state.viewportCount, state.viewports.begin());
+    }
+}
+
+inline void setScissors(ID3D12GraphicsCommandList* list, UINT count, const D3D12_RECT* rects) noexcept {
+    if (auto* entry = find(list)) {
+        auto& state = entry->state;
+        state.scissorCount = rects ? std::min<UINT>(count, static_cast<UINT>(state.scissors.size())) : 0;
+        if (state.scissorCount) std::copy_n(rects, state.scissorCount, state.scissors.begin());
+    }
+}
+
+inline void setTopology(ID3D12GraphicsCommandList* list, D3D12_PRIMITIVE_TOPOLOGY topology) noexcept {
+    if (auto* entry = find(list)) entry->state.topology = topology;
+}
+
+inline void setIndexBuffer(ID3D12GraphicsCommandList* list, const D3D12_INDEX_BUFFER_VIEW* view) noexcept {
+    if (auto* entry = find(list)) {
+        if (view) entry->state.indexBuffer = *view;
+        else entry->state.indexBuffer.reset();
+    }
+}
+
+inline void setVertexBuffers(ID3D12GraphicsCommandList* list, UINT start, UINT count,
+                             const D3D12_VERTEX_BUFFER_VIEW* views) noexcept {
+    if (auto* entry = find(list)) {
+        auto& buffers = entry->state.vertexBuffers;
+        if (start >= buffers.size()) return;
+        count = std::min<UINT>(count, static_cast<UINT>(buffers.size()) - start);
+        for (UINT i = 0; i < count; ++i) buffers[start + i] = views ? views[i] : D3D12_VERTEX_BUFFER_VIEW{};
+    }
+}
+
+template <bool Compute>
+void restoreRoot(ID3D12GraphicsCommandList* list, const RootState& rootState) {
+    if constexpr (Compute) list->SetComputeRootSignature(rootState.signature);
+    else list->SetGraphicsRootSignature(rootState.signature);
+    if (!rootState.signature) return;
+
+    for (UINT i = 0; i < rootState.parameters.size(); ++i) {
+        const auto& parameter = rootState.parameters[i];
+        switch (parameter.kind) {
+        case RootParameter::Kind::DescriptorTable:
+            if constexpr (Compute) list->SetComputeRootDescriptorTable(i, {parameter.value});
+            else list->SetGraphicsRootDescriptorTable(i, {parameter.value});
+            break;
+        case RootParameter::Kind::ConstantBuffer:
+            if constexpr (Compute) list->SetComputeRootConstantBufferView(i, parameter.value);
+            else list->SetGraphicsRootConstantBufferView(i, parameter.value);
+            break;
+        case RootParameter::Kind::ShaderResource:
+            if constexpr (Compute) list->SetComputeRootShaderResourceView(i, parameter.value);
+            else list->SetGraphicsRootShaderResourceView(i, parameter.value);
+            break;
+        case RootParameter::Kind::UnorderedAccess:
+            if constexpr (Compute) list->SetComputeRootUnorderedAccessView(i, parameter.value);
+            else list->SetGraphicsRootUnorderedAccessView(i, parameter.value);
+            break;
+        case RootParameter::Kind::Constants:
+            for (UINT begin = 0; begin < parameter.constants.size();) {
+                if (!(parameter.writtenConstants & (std::uint64_t{1} << begin))) {
+                    ++begin;
+                    continue;
+                }
+                UINT end = begin + 1;
+                while (end < parameter.constants.size() && (parameter.writtenConstants & (std::uint64_t{1} << end))) ++end;
+                if constexpr (Compute) list->SetComputeRoot32BitConstants(i, end - begin, parameter.constants.data() + begin, begin);
+                else list->SetGraphicsRoot32BitConstants(i, end - begin, parameter.constants.data() + begin, begin);
+                begin = end;
+            }
+            break;
+        case RootParameter::Kind::None:
+            break;
+        }
+    }
+}
+
+inline void restore(ID3D12GraphicsCommandList* list, const GraphicsState& state) {
+    if (!list) return;
+    list->SetDescriptorHeaps(state.descriptorHeapCount, state.descriptorHeaps.data());
+    restoreRoot<false>(list, state.graphics);
+    restoreRoot<true>(list, state.compute);
+    // Reset permits an unset PSO and topology; do not replay invalid setter arguments.
+    if (state.pipeline) list->SetPipelineState(state.pipeline);
+    if (state.topology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED) list->IASetPrimitiveTopology(state.topology);
+    list->IASetIndexBuffer(state.indexBuffer ? &*state.indexBuffer : nullptr);
+    list->IASetVertexBuffers(0, static_cast<UINT>(state.vertexBuffers.size()), state.vertexBuffers.data());
+    list->RSSetViewports(state.viewportCount, state.viewportCount ? state.viewports.data() : nullptr);
+    list->RSSetScissorRects(state.scissorCount, state.scissorCount ? state.scissors.data() : nullptr);
     if (state.renderTargetsSet && !state.renderPassOpen) {
-        list->OMSetRenderTargets(state.renderTargetCount,
-                                 state.renderTargetCount ? state.renderTargets.data() : nullptr, FALSE,
-                                 state.hasDepthStencil ? &state.depthStencil : nullptr);
+        list->OMSetRenderTargets(state.renderTargetCount, state.renderTargetCount ? state.renderTargets.data() : nullptr,
+                                 FALSE, state.hasDepthStencil ? &state.depthStencil : nullptr);
     }
 }
 

@@ -16,6 +16,8 @@
 #include <thread>
 #include "rd_bridge/live/d3d12_render_bridge.hpp"
 #include "rd_bridge/live/v2_transfer_queue.hpp"
+#include "rd_bridge/live/arke_frame.hpp"
+#include "rd_bridge/live/arke_state.hpp"
 
 #include "mc_adapter/v26_60_9/client_config.hpp"
 #include "mc_adapter/v26_60_9/native_distance_fog.hpp"
@@ -361,6 +363,16 @@ void testSplicePlannerAllModes() {
     std::cout << "PASS splice_planner (Arke ON -> VanillaDeferredHdr -> VanillaClassicMSAA -> Arke ON)\n";
 }
 
+bool forceWarp() {
+    return GetEnvironmentVariableW(L"HORIZON_FORCE_WARP", nullptr, 0) != 0;
+}
+
+ComPtr<IDXGIAdapter> warpAdapter(IDXGIFactory4* factory) {
+    ComPtr<IDXGIAdapter> adapter;
+    check(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)), "EnumWarpAdapter");
+    return adapter;
+}
+
 struct GpuHarness {
     ComPtr<ID3D12Device> device;
     ComPtr<ID3D12CommandQueue> queue;
@@ -369,6 +381,7 @@ struct GpuHarness {
     ComPtr<ID3D12Fence> fence;
     HANDLE event{};
     std::uint64_t nextFence{};
+    bool software{};
 
     explicit GpuHarness(UINT& nextAdapter) {
         ComPtr<ID3D12Debug> dbg;
@@ -381,6 +394,7 @@ struct GpuHarness {
         }
         ComPtr<IDXGIFactory4> factory;
         check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
+        if (forceWarp()) nextAdapter = UINT_MAX;
         while (nextAdapter != UINT_MAX) {
             ComPtr<IDXGIAdapter1> ad;
             const auto hr = factory->EnumAdapters1(nextAdapter++, &ad);
@@ -404,9 +418,9 @@ struct GpuHarness {
         }
         if (!device) {
             nextAdapter = UINT_MAX;
+            software = true;
             std::cout << "Testing adapter: WARP\n";
-            ComPtr<IDXGIAdapter> warp;
-            check(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp)), "EnumWarpAdapter");
+            const auto warp = warpAdapter(factory.Get());
             check(D3D12CreateDevice(warp.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)), "WARP device");
         }
         D3D12_COMMAND_QUEUE_DESC qd{};
@@ -429,7 +443,9 @@ struct GpuHarness {
         check(queue->Signal(fence.Get(), v), "Signal");
         if (fence->GetCompletedValue() < v) {
             check(fence->SetEventOnCompletion(v, event), "SetEventOnCompletion");
-            if (WaitForSingleObject(event, 15000) != WAIT_OBJECT_0) {
+            // WARP compiles and runs large passes on the CPU, including the first-use shader cost.
+            const DWORD timeoutMs = software ? 90'000 : 15'000;
+            if (WaitForSingleObject(event, timeoutMs) != WAIT_OBJECT_0) {
                 // A timed-out submission still owns its resources. Drain it before the
                 // test unwinds, so the debug layer reports the original timeout.
                 check(fence->SetEventOnCompletion(v, nullptr), "Drain timed-out submission");
@@ -572,6 +588,209 @@ std::vector<std::uint8_t> readbackRgba(GpuHarness& gpu, ID3D12Resource* tex, UIN
     D3D12_RANGE none{0, 0};
     rb->Unmap(0, &none);
     return out;
+}
+
+void testArkeHostState(GpuHarness& gpu) {
+    using namespace arke_state;
+    constexpr UINT size = 8;
+    constexpr auto colorFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+    constexpr auto depthFormat = DXGI_FORMAT_D32_FLOAT;
+    const D3D12_CLEAR_VALUE colorClear{colorFormat};
+    const D3D12_CLEAR_VALUE depthClear{depthFormat, {.DepthStencil = {1.0F, 0}}};
+    std::array<ComPtr<ID3D12Resource>, 2> colors;
+    ComPtr<ID3D12DescriptorHeap> rtvHeap, dsvHeap;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 2};
+    check(gpu.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtvHeap)), "Host shadow RTV heap");
+    hd = {D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1};
+    check(gpu.device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&dsvHeap)), "Host shadow DSV heap");
+    std::array<D3D12_CPU_DESCRIPTOR_HANDLE, 2> rtvs{rtvHeap->GetCPUDescriptorHandleForHeapStart()};
+    rtvs[1].ptr = rtvs[0].ptr + gpu.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    const auto dsv = dsvHeap->GetCPUDescriptorHandleForHeapStart();
+    for (unsigned i = 0; i < colors.size(); ++i) {
+        colors[i] = makeTex(gpu.device.Get(), size, size, colorFormat, 1, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET, &colorClear);
+        gpu.device->CreateRenderTargetView(colors[i].Get(), nullptr, rtvs[i]);
+    }
+    const auto depth = makeTex(gpu.device.Get(), size, size, depthFormat, 1, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                               D3D12_RESOURCE_STATE_DEPTH_WRITE, &depthClear);
+    gpu.device->CreateDepthStencilView(depth.Get(), nullptr, dsv);
+
+    constexpr char shader[] = R"(
+        struct Output { float4 position : SV_Position; float color : COLOR; };
+        Output vs(float2 p : POSITION, float color : COLOR) {
+            Output o; o.position = float4(p, 0.5, 1); o.color = color; return o;
+        }
+        struct Targets { float4 first : SV_Target0; float4 second : SV_Target1; };
+        Targets ps(Output i) {
+            Targets o; o.first = float4(i.color,0,0,1); o.second = float4(0,i.color,0,1); return o;
+        })";
+    ComPtr<ID3DBlob> vs, ps, serialized;
+    check(D3DCompile(shader, sizeof(shader)-1, nullptr, nullptr, nullptr, "vs", "vs_5_0", 0, 0, &vs, nullptr), "Host shadow VS");
+    check(D3DCompile(shader, sizeof(shader)-1, nullptr, nullptr, nullptr, "ps", "ps_5_0", 0, 0, &ps, nullptr), "Host shadow PS");
+    D3D12_ROOT_SIGNATURE_DESC sig{};
+    sig.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+    check(D3D12SerializeRootSignature(&sig, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, nullptr), "Host shadow signature blob");
+    ComPtr<ID3D12RootSignature> root;
+    check(gpu.device->CreateRootSignature(0, serialized->GetBufferPointer(), serialized->GetBufferSize(),
+                                          IID_PPV_ARGS(&root)), "Host shadow root");
+    const D3D12_INPUT_ELEMENT_DESC inputs[] = {
+        {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+        {"COLOR", 0, DXGI_FORMAT_R32_FLOAT, 1, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}
+    };
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = root.Get();
+    pd.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+    pd.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+    pd.InputLayout = {inputs, static_cast<UINT>(std::size(inputs))};
+    pd.SampleMask = UINT_MAX;
+    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    pd.RasterizerState.DepthClipEnable = TRUE;
+    pd.DepthStencilState = {TRUE, D3D12_DEPTH_WRITE_MASK_ALL, D3D12_COMPARISON_FUNC_LESS};
+    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pd.SampleDesc.Count = 1;
+    pd.DSVFormat = depthFormat;
+    pd.NumRenderTargets = 2;
+    for (unsigned i = 0; i < 2; ++i) {
+        pd.RTVFormats[i] = colorFormat;
+        pd.BlendState.RenderTarget[i].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    }
+    ComPtr<ID3D12PipelineState> pso;
+    check(gpu.device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pso)), "Host shadow PSO");
+
+    struct Geometry {
+        float positions[6]{-1, -1, -1, 3, 3, -1};
+        float colors[3]{1, 1, 1};
+        UINT16 indices[3]{2, 1, 0};
+    };
+    D3D12_HEAP_PROPERTIES uploadHeap{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+    D3D12_RESOURCE_DESC buffer{D3D12_RESOURCE_DIMENSION_BUFFER, 0, sizeof(Geometry), 1, 1, 1,
+                                DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    ComPtr<ID3D12Resource> geometry;
+    check(gpu.device->CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                              nullptr, IID_PPV_ARGS(&geometry)), "Host shadow geometry");
+    const Geometry mesh{};
+    void* mapped{};
+    const D3D12_RANGE noRead{};
+    check(geometry->Map(0, &noRead, &mapped), "Host shadow map");
+    std::memcpy(mapped, &mesh, sizeof(mesh));
+    geometry->Unmap(0, nullptr);
+    const auto address = geometry->GetGPUVirtualAddress();
+    const D3D12_INDEX_BUFFER_VIEW ib{address + offsetof(Geometry, indices), sizeof(mesh.indices), DXGI_FORMAT_R16_UINT};
+    const D3D12_VERTEX_BUFFER_VIEW vbs[] = {
+        {address, sizeof(mesh.positions), 2 * sizeof(float)},
+        {address + offsetof(Geometry, colors), sizeof(mesh.colors), sizeof(float)}
+    };
+    constexpr D3D12_VIEWPORT viewport{0, 0, float(size), float(size), 0, 1};
+    constexpr D3D12_RECT scissor{0, 0, size, size};
+
+    auto* list = gpu.list.Get();
+    check(gpu.alloc->Reset(), "Host shadow allocator A");
+    check(list->Reset(gpu.alloc.Get(), pso.Get()), "Host shadow Reset A");
+    resetForNewList(list, pso.Get());
+    auto bind = [&] {
+        require(!observeBeforeRecording(true, true, [&] { setRenderTargets(list, 2, rtvs.data(), TRUE, &dsv); }),
+                "Arke must bypass bridge metadata after tracking its attachments");
+        list->OMSetRenderTargets(2, rtvs.data(), TRUE, &dsv);
+    };
+    bind();
+    const auto bound = snapshot(list);
+    require(bound && bound->renderTargetCount == 2 && bound->renderTargets[0].ptr == rtvs[0].ptr &&
+            bound->renderTargets[1].ptr == rtvs[1].ptr && bound->depthStencil.ptr == dsv.ptr,
+            "Arke must capture both contiguous RTVs and DSV while driving");
+    for (auto rtv : rtvs) list->ClearRenderTargetView(rtv, colorClear.Color, 0, nullptr);
+    list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0F, 0, 0, nullptr);
+    list->SetGraphicsRootSignature(root.Get());
+    list->SetComputeRootSignature(root.Get());
+    list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    list->IASetIndexBuffer(&ib);
+    list->IASetVertexBuffers(0, 2, vbs);
+    list->RSSetViewports(1, &viewport);
+    list->RSSetScissorRects(1, &scissor);
+    setRootSignature<false>(list, root.Get());
+    setRootSignature<true>(list, root.Get());
+    setTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    setIndexBuffer(list, &ib);
+    setVertexBuffers(list, 0, 2, vbs);
+    setViewports(list, 1, &viewport);
+    setScissors(list, 1, &scissor);
+
+    ComPtr<ID3D12GraphicsCommandList4> list4;
+    check(gpu.list.As(&list4), "Host shadow RenderPass command list");
+    D3D12_RENDER_PASS_RENDER_TARGET_DESC passColors[2]{};
+    for (unsigned i = 0; i < 2; ++i) {
+        passColors[i].cpuDescriptor = rtvs[i];
+        passColors[i].BeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE;
+        passColors[i].EndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE;
+    }
+    D3D12_RENDER_PASS_DEPTH_STENCIL_DESC passDepth{dsv};
+    passDepth.DepthBeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE;
+    passDepth.DepthEndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE;
+    passDepth.StencilBeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_NO_ACCESS;
+    passDepth.StencilEndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_NO_ACCESS;
+    constexpr auto flags = D3D12_RENDER_PASS_FLAG_NONE;
+    require(!observeBeforeRecording(true, true, [&] { beginRenderPass(list4.Get(), 2, passColors, &passDepth, flags); }),
+            "Arke BeginRenderPass must skip metadata");
+    list4->BeginRenderPass(2, passColors, &passDepth, flags);
+    const auto inPass = snapshot(list);
+    require(inPass && inPass->renderPassOpen && inPass->renderTargetCount == 2 &&
+            inPass->renderTargets[1].ptr == rtvs[1].ptr && inPass->depthStencil.ptr == dsv.ptr,
+            "Arke must track active pass attachments");
+    restore(list, *inPass); // The debug layer would reject rebinding RTVs/DSV here.
+    require(!observeBeforeRecording(true, true, [&] { endRenderPass(list4.Get()); }), "Arke EndRenderPass must skip metadata");
+    list4->EndRenderPass();
+    const auto ended = snapshot(list);
+    require(ended && !ended->renderPassOpen && !ended->renderTargetsSet, "Arke must invalidate render-pass targets on end");
+    bind();
+
+    ComPtr<ID3D12CommandAllocator> allocB;
+    ComPtr<ID3D12GraphicsCommandList> listB;
+    check(gpu.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocB)), "Host shadow allocator B");
+    check(gpu.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocB.Get(), nullptr, IID_PPV_ARGS(&listB)),
+          "Host shadow command list B");
+    check(listB->Close(), "Host shadow Close B for Reset");
+    check(listB->Reset(allocB.Get(), nullptr), "Host shadow Reset B");
+    resetForNewList(listB.Get(), nullptr);
+    listB->SetPipelineState(pso.Get());
+    setPipeline(listB.Get(), pso.Get());
+    setTopology(listB.Get(), D3D_PRIMITIVE_TOPOLOGY_POINTLIST);
+    const auto other = snapshot(listB.Get());
+    const auto host = snapshot(list);
+    require(other && other->pipeline == pso.Get() && other->renderTargetCount == 0 && host &&
+            host->pipeline == pso.Get() && host->renderTargetCount == 2 && host->hasDepthStencil &&
+            host->renderTargets[0].ptr == rtvs[0].ptr && host->renderTargets[1].ptr == rtvs[1].ptr &&
+            host->depthStencil.ptr == dsv.ptr && !host->renderPassOpen &&
+            host->topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST && host->indexBuffer &&
+            host->indexBuffer->BufferLocation == ib.BufferLocation &&
+            host->vertexBuffers[0].BufferLocation == vbs[0].BufferLocation &&
+            host->vertexBuffers[1].BufferLocation == vbs[1].BufferLocation && host->compute.signature == root.Get(),
+            "Interleaved Reset and pipeline on B must preserve attachment and IA state on A");
+    check(listB->Close(), "Host shadow Close B");
+    closeList(listB.Get());
+    require(!snapshot(listB.Get()), "Closed command list must leave the shadow table");
+
+    list->ClearState(nullptr);
+    restore(list, *host);
+    list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+    gpu.runAndWait();
+    closeList(list);
+    for (unsigned i = 0; i < colors.size(); ++i) {
+        const auto pixels = readbackRgba(gpu, colors[i].Get(), size, size, D3D12_RESOURCE_STATE_RENDER_TARGET);
+        for (unsigned pixel = 0; pixel < size * size; ++pixel)
+            require(pixels[4 * pixel + i] == 255, "Restored RTVs, depth and IA must support the host indexed draw");
+    }
+
+    ArkeLodFrame frame{};
+    frame.size = 440;
+    frame.occlusion = depth.Get();
+    frame.occlusionView = dsv.ptr;
+    require(!arkeFrameHasOcclusion(frame), "Legacy scene depth must not enter the occlusion/Hi-Z path");
+    frame.size = sizeof(ArkeLodFrame);
+    require(arkeFrameHasOcclusion(frame), "Current layout accepts a present occlusion resource and view");
+    frame.occlusionView = 0;
+    require(!arkeFrameHasOcclusion(frame), "An occlusion resource without its view cannot be bound");
+    gpu.checkDebugClean();
+    std::cout << "PASS Arke host state restoration, interleaved lists and legacy frame occlusion gate\n";
 }
 
 #include "mesh_indirect.hpp"
@@ -1893,6 +2112,7 @@ void testV2B1B2B3() {
     // --- B2 & B3: Run on primary hardware GPU AND forced WARP software fallback ---
     for (UINT adapterIdx = 0; ;) {
     GpuHarness gpu(adapterIdx);
+    testArkeHostState(gpu);
     if (adapterIdx == 1) mesh_indirect::run(gpu);
     constexpr UINT W = 256, H = 256;
     {
@@ -3744,6 +3964,49 @@ void testV2B1B2B3() {
                 require(land, "ArkeTargets must retain in-range opaque terrain");
                 require(grassU, "ArkeTargets must export nonzero U coordinates on short grass");
                 std::cout << "PASS B3 ArkeTargets opaque radius, grass UV and restoreBindings\n";
+
+                // Compare the opaque export of cutouts with identical view and targets.
+                // The first pass seeds visibility without creating reusable depth history.
+                auto uncertain = vSp;
+                uncertain.shaderpackUncertainView = true;
+                auto cutoutOpts = oSp;
+                cutoutOpts.enableHiZ = true;
+                const auto leavesKey = glassColors.blockKey("minecraft:oak_leaves", 0);
+                const auto captureCutouts = [&](bool twoPhase) {
+                    cutoutOpts.debugForceTwoPhaseHiZ = twoPhase;
+                    check(gpu.alloc->Reset(), "Reset Arke cutout allocator");
+                    check(gpu.list->Reset(gpu.alloc.Get(), nullptr), "Reset Arke cutout list");
+                    constexpr float zero[4]{};
+                    for (const auto rtv : rtvs) gpu.list->ClearRenderTargetView(rtv, zero, 0, nullptr);
+                    provider.submissionFence = gpu.nextFence + 1;
+                    spRenderer.recordPass(gpu.list.Get(), uncertain, provider, cutoutOpts, gpu.queue.Get());
+                    gpu.runAndWait();
+                    spRenderer.collectCompleted(provider.submissionFence);
+                    const auto stats = spRenderer.lastFrameStats();
+                    require(stats.usedTwoPhaseHiZ == twoPhase && !stats.usedOpaqueHistory,
+                            "Arke cutout regression must exercise the requested Hi-Z path with no history");
+                    const auto image = readbackRgba(gpu, targets[0].Get(), W, H, D3D12_RESOURCE_STATE_RENDER_TARGET, 16);
+                    const auto depths = readbackRgba(gpu, targets[1].Get(), W, H, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                    std::vector<std::array<std::uint32_t, 5>> pixels;
+                    for (unsigned i = 0; i < W * H; ++i) {
+                        std::array<std::uint32_t, 4> pixel;
+                        std::memcpy(pixel.data(), image.data() + i * sizeof(pixel), sizeof(pixel));
+                        const auto key = pixel[2] & 65535u;
+                        if (key != grassKey && key != leavesKey) continue;
+                        std::uint32_t depthBits{};
+                        std::memcpy(&depthBits, depths.data() + i * sizeof(depthBits), sizeof(depthBits));
+                        if (depthBits) pixels.push_back({i, key, pixel[1], pixel[3], depthBits});
+                    }
+                    return pixels;
+                };
+                const auto singlePhase = captureCutouts(false);
+                const auto twoPhase = captureCutouts(true);
+                require(!singlePhase.empty(), "Reference ArkeTargets pass must render cutout vegetation");
+                if (singlePhase != twoPhase) {
+                    throw std::runtime_error(std::format("Arke two-phase cutouts differ from single-phase: {} vs {} pixels",
+                                                         twoPhase.size(), singlePhase.size()));
+                }
+                std::cout << "PASS ArkeTargets two-phase Hi-Z cutouts (" << twoPhase.size() << " matching pixels)\n";
             }
             const auto turned = viewM * XMMatrixRotationY(XMConvertToRadians(10.0F));
             XMStoreFloat4x4(&tmp, turned);

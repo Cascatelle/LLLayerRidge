@@ -11,10 +11,12 @@
 #include <stb/stb_image.h>
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <optional>
 #include <span>
 #include <set>
@@ -388,7 +390,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
     ctmIds_.clear();
     ctmIdNames_.clear();
     ctmFaces_.clear();
-    ctmCache_.reset();
+    ctmCacheGeneration_ = 0;
     std::map<std::string, std::array<std::string, 6>> faces;
     std::map<std::string, std::string> paths;
     std::map<std::string, std::string> opaquePaths;
@@ -488,7 +490,11 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
     if (tesseraVisuals) applyTesseraVisuals(faces, paths, samples, *tesseraVisuals);
     if (tesseraVisuals && tesseraVisuals->ctmTextures) {
         for (auto const& name : tesseraVisuals->ctmTextures()) {
-            if (name.empty() || paths.contains(name)) continue;
+            if (name.empty()) continue;
+            if (paths.contains(name)) {
+                ctmTextureNames_.insert(name);
+                continue;
+            }
             auto png = tesseraVisuals->texture ? tesseraVisuals->texture(name) : std::vector<unsigned char>{};
             if (png.empty()) continue;
             std::string const key = "tessera/" + name;
@@ -501,18 +507,30 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
     }
     if (tesseraVisuals && tesseraVisuals->ctm && !ctmTextureNames_.empty()) {
         for (auto const& [id, _] : faces) {
+            constexpr std::array probePositions{std::array{0, 0, 0}, std::array{1, 2, 3},
+                std::array{-31, -64, 17}, std::array{29, 128, -23}, std::array{19, 319, 11}};
             bool has = false;
-            for (unsigned face = 0; face < 6 && !has; ++face)
-                has = !tesseraVisuals->ctm(id, face, 0xFF, 0, 0, 0, true).empty();
-            if (has) {
+            for (unsigned face = 0; face < 6 && !has; ++face) {
+                for (auto const& [x, y, z] : probePositions) {
+                    if (!tesseraVisuals->ctm(id, face, 0xFF, x, y, z, true).empty() ||
+                        !tesseraVisuals->ctm(id, face, 0x00, x, y, z, false).empty() ||
+                        !tesseraVisuals->ctm(id, face, 0x00, x, y, z, true).empty()) {
+                        has = true;
+                        break;
+                    }
+                }
+            }
+            if (has && ctmIdNames_.size() < std::numeric_limits<std::uint16_t>::max()) {
                 const auto next = static_cast<std::uint16_t>(ctmIdNames_.size() + 1u);
                 ctmIds_.emplace(id, next);
                 ctmIdNames_.push_back(id);
             }
         }
     }
-    if (!ctmIds_.empty())
-        ctmCache_ = std::make_shared<std::vector<std::uint32_t>>(ctmIds_.size() * 6u * 512u, 0u);
+    if (!ctmIds_.empty()) {
+        static std::atomic_uint64_t nextCtmGeneration{1};
+        ctmCacheGeneration_ = nextCtmGeneration.fetch_add(1, std::memory_order_relaxed);
+    }
     // Declarations and image overrides may come from different pack layers.
     std::set<std::string> foliagePaths;
     std::map<std::string, std::vector<TextureSample>> foliageSamples;
@@ -804,8 +822,15 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
         auto face = resolve(key,pixels);
         return face ? face | kFaceModelUv : 0u;
     };
-    for (auto const& name : ctmTextureNames_)
-        if (auto index = resolve(name, {0, 0, 1, 1}); index) ctmFaces_[name] = index;
+    for (auto const& name : ctmTextureNames_) {
+        const auto& path = paths.at(name);
+        if (const auto face = indices.find({path, std::string{}, std::nullopt}); face != indices.end()) {
+            ctmFaces_[name] = face->second & 0xFFFFu;
+        } else if (const auto image = samples.find(path); image != samples.end() && atlas->faces.size() < 65535) {
+            atlas->faces.push_back(image->second.front().mips);
+            ctmFaces_[name] = static_cast<std::uint32_t>(atlas->faces.size());
+        }
+    }
     for (unsigned stage = 0; stage < wheatFaces_.size(); ++stage) {
         const auto index = resolve("horizon:wheat_" + std::to_string(stage),{0,0,1,1});
         if (index) wheatFaces_[stage] = index | kFaceCutout;

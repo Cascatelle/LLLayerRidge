@@ -55,7 +55,13 @@ inline void run(unsigned workers, unsigned iterations) {
     bridge.setActive(true);
     ComPtr<Device> device;
     // Resolve the host method addresses before the bridge observes device creation.
-    check(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)), "stress device");
+    ComPtr<IDXGIAdapter> adapter;
+    if (forceWarp()) {
+        ComPtr<IDXGIFactory4> factory;
+        check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "Stress DXGI factory");
+        adapter = warpAdapter(factory.Get());
+    }
+    check(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)), "stress device");
     ComPtr<ID3D12CommandAllocator> allocator;
     check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)), "stress allocator");
     ComPtr<List> seed;
@@ -72,7 +78,7 @@ inline void run(unsigned workers, unsigned iterations) {
     auto create = reinterpret_cast<decltype(&D3D12CreateDevice)>(callbacks.at(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"d3d12.dll"),"D3D12CreateDevice"))));
     ComPtr<Device> observed;
-    check(create(nullptr,D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&observed)), "observe device");
+    check(create(adapter.Get(),D3D_FEATURE_LEVEL_11_0,IID_PPV_ARGS(&observed)), "observe device");
     ComPtr<Queue> queue;
     check(callback<&Device::CreateCommandQueue>(observed.Get(),8)(observed.Get(),&desc,IID_PPV_ARGS(&queue)),"observe queue");
     D3D12_RESOURCE_DESC tex{};

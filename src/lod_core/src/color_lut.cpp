@@ -316,7 +316,7 @@ ColorLut::ColorLut(ColorLut const& other)
       ctmTextureNames_(other.ctmTextureNames_),
       ctmIds_(other.ctmIds_),
       ctmIdNames_(other.ctmIdNames_),
-      ctmCache_(other.ctmCache_),
+      ctmCacheGeneration_(other.ctmCacheGeneration_),
       ctmFaces_(other.ctmFaces_),
       fallback_(other.fallback_) {}
 
@@ -338,7 +338,7 @@ ColorLut& ColorLut::operator=(ColorLut const& other) {
     ctmTextureNames_ = other.ctmTextureNames_;
     ctmIds_         = other.ctmIds_;
     ctmIdNames_     = other.ctmIdNames_;
-    ctmCache_       = other.ctmCache_;
+    ctmCacheGeneration_ = other.ctmCacheGeneration_;
     ctmFaces_       = other.ctmFaces_;
     fallback_       = other.fallback_;
     return *this;
@@ -436,22 +436,29 @@ std::uint16_t ColorLut::ctmId(std::string_view material) const noexcept {
 
 std::uint32_t ColorLut::ctmFaceId(std::uint16_t ctmId, unsigned face, std::uint8_t neighbours,
                                   int x, int y, int z, bool aboveSame, std::uint32_t original) const {
-    if (!ctmEnabled() || !original || face >= 6 || ctmId == 0 || ctmId > ctmIdNames_.size() || !ctmCache_) return 0;
-    constexpr std::uint32_t kMissing = 0xFFFFFFFFu;
-    const auto key = (static_cast<std::size_t>(ctmId) - 1u) * 6u * 512u + face * 512u +
-                     (std::size_t(neighbours) | (aboveSame ? 256u : 0u));
-    if (key >= ctmCache_->size()) return 0;
-    std::atomic_ref<std::uint32_t> slot{(*ctmCache_)[key]};
-    auto index = slot.load(std::memory_order_acquire);
-    if (index == 0) {
-        std::string const name = tesseraVisuals_->ctm(ctmIdNames_[ctmId - 1], face, neighbours, x, y, z, aboveSame);
-        const auto found = name.empty() ? ctmFaces_.end() : ctmFaces_.find(name);
-        index = found == ctmFaces_.end() ? kMissing : found->second;
-        std::uint32_t expected = 0;
-        if (!slot.compare_exchange_strong(expected, index, std::memory_order_acq_rel, std::memory_order_acquire))
-            index = expected;
+    if (!ctmEnabled() || !original || face >= 6 || ctmId == 0 || ctmId > ctmIdNames_.size()) return 0;
+
+    // Tessera API 6 does not certify position-independence. Cache exact inputs
+    // in a bounded, lock-free per-worker table, including negative lookups.
+    struct Entry {
+        std::uint64_t generation{};
+        std::uint32_t context{}, atlasFace{};
+        std::array<int, 3> position{};
+    };
+    static thread_local auto cache = std::make_unique<std::array<Entry, 4096>>();
+    const std::uint32_t context = (std::uint32_t{ctmId} << 12u) | (face << 9u) |
+                                  (aboveSame ? 256u : 0u) | neighbours;
+    const std::array position{x, y, z};
+    std::uint32_t hash = context;
+    for (const auto axis : position) hash = (hash ^ static_cast<std::uint32_t>(axis)) * 0x9e3779b1u;
+    hash ^= hash >> 16u;
+    auto& entry = (*cache)[hash % cache->size()];
+    if (entry.generation != ctmCacheGeneration_ || entry.context != context || entry.position != position) {
+        const auto name = tesseraVisuals_->ctm(ctmIdNames_[ctmId - 1], face, neighbours, x, y, z, aboveSame);
+        const auto found = ctmFaces_.find(name);
+        entry = {ctmCacheGeneration_, context, found == ctmFaces_.end() ? 0u : found->second, position};
     }
-    return index == kMissing ? 0 : (original & ~0xFFFFU) | index;
+    return entry.atlasFace == 0 ? 0 : (original & ~0xFFFFU) | entry.atlasFace;
 }
 
 std::uint32_t ColorLut::ctmFace(std::string_view material, unsigned face, std::uint8_t neighbours,
@@ -564,6 +571,11 @@ std::uint64_t ColorLut::meshFingerprint() const {
         add(rgb);
     }
     for (const auto face : wheatFaces_) add(face);
+    add(tesseraVisuals_ ? tesseraVisuals_->revision : std::uint64_t{});
+    size(ctmIds_);
+    for (const auto& [id, index] : ctmIds_) { text(id); add(index); }
+    size(ctmFaces_);
+    for (const auto& [name, index] : ctmFaces_) { text(name); add(index); }
 
     add(static_cast<std::uint32_t>(FaceTextureAtlas::width));
     add(static_cast<std::uint32_t>(FaceTextureAtlas::texelsPerFace));

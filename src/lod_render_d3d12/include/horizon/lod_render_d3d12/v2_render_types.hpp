@@ -34,7 +34,7 @@ struct BudgetFeedback {
 };
 
 struct GpuFrameStats {
-    bool usedOpaqueHistory{};
+    bool usedOpaqueHistory{}, usedTwoPhaseHiZ{};
     std::uint32_t candidateNodes{};
     std::uint32_t frustumCulled{};
     std::uint32_t lodSkipped{};
