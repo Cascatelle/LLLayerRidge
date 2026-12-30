@@ -132,6 +132,39 @@ void testPhotonMaterials() {
     check(keyedStyles.entries()[tallGrass].blockKey == colors.blockKey("minecraft:tall_grass", 0xc1), "Styles carry their block key");
 }
 
+void testSnapshotExtraLayer() {
+    SubChunkSnapshot empty;
+    check(!empty.extraLayer && !empty.extraLayer.has_value(), "Extra layer starts empty");
+    const auto emptyCopy = empty;
+    auto movedEmpty = std::move(empty);
+    check(!emptyCopy.extraLayer && !movedEmpty.extraLayer, "Empty layer survives copy and move");
+
+    SubChunkSnapshot original;
+    const auto index = SubChunkSnapshot::blockIndex(4, 5, 6);
+    original.extraLayer.emplace()[index] = 2;
+    auto copied = original;
+    copied.extraLayer->at(index) = 3;
+    check(original.extraLayer->at(index) == 2 && copied.extraLayer->at(index) == 3,
+          "Copy construction owns independent overlay blocks");
+    copied = original;
+    check((*copied.extraLayer)[index] == 2 && copied.extraLayer.operator->() != original.extraLayer.operator->(),
+          "Copy assignment copies overlay blocks");
+    const auto* storage = copied.extraLayer.operator->();
+    auto moved = std::move(copied);
+    check(!copied.extraLayer && moved.extraLayer.operator->() == storage && (*moved.extraLayer)[index] == 2,
+          "Move construction transfers overlay storage");
+    movedEmpty = std::move(moved);
+    check(!moved.extraLayer && movedEmpty.extraLayer.operator->() == storage,
+          "Move assignment transfers overlay storage");
+    movedEmpty = emptyCopy;
+    check(!movedEmpty.extraLayer, "Assigning an empty layer drops the overlay");
+    original.extraLayer.emplace();
+    check((*original.extraLayer)[index] == 0, "Emplace value-initializes overlay blocks");
+    original.extraLayer.reset();
+    check(!original.extraLayer, "Reset releases overlay storage");
+    std::cout << "PASS snapshot extra layer value semantics\n";
+}
+
 void testIngest() {
     const ColorLut colors;
     const auto key = lod0KeyForChunk(37, 0, -1, -1);
@@ -2349,6 +2382,7 @@ int main(int argc, char** argv) {
         testInvisibleTechnicalBlocks();
         testLayerCoverageAndWaterDepth();
         testPhotonMaterials();
+        testSnapshotExtraLayer();
         testIngest();
         testDownsample();
         testGreedyMeshing();

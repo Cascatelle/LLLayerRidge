@@ -142,21 +142,26 @@ std::shared_ptr<const lod::NativeBlockModels> bakeNativeBlockModels(
                 if (it->second.index()==Tag::Byte) return it->second.get<ByteTag>().data;
                 return 0;
             };
+            const bool top = kind == 2 && number("upside_down_bit") != 0;
+            const unsigned state = kind == 2 ? (number("weirdo_direction") & 3) | (top ? 4 : 0) : 0;
+            unsigned cornerShape{};
+            if (kind == 2) {
+                const auto corner = states.find("minecraft:corner");
+                if (corner != states.end() && corner->second.index() == Tag::String)
+                    cornerShape = lod::stairCornerShape(state, corner->second.get_ref<const std::string&>());
+                if (stairsOnly && (!lod::hasStairCorner(cornerShape) || models->stairOccupancy[cornerShape] != 0))
+                    return true;
+            }
             const int stage=kind==0?std::clamp(number("growth"),0,7):0;
             auto model=readModel(*baker,block,pos,stage,kind==0);
             if (model.empty()) return true;
             unsigned key=lod::wheatShape(stage);
             if (kind==1) key=lod::nativeFenceKey(fenceEnds(model));
             if (kind==2) {
-                const bool top=number("upside_down_bit")!=0;
-                const unsigned state=(number("weirdo_direction")&3) | (top?4:0);
-                const auto mask=stairOccupancy(model,top);
+                const auto mask = stairOccupancy(model, top);
                 if (!mask) return true;
-                const auto corner=states.find("minecraft:corner");
-                if (corner!=states.end() && corner->second.index()==Tag::String) {
-                    const auto shape=lod::stairCornerShape(state,corner->second.get_ref<const std::string&>());
-                    if (lod::hasStairCorner(shape)) models->stairOccupancy[shape]=static_cast<std::uint8_t>(mask);
-                }
+                if (lod::hasStairCorner(cornerShape))
+                    models->stairOccupancy[cornerShape] = static_cast<std::uint8_t>(mask);
                 if (stairsOnly) { ++counts[kind]; return true; }
                 key=lod::nativeStairKey(state,mask);
             }

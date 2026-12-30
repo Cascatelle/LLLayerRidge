@@ -129,6 +129,8 @@ public:
     [[nodiscard]] bool updateLoadedChunks(std::int64_t epoch, LoadedChunks&& loaded);
     [[nodiscard]] bool submitSubChunk(std::int64_t epoch, std::int32_t dimension, std::uint64_t revision,
                                       lod::SubChunkSnapshot&& snapshot);
+    [[nodiscard]] bool submitSubChunk(std::int64_t epoch, std::int32_t dimension, std::uint64_t revision,
+                                      std::unique_ptr<lod::SubChunkSnapshot>&& snapshot);
     /// @}
 
     [[nodiscard]] bool requestCacheMaintenance(std::int64_t epoch, CacheAction action);

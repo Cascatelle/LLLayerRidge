@@ -21,6 +21,61 @@
 #include <unordered_map>
 #include <unordered_set>
 
+namespace horizon::lod_engine {
+
+struct VoxelStreamTestAccess {
+    static void testAbsenceOverflow() {
+        using lod::v2::NodeKey;
+        using horizon::tests::check;
+        WorldSessionConfig config;
+        config.dbPath = ":memory:";
+        config.lodRadiusChunks = 16;
+        VoxelStream stream(nullptr, config);
+        const NodeKey near{0, 0, 0, 0, 0, 0};
+        const NodeKey far{0, 0, 0, 255, 0, 255};
+        const auto fill = [&] {
+            for (int z = 0; z < 256; ++z)
+                for (int x = 0; x < 256; ++x) {
+                    const NodeKey key{0, 0, 0, x, 0, z};
+                    stream.absent_.insert(key);
+                    stream.directLeafRequests_.insert(key);
+                }
+            stream.absent_.insert({0, 0, 0, 256, 0, 0});
+            stream.absenceOverflow_ = true;
+        };
+        fill();
+        stream.requested_.insert(far);
+        stream.trimMisses({});
+        check(!stream.absenceOverflow_ && stream.absent_.size() < 49152 &&
+                  stream.absent_.contains(near) && !stream.absent_.contains(far),
+              "Clearing overflow keeps near misses and removes out-of-radius misses");
+        check(stream.directLeafRequests_.contains(near) && !stream.directLeafRequests_.contains(far) &&
+                  !stream.requested_.contains(far), "Distance pruning also bounds direct misses and request flags");
+        stream.roots_.insert({0, 0, lod::v2::kMaxNodeLod, 0, 0, 0});
+        const std::array changed{near, far};
+        stream.changed(changed);
+        check(stream.pending_.contains(near) && !stream.pending_.contains(far),
+              "After overflow recovery only the tracked near miss is requeued on commit");
+
+        config.lodRadiusChunks = 4096;
+        fill();
+        stream.trimMisses({});
+        check(!stream.absenceOverflow_ && stream.absent_.size() < 49152 &&
+                  stream.absent_.contains(near) && !stream.absent_.contains(far) &&
+                  stream.directLeafRequests_.size() < 49152,
+              "In-radius fallback evicts the farthest misses and clears overflow");
+        stream.absenceOverflow_ = true;
+        stream.reset();
+        check(!stream.absenceOverflow_ && stream.absent_.empty() && stream.directLeafRequests_.empty(),
+              "Reset clears negative caches and overflow");
+        stream.absenceOverflow_ = true;
+        stream.invalidateDimension(true);
+        check(!stream.absenceOverflow_, "Dimension invalidation clears absence overflow");
+    }
+};
+
+} // namespace horizon::lod_engine
+
 namespace {
 
 using namespace horizon::lod;
@@ -1165,11 +1220,10 @@ void testDeferredSmallWrites(const fs::path& path) {
     }
     check(stamps[1] != idleRoot && std::chrono::steady_clock::now() - start >= 1900ms,
           "Maximum age must force a commit during continuous writes");
-    until([&] {
-        stamps = store->readStamps(keys);
-        return store->deferredCoarseCount(kWorld, 0) == 0;
-    }, "Expected the continuous-write group to settle");
-    const auto settledRoot = stamps[1];
+    until([&] { return store->deferredCoarseCount(kWorld, 0) == 0; },
+          "Expected the continuous-write group to settle");
+    // Read after observing the commit: the two queries use separate read transactions.
+    const auto settledRoot = store->readStamps(keys)[1];
     paint(revision, "minecraft:emerald_block");
     until([&] { return store->deferredCoarseCount(kWorld, 0) == 1; }, "Close fixture did not leave a deferred parent");
     check(store->readStamps(keys)[1] == settledRoot, "Close fixture flushed before the close");
@@ -2569,6 +2623,8 @@ int main(int argc, char** argv) {
         testCommittedColumnBeforeRootRefresh(scratch.path / "v2" / "generated-root-refresh.mdb", false);
         testCommittedColumnBeforeRootRefresh(scratch.path / "v2" / "generated-root-refresh-async.mdb", true);
         testRetirementBackpressureAllowsMeshPreparation(scratch.path / "v2" / "retirement-backpressure.mdb");
+        VoxelStreamTestAccess::testAbsenceOverflow();
+        std::cout << "PASS voxel stream distance pruning, absence overflow recovery and reset\n";
         testVoxelStream(scratch.path/"v2"/"stream.mdb");
         testAbsentStreamWake(scratch.path/"v2"/"absent-node.mdb", false);
         testAbsentStreamWake(scratch.path/"v2"/"absent-mesh.mdb", true);

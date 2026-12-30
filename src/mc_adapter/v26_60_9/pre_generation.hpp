@@ -45,7 +45,7 @@ private:
     std::atomic<std::shared_ptr<Job>> job_;
     std::int64_t scanEpoch_{};
     ChunkPos scanCenter_{};
-    unsigned scanSide_{}, scanInner_{}, scanCursor_{};
+    unsigned scanInner_{}, scanCursor_{};
     // Only the integrated server tick (or clear/retire under tickMutex_) touches the active batch.
     Level* owner_{};
     std::int64_t areaEpoch_{};

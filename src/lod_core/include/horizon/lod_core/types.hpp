@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -381,6 +382,41 @@ struct LodTile {
     [[nodiscard]] bool hasBamboo() const;
 };
 
+class SnapshotExtraLayer {
+public:
+    using Blocks = std::array<std::uint16_t, kSectionBlockCount>;
+
+    SnapshotExtraLayer() noexcept = default;
+    SnapshotExtraLayer(const SnapshotExtraLayer& other)
+        : blocks_(other ? std::make_unique<Blocks>(*other) : nullptr) {}
+    SnapshotExtraLayer& operator=(const SnapshotExtraLayer& other) {
+        if (this != &other) {
+            if (!other) reset();
+            else if (blocks_) *blocks_ = *other;
+            else blocks_ = std::make_unique<Blocks>(*other);
+        }
+        return *this;
+    }
+    SnapshotExtraLayer(SnapshotExtraLayer&&) noexcept = default;
+    SnapshotExtraLayer& operator=(SnapshotExtraLayer&&) noexcept = default;
+
+    [[nodiscard]] bool has_value() const noexcept { return bool(blocks_); }
+    explicit operator bool() const noexcept { return has_value(); }
+    Blocks& operator*() noexcept { return *blocks_; }
+    const Blocks& operator*() const noexcept { return *blocks_; }
+    Blocks* operator->() noexcept { return blocks_.get(); }
+    const Blocks* operator->() const noexcept { return blocks_.get(); }
+    Blocks& emplace() {
+        if (blocks_) blocks_->fill(0);
+        else blocks_ = std::make_unique<Blocks>();
+        return *blocks_;
+    }
+    void reset() noexcept { blocks_.reset(); }
+
+private:
+    std::unique_ptr<Blocks> blocks_;
+};
+
 struct SubChunkSnapshot {
     std::int32_t chunkX{};
     std::int32_t chunkZ{};
@@ -391,7 +427,7 @@ struct SubChunkSnapshot {
         blocks.fill(kUnknownMaterialId);
         return blocks;
     }();
-    std::optional<std::array<std::uint16_t, kSectionBlockCount>> extraLayer;
+    SnapshotExtraLayer extraLayer;
     std::array<std::uint8_t, kSectionBlockCount> skyLight{};
     std::array<std::uint8_t, kSectionBlockCount> blockLight{};
     std::array<std::uint16_t, kSectionColumnCount> biomeIds{};

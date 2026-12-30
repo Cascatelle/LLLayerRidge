@@ -630,7 +630,7 @@ struct Session {
             for (const auto& [key, due] : dirty) {
                 const auto pending = pendingCommits.find(key);
                 if ((pending != pendingCommits.end()) != prioritizeReceipts) continue;
-                if (!force && due > now && sectionCount <= kSectionCapacity) continue;
+                if (!force && due > now && sectionCount < kSectionCapacity) continue;
                 if (full()) return true;
                 for (int i = 0; i < 4; ++i) {
                     const ChunkCoord c{2 * key.tileX + (i & 1), 2 * key.tileZ + (i >> 1)};
@@ -676,7 +676,7 @@ struct Session {
         const auto now = Clock::now();
         std::vector<lod::LodTile> tiles;
         for (auto it = dirty.begin(); it != dirty.end() && tiles.size() < 32;) {
-            if (!force && it->second > now && sectionCount <= kSectionCapacity) {
+            if (!force && it->second > now && sectionCount < kSectionCapacity) {
                 ++it;
                 continue;
             }
@@ -1460,16 +1460,53 @@ struct LodEngine::Impl {
           worker([this](std::stop_token stop) { run(stop); }) {}
 
     using RetiredIndices = std::array<std::optional<decltype(Shard::index)>, 32>;
-    void drain(Queue& work, RetiredIndices& retired) {
+    void drain(Queue& work, RetiredIndices& retired, bool throttled = false) {
         if (!queued.load()) return;
-        for (unsigned i=0;i<shards.size();++i) {
+        for (std::size_t scannedShards = 0; scannedShards < shards.size(); ++scannedShards) {
+            const auto i = drainCursor;
+            drainCursor = (drainCursor + 1) % shards.size();
             auto& shard = shards[i];
             std::lock_guard lock(shard.mutex);
             if (shard.queue.empty()) continue;
             queued.fetch_sub(shard.queue.size());
             retired[i].emplace(std::move(shard.index));
             work.splice(work.end(), shard.queue);
+            if (throttled) break;
         }
+    }
+
+    template <class TakeSnapshot>
+    bool enqueueSnapshot(std::int64_t sampleEpoch, std::int32_t dimension, std::uint64_t revision,
+                         const lod::SubChunkSnapshot& snapshot, TakeSnapshot&& takeSnapshot) {
+        if (snapshot.isPlaceholder || sampleEpoch <= 0 || desiredEpoch != sampleEpoch) return false;
+        const SectionKey key{sampleEpoch, dimension, {snapshot.chunkX, snapshot.chunkZ}, snapshot.sectionY};
+        const auto start = SectionKeyHash{}(key);
+        for (std::size_t i = 0; i < shards.size(); ++i) {
+            auto& shard = shards[(start + i) % shards.size()];
+            std::unique_lock lock(shard.mutex, std::try_to_lock);
+            if (!lock) continue;
+            if (desiredEpoch != sampleEpoch) return false;
+            if (const auto found = shard.index.find(key); found != shard.index.end()) {
+                auto& previous = found->second->second;
+                if (revision >= previous.revision)
+                    previous = {sampleEpoch, dimension, revision, takeSnapshot()};
+                return true;
+            }
+            if (shard.queue.size() >= kQueueCapacity / shards.size()) continue;
+            auto index = shard.index.try_emplace(key).first;
+            try {
+                shard.queue.emplace_back(key, Sample{sampleEpoch, dimension, revision, takeSnapshot()});
+            } catch (...) {
+                shard.index.erase(index);
+                throw;
+            }
+            index->second = std::prev(shard.queue.end());
+            ++queued;
+            wake.notify_one();
+            return true;
+        }
+        ++dropped;
+        return false;
     }
 
     void startWorkers(Session& session) {
@@ -1503,6 +1540,8 @@ struct LodEngine::Impl {
             std::optional<StreamBudgetUpdate> streamBudget;
             std::int64_t refreshEpoch{}, uploadEpoch{}, targetEpoch{};
             auto deadline = Clock::now() + (std::exchange(streamReady, false) ? 0ms : 16ms);
+            // At capacity, generate dirty columns before pulling more live snapshots.
+            const bool atSectionCapacity = session && session->sectionCount >= kSectionCapacity;
             if (session) {
                 for (const auto& [_, due] : session->dirty) deadline = std::min(deadline, due);
                 if (session->deferredCoarseMaxDue != Clock::time_point{})
@@ -1511,7 +1550,7 @@ struct LodEngine::Impl {
             {
                 std::unique_lock lock(mutex);
                 wake.wait_until(lock, deadline, [&] {
-                    return stop.stop_requested() || queued.load() || !generated.empty() || open || nextCamera || nextLoaded || nextRadius || nextStreamBudget || nextRefresh || nextUpload ||
+                    return stop.stop_requested() || (!atSectionCapacity && queued.load()) || !generated.empty() || open || nextCamera || nextLoaded || nextRadius || nextStreamBudget || nextRefresh || nextUpload ||
                            maintenance || nextDimensionWork || (session && (session->config.worldEpoch != desiredEpoch ||
                                (session->stream && session->stream->meshResultsReady())));
                 });
@@ -1525,7 +1564,11 @@ struct LodEngine::Impl {
                 refreshEpoch = std::exchange(nextRefresh, 0);
                 uploadEpoch = std::exchange(nextUpload, 0);
                 targetEpoch = desiredEpoch.load();
-                drain(work,retired);
+                const bool throttled = atSectionCapacity && !stop.stop_requested() && !dimensionWork &&
+                    session->config.worldEpoch == targetEpoch;
+                // Legacy sessions can retain a full clean cache. Let one shard through so they
+                // can replace or evict cached columns. World changes and shutdown bypass this limit.
+                if (!throttled || session->dirty.empty()) drain(work, retired, throttled);
                 columns.swap(generated);
             }
             try {
@@ -1787,6 +1830,7 @@ struct LodEngine::Impl {
     std::mutex mutex;
     std::condition_variable wake;
     std::array<Shard, 32> shards;
+    std::size_t drainCursor{};
     std::deque<GeneratedColumn> generated;
     std::optional<WorldSessionConfig> open;
     std::optional<std::packaged_task<void()>> maintenance;
@@ -1890,30 +1934,14 @@ void LodEngine::closeWorld() noexcept {
 
 bool LodEngine::submitSubChunk(std::int64_t epoch, std::int32_t dimension, std::uint64_t revision,
     lod::SubChunkSnapshot&& snapshot) {
-    if (snapshot.isPlaceholder || epoch <= 0 || impl_->desiredEpoch != epoch) return false;
-    const SectionKey key{epoch, dimension, {snapshot.chunkX, snapshot.chunkZ}, snapshot.sectionY};
-    const auto start = SectionKeyHash{}(key);
-    for (std::size_t i = 0; i < impl_->shards.size(); ++i) {
-        auto& shard = impl_->shards[(start + i) % impl_->shards.size()];
-        std::unique_lock lock(shard.mutex, std::try_to_lock);
-        if (!lock) continue;
-        if (impl_->desiredEpoch != epoch) return false;
-        if (const auto found = shard.index.find(key); found != shard.index.end()) {
-            auto& previous = found->second->second;
-            if (revision >= previous.revision)
-                previous = {epoch, dimension, revision, std::make_unique<lod::SubChunkSnapshot>(std::move(snapshot))};
-            return true;
-        }
-        if (shard.queue.size() >= kQueueCapacity / impl_->shards.size()) continue;
-        shard.queue.emplace_back(key, Sample{epoch, dimension, revision,
-            std::make_unique<lod::SubChunkSnapshot>(std::move(snapshot))});
-        shard.index.emplace(key, std::prev(shard.queue.end()));
-        ++impl_->queued;
-        impl_->wake.notify_one();
-        return true;
-    }
-    ++impl_->dropped;
-    return false;
+    return impl_->enqueueSnapshot(epoch, dimension, revision, snapshot,
+        [&] { return std::make_unique<lod::SubChunkSnapshot>(std::move(snapshot)); });
+}
+
+bool LodEngine::submitSubChunk(std::int64_t epoch, std::int32_t dimension, std::uint64_t revision,
+    std::unique_ptr<lod::SubChunkSnapshot>&& snapshot) {
+    return snapshot && impl_->enqueueSnapshot(epoch, dimension, revision, *snapshot,
+        [&] { return std::move(snapshot); });
 }
 
 bool LodEngine::submitGeneratedColumn(std::int64_t epoch, int dim, std::uint64_t revision,

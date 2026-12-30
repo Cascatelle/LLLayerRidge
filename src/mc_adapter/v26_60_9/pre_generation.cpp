@@ -114,12 +114,11 @@ std::vector<ChunkPos> PreGeneration::sampleAvailable(Level& server, std::int64_t
     const unsigned inner = nativeRadius > 2 ? nativeRadius - 2 : 0;
     const unsigned start = (2 * inner + 1) * (2 * inner + 1);
     const unsigned end = (2 * detailRadius + 1) * (2 * detailRadius + 1);
-    if (scanEpoch_ != epoch || scanSide_ != side || scanInner_ != inner ||
+    if (scanEpoch_ != epoch || scanInner_ != inner ||
         std::abs(std::int64_t{center.x} - scanCenter_.x) >= 4 ||
         std::abs(std::int64_t{center.z} - scanCenter_.z) >= 4) {
         scanEpoch_ = epoch;
         scanCenter_ = center;
-        scanSide_ = side;
         scanInner_ = inner;
         scanCursor_ = start;
     }
@@ -331,6 +330,11 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
         release(&level);
         return;
     }
+    using namespace std::chrono_literals;
+    if (hostWork >= 35ms) {
+        waitStage_ = "host-tick-budget";
+        return;
+    }
     if (job->existingOnly && idleTicks_ >= 40 && !next_) {
         job->state.compare_exchange_strong(running,State::Cancelled);
         release(&level);
@@ -350,8 +354,7 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
     auto& region = dimension->getBlockSourceFromMainChunkSource();
     auto& source = region.mChunkSource;
     const int ymin = region.getMinHeight() >> 4, ymax = (region.getMaxHeight()-1) >> 4;
-    using namespace std::chrono_literals;
-    const auto budget = std::clamp(35ms - std::chrono::duration_cast<std::chrono::milliseconds>(hostWork),2ms,12ms);
+    const auto budget = std::min(35ms - hostWork, Clock::duration{12ms});
     const auto until = Clock::now() + budget;
     const auto canSubmit = [&] { return next_ < job->total && next_ - job->committed->load() < 48; };
     while (canSubmit() && Clock::now() < until) {

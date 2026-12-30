@@ -4,11 +4,14 @@
 #include "horizon/lod_core/color_lut.hpp"
 
 #include <array>
+#include <optional>
 #include <string>
 #include <string_view>
 
 namespace horizon::mc::v26_60_9::tessera_bridge {
 namespace {
+
+thread_local std::optional<bool> detected;
 
 tessera::api::Client& localClient() {
     thread_local tessera::api::Client client;
@@ -17,20 +20,28 @@ tessera::api::Client& localClient() {
 
 } // namespace
 
+bool refreshAvailability() {
+    auto& client = localClient();
+    client = {};
+    detected = client.available();
+    return *detected;
+}
+
 bool available() {
-    return localClient().available();
+    if (!detected) return refreshAvailability();
+    return *detected;
 }
 
 std::uint64_t revision() {
-    return localClient().revision();
+    return available() ? localClient().revision() : 0;
 }
 
 bool suppress(bool suppressed) {
-    return localClient().suppressBlockRules(suppressed);
+    return available() && localClient().suppressBlockRules(suppressed);
 }
 
 std::shared_ptr<lod::TesseraVisuals const> snapshot(std::uint64_t revision) {
-    if (!localClient().available()) return {};
+    if (!available()) return {};
     auto visuals      = std::make_shared<lod::TesseraVisuals>();
     visuals->revision = revision;
     visuals->faces    = [](std::string_view block) {

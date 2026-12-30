@@ -12,7 +12,7 @@ namespace horizon::mc::v26_60_9::tessera_bridge {
 // Tessera API 4 is optional: absent DLL = 0 / empty snapshot.
 std::uint64_t revision();
 std::shared_ptr<lod::TesseraVisuals const> snapshot(std::uint64_t revision);
-bool                                         available();
+bool                                         refreshAvailability();
 bool                                         suppress(bool suppressed);
 
 } // namespace horizon::mc::v26_60_9::tessera_bridge

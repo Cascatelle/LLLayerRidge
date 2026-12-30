@@ -4,6 +4,7 @@
 #include <cmath>
 #include <format>
 #include <iterator>
+#include <set>
 
 namespace horizon::lod_engine {
 using namespace lod::v2;
@@ -39,11 +40,11 @@ std::size_t nodeBytes(const VoxelNode& node) {
 
 constexpr float kScopedProjectionScale = 5.5F;
 
-bool priorityChanged(const Camera& old, const Camera& camera) {
+bool priorityChanged(const Camera& old, const Camera& camera, double ordinaryMove) {
     const bool oldScoped = old.verticalProjectionScale > kScopedProjectionScale;
     const bool scoped = camera.verticalProjectionScale > kScopedProjectionScale;
     return oldScoped != scoped ||
-        std::hypot(camera.x - old.x, camera.y - old.y, camera.z - old.z) > 8 ||
+        std::hypot(camera.x - old.x, camera.y - old.y, camera.z - old.z) > (scoped ? 8 : ordinaryMove) ||
         std::abs(camera.verticalProjectionScale - old.verticalProjectionScale) > 0.1 ||
         std::abs(camera.aspectRatio - old.aspectRatio) > 0.01 ||
         std::hypot(camera.forwardX - old.forwardX, camera.forwardY - old.forwardY,
@@ -169,13 +170,9 @@ void VoxelStream::prioritize(Key key, bool committedDemand) {
     if (!rankingView_ || unranked_.contains(key)) return;
     // 只计算一次几何排名；提权前后只修改需求标志。
     auto& waiting = resident_.contains(key) ? waitingRefresh_ : waitingMissing_;
-    auto candidate = rankingView_->rank(key);
-    candidate.requested = wasRequested;
-    candidate.committedDemand = wasCommitted;
-    if (auto entry = waiting.extract(candidate)) {
-        entry.value().requested = true;
-        entry.value().committedDemand = wasCommitted || boosted;
-        waiting.insert(std::move(entry));
+    if (auto entry = findWaiting(waiting, key); entry != waiting.end()) {
+        entry->requested = true;
+        entry->committedDemand = wasCommitted || boosted;
     }
 }
 
@@ -251,21 +248,66 @@ void VoxelStream::descendScopedFocus(const RankingView& view, Key seed, std::siz
 }
 
 void VoxelStream::rankWaiting(const Camera& camera) {
-    // 只在视角越过阈值时重排已有等待项；完成和回压不改变其优先级。
-    if (!rankingView_ || priorityChanged(rankingView_->camera, camera)) {
-        for (const auto& candidate : waitingMissing_) unranked_.insert(candidate.key);
-        for (const auto& candidate : waitingRefresh_) unranked_.insert(candidate.key);
-        waitingMissing_.clear();
-        waitingRefresh_.clear();
+    // Recompute geometry in place. Refill only the bounded sorted prefix at dispatch.
+    if (!rankingView_ || priorityChanged(rankingView_->camera, camera, 32)) {
         rankingView_.emplace(camera);
+        for (auto* waiting : {&waitingMissing_, &waitingRefresh_})
+            for (auto& candidate : *waiting) candidate = rankPending(*rankingView_, candidate.key);
     }
     for (const auto key : unranked_)
-        (resident_.contains(key) ? waitingRefresh_ : waitingMissing_).insert(rankPending(*rankingView_, key));
+        (resident_.contains(key) ? waitingRefresh_ : waitingMissing_).push_back(rankPending(*rankingView_, key));
     unranked_.clear();
 }
 
-void VoxelStream::forgetWaiting(const Candidate& candidate) {
-    (resident_.contains(candidate.key) ? waitingRefresh_ : waitingMissing_).erase(candidate);
+VoxelStream::Ranked::iterator VoxelStream::findWaiting(Ranked& waiting, Key key) {
+    return std::ranges::find(waiting, key, &Candidate::key);
+}
+
+void VoxelStream::eraseWaiting(Ranked& waiting, Ranked::iterator position) {
+    *position = waiting.back();
+    waiting.pop_back();
+}
+
+void VoxelStream::forgetWaiting(Key key) {
+    auto& waiting = resident_.contains(key) ? waitingRefresh_ : waitingMissing_;
+    if (auto position = findWaiting(waiting, key); position != waiting.end()) eraseWaiting(waiting, position);
+}
+
+void VoxelStream::trimMisses(const Camera& camera) {
+    constexpr std::size_t highWater = maxAbsent * 3 / 4;
+    constexpr std::size_t target = maxAbsent * 2 / 3;
+    const double reach = config_.lodRadiusChunks * 16.0 * 1.25;
+    const auto distanceSq = [&](Key key) {
+        const auto origin = blockOrigin(key);
+        const double width = 32u << key.lod;
+        const auto gap = [width](double eye, double low) { return eye - std::clamp(eye, low, low + width); };
+        const double x = gap(camera.x, origin[0]), y = gap(camera.y, origin[1]), z = gap(camera.z, origin[2]);
+        return x*x + y*y + z*z;
+    };
+    const auto trim = [&](KeySet& keys, auto onErase) {
+        if (keys.size() <= highWater) return;
+        std::erase_if(keys, [&](Key key) {
+            if (distanceSq(key) <= reach * reach) return false;
+            onErase(key);
+            return true;
+        });
+        if (keys.size() <= highWater) return;
+        // Keep the closest entries, with enough headroom to amortize the next pass.
+        std::vector<std::pair<double, Key>> byDistance;
+        byDistance.reserve(keys.size());
+        for (const auto key : keys) byDistance.emplace_back(distanceSq(key), key);
+        const auto firstEviction = byDistance.begin() + target;
+        std::nth_element(byDistance.begin(), firstEviction, byDistance.end());
+        for (auto it = firstEviction; it != byDistance.end(); ++it) {
+            keys.erase(it->second);
+            onErase(it->second);
+        }
+    };
+    trim(absent_, [&](Key key) {
+        if (!pending_.contains(key)) requested_.erase(key);
+    });
+    trim(directLeafRequests_, [](Key) {});
+    if (absent_.size() < maxAbsent) absenceOverflow_ = false;
 }
 
 bool VoxelStream::hasSavedSourceDetailMiss() const {
@@ -360,6 +402,7 @@ void VoxelStream::reset() {
     directLeafRequests_.clear();
     for (const auto key : absent_) queue(key);
     absent_.clear();
+    absenceOverflow_ = false;
     for (const auto& [key, _] : resident_)
         if (!clearingResidents_ && !retiring_.contains(key)) queue(key);
 }
@@ -503,10 +546,11 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
             std::erase_if(*waiting, [&](const Candidate& candidate) { return outside(candidate.key); });
         if (meshWorkers_) meshWorkers_->discardQueuedOutside(roots_);
     }
+    trimMisses(camera);
     const auto now = std::chrono::steady_clock::now();
     const bool wasScoped = admissionView_.verticalProjectionScale > kScopedProjectionScale;
     const bool scoped = camera.verticalProjectionScale > kScopedProjectionScale;
-    const bool viewChanged = priorityChanged(admissionView_, camera);
+    const bool viewChanged = priorityChanged(admissionView_, camera, 64);
     if (viewChanged) {
         deferred_.clear();
         admissionView_ = camera;
@@ -520,7 +564,7 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
             if (!drop) { ++it; continue; }
             if (pending_.contains(key) && !resident_.contains(key) &&
                 (!meshWorkers_ || (!meshWorkers_->inFlight.contains(key) && !meshWorkers_->completed.contains(key)))) {
-                if (rankingView_) forgetWaiting(rankPending(*rankingView_, key));
+                forgetWaiting(key);
                 unranked_.erase(key);
                 pending_.erase(key);
                 requested_.erase(key);
@@ -595,9 +639,9 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         residentWater_.erase(key);
         if (auto entry = resident_.extract(key); entry) {
             bytes_ -= entry.mapped();
-            if (rankingView_) {
-                if (auto rank = waitingRefresh_.extract(rankPending(*rankingView_, key)); rank)
-                    waitingMissing_.insert(std::move(rank));
+            if (auto rank = findWaiting(waitingRefresh_, key); rank != waitingRefresh_.end()) {
+                waitingMissing_.push_back(*rank);
+                eraseWaiting(waitingRefresh_, rank);
             }
         }
         return true;
@@ -626,7 +670,7 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         if (evictionPriority(b, a)) return false;
         return a.key < b.key;
     };
-    if (victimView_ && priorityChanged(*victimView_, camera)) {
+    if (victimView_ && priorityChanged(*victimView_, camera, 64)) {
         victimCache_.clear();
         victimView_.reset();
     }
@@ -746,7 +790,7 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
             if (!canAdmit(key,size)) {
                 traceWatched(key,"budget-deferred");
                 if (built) meshWorkers_->completed.erase(key);
-                else forgetWaiting(candidate);
+                else forgetWaiting(candidate.key);
                 defer(key);
                 return true;
             }
@@ -776,7 +820,7 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
                     }
                 }
                 if (!config_.nodeOutput(config_.worldEpoch, key, &*node, halo, colors)) return false;
-                forgetWaiting(candidate);
+                forgetWaiting(candidate.key);
             }
             if (built && key.lod) {
                 if (!built->page->mesh.channels[static_cast<unsigned>(MaterialChannel::Water)].empty()) residentWater_.insert(key);
@@ -819,7 +863,7 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
         pending_.erase(key);
         scopedDescended_.erase(key);
         if (built) meshWorkers_->completed.erase(key);
-        else if (!node) forgetWaiting(candidate);
+        else if (!node) forgetWaiting(candidate.key);
         committedDemand_.erase(key);
         // 保留有界负缓存内的需求优先级，等存档导入或预生成提交唤醒。
         if (present || !absent_.contains(key)) {
@@ -877,26 +921,37 @@ bool VoxelStream::publish(const Camera& camera, const lod::ColorLut& colors) {
     const auto slots = meshWorkers_ ? std::min(meshWorkers_->jobSlots(), activeBatchCap) : activeBatchCap;
     if (slots && hasWaiting()) {
         rankWaiting(camera);
+        const auto repairs = refreshQuota(slots, waitingMissing_.size(), waitingRefresh_.size());
+        const bool alternate = slots == 1 && !waitingMissing_.empty() && !waitingRefresh_.empty();
+        const auto preparePrefix = [](Ranked& waiting, std::size_t count) {
+            if (!count) return;
+            const auto end = waiting.begin() + count;
+            if (end != waiting.end()) std::nth_element(waiting.begin(), end, waiting.end(), CandidateOrder{});
+            std::sort(waiting.begin(), end, CandidateOrder{});
+        };
+        preparePrefix(waitingMissing_, std::min(waitingMissing_.size(), slots - repairs));
+        preparePrefix(waitingRefresh_, alternate ? 1 : repairs);
         const auto count = select(waitingMissing_, waitingRefresh_, batch, slots);
-        // 单槽可能长期逐个释放；两类都有积压时交替，避免编辑饿死。
-        if (slots == 1 && !waitingMissing_.empty() && !waitingRefresh_.empty()) {
-            if (singleSlotRefresh_) batch[0] = *waitingRefresh_.begin();
+        // Single available slots alternate between admissions and repairs.
+        if (alternate) {
+            if (singleSlotRefresh_) batch[0] = waitingRefresh_.front();
             singleSlotRefresh_ = !singleSlotRefresh_;
         }
         for (std::size_t i = 0; i < count; ++i) {
             const auto& candidate = batch[i];
             if (meshWorkers_) {
                 if (!canAdmit(candidate.key,sizeof(lod_storage::MeshPage))) {
-                    forgetWaiting(candidate);
+                    forgetWaiting(candidate.key);
                     defer(candidate.key);
                     continue;
                 }
                 if (!meshWorkers_->submit(candidate.key, now)) break;
                 traceWatched(candidate.key, "build-dispatched");
-                forgetWaiting(candidate);
+                forgetWaiting(candidate.key);
             } else if (!deliver(candidate, nullptr)) return false;
         }
     }
+    trimMisses(camera);
     if (meshWorkers_) {
         const bool burst = scoped && (!meshWorkers_->inFlight.empty() || !waitingMissing_.empty());
         meshWorkers_->setBurstPriority(burst);

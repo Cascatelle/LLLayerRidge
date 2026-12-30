@@ -15,7 +15,6 @@
 #include "mc/world/level/chunk/SubChunkStorage.h"
 
 #include <string_view>
-#include <map>
 #include <unordered_map>
 
 namespace horizon::mc::v26_60_9 {
@@ -197,6 +196,7 @@ std::uint8_t blockShape(const Block& block, std::string_view name) {
 
 struct CachedBlockMeta {
     std::string name;
+    std::uint32_t canonicalId{};
     std::uint8_t shape{};
     bool airOrInvisible{};
     bool placeholder{};
@@ -207,6 +207,13 @@ struct CachedBlockMeta {
 const CachedBlockMeta& cachedBlockMeta(const Block& block) {
     // Verify live block type name on hit and own the string so Add-On / custom-block reloads never dangle.
     thread_local std::unordered_map<const Block*, CachedBlockMeta> cache;
+    struct CanonicalHash {
+        std::size_t operator()(const std::pair<std::string, std::uint8_t>& key) const noexcept {
+            return std::hash<std::string_view>{}(key.first) ^ key.second;
+        }
+    };
+    // Keep canonical IDs stable when the pointer cache is cleared.
+    thread_local std::unordered_map<std::pair<std::string, std::uint8_t>, std::uint32_t, CanonicalHash> ids;
     const std::string_view name = block.getTypeName();
     if (const auto it = cache.find(&block); it != cache.end() && it->second.name == name) {
         return it->second;
@@ -220,6 +227,8 @@ const CachedBlockMeta& cachedBlockMeta(const Block& block) {
     meta.airOrInvisible = block.isAir() || lod::isInvisibleTechnicalBlock(name);
     if (!meta.placeholder && !meta.airOrInvisible) {
         meta.shape = blockShape(block, name);
+        const auto next = static_cast<std::uint32_t>(ids.size());
+        meta.canonicalId = ids.try_emplace({meta.name, meta.shape}, next).first->second;
         meta.water = name == "minecraft:water" || name == "minecraft:flowing_water";
     }
     if (!block.isAir()) {
@@ -229,46 +238,85 @@ const CachedBlockMeta& cachedBlockMeta(const Block& block) {
     return it->second;
 }
 
+struct PaletteScratch {
+    struct BlockEntry {
+        const Block* block{};
+        Material material{};
+        std::uint32_t generation{};
+    };
+    struct IdEntry {
+        std::uint16_t materialId{};
+        std::uint32_t generation{};
+    };
+    std::array<BlockEntry, 512> blocks{};
+    std::vector<IdEntry> ids;
+    std::uint32_t generation{};
+
+    void beginSection() {
+        if (++generation != 0) return;
+        for (auto& entry : blocks) entry.generation = 0;
+        for (auto& entry : ids) entry.generation = 0;
+        generation = 1;
+    }
+};
+
 class SectionPalette {
 public:
-    explicit SectionPalette(lod::SubChunkSnapshot& snapshot) : snapshot_(snapshot) {}
+    explicit SectionPalette(lod::SubChunkSnapshot& snapshot) : snapshot_(snapshot), scratch_(scratch()) {
+        scratch_.beginSection();
+    }
 
     Material get(const Block& block) {
         if (&block == previous_) return previousMaterial_;
-        auto& cached = blocks_.try_emplace(&block).first->second;
-        if (cached.has_value()) {
-            previous_ = &block;
-            return previousMaterial_ = *cached;
-        }
-        const auto& meta = cachedBlockMeta(block);
-        Material mat{};
-        if (meta.placeholder) {
-            mat.id = lod::kUnknownMaterialId;
-        } else if (meta.airOrInvisible) {
-            mat.id = lod::kAirMaterialId;
-        } else {
-            const auto [entry, inserted] = materials_.try_emplace(std::pair{meta.name, meta.shape});
-            if (inserted) {
-                auto& material = entry->second;
-                material.id = static_cast<std::uint16_t>(snapshot_.materialPalette.size());
-                material.water = meta.water;
-                snapshot_.materialPalette.emplace_back(meta.name);
-                snapshot_.materialShapes.push_back(meta.shape);
+        const auto possibleSlot = (reinterpret_cast<std::uintptr_t>(&block) >> 4U) & (scratch_.blocks.size() - 1);
+        auto slot = possibleSlot;
+        while (true) {
+            auto& entry = scratch_.blocks[slot];
+            if (entry.generation != scratch_.generation) {
+                const auto material = resolve(block);
+                // Bound the load factor. Rare palettes with more keys still use canonical IDs.
+                if (cachedBlocks_ < scratch_.blocks.size() * 3 / 4) {
+                    entry = {&block, material, scratch_.generation};
+                    ++cachedBlocks_;
+                }
+                return remember(block, material);
             }
-            mat = entry->second;
+            if (entry.block == &block) return remember(block, entry.material);
+            slot = (slot + 1) & (scratch_.blocks.size() - 1);
         }
-        mat.emission = meta.emission;
-        cached = mat;
-        previous_ = &block;
-        return previousMaterial_ = mat;
     }
 
 private:
+    static PaletteScratch& scratch() {
+        thread_local PaletteScratch scratch;
+        return scratch;
+    }
+
+    Material resolve(const Block& block) {
+        const auto& meta = cachedBlockMeta(block);
+        if (meta.placeholder) return {lod::kUnknownMaterialId, false, meta.emission};
+        if (meta.airOrInvisible) return {lod::kAirMaterialId, false, meta.emission};
+        if (meta.canonicalId >= scratch_.ids.size()) scratch_.ids.resize(std::size_t(meta.canonicalId) + 1);
+        auto& entry = scratch_.ids[meta.canonicalId];
+        if (entry.generation != scratch_.generation) {
+            const auto id = static_cast<std::uint16_t>(snapshot_.materialPalette.size());
+            snapshot_.materialPalette.emplace_back(meta.name);
+            snapshot_.materialShapes.push_back(meta.shape);
+            entry = {id, scratch_.generation};
+        }
+        return {entry.materialId, meta.water, meta.emission};
+    }
+
+    Material remember(const Block& block, Material material) {
+        previous_ = &block;
+        return previousMaterial_ = material;
+    }
+
     lod::SubChunkSnapshot& snapshot_;
+    PaletteScratch& scratch_;
     const Block* previous_{};
-    Material previousMaterial_;
-    std::unordered_map<const Block*, std::optional<Material>> blocks_;
-    std::map<std::pair<std::string,std::uint8_t>, Material> materials_;
+    Material previousMaterial_{};
+    std::size_t cachedBlocks_{};
 };
 
 } // namespace

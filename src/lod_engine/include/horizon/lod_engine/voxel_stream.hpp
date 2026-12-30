@@ -4,7 +4,6 @@
 #include "horizon/lod_storage/node_store.hpp"
 #include <chrono>
 #include <map>
-#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -59,6 +58,7 @@ class VoxelStream {
     bool hasPendingWork() const noexcept { return !pending_.empty() || !retiring_.empty(); }
 
   private:
+    friend struct VoxelStreamTestAccess;
     using Key = lod::v2::NodeKey;
     struct MeshWorkers;
     /// Scheduling entry; committedDemand marks an explicit single-column page.
@@ -73,7 +73,9 @@ class VoxelStream {
     struct CandidateOrder {
         bool operator()(const Candidate& a, const Candidate& b) const;
     };
-    using Ranked = std::set<Candidate, CandidateOrder>;
+    using Ranked = std::vector<Candidate>;
+    static Ranked::iterator findWaiting(Ranked& waiting, Key key);
+    static void eraseWaiting(Ranked& waiting, Ranked::iterator position);
     /// Camera-derived view cone, cached until the view direction changes noticeably.
     struct RankingView {
         explicit RankingView(const Camera& camera);
@@ -90,7 +92,8 @@ class VoxelStream {
     bool savedMissBefore(const RankingView& view, Key a, Key b) const;
     void offerSavedMiss(const RankingView& view, Key key);
     void rankWaiting(const Camera& camera);
-    void forgetWaiting(const Candidate& candidate);
+    void forgetWaiting(Key key);
+    void trimMisses(const Camera& camera);
     using KeySet = std::unordered_set<Key, lod::v2::NodeKeyHash>;
     std::unique_ptr<MeshWorkers> meshWorkers_;
     KeySet invalidatedMeshes_;
