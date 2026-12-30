@@ -3,6 +3,7 @@
 static const uint kMeshRow = 1024u;
 static const uint kMeshAxisMax = 65535u;
 static const uint kQuadsPerGroup = 32u;
+static const uint kSpansPerAsGroup = 32u;
 
 // 与渲染器的 kDrawCountBytes/kDispatchStride 同步：计数区后接 {x, y, z, 有效区间数}。
 static const uint kDrawBins = 8u;

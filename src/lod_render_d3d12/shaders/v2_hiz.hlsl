@@ -70,6 +70,22 @@ void CSHiZCaptureHalf(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, 
     reduceTileMips(xy, local.xy, lane, minD);
 }
 
+// Moving-camera capture: writes only half-res (min, max) opaque history without building the
+// 12-level Hi-Z pyramid that the next moving frame would immediately discard and rebuild.
+[numthreads(16,16,1)]
+void CSHiZCaptureHalfOnly(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
+    uint2 xy = group.xy * 16u + local.xy;
+    if (any(xy >= baseSize)) return;
+    uint2 p = xy * 2u;
+    float d00 = sourceRaw(p);
+    float d10 = sourceRaw(p + uint2(1,0));
+    float d01 = sourceRaw(p + uint2(0,1));
+    float d11 = sourceRaw(p + 1u);
+    float minD = min(min(d00, d10), min(d01, d11));
+    float maxD = max(max(d00, d10), max(d01, d11));
+    dstHalfMinMax[xy] = float2(minD, maxD);
+}
+
 // Re-filters half-res opaque history (min, max) with motion maxHistoryDepth (bit-exact to full-res clamp).
 [numthreads(16,16,1)]
 void CSHiZFilterHalf(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex) {

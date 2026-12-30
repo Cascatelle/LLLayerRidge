@@ -4,14 +4,17 @@
 #include "geometry_path.hpp"
 #include "history_projection.hpp"
 #include "v2_composite_hwdepth_ps.hpp"
+#include "v2_composite_far_ps.hpp"
 #include "v2_sun_opaque_ps.hpp"
 #include "v2_sun_cutout_ps.hpp"
 #include "v2_sun_water_ps.hpp"
 #include "v2_sun_shadow_cs.hpp"
 #include "v2_composite_ps.hpp"
 #include "lod_composite_vs.hpp"
+#include "lod_composite_far_vs.hpp"
 #include "v2_hiz_copy_cs.hpp"
 #include "v2_hiz_capture_cs.hpp"
+#include "v2_hiz_capture_half_cs.hpp"
 #include "v2_hiz_filter_cs.hpp"
 #include "v2_hiz_reduce_cs.hpp"
 #include "v2_hierarchy_prep_cs.hpp"
@@ -410,6 +413,8 @@ struct alignas(256) DrawFrameConstants {
     std::array<float, 4> skyLightColor{}, sunriseColor{}, cameraPhase{};
     std::array<std::int32_t, 4> cameraBlock{};
     std::array<float, 4> cameraFrac{};
+    std::array<float, 4> lightingTint{1.0F, 1.0F, 1.0F, 0.0F};
+    std::array<float, 4> lightingSunAndIrradiance{0.33F, 0.30F, 0.25F, 1.0F};
 };
 static_assert(sizeof(DrawFrameConstants) == 256);
 static_assert(offsetof(DrawFrameConstants, aoStrength) == 136);
@@ -419,6 +424,8 @@ static_assert(offsetof(DrawFrameConstants, sunriseColor) == 160);
 static_assert(offsetof(DrawFrameConstants, cameraPhase) == 176);
 static_assert(offsetof(DrawFrameConstants, cameraBlock) == 192);
 static_assert(offsetof(DrawFrameConstants, cameraFrac) == 208);
+static_assert(offsetof(DrawFrameConstants, lightingTint) == 224);
+static_assert(offsetof(DrawFrameConstants, lightingSunAndIrradiance) == 240);
 static_assert(DrawFrameConstants{}.aoStrength == kStandardAoStrength);
 
 constexpr std::size_t kPackHeaderOffset =
@@ -577,7 +584,9 @@ struct Surfaces {
     D3D12_RESOURCE_STATES translucentDepthState{D3D12_RESOURCE_STATE_COMMON};
     D3D12_RESOURCE_STATES hiZState{};
     UINT baseWidth{}, baseHeight{}, tailGroups{};
-    ComPtr<ID3D12DescriptorHeap> depthViews; // [0..kHiZViews-1]=mip UAVs, [kHiZViews]=half UAV, [+1]=hiZ SRV, [+2]=lodDepth SRV, [+3]=half SRV
+    // [0..kHiZViews-1]=mip UAVs, [kHiZViews]=half UAV, [+1]=hiZ SRV, [+2]=lodDepth SRV, [+3]=half SRV,
+    // [+4]=lodColor SRV, [+5]=translucentDepth SRV, [+6]=sunMask SRV, [+7]=sunShadowHalf SRV, [+8]=sunShadowHalf UAV
+    ComPtr<ID3D12DescriptorHeap> depthViews;
 };
 
 struct CompositePsoKey {
@@ -585,10 +594,11 @@ struct CompositePsoKey {
     DXGI_FORMAT dsvFormat{};
     UINT sampleCount{1};
     UINT sampleQuality{};
+    bool farDepthOnly{};
     bool operator==(const CompositePsoKey&) const = default;
     bool operator<(const CompositePsoKey& o) const noexcept {
-        return std::tie(rtvFormat, dsvFormat, sampleCount, sampleQuality) <
-               std::tie(o.rtvFormat, o.dsvFormat, o.sampleCount, o.sampleQuality);
+        return std::tie(rtvFormat, dsvFormat, sampleCount, sampleQuality, farDepthOnly) <
+               std::tie(o.rtvFormat, o.dsvFormat, o.sampleCount, o.sampleQuality, o.farDepthOnly);
     }
 };
 
@@ -603,7 +613,7 @@ struct V2GpuRenderer::Impl {
 
         srvHeap = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kTotalSrvHeapSize,
                            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE);
-        staticCpuViews = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 19);
+        staticCpuViews = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 41);
         rtvHeap = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 3);
         dsvHeap = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
 
@@ -618,6 +628,7 @@ struct V2GpuRenderer::Impl {
             kPageBytes, kMaxMegaBufferBytes);
         initMegaBuffer(alignedPool);
         initGpuBuffers();
+        initFixedStaticViews();
 
         // Initialize fallback style table (entry 0).
         styleDirty = true;
@@ -690,6 +701,11 @@ struct V2GpuRenderer::Impl {
             capDesc.pRootSignature = hiZRoot.Get();
             capDesc.CS = {horizon_v2_hiz_capture_cs, sizeof(horizon_v2_hiz_capture_cs)};
             check(device->CreateComputePipelineState(&capDesc, IID_PPV_ARGS(hiZCapturePso.GetAddressOf())), "HiZCapturePSO");
+
+            D3D12_COMPUTE_PIPELINE_STATE_DESC capHalfDesc{};
+            capHalfDesc.pRootSignature = hiZRoot.Get();
+            capHalfDesc.CS = {horizon_v2_hiz_capture_half_cs, sizeof(horizon_v2_hiz_capture_half_cs)};
+            check(device->CreateComputePipelineState(&capHalfDesc, IID_PPV_ARGS(hiZCaptureHalfPso.GetAddressOf())), "HiZCaptureHalfPSO");
 
             D3D12_COMPUTE_PIPELINE_STATE_DESC filtDesc{};
             filtDesc.pRootSignature = hiZRoot.Get();
@@ -1015,18 +1031,22 @@ struct V2GpuRenderer::Impl {
     }
 
     ID3D12PipelineState* getCompositePso(DXGI_FORMAT rtvFormat, DXGI_FORMAT dsvFormat,
-                                         UINT sampleCount, UINT sampleQuality) {
-        const CompositePsoKey key{rtvFormat, dsvFormat, sampleCount, sampleQuality};
+                                         UINT sampleCount, UINT sampleQuality, bool farDepthOnly = false) {
+        const CompositePsoKey key{rtvFormat, dsvFormat, sampleCount, sampleQuality, farDepthOnly};
         if (const auto it = compositePsos.find(key); it != compositePsos.end()) {
             return it->second.Get();
         }
         const bool hwDepth = (dsvFormat != DXGI_FORMAT_UNKNOWN);
         D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
         desc.pRootSignature = compositeRoot.Get();
-        desc.VS = {horizon_lod_composite_vs, sizeof(horizon_lod_composite_vs)};
-        desc.PS = hwDepth
-            ? D3D12_SHADER_BYTECODE{horizon_v2_composite_hwdepth_ps, sizeof(horizon_v2_composite_hwdepth_ps)}
-            : D3D12_SHADER_BYTECODE{horizon_v2_composite_ps, sizeof(horizon_v2_composite_ps)};
+        desc.VS = (hwDepth && farDepthOnly)
+            ? D3D12_SHADER_BYTECODE{horizon_lod_composite_far_vs, sizeof(horizon_lod_composite_far_vs)}
+            : D3D12_SHADER_BYTECODE{horizon_lod_composite_vs, sizeof(horizon_lod_composite_vs)};
+        desc.PS = (hwDepth && farDepthOnly)
+            ? D3D12_SHADER_BYTECODE{horizon_v2_composite_far_ps, sizeof(horizon_v2_composite_far_ps)}
+            : hwDepth
+                ? D3D12_SHADER_BYTECODE{horizon_v2_composite_hwdepth_ps, sizeof(horizon_v2_composite_hwdepth_ps)}
+                : D3D12_SHADER_BYTECODE{horizon_v2_composite_ps, sizeof(horizon_v2_composite_ps)};
 
         auto& rt0 = desc.BlendState.RenderTarget[0];
         rt0.BlendEnable = TRUE;
@@ -1451,61 +1471,99 @@ struct V2GpuRenderer::Impl {
         }
         if (!treeDirty) return;
 
-        // Build flat CSR of direct resident parent -> resident children in O(N) using records[slot].hierarchy[2].
-        std::vector<std::uint32_t> counts(nodeCount, 0u);
-        std::vector<std::uint32_t> roots;
-        roots.reserve(std::min<std::size_t>(nodeCount, 256u));
+        // Build flat CSR of direct resident parent -> resident children in O(N) using reusable scratch vectors.
+        treeCounts.assign(nodeCount, 0u);
+        treeRoots.clear();
+        for (auto& bucket : treeByLod) bucket.clear();
         std::uint32_t totalChildren = 0;
         for (std::uint32_t s = 0; s < nodeCount; ++s) {
             if (!resident[s].active) continue;
+            const auto lod = std::min<std::size_t>(resident[s].key.lod, kV2MaxLod);
+            treeByLod[lod].push_back(s);
             const auto p = records[s].hierarchy[2];
             if (p < nodeCount && resident[p].active) {
-                ++counts[p];
+                ++treeCounts[p];
                 ++totalChildren;
             } else {
-                roots.push_back(s);
+                treeRoots.push_back(s);
             }
         }
-        std::vector<std::array<std::uint32_t, 3>> ranges(nodeCount, {0u, 0u, 1u});
-        std::vector<std::uint32_t> writePos(nodeCount, 0u);
+        treeRanges.resize(nodeCount);
+        treeWritePos.resize(nodeCount);
+        treeDepths.assign(nodeCount, 0u);
         std::uint32_t cursor = 0;
         for (std::uint32_t s = 0; s < nodeCount; ++s) {
-            ranges[s] = {cursor, counts[s], resident[s].active ? 1u : 0u};
-            writePos[s] = cursor;
-            cursor += counts[s];
+            treeRanges[s] = {cursor, treeCounts[s], resident[s].active ? 1u : 0u};
+            treeWritePos[s] = cursor;
+            cursor += treeCounts[s];
         }
-        std::vector<std::uint32_t> children(std::max<std::uint32_t>(1u, totalChildren), 0u);
+        treeChildren.assign(std::max<std::uint32_t>(1u, totalChildren), 0u);
         for (std::uint32_t s = 0; s < nodeCount; ++s) {
             if (!resident[s].active) continue;
             const auto p = records[s].hierarchy[2];
             if (p < nodeCount && resident[p].active) {
-                children[writePos[p]++] = s;
+                treeChildren[treeWritePos[p]++] = s;
             }
         }
-        // Compute exact max depth & bottom-up active subtree node counts in O(N * depth).
+        // Bottom-up O(N) pass (LOD 0 -> kV2MaxLod): every resident parent has strictly higher LOD than its children.
         UINT depthMax = 0;
-        for (std::uint32_t s = 0; s < nodeCount; ++s) {
-            if (!resident[s].active) continue;
-            UINT d = 0;
-            auto p = records[s].hierarchy[2];
-            while (p < nodeCount && resident[p].active && d < kV2MaxLod) {
-                ++ranges[p][2];
-                ++d;
-                p = records[p].hierarchy[2];
+        for (std::size_t lod = 0; lod <= kV2MaxLod; ++lod) {
+            for (const auto s : treeByLod[lod]) {
+                const auto p = records[s].hierarchy[2];
+                if (p < nodeCount && resident[p].active) {
+                    treeRanges[p][2] += treeRanges[s][2];
+                    treeDepths[p] = std::max(treeDepths[p], treeDepths[s] + 1u);
+                } else {
+                    depthMax = std::max(depthMax, treeDepths[s]);
+                }
             }
-            depthMax = std::max(depthMax, d);
         }
-        rootSlotCount = static_cast<UINT>(roots.size());
-        childSlotCount = static_cast<UINT>(children.size());
+        rootSlotCount = static_cast<UINT>(treeRoots.size());
+        childSlotCount = static_cast<UINT>(treeChildren.size());
         maxTreeDepth = depthMax;
-        if (roots.empty()) roots.push_back(0u);
+        if (treeRoots.empty()) treeRoots.push_back(0u);
 
-        uploadTable(list, fence, rootSlotsBuffer, rootSlotsCapacity, roots.data(),
-                    roots.size() * sizeof(std::uint32_t), D3D12_RESOURCE_STATE_COPY_SOURCE);
-        uploadTable(list, fence, childRangeBuffer, childRangeCapacity, ranges.data(),
-                    ranges.size() * sizeof(ranges[0]), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        uploadTable(list, fence, childSlotsBuffer, childSlotsCapacity, children.data(),
-                    children.size() * sizeof(std::uint32_t), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        // Single batched upload & 2 barrier calls for all 3 CSR buffers (instead of 3 stage() + 6 barriers).
+        const auto align16 = [](std::uint64_t n) noexcept { return (n + 15ULL) & ~15ULL; };
+        const std::uint64_t rootsBytes = treeRoots.size() * sizeof(std::uint32_t);
+        const std::uint64_t rangesBytes = treeRanges.size() * sizeof(treeRanges[0]);
+        const std::uint64_t childrenBytes = treeChildren.size() * sizeof(std::uint32_t);
+        const std::uint64_t offRanges = align16(rootsBytes);
+        const std::uint64_t offChildren = offRanges + align16(rangesBytes);
+        const auto staging = stage(offChildren + childrenBytes, fence);
+        std::memcpy(staging.data, treeRoots.data(), rootsBytes);
+        std::memcpy(staging.data + offRanges, treeRanges.data(), rangesBytes);
+        std::memcpy(staging.data + offChildren, treeChildren.data(), childrenBytes);
+
+        std::array<D3D12_RESOURCE_BARRIER, 3> preBars{};
+        UINT nPre = 0;
+        const auto prepBuf = [&](ComPtr<ID3D12Resource>& buf, std::uint64_t& cap, std::uint64_t bytes,
+                                 D3D12_RESOURCE_STATES readState) {
+            if (!buf || cap < bytes) {
+                const auto grown = std::max({bytes, cap * 2, std::uint64_t{4096}});
+                auto next = makeBuffer(device, D3D12_HEAP_TYPE_DEFAULT, grown, D3D12_RESOURCE_STATE_COPY_DEST);
+                if (buf) deferredResources.push_back({std::move(buf), fence});
+                buf = std::move(next);
+                cap = grown;
+            } else {
+                preBars[nPre++] = transition(buf.Get(), readState, D3D12_RESOURCE_STATE_COPY_DEST);
+            }
+        };
+        prepBuf(rootSlotsBuffer, rootSlotsCapacity, rootsBytes, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        prepBuf(childRangeBuffer, childRangeCapacity, rangesBytes, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        prepBuf(childSlotsBuffer, childSlotsCapacity, childrenBytes, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (nPre) list->ResourceBarrier(nPre, preBars.data());
+
+        list->CopyBufferRegion(rootSlotsBuffer.Get(), 0, staging.resource, staging.offset, rootsBytes);
+        list->CopyBufferRegion(childRangeBuffer.Get(), 0, staging.resource, staging.offset + offRanges, rangesBytes);
+        list->CopyBufferRegion(childSlotsBuffer.Get(), 0, staging.resource, staging.offset + offChildren, childrenBytes);
+
+        const std::array<D3D12_RESOURCE_BARRIER, 3> postBars{
+            transition(rootSlotsBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            transition(childRangeBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            transition(childSlotsBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+        };
+        list->ResourceBarrier(static_cast<UINT>(postBars.size()), postBars.data());
         treeDirty = false;
     }
 
@@ -1950,11 +2008,13 @@ struct V2GpuRenderer::Impl {
                 }
             }
         }
+        const auto oldParentSlot = r.hierarchy[2];
         r.hierarchy[0] = flags;
         r.hierarchy[1] = node.childMask | (static_cast<std::uint32_t>(node.readyMask) << 8U) |
                          (parentOctantMask << 16U) | (static_cast<std::uint32_t>(node.faceOctants) << 24U);
         r.hierarchy[2] = parentSlot;
         r.hierarchy[3] = traceSelectedKeys ? node.keyHash : 0u;
+        if (parentSlot != oldParentSlot) treeDirty = true;
         markSlotDirty(slot);
     }
 
@@ -2188,7 +2248,7 @@ struct V2GpuRenderer::Impl {
         adjustDrawBudget(node, +1);
 
         if (isNew) dirtyHysteresisClearSlots.push_back(slotIdx);
-        treeDirty = true;
+        if (isNew || !wasActive || !cachedHierarchyOptions) treeDirty = true;
         if (cachedHierarchyOptions) {
             const auto [enableLod, legacyReady] = *cachedHierarchyOptions;
             populateStaticRecord(slotIdx, enableLod, legacyReady, cachedTraceKeys, cachedWatchedNode);
@@ -2362,6 +2422,14 @@ struct V2GpuRenderer::Impl {
                 D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, &clear);
             surfaces.sunMaskState = D3D12_RESOURCE_STATE_RENDER_TARGET;
             device->CreateRenderTargetView(surfaces.sunMask.Get(), nullptr, rtv);
+            auto handle = surfaces.depthViews->GetCPUDescriptorHandleForHeapStart();
+            handle.ptr += (kHiZViews + 6) * srvStride;
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.Format = DXGI_FORMAT_R8_UNORM;
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Texture2D.MipLevels = 1;
+            device->CreateShaderResourceView(surfaces.sunMask.Get(), &srv, handle);
         }
         if (!surfaces.sunShadowHalf) {
             const UINT halfW = std::max(1U, (surfaces.width + 1U) / 2U);
@@ -2369,6 +2437,19 @@ struct V2GpuRenderer::Impl {
             surfaces.sunShadowHalf = makeTexture2D(device, halfW, halfH, DXGI_FORMAT_R8_UNORM,
                 D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
             surfaces.sunShadowHalfState = D3D12_RESOURCE_STATE_COMMON;
+            auto handle = surfaces.depthViews->GetCPUDescriptorHandleForHeapStart();
+            handle.ptr += (kHiZViews + 7) * srvStride;
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.Format = DXGI_FORMAT_R8_UNORM;
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Texture2D.MipLevels = 1;
+            device->CreateShaderResourceView(surfaces.sunShadowHalf.Get(), &srv, handle);
+            handle.ptr += srvStride;
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+            uav.Format = DXGI_FORMAT_R8_UNORM;
+            uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+            device->CreateUnorderedAccessView(surfaces.sunShadowHalf.Get(), nullptr, &uav, handle);
         }
         return rtv;
     }
@@ -2395,6 +2476,18 @@ struct V2GpuRenderer::Impl {
         auto rtv1 = rtv0;
         rtv1.ptr += rtvStride;
         device->CreateRenderTargetView(surfaces.translucentDepth.Get(), nullptr, rtv1);
+
+        auto handle = surfaces.depthViews->GetCPUDescriptorHandleForHeapStart();
+        handle.ptr += (kHiZViews + 4) * srvStride;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Texture2D.MipLevels = 1;
+        device->CreateShaderResourceView(surfaces.lodColor.Get(), &srv, handle);
+        handle.ptr += srvStride;
+        srv.Format = DXGI_FORMAT_R32_FLOAT;
+        device->CreateShaderResourceView(surfaces.translucentDepth.Get(), &srv, handle);
     }
 
     void ensureSurfaces(UINT width, UINT height, std::uint64_t fence, bool exportOnly) {
@@ -2421,6 +2514,7 @@ struct V2GpuRenderer::Impl {
         for (UINT mip = 5; mip < surfaces.hiZMips; ++mip)
             surfaces.tailGroups += std::max(1u, surfaces.baseWidth >> mip) * std::max(1u, surfaces.baseHeight >> mip);
 
+        surfaces.depthViews = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kHiZViews + 9);
         if (!exportOnly) ensureCompositeSurfaces(width, height);
         D3D12_CLEAR_VALUE depthClear{};
         depthClear.Format = DXGI_FORMAT_D32_FLOAT;
@@ -2437,7 +2531,6 @@ struct V2GpuRenderer::Impl {
                                                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                                                    D3D12_RESOURCE_STATE_COMMON, nullptr, 1);
         surfaces.opaqueHistoryHalfState = D3D12_RESOURCE_STATE_COMMON;
-        surfaces.depthViews = makeHeap(device, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, kHiZViews + 4);
         auto handle = surfaces.depthViews->GetCPUDescriptorHandleForHeapStart();
         D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
         uav.Format = DXGI_FORMAT_R32_FLOAT;
@@ -3029,33 +3122,76 @@ struct V2GpuRenderer::Impl {
         return h;
     }
 
+    void initFixedStaticViews() {
+        // Fixed slots: 4=drawCounts UAV, 5=pageRequests UAV, 6=cullStats UAV, 18=null DrawIndexedArgs UAV,
+        // 19=dummyFloat SRV, 20=dummyHalf SRV, 21=dummyRgba SRV, 22=null RG32F SRV, 23=null R32F SRV,
+        // 24=null R8 SRV, 25=null RG32F UAV, 26=null R32F UAV, 27=zeroStatsUpload Raw SRV,
+        // 28=drawCounts Raw SRV, 29=null Raw SRV, 30=hierCounters Raw UAV, 31=dispatchArgs Raw UAV,
+        // 32=hierCounters Raw SRV.
+        D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+        u.Format = DXGI_FORMAT_R32_TYPELESS;
+        u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        u.Buffer.NumElements = kDrawBufferBytes / sizeof(UINT);
+        u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        device->CreateUnorderedAccessView(drawCountsBuffer.Get(), nullptr, &u, staticViewHandle(4));
+
+        u.Buffer.NumElements = 4;
+        device->CreateUnorderedAccessView(hierCountersBuffer.Get(), nullptr, &u, staticViewHandle(30));
+        device->CreateUnorderedAccessView(dispatchArgsBuffer.Get(), nullptr, &u, staticViewHandle(31));
+
+        u = {};
+        u.Format = DXGI_FORMAT_UNKNOWN;
+        u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        u.Buffer.NumElements = kMaxPageMissRequests;
+        u.Buffer.StructureByteStride = sizeof(GpuPageMissRequest);
+        device->CreateUnorderedAccessView(pageRequestsBuffer.Get(), nullptr, &u, staticViewHandle(5));
+
+        u.Buffer.NumElements = 1;
+        u.Buffer.StructureByteStride = sizeof(GpuCullStats);
+        device->CreateUnorderedAccessView(cullStatsBuffer.Get(), nullptr, &u, staticViewHandle(6));
+        u.Buffer.StructureByteStride = sizeof(D3D12_DRAW_INDEXED_ARGUMENTS);
+        device->CreateUnorderedAccessView(nullptr, nullptr, &u, staticViewHandle(18));
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC texSrv{};
+        texSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        texSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        texSrv.Texture2D.MipLevels = 1;
+        texSrv.Format = DXGI_FORMAT_R32_FLOAT;
+        device->CreateShaderResourceView(dummyFloatTex.Get(), &texSrv, staticViewHandle(19));
+        device->CreateShaderResourceView(nullptr, &texSrv, staticViewHandle(23));
+        texSrv.Format = DXGI_FORMAT_R32G32_FLOAT;
+        device->CreateShaderResourceView(dummyHalfTex.Get(), &texSrv, staticViewHandle(20));
+        device->CreateShaderResourceView(nullptr, &texSrv, staticViewHandle(22));
+        texSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        device->CreateShaderResourceView(dummyRgbaTex.Get(), &texSrv, staticViewHandle(21));
+        texSrv.Format = DXGI_FORMAT_R8_UNORM;
+        device->CreateShaderResourceView(nullptr, &texSrv, staticViewHandle(24));
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC texUav{};
+        texUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        texUav.Format = DXGI_FORMAT_R32G32_FLOAT;
+        device->CreateUnorderedAccessView(nullptr, nullptr, &texUav, staticViewHandle(25));
+        texUav.Format = DXGI_FORMAT_R32_FLOAT;
+        device->CreateUnorderedAccessView(nullptr, nullptr, &texUav, staticViewHandle(26));
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC rawSrv{};
+        rawSrv.Format = DXGI_FORMAT_R32_TYPELESS;
+        rawSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        rawSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        rawSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+        rawSrv.Buffer.NumElements = 4;
+        device->CreateShaderResourceView(zeroStatsUpload.Get(), &rawSrv, staticViewHandle(27));
+        device->CreateShaderResourceView(hierCountersBuffer.Get(), &rawSrv, staticViewHandle(32));
+        rawSrv.Buffer.NumElements = kDrawBufferBytes / sizeof(UINT);
+        device->CreateShaderResourceView(drawCountsBuffer.Get(), &rawSrv, staticViewHandle(28));
+        device->CreateShaderResourceView(nullptr, &rawSrv, staticViewHandle(29));
+        staticFixedViewsReady = true;
+    }
+
     void refreshStaticBufferViews() {
-        // Slots 0..6: argBuffers[0..3] UAV, drawCountsBuffer UAV, pageRequestsBuffer UAV, cullStatsBuffer UAV
-        // Slots 7..8: hysteresisBuffers[0..1] UAV, Slot 9: drawMetaBuffer UAV
-        // Slots 10..13: megaBuffer SRV, styleBuffer SRV, atlasBuffer SRV, drawMetaBuffer SRV
-        // Slots 14..15: hysteresisBuffers[0..1] SRV
-        if (!staticFixedViewsReady) {
-            D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
-            u.Format = DXGI_FORMAT_R32_TYPELESS;
-            u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-            u.Buffer.NumElements = kDrawBufferBytes / sizeof(UINT);
-            u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-            device->CreateUnorderedAccessView(drawCountsBuffer.Get(), nullptr, &u, staticViewHandle(4));
-
-            u = {};
-            u.Format = DXGI_FORMAT_UNKNOWN;
-            u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-            u.Buffer.NumElements = kMaxPageMissRequests;
-            u.Buffer.StructureByteStride = sizeof(GpuPageMissRequest);
-            device->CreateUnorderedAccessView(pageRequestsBuffer.Get(), nullptr, &u, staticViewHandle(5));
-
-            u.Buffer.NumElements = 1;
-            u.Buffer.StructureByteStride = sizeof(GpuCullStats);
-            device->CreateUnorderedAccessView(cullStatsBuffer.Get(), nullptr, &u, staticViewHandle(6));
-            u.Buffer.StructureByteStride = sizeof(D3D12_DRAW_INDEXED_ARGUMENTS);
-            device->CreateUnorderedAccessView(nullptr, nullptr, &u, staticViewHandle(18));
-            staticFixedViewsReady = true;
-        }
+        // Dynamic slots: 0..3=argBuffers UAV, 7..8=hyst UAV, 9=drawMeta UAV, 10=mega SRV, 11=style SRV,
+        // 12=atlas SRV, 13=drawMeta SRV, 14..15=hyst SRV, 16..17=hyst Raw UAV, 33=node SRV, 34=cluster SRV.
+        if (!staticFixedViewsReady) initFixedStaticViews();
         if (cachedIndirectCap != indirectCapacity || cachedArg0Ptr != argBuffers[0].Get() || cachedDrawMetaPtr != drawMetaBuffer.Get()) {
             for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
                 D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
@@ -3141,6 +3277,76 @@ struct V2GpuRenderer::Impl {
             device->CreateShaderResourceView(meta, &aSrv, staticViewHandle(12));
             cachedAtlasPtr = meta;
             cachedAtlasReady = true;
+        }
+        const UINT nodeElems = static_cast<UINT>(std::max<std::size_t>(1, resident.size()));
+        if (cachedNodePtr != nodeBuffer.Get() || cachedNodeCount != nodeElems) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC nSrv{};
+            nSrv.Format = DXGI_FORMAT_UNKNOWN;
+            nSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            nSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            nSrv.Buffer.NumElements = nodeElems;
+            nSrv.Buffer.StructureByteStride = sizeof(GpuNodeRecord);
+            device->CreateShaderResourceView(nodeBuffer.Get(), &nSrv, staticViewHandle(33));
+            cachedNodePtr = nodeBuffer.Get();
+            cachedNodeCount = nodeElems;
+        }
+        if (cachedClusterPtr != clusterBuffer.Get() || cachedClusterCount != clusterRangeCount) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC cSrv{};
+            cSrv.Format = DXGI_FORMAT_UNKNOWN;
+            cSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            cSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            cSrv.Buffer.NumElements = clusterRangeCount;
+            cSrv.Buffer.StructureByteStride = sizeof(rangeData[0]);
+            device->CreateShaderResourceView(clusterBuffer.Get(), &cSrv, staticViewHandle(34));
+            cachedClusterPtr = clusterBuffer.Get();
+            cachedClusterCount = clusterRangeCount;
+        }
+    }
+
+    void refreshHierarchyViews() {
+        // Slots 35=childRange SRV, 36=childSlots SRV, 37..38=hierQueue[0..1] UAV, 39=candidateSlots UAV, 40=candidateSlots SRV.
+        const UINT nodeElems = static_cast<UINT>(std::max<std::size_t>(1, resident.size()));
+        if (childRangeBuffer && (cachedChildRangePtr != childRangeBuffer.Get() || cachedChildRangeCount != nodeElems)) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.Format = DXGI_FORMAT_UNKNOWN;
+            srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Buffer.NumElements = nodeElems;
+            srv.Buffer.StructureByteStride = sizeof(std::uint32_t) * 3u;
+            device->CreateShaderResourceView(childRangeBuffer.Get(), &srv, staticViewHandle(35));
+            cachedChildRangePtr = childRangeBuffer.Get();
+            cachedChildRangeCount = nodeElems;
+        }
+        const UINT cElems = std::max(1u, childSlotCount);
+        if (childSlotsBuffer && (cachedChildSlotsPtr != childSlotsBuffer.Get() || cachedChildSlotsCount != cElems)) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.Format = DXGI_FORMAT_UNKNOWN;
+            srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Buffer.NumElements = cElems;
+            srv.Buffer.StructureByteStride = sizeof(std::uint32_t);
+            device->CreateShaderResourceView(childSlotsBuffer.Get(), &srv, staticViewHandle(36));
+            cachedChildSlotsPtr = childSlotsBuffer.Get();
+            cachedChildSlotsCount = cElems;
+        }
+        if (hierQueueBuffers[0] && (cachedHierCap != hierQueueCapacity || cachedHierQ0Ptr != hierQueueBuffers[0].Get())) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+            uav.Format = DXGI_FORMAT_UNKNOWN;
+            uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+            uav.Buffer.NumElements = hierQueueCapacity;
+            uav.Buffer.StructureByteStride = sizeof(std::uint32_t);
+            device->CreateUnorderedAccessView(hierQueueBuffers[0].Get(), nullptr, &uav, staticViewHandle(37));
+            device->CreateUnorderedAccessView(hierQueueBuffers[1].Get(), nullptr, &uav, staticViewHandle(38));
+            device->CreateUnorderedAccessView(candidateSlotsBuffer.Get(), nullptr, &uav, staticViewHandle(39));
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.Format = DXGI_FORMAT_UNKNOWN;
+            srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Buffer.NumElements = hierQueueCapacity;
+            srv.Buffer.StructureByteStride = sizeof(std::uint32_t);
+            device->CreateShaderResourceView(candidateSlotsBuffer.Get(), &srv, staticViewHandle(40));
+            cachedHierCap = hierQueueCapacity;
+            cachedHierQ0Ptr = hierQueueBuffers[0].Get();
         }
     }
 
@@ -3341,20 +3547,14 @@ struct V2GpuRenderer::Impl {
                 const UINT srcSrvIdx = allocDesc(2);
                 device->CopyDescriptorsSimple(1, cpuHandle(srcSrvIdx + 0), *attachments.sceneDepthSrv,
                                               D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                D3D12_SHADER_RESOURCE_VIEW_DESC h2Srv{};
-                h2Srv.Format = DXGI_FORMAT_R32G32_FLOAT;
-                h2Srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                h2Srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                h2Srv.Texture2D.MipLevels = 1;
-                device->CreateShaderResourceView(dummyHalfTex.Get(), &h2Srv, cpuHandle(srcSrvIdx + 1));
+                device->CopyDescriptorsSimple(1, cpuHandle(srcSrvIdx + 1), staticViewHandle(20),
+                                              D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
                 const auto uavs = allocDesc(kHiZViews + 1);
                 device->CopyDescriptorsSimple(kHiZViews, cpuHandle(uavs), surfaces.depthViews->GetCPUDescriptorHandleForHeapStart(),
                                               D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                D3D12_UNORDERED_ACCESS_VIEW_DESC nullUav{};
-                nullUav.Format = DXGI_FORMAT_R32G32_FLOAT;
-                nullUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-                device->CreateUnorderedAccessView(nullptr, nullptr, &nullUav, cpuHandle(uavs + kHiZViews));
+                device->CopyDescriptorsSimple(1, cpuHandle(uavs + kHiZViews), staticViewHandle(25),
+                                              D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
                 const auto toUav = transition(surfaces.hiZ.Get(), surfaces.hiZState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 list->ResourceBarrier(1, &toUav);
@@ -3380,12 +3580,8 @@ struct V2GpuRenderer::Impl {
             } else if (!hiZBuiltFromOpaque || motion > 0.0F) {
                 // Moving camera: filter half-res (min, max) opaque history with motion maxDepth (4x fewer reads, bit-exact).
                 const UINT srcSrvIdx = allocDesc(2);
-                D3D12_SHADER_RESOURCE_VIEW_DESC d1Srv{};
-                d1Srv.Format = DXGI_FORMAT_R32_FLOAT;
-                d1Srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                d1Srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                d1Srv.Texture2D.MipLevels = 1;
-                device->CreateShaderResourceView(dummyFloatTex.Get(), &d1Srv, cpuHandle(srcSrvIdx + 0));
+                device->CopyDescriptorsSimple(1, cpuHandle(srcSrvIdx + 0), staticViewHandle(19),
+                                              D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 auto halfSrv = surfaces.depthViews->GetCPUDescriptorHandleForHeapStart();
                 halfSrv.ptr += (kHiZViews + 3) * srvStride;
                 device->CopyDescriptorsSimple(1, cpuHandle(srcSrvIdx + 1), halfSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -3393,10 +3589,8 @@ struct V2GpuRenderer::Impl {
                 const auto uavs = allocDesc(kHiZViews + 1);
                 device->CopyDescriptorsSimple(kHiZViews, cpuHandle(uavs), surfaces.depthViews->GetCPUDescriptorHandleForHeapStart(),
                                               D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                D3D12_UNORDERED_ACCESS_VIEW_DESC nullUav{};
-                nullUav.Format = DXGI_FORMAT_R32G32_FLOAT;
-                nullUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-                device->CreateUnorderedAccessView(nullptr, nullptr, &nullUav, cpuHandle(uavs + kHiZViews));
+                device->CopyDescriptorsSimple(1, cpuHandle(uavs + kHiZViews), staticViewHandle(25),
+                                              D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
                 std::array<D3D12_RESOURCE_BARRIER, 2> beginBuild{};
                 UINT barriers = 0;
@@ -3445,50 +3639,52 @@ struct V2GpuRenderer::Impl {
 
         // 2. Zero drawCounts, cullStats (and nextHysteresis when sparse hierarchy/two-phase runs) before Compute Select & Cull.
         {
-            std::vector<D3D12_RESOURCE_BARRIER> bars;
+            std::array<D3D12_RESOURCE_BARRIER, 2> bars{};
+            UINT nBars = 0;
             if (drawCountsState != D3D12_RESOURCE_STATE_COPY_DEST) {
-                bars.push_back(transition(drawCountsBuffer.Get(), drawCountsState, D3D12_RESOURCE_STATE_COPY_DEST));
+                bars[nBars++] = transition(drawCountsBuffer.Get(), drawCountsState, D3D12_RESOURCE_STATE_COPY_DEST);
                 drawCountsState = D3D12_RESOURCE_STATE_COPY_DEST;
             }
             if (cullStatsState != D3D12_RESOURCE_STATE_COPY_DEST) {
-                bars.push_back(transition(cullStatsBuffer.Get(), cullStatsState, D3D12_RESOURCE_STATE_COPY_DEST));
+                bars[nBars++] = transition(cullStatsBuffer.Get(), cullStatsState, D3D12_RESOURCE_STATE_COPY_DEST);
                 cullStatsState = D3D12_RESOURCE_STATE_COPY_DEST;
             }
-            if (!bars.empty()) list->ResourceBarrier(static_cast<UINT>(bars.size()), bars.data());
+            if (nBars) list->ResourceBarrier(nBars, bars.data());
             list->CopyBufferRegion(drawCountsBuffer.Get(), 0, zeroStatsUpload.Get(), 0, kDrawCountBytes);
             list->CopyBufferRegion(cullStatsBuffer.Get(), 0, zeroStatsUpload.Get(), 0, sizeof(GpuCullStats));
         }
         {
-            std::vector<D3D12_RESOURCE_BARRIER> bars;
+            std::array<D3D12_RESOURCE_BARRIER, 10> bars{};
+            UINT nBars = 0;
             if (!useMeshShaders) for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
                 if (argStates[ch] != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-                    bars.push_back(transition(argBuffers[ch].Get(), argStates[ch], D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                    bars[nBars++] = transition(argBuffers[ch].Get(), argStates[ch], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     argStates[ch] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                 }
             }
             if (drawMetaState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-                bars.push_back(transition(drawMetaBuffer.Get(), drawMetaState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                bars[nBars++] = transition(drawMetaBuffer.Get(), drawMetaState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 drawMetaState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             }
             if (hysteresisStates[prevHystIdx] != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
-                bars.push_back(transition(hysteresisBuffers[prevHystIdx].Get(), hysteresisStates[prevHystIdx],
-                                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+                bars[nBars++] = transition(hysteresisBuffers[prevHystIdx].Get(), hysteresisStates[prevHystIdx],
+                                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 hysteresisStates[prevHystIdx] = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             }
             if (hysteresisStates[nextHystIdx] != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-                bars.push_back(transition(hysteresisBuffers[nextHystIdx].Get(), hysteresisStates[nextHystIdx],
-                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                bars[nBars++] = transition(hysteresisBuffers[nextHystIdx].Get(), hysteresisStates[nextHystIdx],
+                                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 hysteresisStates[nextHystIdx] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             }
-            bars.push_back(transition(drawCountsBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            bars[nBars++] = transition(drawCountsBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             drawCountsState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            bars.push_back(transition(cullStatsBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            bars[nBars++] = transition(cullStatsBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             cullStatsState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             if (pageRequestsState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-                bars.push_back(transition(pageRequestsBuffer.Get(), pageRequestsState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                bars[nBars++] = transition(pageRequestsBuffer.Get(), pageRequestsState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 pageRequestsState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             }
-            list->ResourceBarrier(static_cast<UINT>(bars.size()), bars.data());
+            list->ResourceBarrier(nBars, bars.data());
         }
 
         if (clearNextHysteresis) {
@@ -3552,6 +3748,7 @@ struct V2GpuRenderer::Impl {
         const auto nodeCount = cullCb.configFlags[0];
         if (useHierarchy) {
             syncResidentTree(list, fence);
+            refreshHierarchyViews();
         }
         const bool activeHierarchy = useHierarchy && rootSlotCount > 0;
         const int baseCamFlags = (options.debugLegacyProjectedError ? 1 : 0) |
@@ -3619,6 +3816,44 @@ struct V2GpuRenderer::Impl {
         drawCb.animationTick = view.animationTick;
         drawCb.displayBrightness = view.displayBrightness;
         drawCb.shaderpackRadius = shaderpackRadius;
+        {
+            const auto smoothstepF = [](float e0, float e1, float x) noexcept {
+                const float t = std::clamp((x - e0) / (e1 - e0), 0.0F, 1.0F);
+                return t * t * (3.0F - 2.0F * t);
+            };
+            const float rain = std::clamp(view.rain, 0.0F, 1.0F);
+            const float sunDirY = drawCb.sunAndSkyLight[1];
+            const float skyLightScale = drawCb.sunAndSkyLight[3];
+            const float night = 1.0F - smoothstepF(0.05F, 0.28F, skyLightScale);
+            std::array<float, 3> skyTintMul{1.0F, 1.0F, 1.0F};
+            std::array<float, 3> sunTintWeight{0.33F, 0.30F, 0.25F};
+            if ((drawCb.renderFlags & kDeferredLighting) != 0u &&
+                (drawCb.skyLightColor[3] > 0.0F || drawCb.sunriseColor[3] > 0.0F)) {
+                const float luma = std::max(drawCb.skyLightColor[0] * 0.2126F +
+                                            drawCb.skyLightColor[1] * 0.7152F +
+                                            drawCb.skyLightColor[2] * 0.0722F, 0.04F);
+                const float skyWeight = 0.32F * drawCb.skyLightColor[3];
+                for (unsigned c = 0; c < 3; ++c) {
+                    const float ch = std::clamp(drawCb.skyLightColor[c] / luma, 0.60F, 1.45F);
+                    skyTintMul[c] = 1.0F + (ch - 1.0F) * skyWeight;
+                }
+                const float twilight = (1.0F - smoothstepF(0.03F, 0.48F, std::abs(sunDirY))) * (1.0F - rain);
+                const float maxWarm = std::max({drawCb.sunriseColor[0], drawCb.sunriseColor[1], drawCb.sunriseColor[2], 0.001F});
+                const std::array<float, 3> baseSun{0.38F, 0.35F, 0.30F};
+                const std::array<float, 3> defaultWarm{1.0F, 0.62F, 0.34F};
+                const float sunWeight = twilight * 0.8F;
+                for (unsigned c = 0; c < 3; ++c) {
+                    const float warmC = drawCb.sunriseColor[c] / maxWarm;
+                    const float blendedWarm = defaultWarm[c] + (warmC - defaultWarm[c]) * drawCb.sunriseColor[3];
+                    const float sunTint = 1.0F + (blendedWarm - 1.0F) * sunWeight;
+                    sunTintWeight[c] = baseSun[c] * sunTint;
+                }
+            }
+            const float irradiance = ((drawCb.renderFlags & kDeferredLighting) != 0u && drawCb.skyLightColor[3] > 0.0F)
+                ? (1.45F + (6.0F - 1.45F) * night) : 1.0F;
+            drawCb.lightingTint = {skyTintMul[0], skyTintMul[1], skyTintMul[2], night};
+            drawCb.lightingSunAndIrradiance = {sunTintWeight[0], sunTintWeight[1], sunTintWeight[2], irradiance};
+        }
         std::memcpy(frameSlot.cbMapped + sizeof(CullConstants), &drawCb, sizeof(drawCb));
 
         const auto runHierarchyFilter = [&](D3D12_GPU_VIRTUAL_ADDRESS cbAddr, bool hiZBound) {
@@ -3663,51 +3898,21 @@ struct V2GpuRenderer::Impl {
 
             const UINT hSrvIdx = allocDesc(4);
             {
-                D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-                srv.Format = DXGI_FORMAT_UNKNOWN;
-                srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-                srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                srv.Buffer.NumElements = static_cast<UINT>(std::max<std::size_t>(1, resident.size()));
-                srv.Buffer.StructureByteStride = sizeof(GpuNodeRecord);
-                device->CreateShaderResourceView(nodeBuffer.Get(), &srv, cpuHandle(hSrvIdx + 0));
+                device->CopyDescriptorsSimple(1, cpuHandle(hSrvIdx + 0), staticViewHandle(33), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 if (hiZBound) {
                     auto handle = surfaces.depthViews->GetCPUDescriptorHandleForHeapStart();
                     handle.ptr += (kHiZViews + 1) * srvStride;
                     device->CopyDescriptorsSimple(1, cpuHandle(hSrvIdx + 1), handle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 } else {
-                    D3D12_SHADER_RESOURCE_VIEW_DESC hSrv{};
-                    hSrv.Format = DXGI_FORMAT_R32_FLOAT;
-                    hSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                    hSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                    hSrv.Texture2D.MipLevels = 1;
-                    device->CreateShaderResourceView(dummyFloatTex.Get(), &hSrv, cpuHandle(hSrvIdx + 1));
+                    device->CopyDescriptorsSimple(1, cpuHandle(hSrvIdx + 1), staticViewHandle(19), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 }
-                srv.Buffer.NumElements = static_cast<UINT>(std::max<std::size_t>(1, resident.size()));
-                srv.Buffer.StructureByteStride = sizeof(std::uint32_t) * 3u;
-                device->CreateShaderResourceView(childRangeBuffer.Get(), &srv, cpuHandle(hSrvIdx + 2));
-                srv.Buffer.NumElements = std::max(1u, childSlotCount);
-                srv.Buffer.StructureByteStride = sizeof(std::uint32_t);
-                device->CreateShaderResourceView(childSlotsBuffer.Get(), &srv, cpuHandle(hSrvIdx + 3));
+                device->CopyDescriptorsSimple(2, cpuHandle(hSrvIdx + 2), staticViewHandle(35), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             }
             const UINT hUavIdx = allocDesc(6);
             {
-                D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
-                uav.Format = DXGI_FORMAT_UNKNOWN;
-                uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-                uav.Buffer.NumElements = hierQueueCapacity;
-                uav.Buffer.StructureByteStride = sizeof(std::uint32_t);
-                device->CreateUnorderedAccessView(hierQueueBuffers[0].Get(), nullptr, &uav, cpuHandle(hUavIdx + 0));
-                device->CreateUnorderedAccessView(hierQueueBuffers[1].Get(), nullptr, &uav, cpuHandle(hUavIdx + 1));
-                device->CreateUnorderedAccessView(candidateSlotsBuffer.Get(), nullptr, &uav, cpuHandle(hUavIdx + 2));
-                D3D12_UNORDERED_ACCESS_VIEW_DESC rawUav{};
-                rawUav.Format = DXGI_FORMAT_R32_TYPELESS;
-                rawUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-                rawUav.Buffer.NumElements = 4;
-                rawUav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-                device->CreateUnorderedAccessView(hierCountersBuffer.Get(), nullptr, &rawUav, cpuHandle(hUavIdx + 3));
-                device->CreateUnorderedAccessView(dispatchArgsBuffer.Get(), nullptr, &rawUav, cpuHandle(hUavIdx + 4));
-                device->CopyDescriptorsSimple(1, cpuHandle(hUavIdx + 5), staticViewHandle(6),
-                                              D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                device->CopyDescriptorsSimple(3, cpuHandle(hUavIdx + 0), staticViewHandle(37), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                device->CopyDescriptorsSimple(2, cpuHandle(hUavIdx + 3), staticViewHandle(30), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                device->CopyDescriptorsSimple(1, cpuHandle(hUavIdx + 5), staticViewHandle(6), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             }
 
             list->SetComputeRootSignature(hierarchyRoot.Get());
@@ -3785,16 +3990,8 @@ struct V2GpuRenderer::Impl {
         const auto dispatchSelectPass = [&](D3D12_GPU_VIRTUAL_ADDRESS cbAddr, bool hiZBound, bool phase1 = false) {
             const UINT selSrvIdx = allocDesc(6);
             {
-                D3D12_SHADER_RESOURCE_VIEW_DESC nSrv{};
-                nSrv.Format = DXGI_FORMAT_UNKNOWN;
-                nSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-                nSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                nSrv.Buffer.NumElements = static_cast<UINT>(std::max<std::size_t>(1, resident.size()));
-                nSrv.Buffer.StructureByteStride = sizeof(GpuNodeRecord);
-                device->CreateShaderResourceView(nodeBuffer.Get(), &nSrv, cpuHandle(selSrvIdx + 0));
-                nSrv.Buffer.NumElements = clusterRangeCount;
-                nSrv.Buffer.StructureByteStride = sizeof(rangeData[0]);
-                device->CreateShaderResourceView(clusterBuffer.Get(), &nSrv, cpuHandle(selSrvIdx + 2));
+                device->CopyDescriptorsSimple(1, cpuHandle(selSrvIdx + 0), staticViewHandle(33), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                device->CopyDescriptorsSimple(1, cpuHandle(selSrvIdx + 2), staticViewHandle(34), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 device->CopyDescriptorsSimple(1, cpuHandle(selSrvIdx + 3), staticViewHandle(14 + static_cast<UINT>(prevHystIdx)),
                                               D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
@@ -3803,40 +4000,16 @@ struct V2GpuRenderer::Impl {
                     handle.ptr += (kHiZViews + 1) * srvStride;
                     device->CopyDescriptorsSimple(1, cpuHandle(selSrvIdx + 1), handle, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 } else {
-                    D3D12_SHADER_RESOURCE_VIEW_DESC hSrv{};
-                    hSrv.Format = DXGI_FORMAT_R32_FLOAT;
-                    hSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                    hSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                    hSrv.Texture2D.MipLevels = 1;
-                    device->CreateShaderResourceView(dummyFloatTex.Get(), &hSrv, cpuHandle(selSrvIdx + 1));
+                    device->CopyDescriptorsSimple(1, cpuHandle(selSrvIdx + 1), staticViewHandle(19), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 }
 
                 if (activeHierarchy) {
-                    D3D12_SHADER_RESOURCE_VIEW_DESC cSrv{};
-                    cSrv.Format = DXGI_FORMAT_UNKNOWN;
-                    cSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-                    cSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                    cSrv.Buffer.NumElements = hierQueueCapacity;
-                    cSrv.Buffer.StructureByteStride = sizeof(std::uint32_t);
-                    device->CreateShaderResourceView(candidateSlotsBuffer.Get(), &cSrv, cpuHandle(selSrvIdx + 4));
-                    D3D12_SHADER_RESOURCE_VIEW_DESC cntSrv{};
-                    cntSrv.Format = DXGI_FORMAT_R32_TYPELESS;
-                    cntSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-                    cntSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                    cntSrv.Buffer.NumElements = 4;
-                    cntSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-                    device->CreateShaderResourceView(hierCountersBuffer.Get(), &cntSrv, cpuHandle(selSrvIdx + 5));
+                    device->CopyDescriptorsSimple(1, cpuHandle(selSrvIdx + 4), staticViewHandle(40), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    device->CopyDescriptorsSimple(1, cpuHandle(selSrvIdx + 5), staticViewHandle(32), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 } else {
-                    // Bind valid dummy descriptors matching t4/t5 types for D3D12 Debug Layer cleanliness.
                     device->CopyDescriptorsSimple(1, cpuHandle(selSrvIdx + 4), staticViewHandle(14 + static_cast<UINT>(prevHystIdx)),
                                                   D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                    D3D12_SHADER_RESOURCE_VIEW_DESC cntSrv{};
-                    cntSrv.Format = DXGI_FORMAT_R32_TYPELESS;
-                    cntSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-                    cntSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                    cntSrv.Buffer.NumElements = 4;
-                    cntSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-                    device->CreateShaderResourceView(zeroStatsUpload.Get(), &cntSrv, cpuHandle(selSrvIdx + 5));
+                    device->CopyDescriptorsSimple(1, cpuHandle(selSrvIdx + 5), staticViewHandle(27), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 }
             }
 
@@ -3890,40 +4063,41 @@ struct V2GpuRenderer::Impl {
 
         // Transition indirect argument/count buffers -> INDIRECT_ARGUMENT, drawMeta -> SRV, and readbacks -> COPY_SOURCE.
         {
-            std::vector<D3D12_RESOURCE_BARRIER> bars;
+            std::array<D3D12_RESOURCE_BARRIER, 11> bars{};
+            UINT nBars = 0;
             if (!useMeshShaders) for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
-                bars.push_back(transition(argBuffers[ch].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                          D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT));
+                bars[nBars++] = transition(argBuffers[ch].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
                 argStates[ch] = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
             }
-            bars.push_back(transition(drawMetaBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+            bars[nBars++] = transition(drawMetaBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             drawMetaState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            bars.push_back(transition(drawCountsBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, drawReadState));
+            bars[nBars++] = transition(drawCountsBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, drawReadState);
             drawCountsState = drawReadState;
             if (!twoPhaseHiZ) {
-                bars.push_back(transition(cullStatsBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                          D3D12_RESOURCE_STATE_COPY_SOURCE));
+                bars[nBars++] = transition(cullStatsBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          D3D12_RESOURCE_STATE_COPY_SOURCE);
                 cullStatsState = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                bars.push_back(transition(pageRequestsBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                          D3D12_RESOURCE_STATE_COPY_SOURCE));
+                bars[nBars++] = transition(pageRequestsBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          D3D12_RESOURCE_STATE_COPY_SOURCE);
                 pageRequestsState = D3D12_RESOURCE_STATE_COPY_SOURCE;
             }
 
             if (!exportingShaderpack && !arkeExport && surfaces.lodColorState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
-                bars.push_back(transition(surfaces.lodColor.Get(), surfaces.lodColorState, D3D12_RESOURCE_STATE_RENDER_TARGET));
+                bars[nBars++] = transition(surfaces.lodColor.Get(), surfaces.lodColorState, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 surfaces.lodColorState = D3D12_RESOURCE_STATE_RENDER_TARGET;
             }
             if (surfaces.lodDepthState != D3D12_RESOURCE_STATE_DEPTH_WRITE) {
-                bars.push_back(transition(surfaces.lodDepth.Get(), surfaces.lodDepthState, D3D12_RESOURCE_STATE_DEPTH_WRITE));
+                bars[nBars++] = transition(surfaces.lodDepth.Get(), surfaces.lodDepthState, D3D12_RESOURCE_STATE_DEPTH_WRITE);
                 surfaces.lodDepthState = D3D12_RESOURCE_STATE_DEPTH_WRITE;
             }
             if (!exportingShaderpack && !arkeExport && hasTranslucent && surfaces.translucentDepthState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
-                bars.push_back(transition(surfaces.translucentDepth.Get(), surfaces.translucentDepthState,
-                                          D3D12_RESOURCE_STATE_RENDER_TARGET));
+                bars[nBars++] = transition(surfaces.translucentDepth.Get(), surfaces.translucentDepthState,
+                                          D3D12_RESOURCE_STATE_RENDER_TARGET);
                 surfaces.translucentDepthState = D3D12_RESOURCE_STATE_RENDER_TARGET;
             }
-            list->ResourceBarrier(static_cast<UINT>(bars.size()), bars.data());
+            list->ResourceBarrier(nBars, bars.data());
         }
 
         // Copy CullStats and PageRequests to readback buffers (deferred until Phase 2 when Two-Phase Hi-Z is active).
@@ -4000,13 +4174,7 @@ struct V2GpuRenderer::Impl {
 
         const UINT drawSrvIdx = allocDesc(kDrawDescriptors);
         {
-            D3D12_SHADER_RESOURCE_VIEW_DESC nSrv{};
-            nSrv.Format = DXGI_FORMAT_UNKNOWN;
-            nSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-            nSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            nSrv.Buffer.NumElements = static_cast<UINT>(std::max<std::size_t>(1, resident.size()));
-            nSrv.Buffer.StructureByteStride = sizeof(GpuNodeRecord);
-            device->CreateShaderResourceView(nodeBuffer.Get(), &nSrv, cpuHandle(drawSrvIdx + 0));
+            device->CopyDescriptorsSimple(1, cpuHandle(drawSrvIdx + 0), staticViewHandle(33), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             // Copy cached megaBuffer, styleBuffer, atlasBuffer, drawMetaBuffer SRVs in one memcpy call!
             device->CopyDescriptorsSimple(4, cpuHandle(drawSrvIdx + 1), staticViewHandle(10),
                                           D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -4016,35 +4184,15 @@ struct V2GpuRenderer::Impl {
             device->CopyDescriptorsSimple(kAtlasPageCount, cpuHandle(drawSrvIdx + 5), atlasSource,
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             const auto jitterHandle = cpuHandle(drawSrvIdx + 5 + kAtlasPageCount);
-            if (attachments.arke && attachments.arke->jitter) {
-                device->CopyDescriptorsSimple(1, jitterHandle, *attachments.arke->jitter, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            } else {
-                D3D12_SHADER_RESOURCE_VIEW_DESC jitterSrv{};
-                jitterSrv.Format = DXGI_FORMAT_R32G32_FLOAT;
-                jitterSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                jitterSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                jitterSrv.Texture2D.MipLevels = 1;
-                device->CreateShaderResourceView(nullptr, &jitterSrv, jitterHandle);
-            }
+            device->CopyDescriptorsSimple(1, jitterHandle,
+                (attachments.arke && attachments.arke->jitter) ? *attachments.arke->jitter : staticViewHandle(22),
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             const auto occlusionHandle = cpuHandle(drawSrvIdx + 6 + kAtlasPageCount);
-            if (arkeOcclusion) {
-                device->CopyDescriptorsSimple(1, occlusionHandle, *attachments.arke->occlusion, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            } else {
-                D3D12_SHADER_RESOURCE_VIEW_DESC occlusionSrv{};
-                occlusionSrv.Format = DXGI_FORMAT_R32_FLOAT;
-                occlusionSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                occlusionSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                occlusionSrv.Texture2D.MipLevels = 1;
-                device->CreateShaderResourceView(nullptr, &occlusionSrv, occlusionHandle);
-            }
-            D3D12_SHADER_RESOURCE_VIEW_DESC dispatchSrv{};
-            dispatchSrv.Format = DXGI_FORMAT_R32_TYPELESS;
-            dispatchSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-            dispatchSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            dispatchSrv.Buffer.NumElements = kDrawBufferBytes / sizeof(UINT);
-            dispatchSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-            device->CreateShaderResourceView(useMeshShaders ? drawCountsBuffer.Get() : nullptr, &dispatchSrv,
-                                             cpuHandle(drawSrvIdx + kDrawDescriptors - 1));
+            device->CopyDescriptorsSimple(1, occlusionHandle,
+                arkeOcclusion ? *attachments.arke->occlusion : staticViewHandle(23),
+                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            device->CopyDescriptorsSimple(1, cpuHandle(drawSrvIdx + kDrawDescriptors - 1),
+                staticViewHandle(useMeshShaders ? 28 : 29), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         }
 
         const bool rightHanded = view.rightHanded.value_or(mode != RenderMode::StandaloneViewer);
@@ -4080,21 +4228,27 @@ struct V2GpuRenderer::Impl {
         hiZBuiltFromOpaque = false;
         const auto preserveOpaque = [&](bool forceCapture = false) {
             if (!captureOpaqueDepth && !forceCapture) return;
+            // On moving frames (non-Two-Phase), skip building the 12-mip Hi-Z pyramid that the next
+            // moving frame would immediately discard; capture only half-res (min, max) opaque history.
+            const bool halfOnly = !forceCapture && moved > 0.0F;
             const UINT capSrvIdx = allocDesc(2);
             auto depthSrv = surfaces.depthViews->GetCPUDescriptorHandleForHeapStart();
             depthSrv.ptr += (kHiZViews + 2) * srvStride;
             device->CopyDescriptorsSimple(1, cpuHandle(capSrvIdx + 0), depthSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            D3D12_SHADER_RESOURCE_VIEW_DESC h2Srv{};
-            h2Srv.Format = DXGI_FORMAT_R32G32_FLOAT;
-            h2Srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            h2Srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            h2Srv.Texture2D.MipLevels = 1;
-            device->CreateShaderResourceView(dummyHalfTex.Get(), &h2Srv, cpuHandle(capSrvIdx + 1));
+            device->CopyDescriptorsSimple(1, cpuHandle(capSrvIdx + 1), staticViewHandle(20), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
             const UINT capUavIdx = allocDesc(kHiZViews + 1);
-            device->CopyDescriptorsSimple(kHiZViews + 1, cpuHandle(capUavIdx),
-                                          surfaces.depthViews->GetCPUDescriptorHandleForHeapStart(),
-                                          D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            if (halfOnly) {
+                for (UINT mip = 0; mip < kHiZViews; ++mip)
+                    device->CopyDescriptorsSimple(1, cpuHandle(capUavIdx + mip), staticViewHandle(26), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                auto halfUav = surfaces.depthViews->GetCPUDescriptorHandleForHeapStart();
+                halfUav.ptr += kHiZViews * srvStride;
+                device->CopyDescriptorsSimple(1, cpuHandle(capUavIdx + kHiZViews), halfUav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            } else {
+                device->CopyDescriptorsSimple(kHiZViews + 1, cpuHandle(capUavIdx),
+                                              surfaces.depthViews->GetCPUDescriptorHandleForHeapStart(),
+                                              D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
 
             std::array<D3D12_RESOURCE_BARRIER, 3> beginCap{};
             UINT nCap = 0;
@@ -4105,21 +4259,21 @@ struct V2GpuRenderer::Impl {
                                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 surfaces.opaqueHistoryHalfState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             }
-            if (surfaces.hiZState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+            if (!halfOnly && surfaces.hiZState != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
                 beginCap[nCap++] = transition(surfaces.hiZ.Get(), surfaces.hiZState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 surfaces.hiZState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
             }
             list->ResourceBarrier(nCap, beginCap.data());
 
             list->SetComputeRootSignature(hiZRoot.Get());
-            list->SetPipelineState(hiZCapturePso.Get());
+            list->SetPipelineState(halfOnly ? hiZCaptureHalfPso.Get() : hiZCapturePso.Get());
             const std::array<UINT, 8> constants{lodWidth, lodHeight, surfaces.baseWidth, surfaces.baseHeight,
                 1u, 0u, surfaces.hiZMips, std::bit_cast<UINT>(1.0F)};
             list->SetComputeRoot32BitConstants(0, 8, constants.data(), 0);
             list->SetComputeRootDescriptorTable(1, gpuHandle(capSrvIdx));
             list->SetComputeRootDescriptorTable(2, gpuHandle(capUavIdx));
             list->Dispatch((surfaces.baseWidth + 15) / 16, (surfaces.baseHeight + 15) / 16, 1);
-            if (surfaces.tailGroups) {
+            if (!halfOnly && surfaces.tailGroups) {
                 D3D12_RESOURCE_BARRIER uavBar{};
                 uavBar.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                 uavBar.UAV.pResource = surfaces.hiZ.Get();
@@ -4127,18 +4281,20 @@ struct V2GpuRenderer::Impl {
                 list->SetPipelineState(hiZReducePso.Get());
                 list->Dispatch(std::min(1024u, surfaces.tailGroups), (surfaces.tailGroups + 1023) / 1024, 1);
             }
-            const std::array<D3D12_RESOURCE_BARRIER, 3> endCap{
-                transition(surfaces.lodDepth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                           D3D12_RESOURCE_STATE_DEPTH_WRITE),
-                transition(surfaces.opaqueHistoryHalf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                transition(surfaces.hiZ.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-            };
+            std::array<D3D12_RESOURCE_BARRIER, 3> endCap{};
+            UINT nEndCap = 0;
+            endCap[nEndCap++] = transition(surfaces.lodDepth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                           D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            endCap[nEndCap++] = transition(surfaces.opaqueHistoryHalf.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             surfaces.opaqueHistoryHalfState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            surfaces.hiZState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            list->ResourceBarrier(static_cast<UINT>(endCap.size()), endCap.data());
-            hiZBuiltFromOpaque = true;
+            if (!halfOnly) {
+                endCap[nEndCap++] = transition(surfaces.hiZ.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                surfaces.hiZState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            }
+            list->ResourceBarrier(nEndCap, endCap.data());
+            hiZBuiltFromOpaque = !halfOnly;
         };
         reusableDepth = captureOpaqueDepth;
         prevGeneration = attachments.resourceGeneration;
@@ -4162,26 +4318,26 @@ struct V2GpuRenderer::Impl {
 
             // Reset drawCountsBuffer and re-transition indirect/meta buffers back to UAV for Phase 2.
             {
-                std::vector<D3D12_RESOURCE_BARRIER> bars;
-                bars.push_back(transition(drawCountsBuffer.Get(), drawCountsState, D3D12_RESOURCE_STATE_COPY_DEST));
+                const auto toCopy = transition(drawCountsBuffer.Get(), drawCountsState, D3D12_RESOURCE_STATE_COPY_DEST);
                 drawCountsState = D3D12_RESOURCE_STATE_COPY_DEST;
-                list->ResourceBarrier(static_cast<UINT>(bars.size()), bars.data());
+                list->ResourceBarrier(1, &toCopy);
                 list->CopyBufferRegion(drawCountsBuffer.Get(), 0, zeroStatsUpload.Get(), 0, kDrawCountBytes);
 
-                bars.clear();
+                std::array<D3D12_RESOURCE_BARRIER, 7> bars{};
+                UINT nBars = 0;
                 if (!useMeshShaders) for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
-                    bars.push_back(transition(argBuffers[ch].Get(), argStates[ch], D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                    bars[nBars++] = transition(argBuffers[ch].Get(), argStates[ch], D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     argStates[ch] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                 }
-                bars.push_back(transition(drawMetaBuffer.Get(), drawMetaState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                bars[nBars++] = transition(drawMetaBuffer.Get(), drawMetaState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 drawMetaState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                bars.push_back(transition(drawCountsBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+                bars[nBars++] = transition(drawCountsBuffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 drawCountsState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                 D3D12_RESOURCE_BARRIER hystUav{};
                 hystUav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                 hystUav.UAV.pResource = hysteresisBuffers[nextHystIdx].Get();
-                bars.push_back(hystUav);
-                list->ResourceBarrier(static_cast<UINT>(bars.size()), bars.data());
+                bars[nBars++] = hystUav;
+                list->ResourceBarrier(nBars, bars.data());
             }
 
             // Write Phase 2 CullConstants with fresh current-frame Reverse-Z Hi-Z (zero motion margin!).
@@ -4199,24 +4355,25 @@ struct V2GpuRenderer::Impl {
             hysteresisIndex = nextHystIdx;
 
             {
-                std::vector<D3D12_RESOURCE_BARRIER> bars;
+                std::array<D3D12_RESOURCE_BARRIER, 8> bars{};
+                UINT nBars = 0;
                 if (!useMeshShaders) for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
-                    bars.push_back(transition(argBuffers[ch].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                              D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT));
+                    bars[nBars++] = transition(argBuffers[ch].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                              D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
                     argStates[ch] = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
                 }
-                bars.push_back(transition(drawMetaBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+                bars[nBars++] = transition(drawMetaBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 drawMetaState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-                bars.push_back(transition(drawCountsBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, drawReadState));
+                bars[nBars++] = transition(drawCountsBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, drawReadState);
                 drawCountsState = drawReadState;
-                bars.push_back(transition(cullStatsBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                          D3D12_RESOURCE_STATE_COPY_SOURCE));
+                bars[nBars++] = transition(cullStatsBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          D3D12_RESOURCE_STATE_COPY_SOURCE);
                 cullStatsState = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                bars.push_back(transition(pageRequestsBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                          D3D12_RESOURCE_STATE_COPY_SOURCE));
+                bars[nBars++] = transition(pageRequestsBuffer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                          D3D12_RESOURCE_STATE_COPY_SOURCE);
                 pageRequestsState = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                list->ResourceBarrier(static_cast<UINT>(bars.size()), bars.data());
+                list->ResourceBarrier(nBars, bars.data());
             }
             list->CopyBufferRegion(frameSlot.statsReadback.Get(), 0, cullStatsBuffer.Get(), 0, sizeof(GpuCullStats));
             list->CopyBufferRegion(frameSlot.requestsReadback.Get(), 0, pageRequestsBuffer.Get(), 0,
@@ -4433,19 +4590,13 @@ struct V2GpuRenderer::Impl {
 
                 const UINT shSrvIdx = allocDesc(2);
                 const UINT shUavIdx = allocDesc(1);
-                D3D12_SHADER_RESOURCE_VIEW_DESC sdSrv{};
-                sdSrv.Format = DXGI_FORMAT_R32_FLOAT;
-                sdSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                sdSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                sdSrv.Texture2D.MipLevels = 1;
-                device->CreateShaderResourceView(surfaces.lodDepth.Get(), &sdSrv, cpuHandle(shSrvIdx + 0));
-                sdSrv.Format = DXGI_FORMAT_R8_UNORM;
-                device->CreateShaderResourceView(surfaces.sunMask.Get(), &sdSrv, cpuHandle(shSrvIdx + 1));
-
-                D3D12_UNORDERED_ACCESS_VIEW_DESC shUav{};
-                shUav.Format = DXGI_FORMAT_R8_UNORM;
-                shUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-                device->CreateUnorderedAccessView(surfaces.sunShadowHalf.Get(), nullptr, &shUav, cpuHandle(shUavIdx));
+                const auto depthBase = surfaces.depthViews->GetCPUDescriptorHandleForHeapStart();
+                auto hDepth = depthBase; hDepth.ptr += (kHiZViews + 2) * srvStride;
+                auto hMask = depthBase; hMask.ptr += (kHiZViews + 6) * srvStride;
+                auto hShUav = depthBase; hShUav.ptr += (kHiZViews + 8) * srvStride;
+                device->CopyDescriptorsSimple(1, cpuHandle(shSrvIdx + 0), hDepth, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                device->CopyDescriptorsSimple(1, cpuHandle(shSrvIdx + 1), hMask, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                device->CopyDescriptorsSimple(1, cpuHandle(shUavIdx), hShUav, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
                 const UINT halfW = std::max(1U, (surfaces.width + 1U) / 2U);
                 const UINT halfH = std::max(1U, (surfaces.height + 1U) / 2U);
@@ -4480,49 +4631,34 @@ struct V2GpuRenderer::Impl {
 
             const UINT compSrvIdx = allocDesc(9);
             {
-                D3D12_SHADER_RESOURCE_VIEW_DESC cSrv{};
-                cSrv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-                cSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                cSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                cSrv.Texture2D.MipLevels = 1;
-                device->CreateShaderResourceView(surfaces.lodColor.Get(), &cSrv, cpuHandle(compSrvIdx + 0));
-
-                D3D12_SHADER_RESOURCE_VIEW_DESC dSrv{};
-                dSrv.Format = DXGI_FORMAT_R32_FLOAT;
-                dSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                dSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                dSrv.Texture2D.MipLevels = 1;
-                device->CreateShaderResourceView(surfaces.lodDepth.Get(), &dSrv, cpuHandle(compSrvIdx + 1));
-
-                if (hasSrvDepth) {
-                    device->CopyDescriptorsSimple(1, cpuHandle(compSrvIdx + 2), *attachments.sceneDepthSrv,
-                                                  D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                } else {
-                    device->CreateShaderResourceView(dummyFloatTex.Get(), &dSrv, cpuHandle(compSrvIdx + 2));
-                }
-
-                D3D12_SHADER_RESOURCE_VIEW_DESC rgbaSrv{};
-                rgbaSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-                rgbaSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                rgbaSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                rgbaSrv.Texture2D.MipLevels = 1;
-                if (attachments.hostColorSrv) {
-                    device->CopyDescriptorsSimple(1, cpuHandle(compSrvIdx + 3), *attachments.hostColorSrv,
-                                                  D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                } else {
-                    device->CreateShaderResourceView(dummyRgbaTex.Get(), &rgbaSrv, cpuHandle(compSrvIdx + 3));
-                }
-                device->CreateShaderResourceView(dummyRgbaTex.Get(), &rgbaSrv, cpuHandle(compSrvIdx + 4));
-                device->CreateShaderResourceView(dummyRgbaTex.Get(), &rgbaSrv, cpuHandle(compSrvIdx + 5));
-                device->CreateShaderResourceView(hasTranslucent ? surfaces.translucentDepth.Get() : nullptr, &dSrv, cpuHandle(compSrvIdx + 6));
-                dSrv.Format = DXGI_FORMAT_R8_UNORM;
-                device->CreateShaderResourceView(sunMask ? surfaces.sunMask.Get() : nullptr, &dSrv, cpuHandle(compSrvIdx + 7));
-                device->CreateShaderResourceView(sunMask ? surfaces.sunShadowHalf.Get() : nullptr, &dSrv, cpuHandle(compSrvIdx + 8));
+                const auto depthBase = surfaces.depthViews->GetCPUDescriptorHandleForHeapStart();
+                auto hColor = depthBase; hColor.ptr += (kHiZViews + 4) * srvStride;
+                auto hDepth = depthBase; hDepth.ptr += (kHiZViews + 2) * srvStride;
+                auto hTrans = depthBase; hTrans.ptr += (kHiZViews + 5) * srvStride;
+                auto hMask = depthBase; hMask.ptr += (kHiZViews + 6) * srvStride;
+                auto hShadow = depthBase; hShadow.ptr += (kHiZViews + 7) * srvStride;
+                device->CopyDescriptorsSimple(1, cpuHandle(compSrvIdx + 0), hColor, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                device->CopyDescriptorsSimple(1, cpuHandle(compSrvIdx + 1), hDepth, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                device->CopyDescriptorsSimple(1, cpuHandle(compSrvIdx + 2),
+                    hasSrvDepth ? *attachments.sceneDepthSrv : staticViewHandle(19), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                device->CopyDescriptorsSimple(1, cpuHandle(compSrvIdx + 3),
+                    attachments.hostColorSrv ? *attachments.hostColorSrv : staticViewHandle(21), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                device->CopyDescriptorsSimple(1, cpuHandle(compSrvIdx + 4), staticViewHandle(21), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                device->CopyDescriptorsSimple(1, cpuHandle(compSrvIdx + 5), staticViewHandle(21), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                device->CopyDescriptorsSimple(1, cpuHandle(compSrvIdx + 6),
+                    hasTranslucent ? hTrans : staticViewHandle(23), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                device->CopyDescriptorsSimple(1, cpuHandle(compSrvIdx + 7),
+                    sunMask ? hMask : staticViewHandle(24), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                device->CopyDescriptorsSimple(1, cpuHandle(compSrvIdx + 8),
+                    sunMask ? hShadow : staticViewHandle(24), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             }
 
+            const bool blendEdge = view.blendLodAtVanillaEdge && comp.classicFogDistance > 0.0F;
+            const bool firstFarOnly = hwDepth && view.clearDepthOnly && !blendEdge;
             auto* compPso = getCompositePso(attachments.rtvFormat,
                                             hwDepth ? attachments.hostDsvFormat : DXGI_FORMAT_UNKNOWN,
-                                            std::max(1U, attachments.hostSampleCount), attachments.hostSampleQuality);
+                                            std::max(1U, attachments.hostSampleCount), attachments.hostSampleQuality,
+                                            firstFarOnly);
             list->SetGraphicsRootSignature(compositeRoot.Get());
             list->SetPipelineState(compPso);
             list->RSSetViewports(1, &view.viewport);
@@ -4537,9 +4673,13 @@ struct V2GpuRenderer::Impl {
             list->SetGraphicsRootConstantBufferView(0, frameSlot.cbUpload->GetGPUVirtualAddress() + kCompositeOffset);
             list->SetGraphicsRootDescriptorTable(1, gpuHandle(compSrvIdx));
             list->DrawInstanced(3, 1, 0, 0);
-            if (hwDepth && view.clearDepthOnly && view.blendLodAtVanillaEdge && comp.classicFogDistance > 0.0F) {
+            if (hwDepth && view.clearDepthOnly && blendEdge) {
                 comp.depthFlags |= kCompClassicSkyRemainder;
                 std::memcpy(frameSlot.cbMapped + kCompositeOffset + kCompositeStride, &comp, sizeof(comp));
+                auto* farPso = getCompositePso(attachments.rtvFormat, attachments.hostDsvFormat,
+                                               std::max(1U, attachments.hostSampleCount), attachments.hostSampleQuality,
+                                               true);
+                list->SetPipelineState(farPso);
                 list->SetGraphicsRootConstantBufferView(0, frameSlot.cbUpload->GetGPUVirtualAddress() + kCompositeOffset + kCompositeStride);
                 list->DrawInstanced(3, 1, 0, 0);
             }
@@ -4815,9 +4955,13 @@ struct V2GpuRenderer::Impl {
         atlasDirty = bool(pendingAtlas);
         clusterBuffer.Reset();
         clusterCapacity = 0;
+        cachedClusterPtr = nullptr;
+        cachedClusterCount = 0;
         rootSlotsBuffer.Reset();
         childRangeBuffer.Reset();
         childSlotsBuffer.Reset();
+        cachedChildRangePtr = cachedChildSlotsPtr = nullptr;
+        cachedChildRangeCount = cachedChildSlotsCount = 0;
         rootSlotsCapacity = childRangeCapacity = childSlotsCapacity = 0;
         rootSlotCount = childSlotCount = maxTreeDepth = 0;
         treeDirty = true;
@@ -4834,6 +4978,7 @@ struct V2GpuRenderer::Impl {
     ComPtr<ID3D12DescriptorHeap> srvHeap, staticCpuViews, rtvHeap, dsvHeap;
     bool staticFixedViewsReady{}, cachedAtlasReady{};
     UINT cachedIndirectCap{}, cachedStyleCount{};
+    UINT cachedNodeCount{}, cachedClusterCount{}, cachedChildRangeCount{}, cachedChildSlotsCount{}, cachedHierCap{};
     std::uint64_t cachedHystCap{}, cachedMegaCap{};
     ID3D12Resource* cachedArg0Ptr{};
     ID3D12Resource* cachedDrawMetaPtr{};
@@ -4841,11 +4986,16 @@ struct V2GpuRenderer::Impl {
     ID3D12Resource* cachedMegaPtr{};
     ID3D12Resource* cachedStylePtr{};
     ID3D12Resource* cachedAtlasPtr{};
+    ID3D12Resource* cachedNodePtr{};
+    ID3D12Resource* cachedClusterPtr{};
+    ID3D12Resource* cachedChildRangePtr{};
+    ID3D12Resource* cachedChildSlotsPtr{};
+    ID3D12Resource* cachedHierQ0Ptr{};
 
     ComPtr<ID3D12RootSignature> hiZRoot, selectRoot, hierarchyRoot, drawRoot, meshDrawRoot, compositeRoot, sunShadowRoot;
     ComPtr<ID3D12CommandSignature> commandSig, meshCommandSig, dispatchCommandSig;
     ComPtr<ID3D12PipelineState> meshDispatchPso;
-    ComPtr<ID3D12PipelineState> hiZCopyPso, hiZCapturePso, hiZFilterPso, hiZReducePso, selectPso, selectPhase1Pso, hierarchyPrepPso, hierarchyStepPso, sunShadowPso;
+    ComPtr<ID3D12PipelineState> hiZCopyPso, hiZCapturePso, hiZCaptureHalfPso, hiZFilterPso, hiZReducePso, selectPso, selectPhase1Pso, hierarchyPrepPso, hierarchyStepPso, sunShadowPso;
     std::array<ComPtr<ID3D12PipelineState>, kChannelCount> channelPsoLh, channelPsoRh, meshChannelPsoLh, meshChannelPsoRh;
     std::array<ComPtr<ID3D12PipelineState>, 8> shaderpackPsos, meshShaderpackPsos; // [opaque/cutout/legacy water/edge or alpha][lh/rh]
     std::array<ComPtr<ID3D12PipelineState>, 12> arkePsos, meshArkePsos;
@@ -4900,6 +5050,10 @@ struct V2GpuRenderer::Impl {
     std::uint64_t rootSlotsCapacity{}, childRangeCapacity{}, childSlotsCapacity{};
     UINT rootSlotCount{}, childSlotCount{}, maxTreeDepth{};
     bool treeDirty{true};
+    std::vector<std::uint32_t> treeCounts, treeRoots, treeWritePos, treeChildren;
+    std::vector<std::array<std::uint32_t, 3>> treeRanges;
+    std::vector<UINT> treeDepths;
+    std::array<std::vector<std::uint32_t>, kV2MaxLod + 1> treeByLod;
     std::array<ComPtr<ID3D12Resource>, 2> hierQueueBuffers;
     std::array<D3D12_RESOURCE_STATES, 2> hierQueueStates{D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON};
     ComPtr<ID3D12Resource> candidateSlotsBuffer, hierCountersBuffer, dispatchArgsBuffer;

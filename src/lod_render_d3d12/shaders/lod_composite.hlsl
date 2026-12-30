@@ -79,6 +79,11 @@ float4 VSMain(uint index : SV_VertexID) : SV_Position {
     return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
 }
 
+float4 VSMainFarDepth(uint index : SV_VertexID) : SV_Position {
+    float2 uv = float2((index << 1u) & 2u, index & 2u);
+    return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), asfloat(asuint(1.0f) - 1u), 1.0);
+}
+
 float viewSpaceZ(float2 ndc, float depth, float4x4 inverseProjection) {
     float4 view = mul(float4(ndc, depth, 1.0), inverseProjection);
     return view.w == 0.0 ? 3.402823e38 : abs(view.z / view.w);
@@ -170,26 +175,38 @@ float sampleBilateralSunShadow(int2 pixel, float centerDepth, int2 lodSize) {
     uint2 halfDims;
     sunShadowHalf.GetDimensions(halfDims.x, halfDims.y);
     int2 maxHalf = max(int2(halfDims) - 1, int2(0, 0));
-    int2 fullSize = lodSize;
     int2 baseHalf = pixel >> 1;
     int2 stepDir = (pixel & 1) * 2 - 1;
+    int2 h00 = clamp(baseHalf, int2(0, 0), maxHalf);
+    int2 h10 = clamp(baseHalf + int2(stepDir.x, 0), int2(0, 0), maxHalf);
+    int2 h01 = clamp(baseHalf + int2(0, stepDir.y), int2(0, 0), maxHalf);
+    int2 h11 = clamp(baseHalf + stepDir, int2(0, 0), maxHalf);
+    float s00 = sunShadowHalf.Load(int3(h00, 0));
+    float s10 = sunShadowHalf.Load(int3(h10, 0));
+    float s01 = sunShadowHalf.Load(int3(h01, 0));
+    float s11 = sunShadowHalf.Load(int3(h11, 0));
+    // Uniform 2x2 shadow neighborhood (~85-95% of pixels): exact result without 4 full-res D32 loads + 4 exp2().
+    [branch] if (s00 == s10 && s00 == s01 && s00 == s11) return s00;
+    int2 fullSize = lodSize;
+    int2 hCoords[4] = { h00, h10, h01, h11 };
+    float sVals[4] = { s00, s10, s01, s11 };
+    float wx0 = (pixel.x & 1) != 0 ? 0.5 : 0.75;
+    float wx1 = (pixel.x & 1) != 0 ? 0.5 : 0.25;
+    float wy0 = (pixel.y & 1) != 0 ? 0.5 : 0.75;
+    float wy1 = (pixel.y & 1) != 0 ? 0.5 : 0.25;
+    float weights[4] = { wx0 * wy0, wx1 * wy0, wx0 * wy1, wx1 * wy1 };
     float sum = 0.0;
     float wSum = 0.0;
-    [unroll] for (int dy = 0; dy <= 1; ++dy) {
-        float wy = (pixel.y & 1) != 0 ? 0.5 : (dy == 0 ? 0.75 : 0.25);
-        [unroll] for (int dx = 0; dx <= 1; ++dx) {
-            float wx = (pixel.x & 1) != 0 ? 0.5 : (dx == 0 ? 0.75 : 0.25);
-            int2 h = clamp(baseHalf + int2(dx, dy) * stepDir, int2(0, 0), maxHalf);
-            int2 p = min(h * 2, fullSize - 1);
-            float sDepth = lodDepth.Load(int3(p, 0));
-            float relDiff = abs(sDepth - centerDepth) / max(centerDepth, 1e-6);
-            float depthW = sDepth > 0.0 ? exp2(-relDiff * 64.0) : 0.0;
-            float w = wx * wy * depthW;
-            sum += sunShadowHalf.Load(int3(h, 0)) * w;
-            wSum += w;
-        }
+    [unroll] for (uint i = 0u; i < 4u; ++i) {
+        int2 p = min(hCoords[i] * 2, fullSize - 1);
+        float sDepth = lodDepth.Load(int3(p, 0));
+        float relDiff = abs(sDepth - centerDepth) / max(centerDepth, 1e-6);
+        float depthW = sDepth > 0.0 ? exp2(-relDiff * 64.0) : 0.0;
+        float w = weights[i] * depthW;
+        sum += sVals[i] * w;
+        wSum += w;
     }
-    return wSum > 1e-5 ? (sum / wSum) : sunShadowHalf.Load(int3(clamp(baseHalf, int2(0, 0), maxHalf), 0));
+    return wSum > 1e-5 ? (sum / wSum) : s00;
 }
 
 float4 shadowTerrain(float4 color, int2 pixel, float centerDepth, float fogRange, int2 lodSize, bool layered) {
@@ -361,4 +378,46 @@ HwDepthOut PSMainHwDepth(float4 position : SV_Position) {
     float2 depthInput = float2(depthSign * zLod, 1.0);
     output.depth = clamp(dot(depthInput, sceneDepthProjection.xy) / dot(depthInput, sceneDepthProjection.zw), 0.0, asfloat(asuint(1.0f)-1u));
     return output;
+}
+
+// Constant-far-depth path without SV_Depth output: restores 4x MSAA hardware Early-Z culling
+// for ClearDepthOnly (!blendNativeEdge) and ClassicSkyRemainder sky-only passes.
+float4 PSMainHwFarDepth(float4 position : SV_Position) : SV_Target0 {
+    float2 local = position.xy - viewport.xy;
+    int2 pixel = int2(local);
+#ifdef V2_SUN_SHADOWS
+    uint2 lodDims;
+    lodDepth.GetDimensions(lodDims.x, lodDims.y);
+    int2 lodSize = int2(lodDims);
+    bool scaledLod = (lodScaleX < 0.999 || lodScaleY < 0.999);
+    int2 lodPixel = scaledLod ? clamp(int2(local * float2(lodScaleX, lodScaleY)), int2(0, 0), max(lodSize - 1, int2(0, 0))) : pixel;
+#else
+    int2 lodSize = int2(viewport.zw);
+    bool scaledLod = false;
+    int2 lodPixel = pixel;
+#endif
+    float translucent = frontDepth(lodPixel);
+    float lod = max(lodDepth.Load(int3(lodPixel, 0)), translucent);
+    if (lod <= 0.0) discard;
+    float2 ndc = local / viewport.zw * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    float4 view = mul(float4(ndc, lod, 1.0), inverseLodProjection);
+    float3 viewPosition = view.xyz / view.w;
+    if (!insideTerrainRadius(viewPosition)) discard;
+    float coverage = 1.0;
+    bool remainder = (depthFlags & ClassicSkyRemainder) != 0u;
+    if (remainder && blendNativeEdge()) {
+        coverage = classicCoverage(viewPosition);
+        if (coverage >= 1.0) discard;
+    }
+    float fogRange = terrainFogRange(length(viewPosition), fogColorStart.w, fogEnd, terrainRadius > 0.0);
+    bool layered;
+    float4 color = terrainColor(lodPixel, local, lod, fogRange, scaledLod, lodSize, layered);
+#ifdef V2_SUN_SHADOWS
+    color = shadowTerrain(color, lodPixel, lod, fogRange, lodSize, layered || translucent > 0);
+#endif
+    float4 outColor = encodeOutput(color);
+    if (remainder && blendNativeEdge()) {
+        outColor *= (1.0 - coverage) / (1.0 - outColor.a * coverage);
+    }
+    return outColor;
 }

@@ -406,7 +406,8 @@ uint selectNode(uint slot, GpuNodeRecord node, bool skipHiZ, out float3 bmin, ou
 [numthreads(kDrawBins, 1, 1)]
 void CSMeshDispatch(uint bin : SV_GroupIndex) {
     uint spans = min(drawCounts.Load(bin * 4u), limits.x);
-    drawCounts.Store4(meshDispatchOffset(bin), uint4(meshGrid(spans), spans));
+    uint asGroups = (spans + kSpansPerAsGroup - 1u) / kSpansPerAsGroup;
+    drawCounts.Store4(meshDispatchOffset(bin), uint4(meshGrid(asGroups), spans));
 }
 
 void writeDraw(uint ch, uint slot, uint start, uint count, uint index, uint range) {
@@ -623,6 +624,118 @@ uint emitOrCountSpans(bool emit, uint ch, uint slot, GpuNodeRecord node, uint ra
     return spans;
 }
 
+// Collect up to 4 contiguous quad spans into registers in a single pass over rangeStarts[]
+// (>95% of drawn nodes fit in <=4 spans, eliminating the second rangeStarts[] VRAM read).
+uint collectSpans(uint ch, GpuNodeRecord node, uint visibleFaceMask, uint yieldedOctants,
+                  out uint2 cached[4]) {
+    cached[0] = 0u; cached[1] = 0u; cached[2] = 0u; cached[3] = 0u;
+    uint totalCount = node.channelCounts[ch];
+    if (totalCount == 0u) return 0u;
+
+    uint flags = node.hierarchy.x;
+    bool clustered = (flags & 64u) != 0u;
+    bool faceBucketed = (flags & (1u << 25u)) != 0u;
+    uint rangeBase = node.boundsAndRanges.z;
+    uint faceMask = (ch == 1u) ? 127u : visibleFaceMask;
+
+    if (rangeBase == 0xFFFFFFFFu || ((!faceBucketed || ch == 1u) && (yieldedOctants == 0u || !clustered))) {
+        cached[0] = uint2(0u, totalCount);
+        return 1u;
+    }
+
+    uint spans = 0u;
+    uint runStart = 0u;
+    uint runEnd = 0u;
+    bool inRun = false;
+
+    if (!faceBucketed) {
+        [loop] for (uint oct = 0u; oct < 8u; ++oct) {
+            uint s = rangeStarts[rangeBase + oct][ch];
+            uint e = rangeStarts[rangeBase + oct + 1u][ch];
+            if ((e > s) && ((yieldedOctants & (1u << oct)) == 0u)) {
+                if (inRun && s == runEnd) {
+                    runEnd = e;
+                } else {
+                    if (inRun) {
+                        if (spans < 4u) cached[spans] = uint2(runStart, runEnd - runStart);
+                        ++spans;
+                    }
+                    runStart = s;
+                    runEnd = e;
+                    inRun = true;
+                }
+            }
+        }
+    } else if (yieldedOctants == 0u || !clustered) {
+        uint bucketStride = clustered ? 8u : 1u;
+        [loop] for (uint b = 0u; b < 7u; ++b) {
+            if ((faceMask & (1u << b)) == 0u) continue;
+            uint s = rangeStarts[rangeBase + b * bucketStride][ch];
+            uint e = rangeStarts[rangeBase + (b + 1u) * bucketStride][ch];
+            if (e <= s) continue;
+            if (inRun && s == runEnd) {
+                runEnd = e;
+            } else {
+                if (inRun) {
+                    if (spans < 4u) cached[spans] = uint2(runStart, runEnd - runStart);
+                    ++spans;
+                }
+                runStart = s;
+                runEnd = e;
+                inRun = true;
+            }
+        }
+    } else {
+        [loop] for (uint b = 0u; b < 7u; ++b) {
+            if ((faceMask & (1u << b)) == 0u) continue;
+            uint baseIdx = rangeBase + b * 8u;
+            [loop] for (uint oct = 0u; oct < 8u; ++oct) {
+                if ((yieldedOctants & (1u << oct)) != 0u) continue;
+                uint s = rangeStarts[baseIdx + oct][ch];
+                uint e = rangeStarts[baseIdx + oct + 1u][ch];
+                if (e <= s) continue;
+                if (inRun && s == runEnd) {
+                    runEnd = e;
+                } else {
+                    if (inRun) {
+                        if (spans < 4u) cached[spans] = uint2(runStart, runEnd - runStart);
+                        ++spans;
+                    }
+                    runStart = s;
+                    runEnd = e;
+                    inRun = true;
+                }
+            }
+        }
+    }
+    if (inRun) {
+        if (spans < 4u) cached[spans] = uint2(runStart, runEnd - runStart);
+        ++spans;
+    }
+    return spans;
+}
+
+void emitCollectedSpans(uint ch, uint slot, GpuNodeRecord node, uint range, uint visibleFaceMask,
+                        uint yieldedOctants, uint spanCount, uint2 cached[4], uint cursor,
+                        out uint outSubmitted, out uint outQuads) {
+    outSubmitted = 0u;
+    outQuads = 0u;
+    if (spanCount == 0u) return;
+    uint c = cursor;
+    if (spanCount <= 4u) {
+        [loop] for (uint i = 0u; i < spanCount; ++i) {
+            if (c < limits.x) {
+                writeDraw(ch, slot, cached[i].x, cached[i].y, c++, range);
+                outQuads += cached[i].y;
+            }
+        }
+        outSubmitted = c - cursor;
+        return;
+    }
+    emitOrCountSpans(true, ch, slot, node, range, visibleFaceMask, yieldedOctants, c, outQuads);
+    outSubmitted = c - cursor;
+}
+
 [numthreads(64,1,1)]
 void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
     uint limit = (cameraBlockAndFlags.w & 8) != 0 ? candidateCount.Load(8u) : configFlags.x;
@@ -643,40 +756,36 @@ void CSSelectAndCull(uint3 tid : SV_DispatchThreadID) {
     nextHysteresis[slot] = (nextSub ? 1u : 0u) | (node.channelCounts.x > 0u ? 2u : 0u);
     countDrawn(node);
     uint lod = uint(node.originBlockAndLod.w);
-    [loop] for (uint level = 0; level < 10; ++level) {
-        uint count = WaveActiveCountBits(lod == level);
-        if (count && WaveIsFirstLane()) InterlockedAdd(cullStats[0].selectedNodesByLod[level], count);
+    bool lodDone = lod >= 10u;
+    [loop] while (WaveActiveAnyTrue(!lodDone)) {
+        uint targetLod = WaveActiveMin(lodDone ? 10u : lod);
+        bool mine = !lodDone && lod == targetLod;
+        uint count = WaveActiveCountBits(mine);
+        if (count && WaveIsFirstLane()) InterlockedAdd(cullStats[0].selectedNodesByLod[targetLod], count);
+        if (mine) lodDone = true;
     }
     uint range = opaqueRange(bmin, bmax);
     uint visibleFaceMask = computeVisibleFaceMask(bmin, bmax);
 
-    uint4 spans = 0u;
-    uint dummyCursor = 0u, dummyQuads = 0u;
-    [unroll] for (uint ch = 0; ch < 4u; ++ch) {
-        spans[ch] = (ch == 0u && phase2SkipOpaque) ? 0u
-            : emitOrCountSpans(false, ch, slot, node, range, visibleFaceMask, yieldedOctants, dummyCursor, dummyQuads);
-    }
-
-    uint4 cursor = 0u;
+    uint2 cached[4];
+    uint span0 = phase2SkipOpaque ? 0u : collectSpans(0u, node, visibleFaceMask, yieldedOctants, cached);
+    uint cursor0 = 0u;
     [loop] for (uint bin = 0u; bin < 5u; ++bin) {
-        uint offset = reserveDraws(bin ? bin + 3u : 0u, bin == range ? spans.x : 0u);
-        if (bin == range) cursor.x = offset;
+        uint offset = reserveDraws(bin ? bin + 3u : 0u, bin == range ? span0 : 0u);
+        if (bin == range) cursor0 = offset;
     }
-    [loop] for (uint ch = 1u; ch < 4u; ++ch) cursor[ch] = reserveDraws(ch, spans[ch]);
+    uint sub0 = 0u, q0 = 0u;
+    emitCollectedSpans(0u, slot, node, range, visibleFaceMask, yieldedOctants, span0, cached, cursor0, sub0, q0);
+    WAVE_ADD(indirectDraws[0], sub0);
+    WAVE_ADD(drawnQuads[0], q0);
 
-    uint4 submitted = 0u, quads = 0u;
-    [unroll] for (uint ch = 0u; ch < 4u; ++ch) {
-        if (spans[ch] == 0u) continue;
-        uint q = 0u;
-        uint c = cursor[ch];
-        uint before = c;
-        emitOrCountSpans(true, ch, slot, node, range, visibleFaceMask, yieldedOctants, c, q);
-        submitted[ch] = c - before;
-        quads[ch] = q;
-    }
-    [loop] for (uint ch = 0u; ch < 4u; ++ch) {
-        WAVE_ADD(indirectDraws[ch], submitted[ch]);
-        WAVE_ADD(drawnQuads[ch], quads[ch]);
+    [unroll] for (uint ch = 1u; ch < 4u; ++ch) {
+        uint spanCh = collectSpans(ch, node, visibleFaceMask, yieldedOctants, cached);
+        uint cursorCh = reserveDraws(ch, spanCh);
+        uint subCh = 0u, qCh = 0u;
+        emitCollectedSpans(ch, slot, node, range, visibleFaceMask, yieldedOctants, spanCh, cached, cursorCh, subCh, qCh);
+        WAVE_ADD(indirectDraws[ch], subCh);
+        WAVE_ADD(drawnQuads[ch], qCh);
     }
 }
 
@@ -735,8 +844,8 @@ void CSSelectPhase1(uint3 tid : SV_DispatchThreadID) {
 
     uint range = opaqueRange(bmin, bmax);
     uint visibleFaceMask = computeVisibleFaceMask(bmin, bmax);
-    uint dummyCursor = 0u, dummyQuads = 0u;
-    uint span0 = emitOrCountSpans(false, 0u, slot, node, range, visibleFaceMask, yieldedOctants, dummyCursor, dummyQuads);
+    uint2 cached0[4];
+    uint span0 = collectSpans(0u, node, visibleFaceMask, yieldedOctants, cached0);
     uint cursor0 = 0u;
     [loop] for (uint bin = 0u; bin < 5u; ++bin) {
         uint offset = reserveDraws(bin ? bin + 3u : 0u, bin == range ? span0 : 0u);
@@ -744,9 +853,8 @@ void CSSelectPhase1(uint3 tid : SV_DispatchThreadID) {
     }
     if (span0 == 0u) return;
     nextHysteresis[slot] = 4u;
-    uint q0 = 0u;
-    uint c0 = cursor0;
-    emitOrCountSpans(true, 0u, slot, node, range, visibleFaceMask, yieldedOctants, c0, q0);
-    WAVE_ADD(indirectDraws[0], c0 - cursor0);
+    uint sub0 = 0u, q0 = 0u;
+    emitCollectedSpans(0u, slot, node, range, visibleFaceMask, yieldedOctants, span0, cached0, cursor0, sub0, q0);
+    WAVE_ADD(indirectDraws[0], sub0);
     WAVE_ADD(drawnQuads[0], q0);
 }

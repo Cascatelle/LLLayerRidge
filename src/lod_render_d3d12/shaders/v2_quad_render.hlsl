@@ -39,6 +39,8 @@ cbuffer FrameConstants : register(b1) {
     float4 cameraPhase; // camera world position modulo 1024 blocks
     int4 cameraBlock;   // floor(cameraPosDouble)
     float4 cameraFrac;  // cameraPosDouble - cameraBlock
+    float4 lightingTint;             // xyz = skyTintMul, w = night
+    float4 lightingSunAndIrradiance; // xyz = sunTintWeight, w = irradiance
 };
 
 StructuredBuffer<GpuNodeRecord> nodes : register(t0);
@@ -63,7 +65,7 @@ struct VSOutput {
     nointerpolation uint styleFlags : TEXCOORD4;
     nointerpolation uint packedLightAndFace : TEXCOORD5; // bits 0..3 skyLight, 4..7 blockLight, 8..10 faceId (6=model/plant), 11=srgbVertexColor, 12..15=nodeLod
     float ao : TEXCOORD6;
-    nointerpolation uint blockKey : TEXCOORD7;
+    nointerpolation float lamp : TEXCOORD7;
     float4 color : COLOR;
 };
 
@@ -113,7 +115,21 @@ static const float3 kFaceV[6] = {
 };
 
 static const uint kFaceAxis[6] = { 0u, 0u, 1u, 1u, 2u, 2u };
+static const uint kFaceUIdx[6] = { 2u, 1u, 0u, 2u, 1u, 0u };
+static const uint kFaceVIdx[6] = { 1u, 2u, 2u, 0u, 0u, 1u };
 static const uint kFacePos[6]  = { 0u, 1u, 0u, 1u, 0u, 1u };
+
+float4 vpRow(uint axis) {
+    return axis == 0u ? viewProjection[0] : axis == 1u ? viewProjection[1] : viewProjection[2];
+}
+
+float3 addAxis(float3 v, uint axis, float delta) {
+    return v + float3(axis == 0u ? delta : 0.0, axis == 1u ? delta : 0.0, axis == 2u ? delta : 0.0);
+}
+
+float axisComponent(float3 v, uint axis) {
+    return axis == 0u ? v.x : axis == 1u ? v.y : v.z;
+}
 
 static const uint kFlipOrder[4] = {1u, 3u, 0u, 2u};
 
@@ -191,45 +207,51 @@ QuadVertex buildQuadVertex(uint vertexId, uint drawId) {
     }
 
     if ((styleFlags & 1u) != 0u) bMax.y -= float(style.channelAndFlags >> 20u) / scale;
-    float3 uAxis = kFaceU[face];
-    float3 vAxis = kFaceV[face];
-    float3 local = cell;
-    [unroll]
-    for (uint axis = 0u; axis < 3u; ++axis) {
-        if (axis == kFaceAxis[face]) {
-            local[axis] += kFacePos[face] != 0u ? bMax[axis] : bMin[axis];
-        } else if (uAxis[axis] > 0.5) {
-            local[axis] += cu > 0.5 ? ((w - 1.0) + bMax[axis]) : bMin[axis];
-        } else if (vAxis[axis] > 0.5) {
-            local[axis] += cv > 0.5 ? ((h - 1.0) + bMax[axis]) : bMin[axis];
-        }
-    }
     bool plant = (styleFlags & 32u) != 0u;
     bool model = (styleFlags & 512u) != 0u;
     bool head = plant && face == 1u;
-    local *= scale;
-    if (plant) {
-        float inset = (scale - 1.0) * 0.5;
-        local = cell * scale + float3(inset, 0, inset)
-              + float3(head ? 0.55 : cu, cv, head ? cu : face == 5u ? cu : 1.0 - cu);
-    }
-    uint modelCorner = cornerIdx ^ (aux & 1u);
+    float3 local = 0.0;
+    float4 clipPos = 0.0;
     float2 modelUv = 0;
     float3 modelNormal = 0;
-    if (model) {
-        uint packedPosition = style.faceTextures[modelCorner];
-        float3 offset = float3(packedPosition & 1023u, (packedPosition >> 10u) & 1023u, (packedPosition >> 20u) & 1023u) - 256.0;
-        local = (cell + offset / 16.0) * scale;
-        uint uv = (modelCorner < 2u ? style.boxMinMax : style.textureTintRgb) >> (16u*(modelCorner & 1u));
-        modelUv = float2(uv & 255u, (uv >> 8u) & 255u) / 255.0;
-        uint normal = style.faceTextures[4];
-        modelNormal = (float3(normal & 255u, (normal >> 8u) & 255u, (normal >> 16u) & 255u) - 127.0)
-                    * (aux != 0u ? -1.0 / 127.0 : 1.0 / 127.0);
+    if (!plant && !model) {
+        uint fAxis = kFaceAxis[face];
+        uint uIdx = kFaceUIdx[face];
+        uint vIdx = kFaceVIdx[face];
+        float3 baseLocal = cell;
+        baseLocal = addAxis(baseLocal, fAxis, kFacePos[face] != 0u ? axisComponent(bMax, fAxis) : axisComponent(bMin, fAxis));
+        baseLocal = addAxis(baseLocal, uIdx, axisComponent(bMin, uIdx));
+        baseLocal = addAxis(baseLocal, vIdx, axisComponent(bMin, vIdx));
+        float3 local00 = baseLocal * scale;
+        float du = ((w - 1.0) + axisComponent(bMax, uIdx) - axisComponent(bMin, uIdx)) * scale;
+        float dv = ((h - 1.0) + axisComponent(bMax, vIdx) - axisComponent(bMin, vIdx)) * scale;
+        local = addAxis(addAxis(local00, uIdx, cu * du), vIdx, cv * dv);
+        precise float4 clip00 = mul(float4(local00 + originRel, 1.0), viewProjection);
+        precise float4 clipDelta = cu * (vpRow(uIdx) * du) + cv * (vpRow(vIdx) * dv);
+        precise float4 pos = clip00 + clipDelta;
+        clipPos = pos;
+    } else {
+        if (model) {
+            uint modelCorner = cornerIdx ^ (aux & 1u);
+            uint packedPosition = style.faceTextures[modelCorner];
+            float3 offset = float3(packedPosition & 1023u, (packedPosition >> 10u) & 1023u, (packedPosition >> 20u) & 1023u) - 256.0;
+            local = (cell + offset / 16.0) * scale;
+            uint uv = (modelCorner < 2u ? style.boxMinMax : style.textureTintRgb) >> (16u*(modelCorner & 1u));
+            modelUv = float2(uv & 255u, (uv >> 8u) & 255u) / 255.0;
+            uint normal = style.faceTextures[4];
+            modelNormal = (float3(normal & 255u, (normal >> 8u) & 255u, (normal >> 16u) & 255u) - 127.0)
+                        * (aux != 0u ? -1.0 / 127.0 : 1.0 / 127.0);
+        } else {
+            float inset = (scale - 1.0) * 0.5;
+            local = cell * scale + float3(inset, 0, inset)
+                  + float3(head ? 0.55 : cu, cv, head ? cu : face == 5u ? cu : 1.0 - cu);
+        }
+        clipPos = mul(float4(local + originRel, 1.0), viewProjection);
     }
 
     QuadVertex output;
     output.relativePosition = local + originRel;
-    output.position = mul(float4(output.relativePosition, 1.0), viewProjection);
+    output.position = clipPos;
     if ((renderFlags & 1024u) != 0u) output.position.xy += arkeJitter.Load(int3(0, 0, 0)) * output.position.w;
     output.normal = model ? modelNormal : !plant ? kFaceNormal[face] : head ? float3(-1, 0, 0) :
         float3(face == 5u ? -0.70710678 : 0.70710678, 0, 0.70710678);
@@ -287,7 +309,9 @@ VSOutput VSMain(uint vertexId : SV_VertexID, uint drawId : DRAW_INDEX) {
     output.styleFlags = v.styleFlags;
     output.packedLightAndFace = v.packedLightAndFace;
     output.ao = v.ao;
-    output.blockKey = v.blockKey;
+    uint effBlockLight = (v.packedLightAndFace >> 4u) & 15u;
+    float classicNight = fogEndPadding.z > 0.0 ? lightingTint.w : 0.0;
+    output.lamp = effBlockLight > 0u ? pow(float(effBlockLight) / 15.0, lerp(2.4, 1.5, classicNight)) : 0.0;
     output.color = v.color;
     if ((v.packedLightAndFace & (1u << 11u)) != 0u) output.color.rgb = toSrgb(output.color.rgb);
     return output;
@@ -478,36 +502,27 @@ float4 shadeQuad(VSOutput input, bool isCutout, bool isWater, bool isTranslucent
     float hemi = 0.5 + 0.5 * n.y;
     float3 sky = lerp(float3(0.48, 0.52, 0.60), float3(0.60, 0.64, 0.70), hemi);
     if ((input.styleFlags & 32u) != 0u) sky = float3(0.60,0.64,0.70);
-    float3 sunTintWeight = float3(0.33,0.30,0.25);
+    float rain = saturate(fogEndPadding.w);
+    float3 sunTintWeight = lightingSunAndIrradiance.xyz;
+    if ((renderFlags & 8u) != 0u && (skyLightColor.a > 0 || sunriseColor.a > 0)) {
+        // Frame-constant sky chromaticity & twilight sun tint are pre-computed in DrawFrameConstants.
+        sky *= lightingTint.xyz * lerp(0.88, 1.0, sun);
+    }
     float3 daylight = light.x * sunAndSkyLight.w *
         (sky + sunTintWeight * sun * step(0.0, sunDir.y));
-    float rain = saturate(fogEndPadding.w);
-    if ((renderFlags & 8u) != 0u && (skyLightColor.a > 0 || sunriseColor.a > 0)) {
-        // Keep the engine's daylight intensity; use the measured sky for its chromaticity.
-        float3 skyTint = skyLightColor.rgb / max(dot(skyLightColor.rgb, float3(0.2126,0.7152,0.0722)), 0.04);
-        sky *= lerp(1.0, clamp(skyTint, 0.60, 1.45), 0.32 * skyLightColor.a);
-        float twilight = (1.0 - smoothstep(0.03, 0.48, abs(sunDir.y))) * (1.0 - rain);
-        float3 warm = sunriseColor.rgb / max(max(sunriseColor.r, sunriseColor.g), max(sunriseColor.b, 0.001));
-        float3 sunTint = lerp(1.0, lerp(float3(1.0,0.62,0.34), warm, sunriseColor.a), twilight * 0.8);
-        sunTintWeight = float3(0.38,0.35,0.30) * sunTint;
-        sky *= lerp(0.88, 1.0, sun);
-        daylight = light.x * sunAndSkyLight.w *
-            (sky + sunTintWeight * sun * step(0.0, sunDir.y));
-    }
     daylight *= lerp(1.0, float3(0.48,0.51,0.70), rain);
-    float night = 1.0 - smoothstep(0.05, 0.28, sunAndSkyLight.w);
+    float night = lightingTint.w;
     float classicNight = fogEndPadding.z > 0.0 ? night : 0.0;
     float classicDay = fogEndPadding.z > 0.0 ? (1.0 - night) * sunAndSkyLight.w : 0.0;
     if (!isWater) daylight *= 1.0 - 0.14 * classicDay;
     if ((input.styleFlags & 2048u) != 0u)
         dirShade = lerp(dirShade, 1.0, 0.12 * classicDay * light.x);
-    float lamp = light.y > 0.0 ? pow(light.y, lerp(2.4,1.5,classicNight)) : 0.0;
+    float lamp = input.lamp;
     float3 blockLight = lamp * lerp(float3(0.92,0.68,0.43),float3(1.02,0.87,0.66),classicNight);
     if (!isWater) blockLight *= 1.0 + 0.24 * classicNight * (1.0 - light.y * light.y);
     float3 moonTint = lerp(1.0, float3(0.82,0.92,1.38), night);
     float skyGain = fogEndPadding.z > 0.0 ? 1.0 + 2.0 * night * light.x : 1.0;
-    float irradiance = (renderFlags & 8u) != 0u && skyLightColor.a > 0
-        ? lerp(1.45, 6.0, night) : 1.0;
+    float irradiance = lightingSunAndIrradiance.w;
     float3 skyLight = daylight * moonTint * skyGain * irradiance;
     float3 direct = lerp(max(skyLight,blockLight),skyLight + blockLight * (1.0 - saturate(skyLight)),classicNight);
     float3 ambient = moonTint * fogEndPadding.y * skyGain * lerp(1.0, irradiance, light.x);
@@ -772,13 +787,15 @@ ArkeVertex arkeVertex(QuadVertex v) {
     if ((v.styleFlags & 1024u) != 0u && dot(normal, v.relativePosition) > 0.0) normal = -normal;
     uint2 light = uint2(round(saturate(v.light) * 15.0));
     uint nodeLod = (v.packedLightAndFace >> 12u) & 15u;
+    float3 tint = v.color.rgb;
+    if ((v.styleFlags & 64u) == 0u && any(tint != 1.0)) tint = toSrgb(tint);
     ArkeVertex output;
     output.position = v.position;
-    output.tintAo = float4(v.color.rgb, v.ao);
+    output.tintAo = float4(tint, v.ao);
     output.uv = surfaceUV(normal, v.voxelPosition, v.styleFlags, v.faceTexture);
     output.data = uint4(v.faceTexture,
         (v.styleFlags & 0xFFFFFFu) | ((quadPlane(normal, v.voxelPosition) & 15u) << 24u),
-        (v.blockKey & 65535u) | (arkeFace(normalize(normal)) << 16u) | (light.y << 20u) | (light.x << 24u) |
+        (v.blockKey & 65535u) | (arkeFace(normal) << 16u) | (light.y << 20u) | (light.x << 24u) |
             ((nodeLod & 15u) << 28u),
         asuint(v.color.a));
     return output;
@@ -811,14 +828,15 @@ ArkeVertex withoutRadius(ArkeRadialVertex input) {
 
 ArkeAlbedo arkeAlbedo(ArkeVertex input, uint styleFlags, float alpha, bool isCutout, bool isTranslucent, bool alphaClip) {
     uint faceTexture = input.data.x;
+    bool preSrgb = (styleFlags & 64u) == 0u;
     ArkeAlbedo albedo;
     albedo.colour = float4(input.tintAo.rgb, alpha);
     albedo.tint = 1.0;
     if ((faceTexture & 65535u) != 0u) {
         uint nodeLod = (input.data.z >> 28u) & 15u;
         FaceTexel texel = sampleFaceTexel(faceTexture, styleFlags, input.uv, isCutout, isTranslucent, nodeLod);
-        float3 tint = 1.0;
-        [branch] if (any(input.tintAo.rgb != 1.0)) tint = toSrgb(input.tintAo.rgb);
+        float3 tint = input.tintAo.rgb;
+        [branch] if (!preSrgb && any(tint != 1.0)) tint = toSrgb(tint);
         if ((faceTexture & (1u << 17u)) != 0u) {
             albedo.colour.rgb = texel.value.rgb * lerp(1.0, tint, texel.value.a);
         } else {
@@ -827,7 +845,7 @@ ArkeAlbedo arkeAlbedo(ArkeVertex input, uint styleFlags, float alpha, bool isCut
         }
         if (isCutout) clipFaceCutout(faceTexture, styleFlags, (input.data.y >> 24u) & 15u, input.position.xy, texel);
         albedo.colour.a = faceAlpha(faceTexture, albedo.colour.a, texel.value.a, isTranslucent);
-    } else {
+    } else if (!preSrgb) {
         albedo.colour.rgb = toSrgb(albedo.colour.rgb);
     }
     if (alphaClip) clip(albedo.colour.a - 0.5 / 255.0);
@@ -842,13 +860,13 @@ ArkeOutput arkeSurface(ArkeVertex input, bool isCutout, bool alphaPass) {
     float4 sampled;
     float4 tint = 1.0;
     if (water) {
-        float3 color = saturate(toSrgb(input.tintAo.rgb));
+        float3 color = saturate((styleFlags & 64u) == 0u ? input.tintAo.rgb : toSrgb(input.tintAo.rgb));
         float value = max(color.r, max(color.g, color.b));
         sampled = float4(value.xxx, alpha);
         tint = float4(color / max(value, 1.0 / 255.0), 1.0);
     } else {
         ArkeAlbedo albedo = arkeAlbedo(input, styleFlags, alpha, isCutout, isTranslucent, alphaPass);
-        float shade = pow(saturate(1.0 - aoStrength * input.tintAo.a), 1.0 / 2.2);
+        float shade = input.tintAo.a > 0.0 ? pow(saturate(1.0 - aoStrength * input.tintAo.a), 1.0 / 2.2) : 1.0;
         sampled = float4(saturate(albedo.colour.rgb) * shade, isTranslucent ? albedo.colour.a : 1.0);
         tint = float4(albedo.tint, 1.0);
     }
