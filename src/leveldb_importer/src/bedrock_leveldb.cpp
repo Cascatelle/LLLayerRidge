@@ -13,6 +13,7 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cstring>
 #include <fstream>
@@ -370,15 +371,22 @@ std::optional<SubChunkKey> terrainKey(Bytes key) {
 
 struct ScanCancelled {};
 
+struct InflateContext {
+    z_stream stream{};
+    InflateContext() {
+        require(inflateInit2(&stream, MAX_WBITS) == Z_OK, "Unable to initialize LevelDB zlib context");
+    }
+    ~InflateContext() { inflateEnd(&stream); }
+};
+
 class InflateStream {
   public:
     InflateStream(Bytes encoded, bool raw, std::stop_token stop) : stop_(stop) {
-        require(inflateInit2(&stream_, raw ? -MAX_WBITS : MAX_WBITS) == Z_OK,
-                "Unable to initialize LevelDB zlib block");
+        require(inflateReset2(&stream_, raw ? -MAX_WBITS : MAX_WBITS) == Z_OK,
+                "Unable to reset LevelDB zlib context");
         stream_.next_in = const_cast<Bytef*>(encoded.data());
         stream_.avail_in = static_cast<uInt>(encoded.size());
     }
-    ~InflateStream() { inflateEnd(&stream_); }
     Bytes next() {
         if (finished_) return {};
         if (stop_.stop_requested()) throw ScanCancelled{};
@@ -418,7 +426,11 @@ class InflateStream {
     std::size_t position{};
 
   private:
-    z_stream stream_{};
+    static z_stream& context() {
+        static thread_local InflateContext state;
+        return state.stream;
+    }
+    z_stream& stream_{context()};
     std::stop_token stop_;
     std::array<std::uint8_t, 32768> buffer_{};
     Bytes available_;
@@ -434,20 +446,23 @@ void appendVarint(Buffer& data, std::uint32_t n) {
 }
 
 Buffer inflateBlock(Bytes encoded, bool raw, bool terrain, std::stop_token stop) {
-    InflateStream stream(encoded, raw, stop);
     Buffer result;
+    result.reserve(std::min(encoded.size() * 3, kMaxBlockBytes));
     std::array<std::uint8_t, 4> tail{};
     std::size_t size{};
-    for (auto part = stream.next(); !part.empty(); part = stream.next()) {
-        size += part.size();
-        constexpr std::size_t maxTerrainBlockBytes = 512ULL * 1024 * 1024;
-        require(size <= (terrain ? maxTerrainBlockBytes : kMaxBlockBytes), "Inflated LevelDB block exceeds the scan budget");
-        if (!terrain || size <= 8 * 1024 * 1024) result.insert(result.end(), part.begin(), part.end());
-        if (part.size() >= tail.size())
-            std::ranges::copy(part.last(4), tail.begin());
-        else {
-            std::move(tail.begin() + part.size(), tail.end(), tail.begin());
-            std::ranges::copy(part, tail.end() - part.size());
+    {
+        InflateStream stream(encoded, raw, stop);
+        for (auto part = stream.next(); !part.empty(); part = stream.next()) {
+            size += part.size();
+            constexpr std::size_t maxTerrainBlockBytes = 512ULL * 1024 * 1024;
+            require(size <= (terrain ? maxTerrainBlockBytes : kMaxBlockBytes), "Inflated LevelDB block exceeds the scan budget");
+            if (!terrain || size <= 8 * 1024 * 1024) result.insert(result.end(), part.begin(), part.end());
+            if (part.size() >= tail.size())
+                std::ranges::copy(part.last(4), tail.begin());
+            else {
+                std::move(tail.begin() + part.size(), tail.end(), tail.begin());
+                std::ranges::copy(part, tail.end() - part.size());
+            }
         }
     }
     if (result.size() == size) return result;
@@ -527,8 +542,10 @@ Buffer readBlock(InputFiles& files, const Path& path, BlockHandle handle, std::u
 
 class BlockEntries {
 public:
-    explicit BlockEntries(Buffer data) : data_(std::move(data)), entries_(Bytes{}), restarts_(Bytes{}) {
-        const auto block = Bytes{data_};
+    explicit BlockEntries(Buffer data) : BlockEntries(std::make_shared<const Buffer>(std::move(data))) {}
+    explicit BlockEntries(std::shared_ptr<const Buffer> data)
+        : data_(std::move(data)), entries_(Bytes{}), restarts_(Bytes{}) {
+        const auto block = Bytes{*data_};
         require(block.size() >= 8, "Truncated LevelDB block restart array");
         Cursor footer(block.last(4));
         const auto count = footer.le<std::uint32_t>();
@@ -573,7 +590,7 @@ public:
     Bytes value;
 
 private:
-    Buffer data_;
+    std::shared_ptr<const Buffer> data_;
     Cursor entries_, restarts_;
     std::optional<std::size_t> nextRestart_;
 };
@@ -588,71 +605,154 @@ bool newer(const Candidate& a, const Candidate& b) {
     return a.sequence > b.sequence || (a.sequence == b.sequence && a.deleted && !b.deleted);
 }
 
-class TableCursor {
+// The low bit of each little-endian coordinate is the parity of the column
+// inside its 2x2 tile. In each parity lane, raw key order remains monotonic
+// after clearing those two bits. Merging the lanes makes whole tiles adjacent.
+constexpr auto kXParity = std::uint64_t{1} << 56;
+constexpr auto kZParity = std::uint64_t{1} << 24;
+constexpr auto kColumnParity = kXParity | kZParity;
+
+unsigned columnLane(std::uint64_t prefix) {
+    return ((prefix & kXParity) ? 1u : 0u) | ((prefix & kZParity) ? 2u : 0u);
+}
+
+bool laneIntersects(std::uint64_t lo, std::uint64_t hi, unsigned lane) {
+    const auto laneBits = ((lane & 1) ? kXParity : 0) | ((lane & 2) ? kZParity : 0);
+    const auto mismatch = std::bit_floor((lo ^ laneBits) & kColumnParity);
+    if (!mismatch) return lo <= hi;
+    auto advance = mismatch;
+    if (!(laneBits & mismatch)) {
+        // Turn on the nearest higher free bit to move above the lower bound.
+        const auto available = ~lo & ~kColumnParity & ~(mismatch | (mismatch - 1));
+        if (!available) return false;
+        advance = available & (0 - available);
+    }
+    const auto candidate = (lo & ~(advance | (advance - 1))) | advance | (laneBits & (advance - 1));
+    return candidate <= hi;
+}
+
+unsigned blockLanes(std::uint64_t lo, std::uint64_t hi, std::span<const std::uint64_t> prefixes, bool tileOrder) {
+    auto first = std::lower_bound(prefixes.begin(), prefixes.end(), lo);
+    if (!tileOrder) return prefixes.empty() || (first != prefixes.end() && *first <= hi) ? 1u : 0u;
+    unsigned lanes{};
+    if (prefixes.empty()) {
+        for (unsigned lane = 0; lane < 4; ++lane)
+            if (laneIntersects(lo, hi, lane)) lanes |= 1u << lane;
+    } else {
+        for (; first != prefixes.end() && *first <= hi && lanes != 15; ++first)
+            lanes |= 1u << columnLane(*first);
+    }
+    return lanes;
+}
+
+class ScanTable {
 public:
-    TableCursor(InputFiles& files, Path path, std::uint64_t expectedSize, LevelDbStats& stats, std::span<const std::uint64_t> prefixes)
-        : files_(files), path_(std::move(path)), stats_(stats) {
-        readContext(path_, [&] {
-            const auto size = std::filesystem::file_size(path_);
+    ScanTable(InputFiles& files, Path pathValue, std::uint64_t expectedSize, LevelDbStats& statsValue,
+              std::span<const std::uint64_t> prefixes, bool tileOrder)
+        : path(std::move(pathValue)), stats(statsValue), files_(files) {
+        readContext(path, [&] {
+            const auto size = std::filesystem::file_size(path);
             require(size == expectedSize, "LevelDB table size differs from MANIFEST");
             require(size >= kTableFooter, "Truncated LevelDB table footer");
             end_ = size - kTableFooter;
-            const auto footer = files_.read(path_, end_, kTableFooter);
+            const auto footer = files_.read(path, end_, kTableFooter);
             Cursor signature(Bytes{footer}.last(8));
             require(signature.le<std::uint64_t>() == kTableMagic, "Invalid LevelDB table magic");
             Cursor handles(Bytes{footer}.first(40));
-            static_cast<void>(readHandle(handles)); // Optional filters in the metaindex are unnecessary for scanning.
+            static_cast<void>(readHandle(handles));
             const auto index = readHandle(handles);
-            BlockEntries entries(readBlock(files_, path_, index, end_, stats_));
+            BlockEntries entries(readBlock(files_, path, index, end_, stats));
             std::uint64_t lower{};
             while (entries.next()) {
-                // The separator is an inclusive upper bound in bytewise user-key order.
-                // Keep both blocks when a separator splits versions of the same chunk.
                 require(entries.key.size() >= 8, "Invalid LevelDB index separator");
-                const auto user = std::string_view(entries.key).substr(0, entries.key.size()-8);
-                std::uint64_t upper{}, nextLower{};
-                for (std::size_t i=0; i<8; ++i) {
-                    const auto byte = i < user.size() ? static_cast<unsigned char>(user[i]) : 0;
-                    nextLower = (nextLower << 8) | byte;
-                    upper = (upper << 8) | (i < user.size() ? byte : 255);
-                }
-                const auto first = std::lower_bound(prefixes.begin(),prefixes.end(),lower);
-                lower = nextLower;
-                if (!prefixes.empty() && (first == prefixes.end() || *first > upper)) continue;
-                Cursor dataHandle(entries.value);
-                blocks_.push_back(readHandle(dataHandle));
+                const auto user = bytes(std::string_view(entries.key).substr(0, entries.key.size() - 8));
+                const auto lanes = blockLanes(lower, keyPrefixUpper(user), prefixes, tileOrder);
+                // Keep both data blocks when a separator splits versions of one chunk.
+                lower = keyPrefixLower(user);
+                if (!lanes) continue;
+                Cursor handle(entries.value);
+                blocks_.push_back({readHandle(handle), lanes});
             }
-            ++stats_.sstables;
+            ++stats.sstables;
         });
     }
 
+    std::shared_ptr<const Buffer> next(std::size_t& position, unsigned lane, const BedrockLevelDb::Filter& filter,
+                                       std::stop_token stop) {
+        const auto bit = 1u << lane;
+        while (position < blocks_.size()) {
+            const auto index = position++;
+            auto& block = blocks_[index];
+            if (!(block.pending & bit)) continue;
+            block.pending &= ~bit;
+            if (const auto prior = shared_.find(index); prior != shared_.end()) {
+                auto data = prior->second;
+                if (!block.pending) shared_.erase(prior);
+                return data;
+            }
+            auto data = std::make_shared<const Buffer>(readBlock(files_, path, block.handle, end_, stats, true, stop));
+            if (block.pending) {
+                // Index bounds can overlap empty lanes. Detect those before retaining
+                // shared data so sparse tables do not buffer a long series of blocks.
+                BlockEntries entries(data);
+                unsigned present{};
+                while ((present & block.pending) != block.pending && entries.next()) {
+                    require(entries.key.size() >= 8, "Truncated LevelDB internal key");
+                    const auto key = bytes(std::string_view(entries.key).substr(0, entries.key.size() - 8));
+                    const auto laneBit = 1u << columnLane(keyPrefixLower(key));
+                    if (!(block.pending & laneBit) || (present & laneBit)) continue;
+                    if (const auto parsed = terrainKey(key); parsed && filter(*parsed)) present |= laneBit;
+                }
+                block.pending &= present;
+                if (block.pending) shared_.emplace(index, data);
+            }
+            return data;
+        }
+        return {};
+    }
+
+    const Path path;
+    LevelDbStats& stats;
+
+private:
+    struct Block {
+        BlockHandle handle;
+        unsigned pending;
+    };
+    InputFiles& files_;
+    std::uint64_t end_{};
+    std::vector<Block> blocks_;
+    std::unordered_map<std::size_t, std::shared_ptr<const Buffer>> shared_;
+};
+
+class TableCursor {
+public:
+    TableCursor(ScanTable& table, unsigned lane, bool tileOrder) : table_(table), lane_(lane), tileOrder_(tileOrder) {}
+
     bool advance(const BedrockLevelDb::Filter& filter, std::stop_token stop) try {
-        return readContext(path_, [&] {
+        return readContext(table_.path, [&] {
             for (;;) {
                 if (stop.stop_requested()) return false;
                 if (!entries_ || !entries_->next()) {
-                    if (nextBlock_ == blocks_.size()) {
-                        entries_.reset();
-                        return false;
-                    }
-                    const auto handle = blocks_[nextBlock_++];
-                    entries_.emplace(readBlock(files_, path_, handle, end_, stats_, true, stop));
+                    entries_.reset();
+                    auto data = table_.next(nextBlock_, lane_, filter, stop);
+                    if (!data) return false;
+                    entries_.emplace(std::move(data));
                     continue;
                 }
                 const std::string_view internal = entries_->key;
                 require(internal.size() >= 8, "Truncated LevelDB internal key");
                 key = internal.substr(0, internal.size() - 8);
+                if (tileOrder_ && columnLane(keyPrefixLower(bytes(key))) != lane_) continue;
                 const auto subChunk = terrainKey(bytes(key));
-                if (!subChunk) {
-                    continue;
-                }
+                if (!subChunk) continue;
                 Cursor suffix(bytes(internal.substr(key.size())));
                 const auto sequenceAndType = suffix.le<std::uint64_t>();
                 const auto valueType = static_cast<std::uint8_t>(sequenceAndType);
                 require(valueType <= 1, "Unsupported LevelDB internal value type");
-                ++stats_.records;
-                if (filter && !filter(*subChunk)) {
-                    ++stats_.filtered;
+                ++table_.stats.records;
+                if (!filter(*subChunk)) {
+                    ++table_.stats.filtered;
                     continue;
                 }
                 require(!hasPrevious_ || previous_.compare(key) <= 0, "LevelDB internal keys are not sorted");
@@ -672,11 +772,9 @@ public:
     Candidate candidate;
 
 private:
-    InputFiles& files_;
-    Path path_;
-    LevelDbStats& stats_;
-    std::uint64_t end_{};
-    std::vector<BlockHandle> blocks_;
+    ScanTable& table_;
+    unsigned lane_{};
+    bool tileOrder_{};
     std::size_t nextBlock_{};
     std::optional<BlockEntries> entries_;
     std::string previous_;
@@ -776,7 +874,8 @@ std::optional<SubChunkKey> parseSubChunkKey(std::span<const std::uint8_t> key) {
 BedrockLevelDb::BedrockLevelDb(std::filesystem::path dbDirectory) : directory_(std::move(dbDirectory)) {}
 
 LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter& selection, std::stop_token stop,
-    std::span<const std::uint64_t> prefixes, const Visitor& biomeVisitor) const {
+    std::span<const std::uint64_t> prefixes, const Visitor& biomeVisitor, ScanOrder order) const {
+    const bool tileOrder = order == ScanOrder::Tile;
     const Filter filter = [&](const SubChunkKey& key) {
         return (key.tag == 47 || biomeVisitor) && (!selection || selection(key));
     };
@@ -828,8 +927,17 @@ LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter&
         });
     }
 
-    const auto later = [](const TableCursor* a, const TableCursor* b) { return a->key.compare(b->key) > 0; };
+    const auto compare = [tileOrder](std::string_view a, std::string_view b) {
+        if (tileOrder) {
+            const auto aTile = keyPrefixLower(bytes(a)) & ~kColumnParity;
+            const auto bTile = keyPrefixLower(bytes(b)) & ~kColumnParity;
+            if (aTile != bTile) return aTile < bTile ? -1 : 1;
+        }
+        return a.compare(b);
+    };
+    const auto later = [&](const TableCursor* a, const TableCursor* b) { return compare(a->key, b->key) > 0; };
     std::priority_queue<TableCursor*, std::vector<TableCursor*>, decltype(later)> heap(later);
+    std::vector<std::unique_ptr<ScanTable>> inputs;
     std::vector<std::unique_ptr<TableCursor>> cursors;
     std::set<std::uint64_t> opened;
     for (const auto& [tableId, meta] : manifest.tables) {
@@ -841,25 +949,42 @@ LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter&
         if (found == tables.end()) {
             throw std::runtime_error("Missing live LevelDB table " + std::to_string(number));
         }
-        auto table = std::make_unique<TableCursor>(files, found->second, meta.size, stats, prefixes);
-        if (table->advance(filter, stop)) {
-            heap.push(table.get());
-            cursors.push_back(std::move(table));
+        auto table = std::make_unique<ScanTable>(files, found->second, meta.size, stats, prefixes, tileOrder);
+        for (unsigned lane = 0; lane < (tileOrder ? 4u : 1u); ++lane) {
+            auto cursor = std::make_unique<TableCursor>(*table, lane, tileOrder);
+            if (cursor->advance(filter, stop)) {
+                heap.push(cursor.get());
+                cursors.push_back(std::move(cursor));
+            }
         }
+        inputs.push_back(std::move(table));
     }
 
+    std::vector<const WalIndex::value_type*> orderedWal;
+    if (tileOrder) {
+        orderedWal.reserve(wal.size());
+        for (const auto& entry : wal) orderedWal.push_back(&entry);
+        std::ranges::sort(orderedWal, [&](auto* a, auto* b) { return compare(a->first, b->first) < 0; });
+    }
     auto log = wal.begin();
+    std::size_t logPosition{};
+    const auto nextLog = [&]() -> const WalIndex::value_type* {
+        if (tileOrder) return logPosition < orderedWal.size() ? orderedWal[logPosition] : nullptr;
+        return log == wal.end() ? nullptr : &*log;
+    };
     Buffer winnerBytes;
-    while (!heap.empty() || log != wal.end()) {
+    while (!heap.empty() || nextLog()) {
         if (stop.stop_requested()) return stats;
-        const bool hasLog = log != wal.end() && (heap.empty() || log->first.compare(heap.top()->key) <= 0);
-        const std::string key(hasLog ? std::string_view{log->first} : heap.top()->key);
+        const auto* logEntry = nextLog();
+        const bool hasLog = logEntry && (heap.empty() || compare(logEntry->first, heap.top()->key) <= 0);
+        const std::string key(hasLog ? std::string_view{logEntry->first} : heap.top()->key);
         std::optional<Candidate> winner;
         winnerBytes.clear();
-        const auto* walWinner = hasLog ? &log->second : nullptr;
+        const auto* walWinner = hasLog ? &logEntry->second : nullptr;
         if (walWinner) {
             winner = walWinner->candidate;
-            ++log;
+            if (tileOrder) ++logPosition;
+            else ++log;
         }
         while (!heap.empty() && heap.top()->key == key) {
             auto* table = heap.top();
@@ -884,7 +1009,7 @@ LevelDbStats BedrockLevelDb::forEachSubChunk(const Visitor& visit, const Filter&
             winnerBytes = readContext(*walWinner->source->path, [&] { return walWinner->load(files); });
         }
         const auto& consume = winner->parsed.tag == 47 ? visit : biomeVisitor;
-        if (!consume(RawSubChunkRecord{winner->parsed, winner->sequence, winnerBytes})) {
+        if (!consume(RawSubChunkRecord{winner->parsed, winner->sequence, winnerBytes, stats.incompleteWalTails == 0})) {
             return stats;
         }
     }

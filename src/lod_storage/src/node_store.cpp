@@ -36,20 +36,24 @@ Txn begin(MDB_env* env, unsigned flags) {
     return {txn, mdb_txn_abort};
 }
 using Buffer = std::vector<std::uint8_t>;
-Buffer keyBytes(NodeKey key) {
-    Buffer out;
-    out.reserve(25);
-    appendLe(out, key.worldHash);
-    appendLe(out, key.dimension);
-    appendLe(out, key.lod);
-    appendLe(out, key.x);
-    appendLe(out, key.y);
-    appendLe(out, key.z);
+std::array<std::uint8_t, 25> keyBytes(NodeKey key) {
+    static_assert(std::endian::native == std::endian::little);
+    std::array<std::uint8_t, 25> out;
+    std::memcpy(out.data(), &key.worldHash, 8);
+    std::memcpy(out.data() + 8, &key.dimension, 4);
+    out[12] = key.lod;
+    std::memcpy(out.data() + 13, &key.x, 4);
+    std::memcpy(out.data() + 17, &key.y, 4);
+    std::memcpy(out.data() + 21, &key.z, 4);
     return out;
 }
-MDB_val val(const Buffer& buf) {
+MDB_val val(std::span<const std::uint8_t> buf) {
     return {buf.size(), const_cast<std::uint8_t*>(buf.data())};
 }
+// The generated DB reserves LOD 0 for generation receipts and previously used LOD 1
+// for live session stamps. LOD 2 indexes the horizontal LOD0 survey tiles.
+constexpr std::uint8_t kSurveyMarkerLod = 2;
+
 constexpr std::size_t maxRecord = 32u << 20;
 void putPalette(Buffer& out, const std::vector<std::string>& names) {
     appendLe(out, static_cast<std::uint16_t>(names.size()));
@@ -123,6 +127,14 @@ std::uint64_t fnv1a64(const std::uint8_t* data, std::size_t size) noexcept {
         hash *= 1099511628211ULL;
     }
     return hash;
+}
+
+std::optional<std::uint64_t> headerStamp(Bytes record) {
+    if (record.size() < kHbn2HeaderBytes) return {};
+    Cursor header(record.first(kHbn2HeaderBytes));
+    const auto magic = header.le<std::uint32_t>();
+    if (magic != kHbn3HeaderMagic && magic != kHbn2HeaderMagic) return {};
+    return header.le<std::uint64_t>();
 }
 
 Buffer encode(const VoxelNode& n) {
@@ -394,7 +406,7 @@ struct NodeStore::Impl {
     } temp;
     std::unique_ptr<MDB_env, decltype(&mdb_env_close)> env{nullptr, mdb_env_close};
     MDB_dbi nodes{}, columns{};
-    std::uint64_t sessionStart{};
+    std::unordered_map<NodeKey, std::uint64_t, NodeKeyHash> liveSectionSeq; // guarded by writer
     std::atomic_uint64_t pointReads{}, compressedReadBytes{}, batchReads{}, batchLookups{};
     std::shared_ptr<std::atomic_uint64_t> batchDecodes = std::make_shared<std::atomic_uint64_t>(0);
     detail::LmdbMappingLock mapping;
@@ -465,13 +477,11 @@ struct NodeStore::Impl {
         check(mdb_dbi_open(t.get(), "nodes", MDB_CREATE, &nodes));
         check(mdb_dbi_open(t.get(), "generated", MDB_CREATE, &columns));
         check(mdb_txn_commit(t.release()));
-        auto snapshot = begin(handle, MDB_RDONLY);
         detail::SyncPolicy policy{};
         policy.idleDelay = std::chrono::milliseconds(5000);
         policy.maxDirtyAge = std::chrono::milliseconds(45000);
         policy.maxDirtyBytes = 32u << 20;
         sync.emplace(handle, mapping, policy);
-        sessionStart = mdb_txn_id(snapshot.get());
     }
 };
 NodeStore::NodeStore(const std::filesystem::path& file) : impl_(std::make_unique<Impl>(file)) {
@@ -492,8 +502,8 @@ std::optional<NodeKey> NodeStore::firstLeaf(int dimension,std::optional<std::uin
         Cursor c({static_cast<const std::uint8_t*>(key.mv_data),key.mv_size});
         world=c.le<std::uint64_t>();
     }
-    auto prefix=keyBytes({*world,dimension,0,0,0,0});
-    prefix.resize(13); // world + dimension + LOD, one indexed seek.
+    const auto encoded = keyBytes({*world, dimension, 0, 0, 0, 0});
+    const auto prefix = Bytes{encoded}.first<13>(); // world, dimension and LOD
     key=val(prefix);
     const int rc=mdb_cursor_get(raw,&key,&value,MDB_SET_RANGE);
     if (rc==MDB_NOTFOUND) return {};
@@ -594,17 +604,11 @@ NodeStore::ReadBatch NodeStore::readBatch(std::span<const NodeKey> keys) const {
         if (!value)
             continue;
         bytes += value->mv_size;
-        if (value->mv_size >= kHbn2HeaderBytes) {
-            std::uint32_t hdrMagic{};
-            std::memcpy(&hdrMagic, value->mv_data, sizeof(hdrMagic));
-            if (hdrMagic == kHbn3HeaderMagic || hdrMagic == kHbn2HeaderMagic) {
-                std::uint64_t hdrHash{};
-                std::memcpy(&hdrHash, static_cast<const std::uint8_t*>(value->mv_data) + 4, sizeof(hdrHash));
-                entry.stamp = hdrHash;
-                if (auto cached = impl_->decoded->find(key, hdrHash)) {
-                    entry.node = std::move(cached);
-                    continue; // Zero-copy warm hit: skip vector alloc + memcpy of compressed bytes!
-                }
+        if (const auto stamp = headerStamp({static_cast<const std::uint8_t*>(value->mv_data), value->mv_size})) {
+            entry.stamp = stamp;
+            if (auto cached = impl_->decoded->find(key, *stamp)) {
+                entry.node = std::move(cached);
+                continue;
             }
         }
         entry.compressed.emplace(value->mv_size);
@@ -616,6 +620,23 @@ NodeStore::ReadBatch NodeStore::readBatch(std::span<const NodeKey> keys) const {
     impl_->compressedReadBytes.fetch_add(bytes, std::memory_order_relaxed);
     return batch;
 }
+std::vector<std::optional<std::uint64_t>> NodeStore::readStamps(std::span<const NodeKey> keys) const {
+    std::vector<std::optional<std::uint64_t>> stamps(keys.size());
+    if (keys.empty()) return stamps;
+    auto lock = impl_->mapping.sharedLock();
+    auto txn = begin(impl_->env.get(), MDB_RDONLY);
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        if (const auto value = lookup(txn.get(), impl_->nodes, keys[i])) {
+            const Bytes record{static_cast<const std::uint8_t*>(value->mv_data), value->mv_size};
+            if (const auto header = headerStamp(record)) stamps[i] = header;
+            else stamps[i] = fnv1a64(record.data(), record.size());
+        }
+    }
+    impl_->batchReads.fetch_add(1, std::memory_order_relaxed);
+    impl_->batchLookups.fetch_add(keys.size(), std::memory_order_relaxed);
+    return stamps;
+}
+
 std::optional<std::uint64_t> NodeStore::ReadBatch::stamp(NodeKey key) const {
     const auto it = entries_.find(key);
     if (it == entries_.end() || (!it->second.compressed && !it->second.node))
@@ -623,17 +644,7 @@ std::optional<std::uint64_t> NodeStore::ReadBatch::stamp(NodeKey key) const {
     const auto& entry = it->second;
     if (!entry.stamp) {
         const auto& bytes = *entry.compressed;
-        if (bytes.size() >= kHbn2HeaderBytes) {
-            std::uint32_t hdrMagic{};
-            std::memcpy(&hdrMagic, bytes.data(), sizeof(hdrMagic));
-            if (hdrMagic == kHbn3HeaderMagic || hdrMagic == kHbn2HeaderMagic) {
-                std::uint64_t hdrHash{};
-                std::memcpy(&hdrHash, bytes.data() + 4, sizeof(hdrHash));
-                entry.stamp = hdrHash;
-                return entry.stamp;
-            }
-        }
-        // Legacy HBN1:版本号在压缩帧内，直接哈希整帧无需解压。
+        // HBN1 has no stamp in front of its compressed frame.
         entry.stamp = fnv1a64(bytes.data(), bytes.size());
     }
     return entry.stamp;
@@ -771,6 +782,9 @@ void NodeStore::clearDimension(std::uint64_t world, int dim) {
     });
     impl_->decoded->forgetDimension(world,dim);
     impl_->deferredCoarse.erase({world, dim});
+    std::erase_if(impl_->liveSectionSeq, [=](const auto& entry) {
+        return entry.first.worldHash == world && entry.first.dimension == dim;
+    });
     {
         std::unique_lock cacheLock(impl_->generatedMutex);
         impl_->generatedEpoch.fetch_add(1, std::memory_order_acq_rel);
@@ -780,10 +794,36 @@ void NodeStore::clearDimension(std::uint64_t world, int dim) {
     }
     impl_->summaries[{world, dim}] = {};
 }
-bool NodeStore::hasDeferredCoarse(std::uint64_t world, int dim) const {
+std::size_t NodeStore::deferredCoarseCount(std::uint64_t world, int dim) const {
     std::lock_guard writer(impl_->writer);
     const auto it = impl_->deferredCoarse.find({world, dim});
-    return it != impl_->deferredCoarse.end() && !it->second.empty();
+    return it == impl_->deferredCoarse.end() ? 0 : it->second.size();
+}
+
+std::vector<lod::TileKey> NodeStore::surveyedTiles(std::uint64_t world, int dim) const {
+    auto lock = impl_->mapping.sharedLock();
+    auto txn = begin(impl_->env.get(), MDB_RDONLY);
+    std::vector<lod::TileKey> surveyed;
+    detail::visitDimension(txn.get(), impl_->columns, world, dim, kSurveyMarkerLod, [&](NodeKey key) {
+        if (key.lod == kSurveyMarkerLod && key.y == 0) surveyed.push_back({world, dim, 0, key.x, key.z});
+        return false;
+    }, check);
+    return surveyed;
+}
+
+void NodeStore::forgetSurveyedTiles(std::uint64_t world, int dim, std::span<const lod::TileKey> tiles) {
+    if (tiles.empty()) return;
+    std::lock_guard writer(impl_->writer);
+    impl_->write([&](MDB_txn* txn) {
+        for (const auto& tile : tiles) {
+            if (tile.worldHash != world || tile.dimension != dim || tile.lod != 0) continue;
+            const auto encoded = keyBytes({world, dim, kSurveyMarkerLod, tile.tileX, 0, tile.tileZ});
+            auto key = val(encoded);
+            const int rc = mdb_del(txn, impl_->columns, &key, nullptr);
+            if (rc != MDB_NOTFOUND) check(rc);
+        }
+        return 0;
+    });
 }
 
 std::vector<NodeKey> NodeStore::flushDeferredCoarse(std::uint64_t world, int dim, BoundaryMasks* boundaries) {
@@ -804,7 +844,7 @@ std::vector<NodeKey> NodeStore::flushDeferredCoarse(std::uint64_t world, int dim
         for (const auto& [pKey, mask] : initialParents) {
             if (pKey.lod >= 1U && pKey.lod <= kMaxNodeLod) parentsByLod[pKey.lod][pKey] |= mask;
         }
-        std::unordered_map<NodeKey, VoxelNode, NodeKeyHash> built;
+        std::unordered_map<NodeKey, VoxelNode, NodeKeyHash> prevBuilt, currBuilt;
         std::vector<NodeKey> changed;
         for (std::uint8_t lod = 1U; lod <= kMaxNodeLod; ++lod) {
             for (const auto& [key, dirty] : parentsByLod[lod]) {
@@ -821,7 +861,7 @@ std::vector<NodeKey> NodeStore::flushDeferredCoarse(std::uint64_t world, int dim
                                         key.x * 2 + (i & 1),
                                         key.y * 2 + ((i >> 1) & 1),
                                         key.z * 2 + (i >> 2)};
-                    if (auto it = built.find(child); it != built.end()) {
+                    if (auto it = prevBuilt.find(child); it != prevBuilt.end()) {
                         children[i] = &it->second;
                         continue;
                     }
@@ -834,13 +874,15 @@ std::vector<NodeKey> NodeStore::flushDeferredCoarse(std::uint64_t world, int dim
                 if (!prior) ++added.nodes;
                 put(txn, impl_->nodes, key, encode(parent));
                 if (boundaries) masks.emplace(key, changedBoundary(prior ? &*prior : nullptr, parent));
-                built.emplace(key, std::move(parent));
+                currBuilt.emplace(key, std::move(parent));
                 changed.push_back(key);
                 if (key.lod < kMaxNodeLod) {
                     const auto nextParent = parentKey(key);
                     parentsByLod[nextParent.lod][nextParent] |= 1u << octant(key.x, key.y, key.z);
                 }
             }
+            prevBuilt.clear();
+            prevBuilt.swap(currBuilt);
         }
         return changed;
     });
@@ -857,11 +899,14 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
                                        std::span<const lod::SubChunkSnapshot* const> sections,
                                        std::span<const std::array<int, 2>> generatedColumns,
                                        std::span<const std::uint64_t> sourceRevisions, bool fromDisk,
-                                       BoundaryMasks* boundaries, bool deferCoarse) {
+                                       BoundaryMasks* boundaries, bool deferCoarse,
+                                       std::span<const lod::TileKey> surveyed,
+                                       std::vector<lod::TileKey>* committedSurveyed) {
     BoundaryMasks masks;
     if (!sourceRevisions.empty() && sourceRevisions.size() != sections.size())
         throw std::invalid_argument("Expected one source revision per section");
-    if (sections.empty() && generatedColumns.empty()) {
+    if (sections.empty() && generatedColumns.empty() && surveyed.empty()) {
+        if (committedSurveyed) committedSurveyed->clear();
         if (!deferCoarse) return flushDeferredCoarse(world, dim, boundaries);
         return {};
     }
@@ -869,6 +914,10 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
     DimensionSummary added;
     std::vector<std::array<int, 2>> writtenColumns;
     std::unordered_map<NodeKey, unsigned, NodeKeyHash> deferredThisBatch;
+    std::unordered_map<NodeKey, std::uint64_t, NodeKeyHash> liveThisBatch;
+    std::vector<lod::TileKey> writtenSurveyed;
+    if (!fromDisk && !sections.empty())
+        impl_->liveSectionSeq.reserve(impl_->liveSectionSeq.size() + sections.size());
     auto result = impl_->write([&](MDB_txn* txn) {
         const auto revision = mdb_txn_id(txn);
         struct LeafInput {
@@ -878,6 +927,7 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
         };
         std::unordered_map<NodeKey, LeafInput, NodeKeyHash> leaves;
         std::set<std::array<int, 2>> corruptColumns;
+        liveThisBatch.clear();
         for (std::size_t i = 0; i < sections.size(); ++i) {
             const auto* s = sections[i];
             if (!s || s->isPlaceholder)
@@ -891,34 +941,23 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
                 continue;
             }
             const NodeKey stamp{world, dim, 1, s->chunkX, s->sectionY, s->chunkZ};
-            const auto bytes = keyBytes(stamp);
-            auto k = val(bytes);
-            MDB_val stampValue{};
-            const int rc = mdb_get(txn, impl_->columns, &k, &stampValue);
             const auto seq = sourceRevisions.empty() ? revision : sourceRevisions[i];
-            if (rc == MDB_SUCCESS) {
-                Cursor prior({static_cast<const std::uint8_t*>(stampValue.mv_data), stampValue.mv_size});
-                if (prior.le<std::uint64_t>() > impl_->sessionStart &&
-                    (fromDisk || prior.le<std::uint64_t>() > seq)) {
-                    if (fromDisk)
-                        input.fill.push_back(s);
-                    continue;
-                }
-            } else if (rc != MDB_NOTFOUND)
-                check(rc);
-            if (!fromDisk) {
-                Buffer mark;
-                appendLe(mark, static_cast<std::uint64_t>(revision));
-                appendLe(mark, seq);
-                put(txn, impl_->columns, stamp, mark);
+            const auto staged = liveThisBatch.find(stamp);
+            const auto live = impl_->liveSectionSeq.find(stamp);
+            const auto* prior = staged != liveThisBatch.end() ? &staged->second :
+                                live != impl_->liveSectionSeq.end() ? &live->second : nullptr;
+            if (prior && (fromDisk || *prior > seq)) {
+                if (fromDisk) input.fill.push_back(s);
+                continue;
             }
+            if (!fromDisk) liveThisBatch.insert_or_assign(stamp, seq);
             input.updates.push_back(s);
         }
         added = {};
         masks.clear();
         deferredThisBatch.clear();
         std::array<std::unordered_map<NodeKey, unsigned, NodeKeyHash>, kMaxNodeLod + 1> parentsByLod;
-        std::unordered_map<NodeKey, VoxelNode, NodeKeyHash> built;
+        std::unordered_map<NodeKey, VoxelNode, NodeKeyHash> prevBuilt, currBuilt;
         std::unordered_set<NodeKey, NodeKeyHash> checkedAncestors;
         std::vector<NodeKey> changed;
         for (const auto& [key, batch] : leaves) {
@@ -944,11 +983,12 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
             if (!old) { ++added.nodes; ++added.leaves; }
             put(txn, impl_->nodes, key, encode(node));
             if (boundaries) masks.emplace(key,changedBoundary(old ? &*old : nullptr,node));
-            built.emplace(key,std::move(node));
+            prevBuilt.emplace(key,std::move(node));
             changed.push_back(key);
             const auto pKey = parentKey(key);
             parentsByLod[pKey.lod][pKey] |= 1u << octant(key.x, key.y, key.z);
         }
+        leaves.clear();
         if (!deferCoarse) {
             if (const auto defIt = impl_->deferredCoarse.find({world, dim}); defIt != impl_->deferredCoarse.end()) {
                 for (const auto& [pKey, mask] : defIt->second) {
@@ -972,7 +1012,7 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
                                         key.x * 2 + (i & 1),
                                         key.y * 2 + ((i >> 1) & 1),
                                         key.z * 2 + (i >> 2)};
-                    if (auto it = built.find(child); it != built.end()) {
+                    if (auto it = prevBuilt.find(child); it != prevBuilt.end()) {
                         children[i] = &it->second;
                         continue;
                     }
@@ -986,13 +1026,15 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
                 if (!prior) ++added.nodes;
                 put(txn, impl_->nodes, key, encode(parent));
                 if (boundaries) masks.emplace(key,changedBoundary(prior ? &*prior : nullptr,parent));
-                built.emplace(key,std::move(parent));
+                currBuilt.emplace(key,std::move(parent));
                 changed.push_back(key);
                 if (key.lod < kMaxNodeLod) {
                     const auto nextParent = parentKey(key);
                     parentsByLod[nextParent.lod][nextParent] |= 1u << octant(key.x, key.y, key.z);
                 }
             }
+            prevBuilt.clear();
+            prevBuilt.swap(currBuilt);
         }
         if (deferCoarse) {
             for (std::uint8_t lod = 2U; lod <= kMaxNodeLod; ++lod) {
@@ -1007,8 +1049,22 @@ std::vector<NodeKey> NodeStore::ingest(std::uint64_t world, int dim,
                 put(txn, impl_->columns, {world, dim, 0, column[0], 0, column[1]}, {1});
                 writtenColumns.push_back(column);
             }
+        writtenSurveyed.clear();
+        for (const auto& tile : surveyed) {
+            if (tile.worldHash != world || tile.dimension != dim || tile.lod != 0) continue;
+            bool corrupt = false;
+            for (int oct = 0; oct < 4; ++oct)
+                corrupt |= corruptColumns.contains({tile.tileX * 2 + (oct & 1), tile.tileZ * 2 + (oct >> 1)});
+            if (!corrupt) {
+                put(txn, impl_->columns, {world, dim, kSurveyMarkerLod, tile.tileX, 0, tile.tileZ}, {1});
+                writtenSurveyed.push_back(tile);
+            }
+        }
         return changed;
     });
+    impl_->liveSectionSeq.merge(liveThisBatch);
+    for (const auto& [key, seq] : liveThisBatch) impl_->liveSectionSeq.find(key)->second = seq;
+    if (committedSurveyed) committedSurveyed->swap(writtenSurveyed);
     if (deferCoarse) {
         if (!deferredThisBatch.empty()) {
             auto& bucket = impl_->deferredCoarse[{world, dim}];

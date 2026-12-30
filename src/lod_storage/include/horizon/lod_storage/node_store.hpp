@@ -1,6 +1,7 @@
 #pragma once
 
 #include "horizon/lod_core/voxel_node.hpp"
+#include "horizon/lod_core/types.hpp"
 #include "horizon/lod_storage/cache_library.hpp"
 #include <atomic>
 #include <filesystem>
@@ -46,6 +47,8 @@ class NodeStore {
         std::shared_ptr<std::atomic_uint64_t> decodes_;
     };
     [[nodiscard]] ReadBatch readBatch(std::span<const NodeKey> keys) const;
+    // Same order as keys, with nullopt for a missing key. Reads only content stamps.
+    [[nodiscard]] std::vector<std::optional<std::uint64_t>> readStamps(std::span<const NodeKey> keys) const;
     [[nodiscard]] std::optional<NodeKey> firstLeaf(int dimension, std::optional<std::uint64_t> world = {}) const;
     [[nodiscard]] bool contains(NodeKey key) const;
     [[nodiscard]] std::vector<NodeKey> existingKeys(std::span<const NodeKey> keys) const;
@@ -70,12 +73,17 @@ class NodeStore {
     // Only sections with data participate. Returned keys can invalidate resident meshes.
     using BoundaryMasks = std::map<NodeKey,std::uint16_t>; // W/E/D/U/N/S, then four horizontal corners.
     void flush();
-    [[nodiscard]] bool hasDeferredCoarse(std::uint64_t world, int dim) const;
+    [[nodiscard]] std::size_t deferredCoarseCount(std::uint64_t world, int dim) const;
+    [[nodiscard]] bool hasDeferredCoarse(std::uint64_t world, int dim) const { return deferredCoarseCount(world, dim) != 0; }
+    [[nodiscard]] std::vector<lod::TileKey> surveyedTiles(std::uint64_t world, int dim) const;
+    void forgetSurveyedTiles(std::uint64_t world, int dim, std::span<const lod::TileKey> tiles);
     std::vector<NodeKey> flushDeferredCoarse(std::uint64_t world, int dim, BoundaryMasks* boundaries = nullptr);
     std::vector<NodeKey> ingest(std::uint64_t world, int dim, std::span<const lod::SubChunkSnapshot* const> sections,
                                 std::span<const std::array<int, 2>> generatedColumns = {},
                                 std::span<const std::uint64_t> sourceRevisions = {}, bool fromDisk = false,
-                                BoundaryMasks* boundaries = nullptr, bool deferCoarse = false);
+                                BoundaryMasks* boundaries = nullptr, bool deferCoarse = false,
+                                std::span<const lod::TileKey> surveyed = {},
+                                std::vector<lod::TileKey>* committedSurveyed = nullptr);
 
   private:
     struct Impl;

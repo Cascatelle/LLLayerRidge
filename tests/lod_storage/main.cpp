@@ -559,8 +559,19 @@ void testVoxelReadBatch(const fs::path& file) {
         NodeStore store(file);
         const std::array<const SubChunkSnapshot*, 2> pair{&center, &east};
         store.ingest(31, 0, pair);
+        const auto beforeProbe = store.readStats();
+        const auto stamps = store.readStamps(keys);
         const auto before = store.readStats();
+        check(stamps.size() == keys.size() && stamps[0] && stamps[1] && stamps[2] == stamps[1] &&
+                  !stamps[3] && !stamps[4] && stamps[5] == stamps[0] && store.readStamps({}).empty() &&
+                  before.batchReads == beforeProbe.batchReads + 1 &&
+                  before.batchLookups == beforeProbe.batchLookups + keys.size() &&
+                  before.compressedBytes == beforeProbe.compressedBytes && before.batchDecodes == beforeProbe.batchDecodes &&
+                  store.readStats().batchReads == before.batchReads,
+              "Stamp-only lookup must preserve key order and count reads without copying or decoding frames");
         auto snapshot = store.readBatch(keys);
+        for (std::size_t i = 0; i < keys.size(); ++i)
+            check(stamps[i] == snapshot.stamp(keys[i]), "Stamp-only hash differs from ReadBatch");
         const auto centerStamp = snapshot.stamp(centerKey);
         const auto eastStamp = snapshot.stamp(eastKey);
         const auto reads = store.readStats();
@@ -621,6 +632,92 @@ void testVoxelReadBatch(const fs::path& file) {
               dirt.stamp(centerKey) != stone.stamp(centerKey),
           "A rebuilt database with reused transaction IDs cannot reuse stale mesh dependencies");
     std::cout << "PASS v2 batched center/halo snapshot, overlapping dependencies and lazy decode\n";
+}
+
+void testLegacyStamps(const fs::path& file) {
+    using namespace horizon::lod::v2;
+    { NodeStore create(file); }
+    MDB_env* envRaw{};
+    const auto ok = [](int rc) { check(rc == MDB_SUCCESS, mdb_strerror(rc)); };
+    ok(mdb_env_create(&envRaw));
+    {
+        const std::unique_ptr<MDB_env, decltype(&mdb_env_close)> env(envRaw, mdb_env_close);
+        ok(mdb_env_set_maxdbs(envRaw, 2));
+        const auto name = file.u8string();
+        ok(mdb_env_open(envRaw, reinterpret_cast<const char*>(name.c_str()), MDB_NOSUBDIR, 0664));
+        MDB_txn* txn{};
+        ok(mdb_txn_begin(envRaw, nullptr, 0, &txn));
+        MDB_dbi nodes{};
+        ok(mdb_dbi_open(txn, "nodes", 0, &nodes));
+        const Bytes frame{0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x04, 0x21, 0x00, 0x00, 'H', 'B', 'N', '1'};
+        std::uint64_t hash = 14695981039346656037ULL;
+        for (const auto byte : frame) hash = (hash ^ byte) * 1099511628211ULL;
+        Bytes header{'H', 'B', 'N', '2'};
+        little(header, hash);
+        append(header, frame);
+        std::array<std::uint8_t, 25> encoded{};
+        for (const auto& bytes : {frame, header}) {
+            MDB_val key{encoded.size(), encoded.data()}, value{bytes.size(), const_cast<std::uint8_t*>(bytes.data())};
+            ok(mdb_put(txn, nodes, &key, &value, 0));
+            ++encoded[13];
+        }
+        ok(mdb_txn_commit(txn));
+    }
+    const NodeStore store(file);
+    const std::array keys{NodeKey{}, NodeKey{0, 0, 0, 1, 0, 0}, NodeKey{0, 0, 0, 2, 0, 0}};
+    const auto stamps = store.readStamps(keys);
+    const auto beforeFullRead = store.readStats();
+    auto batch = store.readBatch(keys);
+    check(stamps[0] == batch.stamp(keys[0]) && stamps[1] == batch.stamp(keys[1]) &&
+              stamps[0] && stamps[0] == stamps[1] && !stamps[2] &&
+              beforeFullRead.compressedBytes == 0 && store.readStats().batchDecodes == 0,
+          "HBN1 fallback and HBN2 header stamping must agree without decoding");
+    std::cout << "PASS HBN1 and HBN2 stamp-only reads without frame copy or decode\n";
+}
+
+void testLiveSequenceRollback(const fs::path& file) {
+    using namespace horizon::lod::v2;
+    SubChunkSnapshot section;
+    section.materialPalette.emplace_back("minecraft:stone");
+    section.mainLayer.fill(1);
+    const auto leaf = leafKey(17, 0, section);
+    const auto label = [&](const NodeStore& store) {
+        const auto node = store.get(leaf);
+        check(node.has_value(), "Live sequence fixture lost its leaf");
+        return node->materialPalette.at(node->at(0, 0, 0).materialId);
+    };
+    const auto refs = std::array<const SubChunkSnapshot*, 1>{&section};
+    const TileKey surveyed{17, 0, 0, 0, 0};
+    {
+        NodeStore store(file);
+        store.ingest(17, 0, refs, {}, std::array<std::uint64_t, 1>{10});
+        section.mainLayer[0] = 1000;
+        std::vector<TileKey> committed;
+        rejected<std::out_of_range>([&] {
+            store.ingest(17, 0, refs, {}, std::array<std::uint64_t, 1>{999}, false, nullptr, true,
+                         std::array{surveyed}, &committed);
+        }, "Invalid transaction unexpectedly committed");
+        check(label(store) == "minecraft:stone" && committed.empty() && store.surveyedTiles(17, 0).empty() &&
+                  store.deferredCoarseCount(17, 0) == 0,
+              "Failure leaked data or bookkeeping");
+        section.mainLayer[0] = 1;
+        section.materialPalette[1] = "minecraft:dirt";
+        store.ingest(17, 0, refs, {}, std::array<std::uint64_t, 1>{11}, false, nullptr, false, std::array{surveyed});
+        check(label(store) == "minecraft:dirt", "Failed revision poisoned the live section sequence");
+        section.materialPalette[1] = "minecraft:sand";
+        store.ingest(17, 0, refs, {}, {}, true);
+        check(label(store) == "minecraft:dirt", "Saved import overwrote committed live data");
+    }
+    NodeStore reopened(file);
+    check(reopened.surveyedTiles(17, 0) == std::vector{surveyed}, "Healthy marker was not persisted");
+    reopened.ingest(17, 0, refs, {}, std::array<std::uint64_t, 1>{1});
+    check(label(reopened) == "minecraft:sand", "Live revision escaped its session");
+    reopened.clearDimension(17, 0);
+    check(reopened.surveyedTiles(17, 0).empty(), "ClearDimension left a survey marker");
+    section.materialPalette[1] = "minecraft:glass";
+    reopened.ingest(17, 0, refs, {}, std::array<std::uint64_t, 1>{0});
+    check(label(reopened) == "minecraft:glass", "ClearDimension left a live revision");
+    std::cout << "PASS failed live revision rollback, saved priority, reopen and clear isolation\n";
 }
 
 void testOctants() {
@@ -875,6 +972,8 @@ int main(int argc,char** argv) {
         testOctants();
         testJointGeometry(scratch.path/"v2"/"joint.mdb");
         testRebuildRollback(scratch.path / "v2" / "rollback.mdb");
+        testLegacyStamps(scratch.path / "v2" / "legacy-stamps.mdb");
+        testLiveSequenceRollback(scratch.path / "v2" / "live-rollback.mdb");
         testDimensionMaintenance(scratch.path / "v2" / "maintenance.mdb");
         testVoxelLibrary(scratch.path/"v2-library");
         if (argc==5) {

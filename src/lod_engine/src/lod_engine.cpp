@@ -35,6 +35,9 @@ constexpr std::size_t kQueueCapacity = 8192;
 constexpr std::size_t kChunkCapacity = 2048;
 constexpr std::size_t kSectionCapacity = 4096;
 constexpr auto kDebounce = 100ms;
+constexpr auto kCoarseIdle = 500ms;
+constexpr auto kCoarseMaxAge = 2s;
+constexpr std::size_t kCoarseParentsLimit = 64;
 
 using PackFiles = std::map<fs::path, std::pair<fs::file_time_type,std::uintmax_t>>;
 
@@ -335,7 +338,11 @@ struct Session {
             nodes=lod_storage::NodeStore::openShared(config.dbPath);
             if (config.cacheIdentity) config.worldHash=nodes->identify(*config.cacheIdentity,config.worldHash);
             stream.emplace(nodes,config);
-            if (importEligible && config.enableSavedDemandImport) stream->enableSavedSourceDemand();
+            if (importEligible) {
+                const auto persisted = nodes->surveyedTiles(config.worldHash, config.dimension);
+                surveyedTiles.insert(persisted.begin(), persisted.end());
+                if (config.enableSavedDemandImport) stream->enableSavedSourceDemand();
+            }
             sampleNodeCount();
             if (config.log) config.log(std::format("v2 LMDB opened: nodes={} radiusChunks={} world={} dimension={}",
                 nodeCount,config.lodRadiusChunks,config.worldHash,config.dimension));
@@ -584,6 +591,32 @@ struct Session {
         return lod::ingestTile(key, snapshots, config.worldEpoch, revision, colors, config.sectionRange, previous);
     }
 
+    void updateCoarseDeadline(bool deferred) {
+        if (!deferred) {
+            deferredCoarseIdleDue = deferredCoarseMaxDue = {};
+        } else if (nodes->deferredCoarseCount(config.worldHash, config.dimension) != 0) {
+            const auto now = Clock::now();
+            deferredCoarseIdleDue = now + kCoarseIdle;
+            if (deferredCoarseMaxDue == Clock::time_point{}) deferredCoarseMaxDue = now + kCoarseMaxAge;
+        }
+    }
+
+    void flushCoarse(bool force = false) {
+        if (!nodes) return;
+        const auto count = nodes->deferredCoarseCount(config.worldHash, config.dimension);
+        if (count == 0) {
+            updateCoarseDeadline(false);
+            return;
+        }
+        const auto now = Clock::now();
+        if (!force && count < kCoarseParentsLimit && now < deferredCoarseIdleDue && now < deferredCoarseMaxDue)
+            return;
+        lod_storage::NodeStore::BoundaryMasks boundaries;
+        const auto changed = nodes->flushDeferredCoarse(config.worldHash, config.dimension, &boundaries);
+        updateCoarseDeadline(false);
+        if (!changed.empty()) stream->changed(changed, nullptr, {}, boundaries);
+    }
+
     bool generateNodes(bool force) {
         std::vector<const lod::SubChunkSnapshot*> snapshots;
         std::vector<std::uint64_t> revisions;
@@ -615,18 +648,13 @@ struct Session {
         };
         // 提交回执释放预生成的在途名额，不能排在普通编辑之后。
         const bool more = collect(true) || collect(false);
-        if (processed.empty()) {
-            if (nodes->hasDeferredCoarse(config.worldHash, config.dimension)) {
-                lod_storage::NodeStore::BoundaryMasks boundaries;
-                const auto changed = nodes->flushDeferredCoarse(config.worldHash, config.dimension, &boundaries);
-                if (!changed.empty()) stream->changed(changed, nullptr, {}, boundaries);
-            }
-            return false;
-        }
-        const bool deferCoarse = more && !force && stream->active() > 0;
+        if (processed.empty()) return false;
+        // The first publish needs the complete leaf-to-root pyramid.
+        const bool deferCoarse = !force && stream->active() > 0;
         lod_storage::NodeStore::BoundaryMasks boundaries;
         const auto changed = nodes->ingest(config.worldHash, config.dimension, snapshots, generated, revisions,
                                            false, &boundaries, deferCoarse);
+        updateCoarseDeadline(deferCoarse);
         stream->changed(changed, !generated.empty() && camera ? &*camera : nullptr, requestedColumns,boundaries);
         for (auto key : processed) {
             if (auto pending=pendingCommits.extract(key); pending)
@@ -707,7 +735,26 @@ struct Session {
 
     void refreshNearby() {
         resetSurvey();
-        if (nodes) { stream->reset(); return; }
+        if (nodes) {
+            // Any queued results predate this refresh. Keep their data, but let the
+            // fresh survey replace coverage for forced tiles.
+            std::vector<lod::TileKey> invalidated;
+            if (camera && importEligible) {
+                const int cx = static_cast<int>(std::floor(camera->x / 32.0));
+                const int cz = static_cast<int>(std::floor(camera->z / 32.0));
+                for (int z = cz - 8; z <= cz + 8; ++z)
+                    for (int x = cx - 8; x <= cx + 8; ++x) {
+                        const lod::TileKey key{config.worldHash, config.dimension, 0, x, z};
+                        forceRead.insert(key);
+                        if (surveyedTiles.erase(key)) invalidated.push_back(key);
+                    }
+                for (auto& batch : incomingSections)
+                    if (batch.surveyed && forceRead.contains(*batch.surveyed)) batch.surveyed.reset();
+            }
+            nodes->forgetSurveyedTiles(config.worldHash, config.dimension, invalidated);
+            stream->reset();
+            return;
+        }
         while (!incoming.empty()) mergeImport();
         if (!camera) return;
         const int cx = static_cast<int>(std::floor(camera->x / 32.0));
@@ -810,9 +857,7 @@ struct Session {
         if (options.exactColumns.empty()) return false;
         std::erase_if(directLeaves, [&](auto key) { return std::ranges::find(admitted, key) == admitted.end(); });
         options.streamSections = [this](std::vector<lod::SubChunkSnapshot>&& sections, std::stop_token stop) {
-            std::unique_lock lock(importMutex);
-            if (importSpace.wait(lock, stop, [&] { return incomingSections.size() < 4; }))
-                incomingSections.push_back(std::move(sections));
+            queueImportedSections(std::move(sections), stop, {});
         };
         if (config.log) config.log(std::format("saved demand columns={}", options.exactColumns.size()));
         demandImport = true;
@@ -845,16 +890,25 @@ struct Session {
         return true;
     }
 
+    void queueImportedSections(std::vector<lod::SubChunkSnapshot>&& sections, std::stop_token stop,
+                               std::optional<lod::TileKey> surveyedTile) {
+        std::unique_lock lock(importMutex);
+        if (importSpace.wait(lock, stop, [&] { return incomingSections.size() < 4; }) && !stop.stop_requested())
+            incomingSections.push_back({std::move(sections), surveyedTile});
+    }
+
     void startImport(const LodEngine::ErrorCallback& error, const LodEngine::ImportThreadSetup& setup) {
         if (!importEligible || !camera) return;
         // Even cell widths keep every LOD0 tile wholly inside one survey cell.
-        const int stride = static_cast<int>(config.lodRadiusChunks / 2) & ~1;
+        const int stride = std::max(2, static_cast<int>(config.lodRadiusChunks / 2) & ~1);
         const int reach = (static_cast<int>(config.lodRadiusChunks) + stride - 1) / stride;
         const ChunkCoord sector{static_cast<int>(std::floor(camera->x / (16 * stride))),
                                 static_cast<int>(std::floor(camera->z / (16 * stride)))};
         if (importThread.joinable()) {
             if (!importFinished.load()) {
-                if (std::abs(sector.x - importSector.x) > 1 || std::abs(sector.z - importSector.z) > 1)
+                const auto limit = nodes ? 2 : 1;
+                if (std::abs(std::int64_t{sector.x} - importSector.x) > limit ||
+                    std::abs(std::int64_t{sector.z} - importSector.z) > limit)
                     importThread.request_stop();
                 return;
             }
@@ -908,7 +962,7 @@ struct Session {
                 static_cast<int>(std::floor(camera->z / 32))};
             prioritizeCenter = !nodes->contains(eyeLeaf);
         }
-        auto known = available;
+        auto known = nodes ? surveyedTiles : available;
         for (const auto& key : legacyBiomes) known.erase(key);
         for (const auto& key : forceRead) known.erase(key);
         options.skipTile = [known = std::move(known), cells = std::move(unscanned), stride](const lod::TileKey& key) {
@@ -918,10 +972,9 @@ struct Session {
             };
             return !cells.contains({cell(key.tileX), cell(key.tileZ)}) || known.contains(key);
         };
-        if (nodes) options.streamSections = [this](std::vector<lod::SubChunkSnapshot>&& sections,std::stop_token stop) {
-            std::unique_lock lock(importMutex);
-            if (importSpace.wait(lock,stop,[&]{ return incomingSections.size()<4; }))
-                incomingSections.push_back(std::move(sections));
+        if (nodes) options.streamSurveySections = [this](std::vector<lod::SubChunkSnapshot>&& sections, std::stop_token stop,
+                                                   std::optional<lod::TileKey> surveyedTile) {
+            queueImportedSections(std::move(sections), stop, surveyedTile);
         };
         else options.streamTile = [this](lod::LodTile&& tile, std::stop_token stop) {
             std::unique_lock lock(importMutex);
@@ -945,12 +998,11 @@ struct Session {
                             return dx < -12 || dx+1 > 12 || dz < -12 || dz+1 > 12 || skip(key);
                         };
                         TileKeys delivered;
-                        if (options.streamSections) {
-                            nearby.streamSections = [&](std::vector<lod::SubChunkSnapshot>&& sections, std::stop_token token) {
-                                for (const auto& section : sections)
-                                    delivered.insert(lod::lod0KeyForChunk(config.worldHash, config.dimension,
-                                                                         section.chunkX, section.chunkZ));
-                                options.streamSections(std::move(sections), token);
+                        if (options.streamSurveySections) {
+                            nearby.streamSurveySections = [&](std::vector<lod::SubChunkSnapshot>&& sections, std::stop_token token,
+                                                        std::optional<lod::TileKey> surveyedTile) {
+                                if (surveyedTile) delivered.insert(*surveyedTile);
+                                options.streamSurveySections(std::move(sections), token, surveyedTile);
                             };
                         } else {
                             nearby.streamTile = [&](lod::LodTile&& tile, std::stop_token token) {
@@ -964,7 +1016,8 @@ struct Session {
                         if (config.log) config.log(std::format("nearby ready tiles={} elapsedMs={}", delivered.size(),
                             std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-started).count()));
                         // 批次存在不完整记录时，已交付某个 section 不代表整块 tile 都读完了。
-                        if (!first.failedSubChunks && !first.skippedSubChunks && !first.levelDb.incompleteWalTails) {
+                        if (options.streamSurveySections ||
+                            (!first.failedSubChunks && !first.skippedSubChunks && !first.levelDb.incompleteWalTails)) {
                             options.skipTile = [prior=std::move(options.skipTile), delivered=std::move(delivered)](const lod::TileKey& key) {
                                 return delivered.contains(key) || prior(key);
                             };
@@ -998,13 +1051,13 @@ struct Session {
 
     void mergeImport() {
         if (nodes) {
-            std::deque<std::vector<lod::SubChunkSnapshot>> batches;
+            std::deque<ImportedSections> batches;
             std::size_t count = 0;
             bool moreIncoming = false;
             {
                 std::lock_guard lock(importMutex);
                 while (!incomingSections.empty()) {
-                    const auto size = incomingSections.front().size();
+                    const auto size = incomingSections.front().sections.size();
                     if (count && count + size > 192) break;
                     count += size;
                     batches.push_back(std::move(incomingSections.front()));
@@ -1016,11 +1069,21 @@ struct Session {
             importSpace.notify_one();
             std::vector<const lod::SubChunkSnapshot*> refs;
             refs.reserve(count);
-            for (const auto& sections : batches)
-                for (const auto& section : sections) refs.push_back(&section);
+            std::vector<lod::TileKey> surveyed, committed;
+            for (const auto& batch : batches) {
+                for (const auto& section : batch.sections) refs.push_back(&section);
+                if (batch.surveyed) surveyed.push_back(*batch.surveyed);
+            }
             lod_storage::NodeStore::BoundaryMasks boundaries;
-            // Coalesce LOD2..9 pyramid writes while consecutive import batches are already queued.
-            auto changed=nodes->ingest(config.worldHash,config.dimension,refs,{},{},true,&boundaries,moreIncoming);
+            const bool producing = importThread.joinable() && !importFinished.load();
+            const bool deferCoarse = stream->active() > 0 && (moreIncoming || producing);
+            auto changed = nodes->ingest(config.worldHash, config.dimension, refs, {}, {}, true, &boundaries,
+                                         deferCoarse, surveyed, &committed);
+            updateCoarseDeadline(deferCoarse);
+            for (const auto& tile : committed) {
+                surveyedTiles.insert(tile);
+                forceRead.erase(tile);
+            }
             imported+=std::ranges::count_if(changed,[](const auto& k){ return k.lod==0; });
             stream->changed(changed,nullptr,{},boundaries);
             if (camera) stream->prepareSavedLights(refs, *camera, colors);
@@ -1338,7 +1401,7 @@ struct Session {
     std::optional<VoxelStream> stream;
     std::unique_ptr<TileDatabase> db;
     bool skyIndexReady{};
-    TileKeys legacyBiomes;
+    TileKeys legacyBiomes, surveyedTiles;
     TileKeys available, active, wanted, refresh, forceRead, detailedParents, detailLeaves;
     bool detailIndexReady{}, resurveyAfterIndex{};
     std::unordered_map<lod::TileKey,unsigned> detailDescendants;
@@ -1357,7 +1420,7 @@ struct Session {
     LoadedChunks scanned, surveyed;
     std::unordered_map<ChunkCoord, unsigned, ChunkCoordHash> sectorIncompleteRetries;
     ChunkCoord importSector;
-    Clock::time_point retryAfter{}, nextDemandImport{};
+    Clock::time_point retryAfter{}, nextDemandImport{}, deferredCoarseIdleDue{}, deferredCoarseMaxDue{};
     std::optional<Clock::time_point> demandBootstrap;
     bool demandImport{};
     // 补读线程写入；引擎线程只在 join 后读取或清理。
@@ -1367,7 +1430,11 @@ struct Session {
     std::mutex importMutex;
     std::condition_variable_any importSpace;
     std::deque<lod::LodTile> incoming;
-    std::deque<std::vector<lod::SubChunkSnapshot>> incomingSections;
+    struct ImportedSections {
+        std::vector<lod::SubChunkSnapshot> sections;
+        std::optional<lod::TileKey> surveyed;
+    };
+    std::deque<ImportedSections> incomingSections;
     std::atomic_bool importFinished{};
     bool importSuccess{};
     std::jthread importThread;
@@ -1436,7 +1503,11 @@ struct LodEngine::Impl {
             std::optional<StreamBudgetUpdate> streamBudget;
             std::int64_t refreshEpoch{}, uploadEpoch{}, targetEpoch{};
             auto deadline = Clock::now() + (std::exchange(streamReady, false) ? 0ms : 16ms);
-            if (session) for (const auto& [_, due] : session->dirty) deadline = std::min(deadline, due);
+            if (session) {
+                for (const auto& [_, due] : session->dirty) deadline = std::min(deadline, due);
+                if (session->deferredCoarseMaxDue != Clock::time_point{})
+                    deadline = std::min({deadline, session->deferredCoarseIdleDue, session->deferredCoarseMaxDue});
+            }
             {
                 std::unique_lock lock(mutex);
                 wake.wait_until(lock, deadline, [&] {
@@ -1469,6 +1540,7 @@ struct LodEngine::Impl {
                     session->importThread.request_stop();
                     // Keep snapshots accepted before leaving, then finish writes on this thread.
                     while (!session->dirty.empty()) session->generate(true);
+                    session->flushCoarse(true);
                     session.reset();
                     stored = imported = active = loadedCount = scanned = 0;
                     epoch = 0;
@@ -1554,6 +1626,7 @@ struct LodEngine::Impl {
                         // Settle accepted column receipts before the transaction. No old import batch may
                         // recreate a cleared marker or override a newer live sample afterwards.
                         while (!session->dirty.empty()) session->generate(true);
+                        session->flushCoarse(true);
                         if (clear) {
                             session->resetSurvey();
                             session->incomingSections.clear(); // producer joined by resetSurvey
@@ -1562,6 +1635,8 @@ struct LodEngine::Impl {
                         session->stream->invalidateDimension(clear);
                         if (clear) {
                             session->nodes->clearDimension(cfg.worldHash, cfg.dimension);
+                            session->surveyedTiles.clear();
+                            session->forceRead.clear();
                             if (cfg.dimensionCleared) cfg.dimensionCleared(cfg.worldEpoch);
                         } else {
                             session->nodes->rebuildCoarseLevels(cfg.worldHash, cfg.dimension);
@@ -1611,6 +1686,7 @@ struct LodEngine::Impl {
                 if (!session->stream) session->startImport(error, importSetup);
                 const bool moreGenerated = session->generate();
                 session->mergeImport();
+                session->flushCoarse();
                 if (session->stream) {
                     // 已排队的存档工作不依赖游戏 tick 或下一帧相机事件。
                     {
@@ -1692,6 +1768,7 @@ struct LodEngine::Impl {
                         session->remember(std::move(sample));
                 }
                 while (!session->dirty.empty()) session->generate(true);
+                session->flushCoarse(true);
             } catch (const std::exception& e) {
                 if (error) error(e.what());
             }

@@ -23,6 +23,7 @@ struct RawSubChunkRecord {
     SubChunkKey key;
     std::uint64_t sequence{};
     std::span<const std::uint8_t> payload; // Valid for the duration of the callback.
+    bool completeWal{true};
 };
 
 struct LevelDbStats {
@@ -38,11 +39,13 @@ public:
     explicit BedrockLevelDb(std::filesystem::path dbDirectory);
     using Visitor = std::function<bool(const RawSubChunkRecord&)>;
     using Filter = std::function<bool(const SubChunkKey&)>;
+    enum class ScanOrder { Key, Tile };
 
     // Reads a closed world or a consistent snapshot. Returning false stops enumeration.
     [[nodiscard]] LevelDbStats forEachSubChunk(
         const Visitor& visit, const Filter& filter = {}, std::stop_token stop = {},
-        std::span<const std::uint64_t> sortedChunkPrefixes = {}, const Visitor& biomeVisitor = {}) const;
+        std::span<const std::uint64_t> sortedChunkPrefixes = {}, const Visitor& biomeVisitor = {},
+        ScanOrder order = ScanOrder::Key) const;
 
 private:
     std::filesystem::path directory_;

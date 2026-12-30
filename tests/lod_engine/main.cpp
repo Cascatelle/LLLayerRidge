@@ -19,6 +19,7 @@
 #include <set>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace {
 
@@ -798,7 +799,8 @@ void testCpuMeshStream(const fs::path& path, unsigned repeats = 1, bool wide = f
             if (pass == 0) {
                 check(run || after.batchDecodes >= before.batchDecodes + expected.size(), "Cold roots did not decode from terrain");
             } else {
-                check(after.batchDecodes == before.batchDecodes, "Warm roots decoded terrain or halo payloads");
+                check(after.batchDecodes == before.batchDecodes && after.compressedBytes == before.compressedBytes,
+                      "Warm roots copied or decoded terrain/halo payloads");
             }
             engine.closeWorld();
             until([&] { return engine.stats().worldEpoch == 0; }, "CPU mesh session did not close");
@@ -1103,6 +1105,239 @@ void testExactSavedColumns(const fs::path& path) {
     check(horizon::leveldb_importer::importBedrockWorld(options, cancelled.get_token()).exactColumnsWithoutRecords.empty(),
           "Cancelled import must not produce negative evidence");
     std::cout << "PASS exact column evidence separates absent, corrupt, incomplete and cancelled input\n";
+}
+
+void testDeferredSmallWrites(const fs::path& path) {
+    using namespace horizon::lod::v2;
+    auto store = NodeStore::openShared(path);
+    WorldSessionConfig cfg;
+    cfg.dbPath = path;
+    cfg.worldEpoch = 61;
+    cfg.worldHash = kWorld;
+    cfg.sectionRange = SectionRange{0, 0};
+    std::atomic_uint roots{};
+    cfg.nodeOutput = [&](auto, NodeKey key, const VoxelNode* node, const auto&, const auto&) {
+        if (key.lod == kMaxNodeLod && node) ++roots;
+        return true;
+    };
+    LodEngine engine([](auto, auto) { return true; });
+    until([&] { return engine.openWorld(cfg); }, "Open deferred coarse fixture");
+    until([&] { return engine.updateCamera({.epoch = 61, .y = 8}); }, "Activate deferred coarse camera");
+    const NodeKey leaf{kWorld, 0, 0, 0, 0, 0}, root{kWorld, 0, kMaxNodeLod, 0, 0, 0};
+    const auto keys = std::array{leaf, root};
+    const auto paint = [&](int revision, std::string_view material) {
+        auto sample = section(0, 0, 0, material);
+        sample.mainLayer.fill(1);
+        submit(engine, 61, static_cast<std::uint64_t>(revision), std::move(sample));
+    };
+    paint(1, "minecraft:stone");
+    until([&] { return roots.load() && engine.stats().activeTiles; }, "First live batch must publish LOD9");
+    auto stamps = store->readStamps(keys);
+    check(stamps[1] && store->deferredCoarseCount(kWorld, 0) == 0, "Cold startup deferred the root");
+    const auto oldRoot = stamps[1];
+    const std::array materials{"minecraft:dirt", "minecraft:sand", "minecraft:glass"};
+    for (std::size_t i = 0; i < materials.size(); ++i) {
+        const auto oldLeaf = stamps[0];
+        paint(static_cast<int>(i) + 2, materials[i]);
+        until([&] { stamps = store->readStamps(keys); return stamps[0] != oldLeaf; }, "Small batch did not commit its leaf");
+        check(stamps[1] == oldRoot && store->deferredCoarseCount(kWorld, 0) == 1,
+              "Small active batches must merge into the same deferred parent");
+    }
+    until([&] {
+        stamps = store->readStamps(keys);
+        return stamps[1] != oldRoot && store->deferredCoarseCount(kWorld, 0) == 0;
+    }, "Idle timer did not publish the full pyramid without another sample");
+    // Keep accepting another small write well within each idle interval.
+    const auto idleRoot = stamps[1];
+    const auto start = std::chrono::steady_clock::now();
+    int revision = 5;
+    auto previousWrite = start;
+    for (; stamps[1] == idleRoot && std::chrono::steady_clock::now() - start < 3s; ++revision) {
+        const auto oldLeaf = stamps[0];
+        paint(revision, revision % 2 ? "minecraft:gold_block" : "minecraft:iron_block");
+        until([&] {
+            stamps = store->readStamps(keys);
+            return stamps[0] != oldLeaf;
+        }, "Continuous small write did not update leaf");
+        const auto now = std::chrono::steady_clock::now();
+        check(now - previousWrite < 500ms, "Continuous deadline test lost its input cadence");
+        previousWrite = now;
+    }
+    check(stamps[1] != idleRoot && std::chrono::steady_clock::now() - start >= 1900ms,
+          "Maximum age must force a commit during continuous writes");
+    until([&] {
+        stamps = store->readStamps(keys);
+        return store->deferredCoarseCount(kWorld, 0) == 0;
+    }, "Expected the continuous-write group to settle");
+    const auto settledRoot = stamps[1];
+    paint(revision, "minecraft:emerald_block");
+    until([&] { return store->deferredCoarseCount(kWorld, 0) == 1; }, "Close fixture did not leave a deferred parent");
+    check(store->readStamps(keys)[1] == settledRoot, "Close fixture flushed before the close");
+    engine.closeWorld();
+    until([&] { return engine.stats().worldEpoch == 0; }, "Closing did not drain deferred coarse work");
+    check(store->readStamps(keys)[1] != settledRoot && store->deferredCoarseCount(kWorld, 0) == 0,
+          "Close lost LOD9 after the dirty input queue was empty");
+    std::cout << "PASS deferred small writes coalesce and publish LOD9 on cold start, idle, maximum age and close\n";
+}
+
+void writeSurveyFixture(const fs::path& world, std::vector<horizon::tests::Entry> records,
+                        bool incompleteWal = false) {
+    using namespace horizon::tests;
+    const auto db = world / "db";
+    fs::create_directories(db);
+    Bytes current;
+    append(current, "MANIFEST-000001\n");
+    save(db / "CURRENT", current);
+    std::ranges::sort(records, {}, &Entry::key);
+    Bytes file;
+    std::vector<Entry> blocks;
+    constexpr std::size_t blockSize = 73; // Intentionally splits tiles across compressed blocks.
+    for (std::size_t i = 0; i < records.size(); i += blockSize) {
+        const auto count = std::min(blockSize, records.size() - i);
+        std::vector<Entry> part(records.begin() + i, records.begin() + i + count);
+        const auto handle = addBlock(file, restartBlock(part), blocks.size() % 2 == 0 ? 2 : 4);
+        blocks.push_back({part.back().key, handle});
+    }
+    const auto meta = addBlock(file, restartBlock({}), 0);
+    const auto index = addBlock(file, restartBlock(std::move(blocks)), 0);
+    const auto footer = file.size();
+    append(file, meta);
+    append(file, index);
+    file.resize(footer + 40);
+    little(file, 0xdb4775248b80fb57ULL);
+    save(db / "000003.ldb", file);
+    Bytes manifest, edit{2, 10};
+    newFile(edit, 3, file.size());
+    logRecord(manifest, edit);
+    save(db / "MANIFEST-000001", manifest);
+    if (incompleteWal) save(db / "000010.log", {0xff});
+}
+
+void testStreamingSurveySlices(const fs::path& path) {
+    using namespace horizon::tests;
+    using namespace horizon::leveldb_importer;
+    std::vector<Entry> records;
+    for (int x = -20; x < 20; ++x)
+        for (int z = -10; z < 10; ++z)
+            for (int lane = 0; lane < 4; ++lane)
+                records.push_back(internal(chunkKey(2 * x + (lane & 1), 2 * z + (lane >> 1), 0), 1,
+                                           uniform(9, 0, "minecraft:stone")));
+    const auto world = path / "source";
+    writeSurveyFixture(world, records);
+    const auto noStaging = [&] {
+        for (const auto& entry : fs::directory_iterator(path))
+            check(!entry.path().filename().string().starts_with(".horizon-import-"),
+                  "Streaming survey staged SQLite on disk");
+    };
+    ImportOptions opts;
+    opts.worldDir = world;
+    opts.outDb = path / "survey.mdb";
+    opts.worldHash = kWorld;
+    opts.maxRadiusChunks = 64;
+    const TileKey excluded{kWorld, 0, 0, -2, 3};
+    opts.skipTile = [&](TileKey key) { return key == excluded; };
+    std::unordered_set<TileKey, TileKeyHash> delivered;
+    opts.streamSurveySections = [&](auto&& sections, std::stop_token, std::optional<TileKey> surveyed) {
+        noStaging();
+        check(surveyed && *surveyed != excluded && delivered.insert(*surveyed).second && sections.size() == 4,
+              "Slice split, duplicated or skipped a selected 2x2 tile");
+        for (const auto& section : sections)
+            check(lod0KeyForChunk(kWorld, 0, section.chunkX, section.chunkZ) == *surveyed,
+                  "Tile contained a section from a different coordinate or parity lane");
+    };
+    const auto result = importBedrockWorld(opts);
+    const auto plain = BedrockLevelDb(world / "db").forEachSubChunk([](const auto&) { return true; });
+    check(delivered.size() == 799 && result.decodedSubChunks == 3196 && result.streamedSlices == 2 &&
+              result.peakSliceColumns == 3072 && result.levelDb.zlibBlocks == plain.zlibBlocks &&
+              result.levelDb.zlibRawBlocks == plain.zlibRawBlocks,
+          "Streaming slices must reuse compressed blocks across parity lanes and window boundaries");
+    noStaging();
+
+    const auto unhealthy = path / "unhealthy";
+    records.resize(4);
+    // All remaining records belong to a single tile. A failed record must prevent
+    // a healthy marker even though the other columns are still usable.
+    auto broken = records.back().key;
+    broken.resize(broken.size() - 8);
+    records.back() = internal(std::move(broken), 2, {0xff});
+    writeSurveyFixture(unhealthy, records);
+    opts.worldDir = unhealthy;
+    bool deliveredPartial = false;
+    opts.streamSurveySections = [&](auto&& sections, std::stop_token, std::optional<TileKey> surveyed) {
+        check(sections.size() == 3 && !surveyed, "Bad subchunk was marked as a complete survey");
+        deliveredPartial = true;
+    };
+    const auto partial = importBedrockWorld(opts);
+    check(deliveredPartial && partial.skippedSubChunks + partial.failedSubChunks == 1, "Bad tile was not tested");
+    records.back().value = uniform(9, 0, "minecraft:stone");
+    writeSurveyFixture(unhealthy, records, true);
+    deliveredPartial = false;
+    opts.streamSurveySections = [&](auto&& sections, std::stop_token, std::optional<TileKey> surveyed) {
+        check(sections.size() == 4 && !surveyed, "Incomplete WAL allowed a healthy survey marker");
+        deliveredPartial = true;
+    };
+    const auto tail = importBedrockWorld(opts);
+    check(deliveredPartial && tail.levelDb.incompleteWalTails == 1, "WAL tail fixture failed");
+    std::cout << "PASS streaming survey: 799 signed tiles in two slices, each compressed block read once, no staging SQLite\n";
+}
+
+void testPersistentSurveySkip(const fs::path& path) {
+    using namespace horizon::tests;
+    using namespace horizon::lod::v2;
+    const auto world = path / "source";
+    const auto recordsAt = [](int x, std::string_view material) {
+        std::vector<Entry> records;
+        for (int lane = 0; lane < 4; ++lane)
+            records.push_back(internal(chunkKey(x + (lane & 1), lane >> 1, 0), 1, uniform(9, 0, material)));
+        return records;
+    };
+    writeSurveyFixture(world, recordsAt(0, "minecraft:stone"));
+    WorldSessionConfig cfg;
+    cfg.dbPath = path / "cache.mdb";
+    cfg.worldHash = kWorld;
+    cfg.worldEpoch = 62;
+    cfg.lodRadiusChunks = 16;
+    cfg.sectionRange = SectionRange{0, 0};
+    cfg.singleplayerWorldDir = world;
+    cfg.enableSavedDemandImport = false;
+    cfg.nodeOutput = [](auto, auto, auto*, const auto&, const auto&) { return true; };
+    LodEngine engine([](auto, auto) { return true; });
+    const auto open = [&] {
+        until([&] { return engine.openWorld(cfg); }, "Open persisted survey fixture");
+        until([&] { return engine.updateCamera({.epoch = cfg.worldEpoch, .y = 8}); }, "Start persisted survey");
+    };
+    auto store = NodeStore::openShared(cfg.dbPath);
+    const TileKey first{kWorld, 0, 0, 0, 0}, second{kWorld, 0, 0, 4, 0};
+    const auto leaf = [](TileKey tile) { return NodeKey{tile.worldHash, tile.dimension, 0, tile.tileX, 0, tile.tileZ}; };
+    const auto material = [&](TileKey tile) {
+        const auto node = store->get(leaf(tile));
+        return node ? node->materialPalette.at(node->at(0, 0, 0).materialId) : std::string{};
+    };
+    open();
+    until([&] { return engine.stats().scannedSectors && store->surveyedTiles(kWorld, 0) == std::vector{first}; },
+          "Cold survey did not persist healthy tile");
+    check(material(first) == "minecraft:stone", "Initial survey did not store its terrain");
+    engine.closeWorld();
+    until([&] { return engine.stats().worldEpoch == 0; }, "Close initial survey");
+    store.reset();
+
+    auto updated = recordsAt(0, "minecraft:sand");
+    auto fresh = recordsAt(8, "minecraft:dirt");
+    std::move(fresh.begin(), fresh.end(), std::back_inserter(updated));
+    writeSurveyFixture(world, std::move(updated));
+    ++cfg.worldEpoch;
+    store = NodeStore::openShared(cfg.dbPath);
+    open();
+    until([&] { return engine.stats().scannedSectors && store->surveyedTiles(kWorld, 0).size() == 2; },
+          "Reopened survey did not add the new tile");
+    check(material(first) == "minecraft:stone" && material(second) == "minecraft:dirt",
+          "Reopened survey reread a marked tile or skipped a new tile");
+    engine.refreshNearby(cfg.worldEpoch);
+    until([&] { return material(first) == "minecraft:sand" && store->surveyedTiles(kWorld, 0).size() == 2; },
+          "Explicit refresh did not bypass the surveyed tile marker");
+    engine.closeWorld();
+    until([&] { return engine.stats().worldEpoch == 0; }, "Close refreshed world");
+    std::cout << "PASS persisted healthy survey skipped on reopen, new tile loaded, refresh bypassed marker\n";
 }
 
 void testSurveyAndSavedDemandBudget(const fs::path& path) {
@@ -2351,6 +2586,9 @@ int main(int argc, char** argv) {
         testAutoColumnRepairPolicy();
         testExactSavedColumns(scratch.path/"exact-saved-columns");
         testSurveyAndSavedDemandBudget(scratch.path/"survey-demand-budget");
+        testDeferredSmallWrites(scratch.path / "v2" / "deferred-small.mdb");
+        testStreamingSurveySlices(scratch.path / "streaming-slices");
+        testPersistentSurveySkip(scratch.path / "persistent-survey");
         testV2NearbyImport(scratch.path/"v2-nearby");
         testDimensionMaintenance(scratch.path / "v2" / "maintenance.mdb");
         testBoundedV2Open(scratch.path/"v2"/"cold.mdb");

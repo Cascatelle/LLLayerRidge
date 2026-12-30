@@ -27,19 +27,19 @@ constexpr std::size_t kMeshHeaderBytes = 8 + 2 + 4 + 6 + 4 + kChannelCount * 4;
 constexpr std::size_t kMaxPageBytes = 16u << 20;
 constexpr std::size_t kMaxStyles = 1u << 16;
 
-Buffer nodeBytes(const NodeKey& node) {
-    Buffer out;
-    out.reserve(25);
-    appendLe(out, node.worldHash);
-    appendLe(out, node.dimension);
-    appendLe(out, node.lod);
-    appendLe(out, node.x);
-    appendLe(out, node.y);
-    appendLe(out, node.z);
+std::array<std::uint8_t, 25> nodeBytes(const NodeKey& node) {
+    static_assert(std::endian::native == std::endian::little);
+    std::array<std::uint8_t, 25> out;
+    std::memcpy(out.data(), &node.worldHash, 8);
+    std::memcpy(out.data() + 8, &node.dimension, 4);
+    out[12] = node.lod;
+    std::memcpy(out.data() + 13, &node.x, 4);
+    std::memcpy(out.data() + 17, &node.y, 4);
+    std::memcpy(out.data() + 21, &node.z, 4);
     return out;
 }
 
-MDB_val valueOf(const Buffer& bytes) {
+MDB_val valueOf(std::span<const std::uint8_t> bytes) {
     return {bytes.size(), const_cast<std::uint8_t*>(bytes.data())};
 }
 
@@ -379,7 +379,7 @@ bool MeshPageCache::put(const MeshPageKey& key, const NodeQuadMesh& mesh,
 
 bool MeshPageCache::putBatch(std::span<const Write> pages) const noexcept {
     try {
-        std::vector<std::pair<Buffer,Buffer>> records;
+        std::vector<std::pair<std::array<std::uint8_t, 25>, Buffer>> records;
         records.reserve(pages.size());
         std::size_t encodedBytes{};
         for (const auto& p : pages) {
