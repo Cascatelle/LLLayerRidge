@@ -298,15 +298,30 @@ void put(MDB_txn* txn, MDB_dbi db, NodeKey key, const Buffer& data) {
 
 struct NodeStore::DecodedCache {
     static constexpr std::size_t kStripeCount = 16;
-    static constexpr std::size_t kPerStripeCap = 256; // 16 * 256 = 4096 decoded nodes
-    struct Item { NodeKey key; std::uint64_t stamp; std::shared_ptr<const VoxelNode> node; };
+    static constexpr std::size_t kPerStripeCap = 256; // 16 * 256 = 4096 decoded nodes max
+    static constexpr std::size_t kPerStripeMaxBytes = 8u << 20; // 16 * 8 MiB = 128 MiB hard cap
+    struct Item {
+        NodeKey key;
+        std::uint64_t stamp;
+        std::shared_ptr<const VoxelNode> node;
+        std::size_t bytes{};
+    };
     struct Stripe {
         std::mutex mutex;
         std::list<Item> lru;
         std::unordered_map<NodeKey, std::list<Item>::iterator, NodeKeyHash> byKey;
+        std::size_t bytes{};
     };
     std::array<Stripe, kStripeCount> stripes;
     std::array<std::mutex, kStripeCount> fills; // Unrelated cold pages can decompress in parallel.
+
+    static std::size_t estimateBytes(const VoxelNode& n) noexcept {
+        std::size_t total = sizeof(VoxelNode) + n.words.size() * sizeof(std::uint64_t) +
+                            n.palette.size() * sizeof(Voxel);
+        for (const auto& s : n.materialPalette) total += sizeof(std::string) + s.capacity();
+        for (const auto& s : n.biomePalette) total += sizeof(std::string) + s.capacity();
+        return total;
+    }
 
     static std::size_t stripeOf(NodeKey key) noexcept {
         return (static_cast<std::size_t>(key.x) * 17U + static_cast<std::size_t>(key.y) * 7U +
@@ -326,6 +341,7 @@ struct NodeStore::DecodedCache {
             auto& s = stripes[stripeOf(key)];
             std::lock_guard lock(s.mutex);
             if (auto it = s.byKey.find(key); it != s.byKey.end()) {
+                s.bytes -= it->second->bytes;
                 s.lru.erase(it->second);
                 s.byKey.erase(it);
             }
@@ -336,21 +352,28 @@ struct NodeStore::DecodedCache {
             std::lock_guard lock(s.mutex);
             std::erase_if(s.byKey, [&](const auto& entry) {
                 if (entry.first.worldHash != world || entry.first.dimension != dim) return false;
+                s.bytes -= entry.second->bytes;
                 s.lru.erase(entry.second);
                 return true;
             });
         }
     }
     void insert(Item item) {
+        if (!item.node) return;
+        item.bytes = estimateBytes(*item.node);
+        if (item.bytes > kPerStripeMaxBytes) return;
         auto& s = stripes[stripeOf(item.key)];
         std::lock_guard lock(s.mutex);
         if (auto prev = s.byKey.find(item.key); prev != s.byKey.end()) {
+            s.bytes -= prev->second->bytes;
             s.lru.erase(prev->second);
             s.byKey.erase(prev);
         }
+        s.bytes += item.bytes;
         s.lru.push_front(std::move(item));
         s.byKey.emplace(s.lru.front().key, s.lru.begin());
-        if (s.byKey.size() > kPerStripeCap) {
+        while (s.byKey.size() > kPerStripeCap || (s.bytes > kPerStripeMaxBytes && s.byKey.size() > 1)) {
+            s.bytes -= s.lru.back().bytes;
             s.byKey.erase(s.lru.back().key);
             s.lru.pop_back();
         }
@@ -374,7 +397,7 @@ struct NodeStore::Impl {
     std::uint64_t sessionStart{};
     std::atomic_uint64_t pointReads{}, compressedReadBytes{}, batchReads{}, batchLookups{};
     std::shared_ptr<std::atomic_uint64_t> batchDecodes = std::make_shared<std::atomic_uint64_t>(0);
-    mutable std::shared_mutex mapping;
+    detail::LmdbMappingLock mapping;
     std::mutex writer;
     std::shared_ptr<DecodedCache> decoded = std::make_shared<DecodedCache>();
     std::optional<detail::DeferredSync> sync;
@@ -391,21 +414,21 @@ struct NodeStore::Impl {
         summaryTxn = revision;
     }
     template<class Operation>
-    auto write(Operation operation) {
+    auto write(Operation operation, std::size_t approxBytes = 64u << 10) {
         for (;;) {
             try {
-                std::shared_lock lock(mapping);
+                auto lock = mapping.sharedLock();
                 auto t = begin(env.get(), 0);
                 const auto revision = mdb_txn_id(t.get());
                 observeTransaction(revision - 1);
                 auto result = operation(t.get());
                 check(mdb_txn_commit(t.release()));
-                sync->dirty();
+                sync->dirty(approxBytes);
                 summaryTxn = revision;
                 return result;
             } catch (const DbError& e) {
                 if (e.code != MDB_MAP_FULL) throw;
-                std::unique_lock lock(mapping);
+                auto lock = mapping.exclusiveRemapLock();
                 MDB_envinfo info{};
                 check(mdb_env_info(env.get(), &info));
                 check(mdb_env_set_mapsize(env.get(),
@@ -433,7 +456,8 @@ struct NodeStore::Impl {
         env.reset(handle);
         check(mdb_env_set_maxdbs(handle, 2));
         const auto used = std::filesystem::exists(file) ? std::filesystem::file_size(file) : 0;
-        check(mdb_env_set_mapsize(handle, used + (64u << 20)));
+        const std::size_t headroom = used >= (64u << 20) ? (128u << 20) : (64u << 20);
+        check(mdb_env_set_mapsize(handle, used + headroom));
         dataFile = file;
         const auto path = file.u8string();
         check(mdb_env_open(handle, reinterpret_cast<const char*>(path.c_str()), MDB_NOSUBDIR | MDB_NOTLS | MDB_NOSYNC | MDB_NOMETASYNC, 0664));
@@ -442,7 +466,11 @@ struct NodeStore::Impl {
         check(mdb_dbi_open(t.get(), "generated", MDB_CREATE, &columns));
         check(mdb_txn_commit(t.release()));
         auto snapshot = begin(handle, MDB_RDONLY);
-        sync.emplace(handle,mapping);
+        detail::SyncPolicy policy{};
+        policy.idleDelay = std::chrono::milliseconds(5000);
+        policy.maxDirtyAge = std::chrono::milliseconds(45000);
+        policy.maxDirtyBytes = 32u << 20;
+        sync.emplace(handle, mapping, policy);
         sessionStart = mdb_txn_id(snapshot.get());
     }
 };
@@ -451,7 +479,7 @@ NodeStore::NodeStore(const std::filesystem::path& file) : impl_(std::make_unique
 NodeStore::~NodeStore() = default;
 void NodeStore::flush() { impl_->sync->flush(); }
 std::optional<NodeKey> NodeStore::firstLeaf(int dimension,std::optional<std::uint64_t> world) const {
-    std::shared_lock lock(impl_->mapping);
+    auto lock = impl_->mapping.sharedLock();
     auto t=begin(impl_->env.get(),MDB_RDONLY);
     MDB_cursor* raw{};
     check(mdb_cursor_open(t.get(),impl_->nodes,&raw));
@@ -513,13 +541,13 @@ std::optional<CacheIdentity> readIdentity(MDB_txn* txn, MDB_dbi db, std::uint64_
 }
 } // namespace
 std::optional<CacheIdentity> NodeStore::identity(std::uint64_t& world) const {
-    std::shared_lock lock(impl_->mapping);
+    auto lock = impl_->mapping.sharedLock();
     auto t = begin(impl_->env.get(), MDB_RDONLY);
     return readIdentity(t.get(), impl_->columns, world);
 }
 std::uint64_t NodeStore::identify(const CacheIdentity& identity, std::uint64_t world) {
     std::lock_guard writer(impl_->writer);
-    std::shared_lock lock(impl_->mapping);
+    auto lock = impl_->mapping.sharedLock();
     auto t = begin(impl_->env.get(), 0);
     (void)readIdentity(t.get(), impl_->columns, world);
     Buffer raw;
@@ -530,16 +558,16 @@ std::uint64_t NodeStore::identify(const CacheIdentity& identity, std::uint64_t w
     auto key = val(identityKey), data = val(raw);
     check(mdb_put(t.get(), impl_->columns, &key, &data, 0));
     check(mdb_txn_commit(t.release()));
-    impl_->sync->dirty();
+    impl_->sync->dirty(raw.size());
     return world;
 }
 void NodeStore::backupTo(const std::filesystem::path& file) const {
-    std::shared_lock lock(impl_->mapping);
+    auto lock = impl_->mapping.sharedLock();
     const auto name = file.u8string();
     check(mdb_env_copy2(impl_->env.get(), reinterpret_cast<const char*>(name.c_str()), MDB_CP_COMPACT));
 }
 std::optional<VoxelNode> NodeStore::get(NodeKey key) const {
-    std::shared_lock lock(impl_->mapping);
+    auto lock = impl_->mapping.sharedLock();
     auto t = begin(impl_->env.get(), MDB_RDONLY);
     impl_->pointReads.fetch_add(1, std::memory_order_relaxed);
     try {
@@ -558,7 +586,7 @@ NodeStore::ReadBatch NodeStore::readBatch(std::span<const NodeKey> keys) const {
     for (auto key : keys)
         batch.entries_.try_emplace(key);
 
-    std::shared_lock lock(impl_->mapping);
+    auto lock = impl_->mapping.sharedLock();
     auto t = begin(impl_->env.get(), MDB_RDONLY);
     std::uint64_t bytes = 0;
     for (auto& [key, entry] : batch.entries_) {
@@ -642,7 +670,7 @@ NodeStore::ReadStats NodeStore::readStats() const noexcept {
             impl_->batchDecodes->load(std::memory_order_relaxed)};
 }
 bool NodeStore::contains(NodeKey key) const {
-    std::shared_lock lock(impl_->mapping);
+    auto lock = impl_->mapping.sharedLock();
     auto t = begin(impl_->env.get(), MDB_RDONLY);
     return exists(t.get(), impl_->nodes, key);
 }
@@ -650,7 +678,7 @@ std::vector<NodeKey> NodeStore::existingKeys(std::span<const NodeKey> keys) cons
     std::vector<NodeKey> out;
     if (keys.empty()) return out;
     out.reserve(keys.size());
-    std::shared_lock lock(impl_->mapping);
+    auto lock = impl_->mapping.sharedLock();
     auto t = begin(impl_->env.get(), MDB_RDONLY);
     for (const auto key : keys) {
         if (exists(t.get(), impl_->nodes, key)) out.push_back(key);
@@ -664,7 +692,7 @@ bool NodeStore::generated(std::uint64_t world, int dim, int x, int z) const {
         if (impl_->generatedCache.contains(colKey)) return true;
     }
     const auto epoch = impl_->generatedEpoch.load(std::memory_order_acquire);
-    std::shared_lock lock(impl_->mapping);
+    auto lock = impl_->mapping.sharedLock();
     auto t = begin(impl_->env.get(), MDB_RDONLY);
     if (!exists(t.get(), impl_->columns, colKey)) return false;
     std::unique_lock cacheLock(impl_->generatedMutex);
@@ -673,7 +701,7 @@ bool NodeStore::generated(std::uint64_t world, int dim, int x, int z) const {
     return true;
 }
 std::uint64_t NodeStore::count() const {
-    std::shared_lock lock(impl_->mapping);
+    auto lock = impl_->mapping.sharedLock();
     auto t = begin(impl_->env.get(), MDB_RDONLY);
     MDB_stat stat{};
     check(mdb_stat(t.get(), impl_->nodes, &stat));
@@ -681,7 +709,7 @@ std::uint64_t NodeStore::count() const {
 }
 NodeStore::DimensionSummary NodeStore::summary(std::uint64_t world, int dim) const {
     std::lock_guard writer(impl_->writer);
-    std::shared_lock lock(impl_->mapping);
+    auto lock = impl_->mapping.sharedLock();
     auto txn = begin(impl_->env.get(), MDB_RDONLY);
     impl_->observeTransaction(mdb_txn_id(txn.get()));
     auto it = impl_->summaries.find({world, dim});

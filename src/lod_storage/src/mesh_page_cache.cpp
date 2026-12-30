@@ -266,7 +266,7 @@ std::optional<MeshPage> decode(const MeshPageKey& key, Bytes bytes) {
 struct MeshPageCache::Impl {
     Environment env{nullptr, mdb_env_close};
     MDB_dbi pages{};
-    std::shared_mutex mapping;
+    detail::LmdbMappingLock mapping;
     std::optional<detail::DeferredSync> sync;
 
     Impl(const std::filesystem::path& directory, std::size_t initialMapBytes) {
@@ -279,7 +279,11 @@ struct MeshPageCache::Impl {
         auto txn = begin(handle, MDB_RDONLY);
         check(mdb_dbi_open(txn.get(), nullptr, 0, &pages));
         check(mdb_txn_commit(txn.release()));
-        sync.emplace(handle,mapping);
+        detail::SyncPolicy policy{};
+        policy.idleDelay = std::chrono::milliseconds(10000);
+        policy.maxDirtyAge = std::chrono::milliseconds(90000);
+        policy.maxDirtyBytes = 64u << 20;
+        sync.emplace(handle, mapping, policy);
     }
 };
 
@@ -345,7 +349,7 @@ std::optional<MeshPage> MeshPageCache::get(const MeshPageKey& key) const noexcep
             return {};
         const auto node = nodeBytes(key.node);
         auto slot = valueOf(node);
-        std::shared_lock mapping(impl->mapping);
+        auto mapping = impl->mapping.sharedLock();
         auto txn = begin(impl->env.get(), MDB_RDONLY);
         MDB_val record{};
         if (mdb_get(txn.get(), impl->pages, &slot, &record) != MDB_SUCCESS)
@@ -359,12 +363,12 @@ std::optional<MeshPage> MeshPageCache::get(const MeshPageKey& key) const noexcep
 void MeshPageCache::invalidateDimension(std::uint64_t world, int dim, bool coarseOnly) {
     const auto impl = open(false);
     if (!impl) return;
-    std::shared_lock mapping(impl->mapping);
+    auto mapping = impl->mapping.sharedLock();
     auto txn = begin(impl->env.get(), 0);
     detail::visitDimension(txn.get(), impl->pages, world, dim, coarseOnly ? 1 : 0,
                            [](NodeKey) { return true; }, check);
     check(mdb_txn_commit(txn.release()));
-    impl->sync->dirty();
+    impl->sync->dirty(64u << 10);
 }
 
 bool MeshPageCache::put(const MeshPageKey& key, const NodeQuadMesh& mesh,
@@ -377,9 +381,11 @@ bool MeshPageCache::putBatch(std::span<const Write> pages) const noexcept {
     try {
         std::vector<std::pair<Buffer,Buffer>> records;
         records.reserve(pages.size());
+        std::size_t encodedBytes{};
         for (const auto& p : pages) {
             auto value = encode(p.key,p.mesh,p.styles,p.sources);
             if (value.empty()) return false;
+            encodedBytes += value.size();
             records.emplace_back(nodeBytes(p.key.node),std::move(value));
         }
         const auto impl = open(true);
@@ -387,7 +393,7 @@ bool MeshPageCache::putBatch(std::span<const Write> pages) const noexcept {
         for (;;) {
             std::size_t priorSize;
             {
-                std::shared_lock mapping(impl->mapping);
+                auto mapping = impl->mapping.sharedLock();
                 MDB_envinfo info{};
                 check(mdb_env_info(impl->env.get(),&info));
                 priorSize = info.me_mapsize;
@@ -399,10 +405,10 @@ bool MeshPageCache::putBatch(std::span<const Write> pages) const noexcept {
                     if (rc != MDB_SUCCESS) break;
                 }
                 if (rc == MDB_SUCCESS) rc = mdb_txn_commit(txn.release());
-                if (rc == MDB_SUCCESS) { impl->sync->dirty(); return true; }
+                if (rc == MDB_SUCCESS) { impl->sync->dirty(encodedBytes); return true; }
                 if (rc != MDB_MAP_FULL) return false;
             }
-            std::unique_lock mapping(impl->mapping);
+            auto mapping = impl->mapping.exclusiveRemapLock();
             MDB_envinfo info{};
             check(mdb_env_info(impl->env.get(),&info));
             if (info.me_mapsize == priorSize) {

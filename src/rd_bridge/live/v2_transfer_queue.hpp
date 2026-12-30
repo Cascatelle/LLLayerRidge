@@ -30,6 +30,7 @@ class V2TransferQueue {
 public:
     static constexpr std::size_t kPendingNodes = 4096;
     static constexpr std::size_t kRemovalHeadroom = 1024;
+    static constexpr std::size_t kMaxPendingBytes = 96u << 20; // 96 MiB cap on queued mesh uploads
     static constexpr std::size_t kDefaultUploadsPerFrame = 32;
     static constexpr std::size_t kDefaultChangesPerFrame = 128;
     static constexpr std::uint64_t kDefaultUploadBytesPerFrame = 2ULL * 1024ULL * 1024ULL;
@@ -164,10 +165,13 @@ public:
     // Blocking producer enqueue with stop_token backpressure. Rejects stale epochs or inactive bridge.
     [[nodiscard]] bool enqueueNode(std::int64_t epoch, lod::v2::NodeQuadMesh mesh, std::stop_token stop = {}) {
         const auto key = mesh.key;
+        const std::size_t bytes = estimateMeshBytes(mesh, 0);
         std::unique_lock lock(mutex_);
         spaceCv_.wait(lock, stop, [&] {
             return !active_ || failed_ || epoch != epoch_ ||
-                   pendingCount_ < kPendingNodes || findTrailingSingleLocked(key) != nullptr;
+                   (pendingCount_ < kPendingNodes &&
+                    (pendingBytes_ == 0 || pendingBytes_ + bytes <= kMaxPendingBytes)) ||
+                   findTrailingSingleLocked(key) != nullptr;
         });
         if (stop.stop_requested()) return false;
         return queueSingleLocked(epoch, {key, std::move(mesh)});
@@ -205,13 +209,30 @@ public:
         if (changes.size() > kPendingNodes - std::min(pendingCount_, kPendingNodes)) {
             return false;
         }
+        std::size_t batchBytes = 0;
+        for (const auto& item : changes) batchBytes += updateBytes(item);
+        std::size_t supersededBytes = 0;
+        for (const auto& item : changes) {
+            if (const auto it = expressTrailing_.find(item.key); it != expressTrailing_.end()) {
+                const auto idx = it->second;
+                if (idx >= expressHead_ && idx < express_.size() && express_[idx].active) {
+                    supersededBytes += express_[idx].bytes;
+                }
+            }
+        }
+        const std::size_t baseBytes = pendingBytes_ >= supersededBytes ? pendingBytes_ - supersededBytes : 0;
+        if (batchBytes > 0 && baseBytes > 0 && baseBytes + batchBytes > kMaxPendingBytes) {
+            return false;
+        }
         // Any older Express entry for keys in this atomic batch is superseded so the batch stays strictly newer.
         for (const auto& item : changes) {
             if (const auto it = expressTrailing_.find(item.key); it != expressTrailing_.end()) {
                 const auto idx = it->second;
                 expressTrailing_.erase(it);
                 if (idx >= expressHead_ && idx < express_.size() && express_[idx].active) {
+                    pendingBytes_ = pendingBytes_ >= express_[idx].bytes ? pendingBytes_ - express_[idx].bytes : 0;
                     express_[idx].active = false;
+                    express_[idx].bytes = 0;
                     express_[idx].update = {};
                     pendingCount_ = pendingCount_ >= 1 ? pendingCount_ - 1 : 0;
                 }
@@ -220,7 +241,10 @@ public:
         compactPendingLocked();
         const auto oldSize = pending_.size();
         try {
-            for (auto& item : changes) pending_.push_back({std::move(item), 0, true});
+            for (auto& item : changes) {
+                const auto b = updateBytes(item);
+                pending_.push_back({std::move(item), 0, b, true});
+            }
         } catch (...) {
             pending_.resize(oldSize);
             throw;
@@ -229,6 +253,7 @@ public:
         ++multiBatchesInPending_;
         trailing_.clear();
         pendingCount_ += changes.size();
+        pendingBytes_ += batchBytes;
         pendingCountAtomic_.store(pendingCount_, std::memory_order_release);
         hasV2Activity_.store(true, std::memory_order_release);
         return true;
@@ -317,6 +342,8 @@ public:
                 ++frameChanges_;
                 frameBytes_ += itemBytes;
                 pendingCount_ = pendingCount_ >= 1 ? pendingCount_ - 1 : 0;
+                pendingBytes_ = pendingBytes_ >= slot.bytes ? pendingBytes_ - slot.bytes : 0;
+                slot.bytes = 0;
                 const auto it = expressTrailing_.find(item.key);
                 if (it != expressTrailing_.end() && it->second == expressHead_) expressTrailing_.erase(it);
                 slot.active = false;
@@ -360,6 +387,8 @@ public:
                 for (std::size_t i = 0; i < size; ++i) {
                     auto& slot = pending_[pendingHead_];
                     auto& item = slot.update;
+                    pendingBytes_ = pendingBytes_ >= slot.bytes ? pendingBytes_ - slot.bytes : 0;
+                    slot.bytes = 0;
                     const auto it = trailing_.find(item.key);
                     if (it != trailing_.end() && it->second == pendingHead_) trailing_.erase(it);
                     slot.active = false;
@@ -509,8 +538,10 @@ public:
                     for (std::size_t i = pendingHead_; i < pending_.size(); ++i)
                         if (pending_[i].active) retry->erase(pending_[i].update.key);
                     for (auto& [key, update] : *retry) {
-                        appendSingleLocked(std::move(update));
+                        const auto b = updateBytes(update);
+                        appendSingleLocked(std::move(update), b);
                         ++pendingCount_;
+                        pendingBytes_ += b;
                     }
                     pendingCountAtomic_.store(pendingCount_, std::memory_order_release);
                 }
@@ -641,6 +672,11 @@ public:
         return enabled() || hasPendingOrResident(expectedEpoch);
     }
 
+    [[nodiscard]] std::size_t pendingBytes() const noexcept {
+        std::lock_guard lock(mutex_);
+        return pendingBytes_;
+    }
+
     void resetUploadedCounter() noexcept {
         uploadedNodes_.store(0, std::memory_order_release);
     }
@@ -672,6 +708,7 @@ private:
         expressHead_ = 0;
         express_.clear();
         pendingCount_ = 0;
+        pendingBytes_ = 0;
         pendingCountAtomic_.store(0, std::memory_order_release);
         budgetPresent_.reset();
         pageRequests_.clear();
@@ -694,10 +731,20 @@ private:
         pendingHead_ = 0;
     }
 
-    void appendSingleLocked(V2NodeUpdate update) {
+    static std::size_t estimateMeshBytes(const lod::v2::NodeQuadMesh& mesh, std::size_t paletteSize) noexcept {
+        return sizeof(lod::v2::NodeQuadMesh) + mesh.totalQuads() * sizeof(lod::v2::CompactQuad) +
+               paletteSize * sizeof(std::uint32_t);
+    }
+
+    static std::size_t updateBytes(const V2NodeUpdate& update) noexcept {
+        const auto* mesh = update.data();
+        return mesh ? estimateMeshBytes(*mesh, update.palette.size()) : 0u;
+    }
+
+    void appendSingleLocked(V2NodeUpdate update, std::size_t bytes) {
         compactPendingLocked();
         const auto index = pending_.size();
-        pending_.push_back({std::move(update), 1, true});
+        pending_.push_back({std::move(update), 1, bytes, true});
         try {
             trailing_.emplace(pending_[index].update.key, index);
         } catch (...) {
@@ -727,31 +774,42 @@ private:
         const bool inExpress = expressIt != expressTrailing_.end() &&
             expressIt->second >= expressHead_ && expressIt->second < express_.size() &&
             express_[expressIt->second].active;
+        const std::size_t newBytes = updateBytes(update);
+        const std::size_t oldBytes = (canSupersedePending ? pending_[trailingIt->second].bytes : 0u) +
+                                     (inExpress ? express_[expressIt->second].bytes : 0u);
+        const std::size_t baseBytes = pendingBytes_ >= oldBytes ? pendingBytes_ - oldBytes : 0u;
         // Check capacity BEFORE mutating pending_/trailing_ so a rejected enqueue never drops an accepted entry!
         const std::size_t limit = update.data() ? kPendingNodes : (kPendingNodes + kRemovalHeadroom);
         if (!inExpress) {
             const std::size_t projected = pendingCount_ - (canSupersedePending ? 1u : 0u);
             if (projected >= limit) return false;
         }
+        if (newBytes > 0 && baseBytes > 0 && baseBytes + newBytes > kMaxPendingBytes) return false;
         if (trailingIt != trailing_.end()) {
             const auto idx = trailingIt->second;
             trailing_.erase(trailingIt);
             if (canSupersedePending) {
+                pendingBytes_ = pendingBytes_ >= pending_[idx].bytes ? pendingBytes_ - pending_[idx].bytes : 0;
                 pending_[idx].update = {};
                 pending_[idx].batchSize = 0;
+                pending_[idx].bytes = 0;
                 pending_[idx].active = false;
                 pendingCount_ = pendingCount_ >= 1 ? pendingCount_ - 1 : 0;
             }
         }
         if (inExpress) {
+            pendingBytes_ = pendingBytes_ >= express_[expressIt->second].bytes
+                ? pendingBytes_ - express_[expressIt->second].bytes : 0;
             express_[expressIt->second].update = std::move(update);
+            express_[expressIt->second].bytes = newBytes;
+            pendingBytes_ += newBytes;
             pendingCountAtomic_.store(pendingCount_, std::memory_order_release);
             hasV2Activity_.store(true, std::memory_order_release);
             return true;
         }
         compactExpressLocked();
         const auto index = express_.size();
-        express_.push_back({std::move(update), true});
+        express_.push_back({std::move(update), newBytes, true});
         try {
             expressTrailing_.emplace(express_[index].update.key, index);
         } catch (...) {
@@ -759,6 +817,7 @@ private:
             throw;
         }
         ++pendingCount_;
+        pendingBytes_ += newBytes;
         pendingCountAtomic_.store(pendingCount_, std::memory_order_release);
         hasV2Activity_.store(true, std::memory_order_release);
         return true;
@@ -766,10 +825,16 @@ private:
 
     bool queueSingleLocked(std::int64_t epoch, V2NodeUpdate update) {
         if (!active_ || failed_ || epoch != epoch_) return false;
+        const std::size_t newBytes = updateBytes(update);
         if (multiBatchesInPending_ == 0) {
             if (const auto it = expressTrailing_.find(update.key); it != expressTrailing_.end()) {
                 if (it->second >= expressHead_ && it->second < express_.size() && express_[it->second].active) {
+                    const auto oldBytes = express_[it->second].bytes;
+                    const auto baseBytes = pendingBytes_ >= oldBytes ? pendingBytes_ - oldBytes : 0u;
+                    if (newBytes > 0 && baseBytes > 0 && baseBytes + newBytes > kMaxPendingBytes) return false;
+                    pendingBytes_ = baseBytes + newBytes;
                     express_[it->second].update = std::move(update);
+                    express_[it->second].bytes = newBytes;
                     hasV2Activity_.store(true, std::memory_order_release);
                     return true;
                 }
@@ -779,21 +844,30 @@ private:
             const auto idx = it->second;
             expressTrailing_.erase(it);
             if (idx >= expressHead_ && idx < express_.size() && express_[idx].active) {
+                pendingBytes_ = pendingBytes_ >= express_[idx].bytes ? pendingBytes_ - express_[idx].bytes : 0;
                 express_[idx].active = false;
+                express_[idx].bytes = 0;
                 express_[idx].update = {};
                 pendingCount_ = pendingCount_ >= 1 ? pendingCount_ - 1 : 0;
                 pendingCountAtomic_.store(pendingCount_, std::memory_order_release);
             }
         }
-        if (auto* existing = findTrailingSingleLocked(update.key)) {
-            *existing = std::move(update);
+        if (const auto found = trailing_.find(update.key); found != trailing_.end()) {
+            auto& slot = pending_[found->second];
+            const auto baseBytes = pendingBytes_ >= slot.bytes ? pendingBytes_ - slot.bytes : 0u;
+            if (newBytes > 0 && baseBytes > 0 && baseBytes + newBytes > kMaxPendingBytes) return false;
+            pendingBytes_ = baseBytes + newBytes;
+            slot.bytes = newBytes;
+            slot.update = std::move(update);
             hasV2Activity_.store(true, std::memory_order_release);
             return true;
         }
         const std::size_t limit = update.data() ? kPendingNodes : (kPendingNodes + kRemovalHeadroom);
         if (pendingCount_ >= limit) return false;
-        appendSingleLocked(std::move(update));
+        if (newBytes > 0 && pendingBytes_ > 0 && pendingBytes_ + newBytes > kMaxPendingBytes) return false;
+        appendSingleLocked(std::move(update), newBytes);
         ++pendingCount_;
+        pendingBytes_ += newBytes;
         pendingCountAtomic_.store(pendingCount_, std::memory_order_release);
         hasV2Activity_.store(true, std::memory_order_release);
         return true;
@@ -823,10 +897,12 @@ private:
     struct PendingSlot {
         V2NodeUpdate update;
         std::size_t batchSize{}; // On the first element of each indivisible group.
+        std::size_t bytes{};
         bool active{true};       // False only when a single slot is tombstoned.
     };
     struct ExpressSlot {
         V2NodeUpdate update;
+        std::size_t bytes{};
         bool active{true};
     };
     std::vector<PendingSlot> pending_;
@@ -837,6 +913,7 @@ private:
     std::size_t expressHead_{};
     std::unordered_map<lod::v2::NodeKey, std::size_t> expressTrailing_;
     std::size_t pendingCount_{};
+    std::size_t pendingBytes_{};
     std::atomic<std::size_t> pendingCountAtomic_{};
     std::optional<std::uint64_t> budgetPresent_;
     std::size_t frameUploads_{}, frameChanges_{};

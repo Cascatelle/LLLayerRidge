@@ -80,4 +80,28 @@ int main() {
             verifyNearCorners(radius, side);
         }
     }
+
+    // MemoryPressureGuard & 16 GiB ticket sizing regression tests.
+    constexpr std::uint64_t kGiB = 1ULL << 30;
+    if (recommendedTicketColumns(16 * kGiB) != 12 || recommendedTicketColumns(32 * kGiB) != 20 ||
+        recommendedTicketColumns(0) != 20) {
+        std::abort();
+    }
+    MemoryPressureGuard guard;
+    SystemMemorySample healthy{16 * kGiB, 6 * kGiB, 32 * kGiB, 20 * kGiB, 2 * kGiB, 62};
+    if (guard.update(healthy)) std::abort();
+    // High physical memory load triggers pause.
+    SystemMemorySample highLoad{16 * kGiB, 2800ULL << 20, 32 * kGiB, 18 * kGiB, 4 * kGiB, 83};
+    if (!guard.update(highLoad)) std::abort();
+    // Hysteresis: 78% load stays paused until load <= 74% & avail >= 2560 MiB & commit <= 100% phys.
+    SystemMemorySample midRecovery{16 * kGiB, 3500ULL << 20, 32 * kGiB, 17 * kGiB, 3 * kGiB, 78};
+    if (!guard.update(midRecovery)) std::abort();
+    // Commit charge still >100% phys (pagefile still heavy) keeps paused even if RAM load dropped.
+    SystemMemorySample commitStillHigh{16 * kGiB, 4 * kGiB, 40 * kGiB, 22 * kGiB, 3 * kGiB, 70};
+    if (!guard.update(commitStillHigh)) std::abort();
+    // Full recovery resumes pre-generation.
+    if (guard.update(healthy)) std::abort();
+    // Pure commit/pagefile runaway (>115% phys) triggers pause even when RAM load looks moderate.
+    SystemMemorySample pagefileRunaway{16 * kGiB, 5 * kGiB, 64 * kGiB, 44 * kGiB, 4 * kGiB, 70};
+    if (!guard.update(pagefileRunaway)) std::abort();
 }

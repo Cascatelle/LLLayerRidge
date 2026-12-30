@@ -1,11 +1,13 @@
 #pragma once
 
 #include "horizon/lod_storage/mesh_page_cache.hpp"
+#include "../../src/lod_storage/src/lmdb_sync.hpp"
 #include "../fixtures/bedrock_world.hpp"
 
 #include <chrono>
 #include <fstream>
 #include <iostream>
+#include <thread>
 
 inline void testMeshPageCache(const std::filesystem::path& root) {
     using namespace horizon::lod::v2;
@@ -139,4 +141,50 @@ inline void testMeshPageCache(const std::filesystem::path& root) {
     std::ofstream(corrupt / "data.mdb", std::ios::binary) << "not an LMDB file";
     MeshPageCache unavailable(corrupt);
     check(!unavailable.get(key) && !unavailable.put(key, mesh, styles), "Broken cache should fail soft");
+
+    // Verify rewritten DeferredSync + LmdbMappingLock: clean read-only start, idle debounce,
+    // byte-threshold trigger, and non-blocking yield when a remap waiter is active.
+    {
+        const auto syncDir = root / "lmdb-sync-test";
+        fs::create_directories(syncDir);
+        MDB_env* rawEnv{};
+        check(mdb_env_create(&rawEnv) == MDB_SUCCESS, "mdb_env_create for sync test");
+        std::unique_ptr<MDB_env, decltype(&mdb_env_close)> env(rawEnv, mdb_env_close);
+        check(mdb_env_set_mapsize(env.get(), 1u << 20) == MDB_SUCCESS, "mdb_env_set_mapsize for sync test");
+        const auto utf8 = syncDir.u8string();
+        check(mdb_env_open(env.get(), reinterpret_cast<const char*>(utf8.c_str()),
+                           MDB_NOTLS | MDB_NOSYNC | MDB_NOMETASYNC, 0664) == MDB_SUCCESS,
+              "mdb_env_open for sync test");
+        detail::LmdbMappingLock mapping;
+        detail::SyncPolicy policy{};
+        policy.idleDelay = std::chrono::milliseconds(80);
+        policy.maxDirtyAge = std::chrono::milliseconds(400);
+        policy.maxDirtyBytes = 1024;
+        policy.retryBackoff = std::chrono::milliseconds(20);
+        detail::DeferredSync sync(env.get(), mapping, policy);
+        // Clean initial state must NOT run spurious fsyncs.
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        check(!sync.isDirty() && sync.syncCount() == 0, "Read-only LMDB session must not trigger spurious syncs");
+        // While an exclusive remap guard is held, trySharedForSync must yield immediately.
+        {
+            auto remap = mapping.exclusiveRemapLock();
+            check(mapping.remapPending() && !mapping.trySharedForSync().owns_lock(),
+                  "Background sync must yield while remap is active");
+        }
+        // Dirty below byte threshold flushes after idleDelay.
+        sync.dirty(128);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (sync.syncCount() < 1 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        check(sync.syncCount() >= 1 && !sync.isDirty(), "DeferredSync must flush after idleDelay");
+        // Crossing maxDirtyBytes flushes promptly without waiting for maxDirtyAge.
+        const auto beforeCount = sync.syncCount();
+        sync.dirty(2048);
+        const auto deadline2 = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (sync.syncCount() <= beforeCount && std::chrono::steady_clock::now() < deadline2) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        check(sync.syncCount() > beforeCount && !sync.isDirty(), "DeferredSync must flush on maxDirtyBytes");
+    }
 }

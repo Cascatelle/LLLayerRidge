@@ -1000,6 +1000,7 @@ struct Session {
         if (nodes) {
             std::deque<std::vector<lod::SubChunkSnapshot>> batches;
             std::size_t count = 0;
+            bool moreIncoming = false;
             {
                 std::lock_guard lock(importMutex);
                 while (!incomingSections.empty()) {
@@ -1009,6 +1010,7 @@ struct Session {
                     batches.push_back(std::move(incomingSections.front()));
                     incomingSections.pop_front();
                 }
+                moreIncoming = !incomingSections.empty();
             }
             if (batches.empty()) return;
             importSpace.notify_one();
@@ -1017,7 +1019,8 @@ struct Session {
             for (const auto& sections : batches)
                 for (const auto& section : sections) refs.push_back(&section);
             lod_storage::NodeStore::BoundaryMasks boundaries;
-            auto changed=nodes->ingest(config.worldHash,config.dimension,refs,{},{},true,&boundaries);
+            // Coalesce LOD2..9 pyramid writes while consecutive import batches are already queued.
+            auto changed=nodes->ingest(config.worldHash,config.dimension,refs,{},{},true,&boundaries,moreIncoming);
             imported+=std::ranges::count_if(changed,[](const auto& k){ return k.lod==0; });
             stream->changed(changed,nullptr,{},boundaries);
             if (camera) stream->prepareSavedLights(refs, *camera, colors);

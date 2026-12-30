@@ -49,6 +49,10 @@ private:
         std::shared_ptr<const lod_storage::MeshPage> page;
         std::size_t bytes;
     };
+    struct RecentPersist {
+        Key key;
+        Clock::time_point writtenAt;
+    };
     struct HotMeshEntry {
         Key key;
         std::uint64_t centerStamp{};
@@ -59,6 +63,8 @@ private:
 
     void run(std::stop_token stop);
     void writeCache(std::stop_token stop);
+    bool recentlyPersistedLocked(Key key, Clock::time_point now) noexcept;
+    void recordPersistedLocked(Key key, Clock::time_point now);
     std::shared_ptr<const lod_storage::MeshPage> lookupHotMesh(Key key, std::uint64_t centerStamp, std::uint64_t haloStamp);
     void storeHotMesh(Key key, std::uint64_t centerStamp, std::uint64_t haloStamp,
                       std::shared_ptr<const lod_storage::MeshPage> page, std::size_t bytes);
@@ -81,6 +87,8 @@ private:
     std::condition_variable_any cacheReady_;
     std::deque<CacheWrite> cacheWrites_;
     std::size_t cacheWriteBytes_{};
+    std::list<RecentPersist> recentPersisted_;
+    std::unordered_map<Key, std::list<RecentPersist>::iterator, lod::v2::NodeKeyHash> recentPersistedIndex_;
     std::jthread cacheWriter_;
     std::vector<std::jthread> threads_;
 };

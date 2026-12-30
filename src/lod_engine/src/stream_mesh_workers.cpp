@@ -160,6 +160,31 @@ void VoxelStream::MeshWorkers::storeHotMesh(
     hotCacheBytes_ += bytes;
 }
 
+bool VoxelStream::MeshWorkers::recentlyPersistedLocked(Key key, Clock::time_point now) noexcept {
+    constexpr auto kWriteCooldown = std::chrono::seconds(30);
+    const auto it = recentPersistedIndex_.find(key);
+    if (it == recentPersistedIndex_.end()) return false;
+    if (now - it->second->writtenAt < kWriteCooldown) return true;
+    recentPersisted_.erase(it->second);
+    recentPersistedIndex_.erase(it);
+    return false;
+}
+
+void VoxelStream::MeshWorkers::recordPersistedLocked(Key key, Clock::time_point now) {
+    constexpr std::size_t kMaxRecentPersisted = 4096;
+    if (const auto it = recentPersistedIndex_.find(key); it != recentPersistedIndex_.end()) {
+        it->second->writtenAt = now;
+        recentPersisted_.splice(recentPersisted_.begin(), recentPersisted_, it->second);
+        return;
+    }
+    while (recentPersisted_.size() >= kMaxRecentPersisted) {
+        recentPersistedIndex_.erase(recentPersisted_.back().key);
+        recentPersisted_.pop_back();
+    }
+    recentPersisted_.push_front({key, now});
+    recentPersistedIndex_.emplace(key, recentPersisted_.begin());
+}
+
 void VoxelStream::MeshWorkers::run(std::stop_token stop) {
     bool elevated = false;
     horizon::setCurrentThreadBelowNormal();
@@ -186,7 +211,8 @@ void VoxelStream::MeshWorkers::run(std::stop_token stop) {
             const auto keys = meshKeys(job.key);
             auto batch = store_->readBatch(keys);
             if (const auto center = batch.stamp(job.key)) {
-                const auto hStamp = (job.key.lod <= 1 || cache_) ? haloStamp(batch, std::span{keys}.subspan(1)) : 0ULL;
+                const bool diskCacheableLod = cache_ && job.key.lod >= 2;
+                const auto hStamp = (job.key.lod <= 1 || diskCacheableLod) ? haloStamp(batch, std::span{keys}.subspan(1)) : 0ULL;
                 if (job.key.lod <= 1) {
                     hotCenterStamp = *center;
                     hotHaloStamp = hStamp;
@@ -197,7 +223,7 @@ void VoxelStream::MeshWorkers::run(std::stop_token stop) {
                         result.cacheHit = true;
                     }
                 }
-                if (!result.page && cache_ && job.key.lod >= 1) {
+                if (!result.page && diskCacheableLod) {
                     cacheKey = lod_storage::MeshPageKey{job.key, *center, hStamp, fingerprint_};
                     if (auto page = cache_->get(*cacheKey); page && waterSourcesCurrent(*store_, page->waterSources)) {
                         result.page = std::make_shared<lod_storage::MeshPage>(std::move(*page));
@@ -255,16 +281,36 @@ void VoxelStream::MeshWorkers::run(std::stop_token stop) {
             result.error = std::current_exception();
             cacheKey.reset();
         }
+        // Never persist volatile flight-frontier pages (LOD <= 3 with unobserved boundary)
+        // to SSD; they will be superseded as soon as adjacent columns arrive.
+        if (cacheKey && result.page && job.key.lod <= 3 && result.page->mesh.hasUnobservedBoundary) {
+            cacheKey.reset();
+        }
         bool queuedWrite = false;
         {
             std::lock_guard lock{mutex_};
-            constexpr std::size_t maxCacheWrites = 32;
+            constexpr std::size_t maxCacheWrites = 128;
             constexpr std::size_t maxCacheWriteBytes = 16u << 20;
-            if (cacheKey && result.page && cacheWrites_.size() < maxCacheWrites &&
-                result.bytes <= maxCacheWriteBytes - cacheWriteBytes_) {
-                cacheWrites_.push_back({*cacheKey, result.page, result.bytes});
-                cacheWriteBytes_ += result.bytes;
-                queuedWrite = true;
+            const auto now = Clock::now();
+            if (cacheKey && result.page && !recentlyPersistedLocked(cacheKey->node, now)) {
+                bool replaced = false;
+                for (auto& existing : cacheWrites_) {
+                    if (existing.key.node == cacheKey->node) {
+                        const auto withoutOld = cacheWriteBytes_ - existing.bytes;
+                        if (result.bytes <= maxCacheWriteBytes - withoutOld) {
+                            cacheWriteBytes_ = withoutOld + result.bytes;
+                            existing = {*cacheKey, result.page, result.bytes};
+                        }
+                        replaced = true;
+                        break;
+                    }
+                }
+                if (!replaced && cacheWrites_.size() < maxCacheWrites &&
+                    result.bytes <= maxCacheWriteBytes - cacheWriteBytes_) {
+                    cacheWrites_.push_back({*cacheKey, result.page, result.bytes});
+                    cacheWriteBytes_ += result.bytes;
+                    queuedWrite = true;
+                }
             }
             results_.push_back(std::move(result));
         }
@@ -275,26 +321,65 @@ void VoxelStream::MeshWorkers::run(std::stop_token stop) {
 
 void VoxelStream::MeshWorkers::writeCache(std::stop_token stop) {
     horizon::setCurrentThreadBelowNormal();
+    constexpr std::size_t kBatchPages = 128;
+    constexpr std::size_t kBatchTargetBytes = 8u << 20;
+    constexpr double kMaxSustainedBytesPerSec = 8.0 * 1024.0 * 1024.0;
+    constexpr double kMaxBurstBytes = 16.0 * 1024.0 * 1024.0;
+    double tokenBudget = kMaxBurstBytes;
+    auto lastRefill = Clock::now();
+
     for (;;) {
         std::vector<CacheWrite> batch;
+        bool drainingForStop = false;
         {
             std::unique_lock lock{mutex_};
             if (!cacheReady_.wait(lock, stop, [&] { return !cacheWrites_.empty(); })) return;
-            cacheReady_.wait_for(lock,stop,std::chrono::milliseconds(250),[&] {return cacheWrites_.size() >= 32;});
-            while (!cacheWrites_.empty() && batch.size() < 32) {
+            if (!stop.stop_requested()) {
+                cacheReady_.wait_for(lock, stop, std::chrono::milliseconds(2000), [&] {
+                    return cacheWrites_.size() >= kBatchPages || cacheWriteBytes_ >= kBatchTargetBytes;
+                });
+            }
+            drainingForStop = stop.stop_requested();
+            std::size_t batchBytes = 0;
+            while (!cacheWrites_.empty() && batch.size() < kBatchPages &&
+                   (batch.empty() || batchBytes + cacheWrites_.front().bytes <= kBatchTargetBytes)) {
+                batchBytes += cacheWrites_.front().bytes;
                 batch.push_back(std::move(cacheWrites_.front()));
                 cacheWrites_.pop_front();
             }
         }
-        std::vector<lod_storage::MeshPageCache::Write> pages;
-        std::size_t bytes{};
-        for (const auto& write : batch) {
-            pages.push_back({write.key,write.page->mesh,write.page->styles,write.page->waterSources});
-            bytes += write.bytes;
+        if (batch.empty()) continue;
+
+        const auto now = Clock::now();
+        const double elapsedSec = std::chrono::duration<double>(now - lastRefill).count();
+        lastRefill = now;
+        if (elapsedSec > 0.0) {
+            tokenBudget = std::min(kMaxBurstBytes, tokenBudget + elapsedSec * kMaxSustainedBytesPerSec);
         }
-        static_cast<void>(cache_->putBatch(pages));
-        std::lock_guard lock{mutex_};
-        cacheWriteBytes_ -= bytes;
+
+        std::vector<lod_storage::MeshPageCache::Write> pages;
+        pages.reserve(batch.size());
+        std::vector<Key> writtenKeys;
+        writtenKeys.reserve(batch.size());
+        std::size_t totalDequeuedBytes{};
+        for (const auto& write : batch) {
+            totalDequeuedBytes += write.bytes;
+            // Under sustained high-speed flight exceeding the SSD write cap, skip optional
+            // low-LOD cache writes while always allowing shutdown drains and high-LOD roots.
+            const bool keep = drainingForStop || write.key.node.lod >= 4 || tokenBudget >= static_cast<double>(write.bytes);
+            if (!keep) continue;
+            tokenBudget = std::max(0.0, tokenBudget - static_cast<double>(write.bytes));
+            pages.push_back({write.key, write.page->mesh, write.page->styles, write.page->waterSources});
+            writtenKeys.push_back(write.key.node);
+        }
+        if (!pages.empty() && cache_->putBatch(pages)) {
+            std::lock_guard lock{mutex_};
+            cacheWriteBytes_ -= totalDequeuedBytes;
+            for (const auto key : writtenKeys) recordPersistedLocked(key, now);
+        } else {
+            std::lock_guard lock{mutex_};
+            cacheWriteBytes_ -= totalDequeuedBytes;
+        }
     }
 }
 

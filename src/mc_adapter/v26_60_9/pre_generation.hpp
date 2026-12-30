@@ -1,6 +1,7 @@
 #pragma once
 
 #include "horizon/lod_engine/lod_engine.hpp"
+#include "pre_generation_path.hpp"
 #include "settings_state.hpp"
 #include "snapshot_adapter.hpp"
 #include "mc/platform/UUID.h"
@@ -59,6 +60,9 @@ private:
     bool provisionalLight_{};
     unsigned idleTicks_{}, lastCommitted_{};
     std::size_t sampledHighWater_{};
+    pre_generation_detail::MemoryPressureGuard memoryGuard_{};
+    std::chrono::steady_clock::time_point nextMemoryCheck_{};
+    std::uint64_t totalPhysBytes_{};
     const char* waitStage_{"starting"}; // 只在服务端 tick 上更新。
 };
 }

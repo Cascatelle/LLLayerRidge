@@ -10,12 +10,32 @@
 #include "mc/world/level/chunk/SubChunk.h"
 #include "mc/world/level/dimension/Dimension.h"
 #include "mc/world/level/ticking/TickingAreasManager.h"
+#include <Windows.h>
+#include <Psapi.h>
 #include <algorithm>
 
 namespace horizon::mc::v26_60_9 {
 namespace {
 using Clock = std::chrono::steady_clock;
 using State = ui::GenerationState;
+
+pre_generation_detail::SystemMemorySample sampleSystemMemory() noexcept {
+    pre_generation_detail::SystemMemorySample out{};
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+        out.totalPhysBytes = status.ullTotalPhys;
+        out.availPhysBytes = status.ullAvailPhys;
+        out.totalCommitLimitBytes = status.ullTotalPageFile;
+        out.availCommitBytes = status.ullAvailPageFile;
+        out.memoryLoadPercent = status.dwMemoryLoad;
+    }
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+        out.processPrivateBytes = pmc.PrivateUsage;
+    }
+    return out;
+}
 
 // 按 LOD 选择器的方环顺序遍历，每个角点只属于一条边。
 ChunkPos targetAt(ChunkPos center, unsigned index, unsigned firstSide) {
@@ -52,6 +72,7 @@ struct PreGeneration::Job {
     std::atomic_uint submitted{}, serverTicks{};
     std::atomic_uint64_t activeMilliseconds{};
     std::atomic<Clock::duration::rep> lastServerTick{Clock::now().time_since_epoch().count()};
+    std::atomic_bool memoryPaused{false};
 };
 
 void PreGeneration::request(Level* server, std::int64_t epoch, int dimension, ChunkPos center, unsigned radius, unsigned firstSide) {
@@ -157,8 +178,10 @@ ui::GenerationProgress PreGeneration::progress() {
     const auto state = job->state.load();
     const auto lastTick = Clock::time_point{Clock::duration{job->lastServerTick.load()}};
     return {state, job->committed->load(), job->total, job->radius,
-            state == State::Running && Clock::now() - lastTick >= std::chrono::seconds(2), false,
-            job->activeMilliseconds.load()};
+            state == State::Running &&
+                (job->memoryPaused.load(std::memory_order_relaxed) ||
+                 Clock::now() - lastTick >= std::chrono::seconds(2)),
+            false, job->activeMilliseconds.load()};
 }
 
 std::optional<PreGeneration::PipelineProgress> PreGeneration::pipelineProgress() {
@@ -177,6 +200,9 @@ void PreGeneration::release(Level* level, std::int64_t expectedEpoch) {
     sections_.clear();
     neighbors_.reset();
     samplingChunk_.reset();
+    if (active_) active_->memoryPaused.store(false, std::memory_order_relaxed);
+    memoryGuard_.reset();
+    nextMemoryCheck_ = {};
     active_.reset();
     owner_ = nullptr;
 }
@@ -202,8 +228,8 @@ void PreGeneration::ensureArea(Level& level, ChunkPos pos) {
         area_.reset();
     }
     if (idleTicks_ > 1 && idleTicks_ % 20 != 0) return;
-    constexpr unsigned kMaxTicketColumns = 20; // 单张临时票据最多覆盖的目标列数。
-    const auto run = pre_generation_detail::ticketRun(next_, active_->total, active_->firstSide, kMaxTicketColumns);
+    const unsigned maxTicketColumns = pre_generation_detail::recommendedTicketColumns(totalPhysBytes_);
+    const auto run = pre_generation_detail::ticketRun(next_, active_->total, active_->firstSide, maxTicketColumns);
     areaEnd_ = run.end;
     const ChunkPos last{active_->center.x + run.last.x, active_->center.z + run.last.z};
     const auto bounds = chunkBounds(pos, last);
@@ -244,7 +270,47 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
         next_ = areaEnd_ = 0;
         idleTicks_ = lastCommitted_ = 0;
         sampledHighWater_ = 0;
+        memoryGuard_.reset();
+        nextMemoryCheck_ = {};
         waitStage_ = "starting";
+    }
+    if (!job->existingOnly && !job->background && now >= nextMemoryCheck_) {
+        nextMemoryCheck_ = now + std::chrono::milliseconds(500);
+        const auto mem = sampleSystemMemory();
+        if (mem.totalPhysBytes > 0) totalPhysBytes_ = mem.totalPhysBytes;
+        const bool wasPaused = memoryGuard_.paused();
+        const bool nowPaused = memoryGuard_.update(mem);
+        job->memoryPaused.store(nowPaused, std::memory_order_relaxed);
+        if (nowPaused != wasPaused) {
+            if (auto mod = ll::mod::NativeMod::current()) {
+                const auto availMiB = mem.availPhysBytes >> 20;
+                const auto physMiB = mem.totalPhysBytes >> 20;
+                const auto commitMiB = mem.totalCommitLimitBytes >= mem.availCommitBytes
+                    ? ((mem.totalCommitLimitBytes - mem.availCommitBytes) >> 20) : 0ULL;
+                const auto procMiB = mem.processPrivateBytes >> 20;
+                if (nowPaused) {
+                    mod->getLogger().warn(
+                        "LLLayerRidge Terrain generation paused for memory pressure: load={}% avail={} MiB commit={} MiB phys={} MiB proc={} MiB",
+                        mem.memoryLoadPercent, availMiB, commitMiB, physMiB, procMiB);
+                } else {
+                    mod->getLogger().info(
+                        "LLLayerRidge Terrain generation resumed after memory recovery: load={}% avail={} MiB commit={} MiB proc={} MiB",
+                        mem.memoryLoadPercent, availMiB, commitMiB, procMiB);
+                    idleTicks_ = 0;
+                }
+            }
+        }
+    }
+    if (memoryGuard_.paused()) {
+        if (area_) {
+            level.getTickingAreasMgr().removeScopedAreas({*area_});
+            area_.reset();
+        }
+        sections_.clear();
+        neighbors_.reset();
+        samplingChunk_.reset();
+        waitStage_ = "memory-pressure";
+        return;
     }
     // 发布本 tick 已交付的列数，包括从回执复用的列。
     struct PublishSubmitted {
