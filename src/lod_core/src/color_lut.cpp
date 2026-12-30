@@ -73,6 +73,20 @@ MaterialStyle style(std::uint32_t top, std::uint32_t side,
 
 } // namespace
 
+std::uint64_t ColorLut::nextStyleGeneration() noexcept {
+    static std::atomic_uint64_t next{1};
+    return next.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool TesseraVisuals::probesCtm(const std::string& material, unsigned face, std::uint8_t mask,
+                              int x, int y, int z, bool above) const {
+    if (ctmRaw) {
+        std::array<char, 256> buffer;
+        return ctmRaw(material.c_str(), face, mask, x, y, z, above, buffer.data(), int(buffer.size())) > 0;
+    }
+    return ctm && !ctm(material, face, mask, x, y, z, above).empty();
+}
+
 ColorLut::ColorLut()
     : defaults_{
         {"minecraft:air", style(0, 0, SpanFlags::None, 0.0F)},
@@ -322,6 +336,7 @@ ColorLut::ColorLut(ColorLut const& other)
 
 ColorLut& ColorLut::operator=(ColorLut const& other) {
     if (this == &other) return *this;
+    styleGeneration_ = nextStyleGeneration();
     nativeModels    = other.nativeModels;
     atlas_          = other.atlas_;
     waterColors_    = other.waterColors_;
@@ -445,18 +460,41 @@ std::uint32_t ColorLut::ctmFaceId(std::uint16_t ctmId, unsigned face, std::uint8
         std::uint32_t context{}, atlasFace{};
         std::array<int, 3> position{};
     };
-    static thread_local auto cache = std::make_unique<std::array<Entry, 4096>>();
+    static thread_local std::array<Entry, 4096> cache;
     const std::uint32_t context = (std::uint32_t{ctmId} << 12u) | (face << 9u) |
                                   (aboveSame ? 256u : 0u) | neighbours;
     const std::array position{x, y, z};
     std::uint32_t hash = context;
     for (const auto axis : position) hash = (hash ^ static_cast<std::uint32_t>(axis)) * 0x9e3779b1u;
     hash ^= hash >> 16u;
-    auto& entry = (*cache)[hash % cache->size()];
+    auto& entry = cache[hash % cache.size()];
     if (entry.generation != ctmCacheGeneration_ || entry.context != context || entry.position != position) {
-        const auto name = tesseraVisuals_->ctm(ctmIdNames_[ctmId - 1], face, neighbours, x, y, z, aboveSame);
-        const auto found = ctmFaces_.find(name);
-        entry = {ctmCacheGeneration_, context, found == ctmFaces_.end() ? 0u : found->second, position};
+        const auto findFace = [&](std::string_view name) {
+            const auto found = ctmFaces_.find(name);
+            return found == ctmFaces_.end() ? 0u : found->second;
+        };
+        const auto& material = ctmIdNames_[ctmId - 1];
+        std::uint32_t atlasFace{};
+        if (tesseraVisuals_->ctmRaw) {
+            const auto query = [&](char* out, int capacity) {
+                return tesseraVisuals_->ctmRaw(material.c_str(), face, neighbours, x, y, z, aboveSame, out, capacity);
+            };
+            std::array<char, 256> buffer;
+            const auto length = query(buffer.data(), int(buffer.size()));
+            if (length > 0 && length <= int(buffer.size())) {
+                atlasFace = findFace({buffer.data(), static_cast<std::size_t>(length)});
+            } else if (length > int(buffer.size())) {
+                // Preserve long registered texture names without paying for storage on ordinary queries.
+                thread_local std::vector<char> longName;
+                longName.resize(length);
+                const auto written = query(longName.data(), length);
+                if (written > 0 && written <= length)
+                    atlasFace = findFace({longName.data(), static_cast<std::size_t>(written)});
+            }
+        } else {
+            atlasFace = findFace(tesseraVisuals_->ctm(material, face, neighbours, x, y, z, aboveSame));
+        }
+        entry = {ctmCacheGeneration_, context, atlasFace, position};
     }
     return entry.atlasFace == 0 ? 0 : (original & ~0xFFFFU) | entry.atlasFace;
 }
@@ -575,7 +613,10 @@ std::uint64_t ColorLut::meshFingerprint() const {
     size(ctmIds_);
     for (const auto& [id, index] : ctmIds_) { text(id); add(index); }
     size(ctmFaces_);
-    for (const auto& [name, index] : ctmFaces_) { text(name); add(index); }
+    // Keep the existing lexical fingerprint order after switching to hash lookups.
+    for (const auto& name : ctmTextureNames_) {
+        if (const auto found = ctmFaces_.find(name); found != ctmFaces_.end()) { text(name); add(found->second); }
+    }
 
     add(static_cast<std::uint32_t>(FaceTextureAtlas::width));
     add(static_cast<std::uint32_t>(FaceTextureAtlas::texelsPerFace));
@@ -609,6 +650,7 @@ std::uint64_t ColorLut::meshFingerprint() const {
 }
 
 void ColorLut::replaceOverrides(Table overrides) {
+    styleGeneration_ = nextStyleGeneration();
     for (const auto& [name, value] : overrides) {
         const auto validChannel = [](float channel) { return channel >= 0.0F && channel <= 1.0F; };
         const bool validSurface = value.surface == SpanFlags::None || value.surface == SpanFlags::Opaque

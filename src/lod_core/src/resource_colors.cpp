@@ -369,6 +369,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
                                        std::shared_ptr<const TesseraVisuals> const& tesseraVisuals) {
     std::error_code ec;
     if (!fs::is_directory(root, ec)) return 0;
+    styleGeneration_ = nextStyleGeneration();
     std::map<std::vector<unsigned>, fs::path> versions{{{}, root}};
     if (root.filename() == "vanilla") {
         for (fs::directory_iterator it(root.parent_path(),fs::directory_options::skip_permission_denied,ec),end;
@@ -505,16 +506,16 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
             ctmTextureNames_.insert(name);
         }
     }
-    if (tesseraVisuals && tesseraVisuals->ctm && !ctmTextureNames_.empty()) {
+    if (tesseraVisuals && tesseraVisuals->hasCtmQuery() && !ctmTextureNames_.empty()) {
         for (auto const& [id, _] : faces) {
             constexpr std::array probePositions{std::array{0, 0, 0}, std::array{1, 2, 3},
                 std::array{-31, -64, 17}, std::array{29, 128, -23}, std::array{19, 319, 11}};
             bool has = false;
             for (unsigned face = 0; face < 6 && !has; ++face) {
                 for (auto const& [x, y, z] : probePositions) {
-                    if (!tesseraVisuals->ctm(id, face, 0xFF, x, y, z, true).empty() ||
-                        !tesseraVisuals->ctm(id, face, 0x00, x, y, z, false).empty() ||
-                        !tesseraVisuals->ctm(id, face, 0x00, x, y, z, true).empty()) {
+                    if (tesseraVisuals->probesCtm(id, face, 0xFF, x, y, z, true) ||
+                        tesseraVisuals->probesCtm(id, face, 0x00, x, y, z, false) ||
+                        tesseraVisuals->probesCtm(id, face, 0x00, x, y, z, true)) {
                         has = true;
                         break;
                     }

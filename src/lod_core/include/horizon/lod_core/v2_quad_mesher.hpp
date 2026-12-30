@@ -306,6 +306,7 @@ private:
     std::unordered_map<StyleKey, std::uint16_t, StyleKeyHash, StyleEqual> lookup_;
     std::unordered_map<GpuQuadStyle, std::uint32_t, RawStyleHash, RawStyleEqual> rawIndex_;
     std::uint64_t version_{1};
+    std::uint64_t colorGeneration_{};
 };
 
 struct NodeQuadMesh {

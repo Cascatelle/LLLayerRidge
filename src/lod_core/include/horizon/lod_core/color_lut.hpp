@@ -11,6 +11,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -22,12 +23,18 @@ struct TesseraVisuals {
     using FaceQuery    = std::function<std::array<std::string, 6>(std::string_view)>;
     using TextureQuery = std::function<std::vector<unsigned char>(std::string_view)>;
     using CtmQuery     = std::function<std::string(std::string_view, unsigned, std::uint8_t, int, int, int, bool)>;
+    using CtmRawQuery = std::function<int(const char*, unsigned, std::uint8_t, int, int, int, bool, char*, int)>;
     using CtmTextures  = std::function<std::vector<std::string>()>;
     FaceQuery        faces;
     TextureQuery     texture;
     CtmQuery         ctm;
     CtmTextures      ctmTextures;
     std::uint64_t    revision{};
+    // Returns the number of bytes (excluding NUL), including when capacity is insufficient.
+    CtmRawQuery ctmRaw;
+    [[nodiscard]] bool hasCtmQuery() const noexcept { return bool(ctmRaw) || bool(ctm); }
+    [[nodiscard]] bool probesCtm(const std::string& material, unsigned face, std::uint8_t mask,
+                                 int x, int y, int z, bool above) const;
 };
 
 // Five mip levels per 16x16 face, stored largest first, with sRGB bytes and linear alpha.
@@ -100,8 +107,9 @@ public:
     [[nodiscard]] std::uint8_t emission(std::string_view material, std::uint8_t shape = 0) const noexcept;
     [[nodiscard]] MaterialStyle tinted(std::string_view material, std::string_view biome) const;
     [[nodiscard]] std::uint64_t meshFingerprint() const;
+    [[nodiscard]] std::uint64_t styleGeneration() const noexcept { return styleGeneration_; }
     [[nodiscard]] std::uint32_t blockKey(std::string_view material, std::uint8_t shape) const noexcept;
-    [[nodiscard]] bool ctmEnabled() const noexcept { return tesseraVisuals_ && tesseraVisuals_->ctm && !ctmFaces_.empty(); }
+    [[nodiscard]] bool ctmEnabled() const noexcept { return tesseraVisuals_ && tesseraVisuals_->hasCtmQuery() && !ctmFaces_.empty(); }
     [[nodiscard]] bool ctmEnabledFor(std::string_view material) const noexcept { return ctmIds_.contains(material); }
     // Dense, stable id of a material with CTM rules (zero when it has none).
     [[nodiscard]] std::uint16_t ctmId(std::string_view material) const noexcept;
@@ -154,7 +162,13 @@ private:
     // Immutable structure after load: one atomic slot per (ctm id, face, mask+above).
     // Identifies the loaded atlas mappings across copies of the same LUT.
     std::uint64_t ctmCacheGeneration_{};
-    std::map<std::string, std::uint32_t, std::less<>> ctmFaces_;
+    struct TextureNameHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view name) const noexcept { return std::hash<std::string_view>{}(name); }
+    };
+    std::unordered_map<std::string, std::uint32_t, TextureNameHash, std::equal_to<>> ctmFaces_;
+    static std::uint64_t nextStyleGeneration() noexcept;
+    std::uint64_t styleGeneration_{nextStyleGeneration()};
     MaterialStyle fallback_;
 };
 

@@ -4,6 +4,7 @@
 #include "horizon/lod_core/color_lut.hpp"
 
 #include <array>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -16,6 +17,25 @@ thread_local std::optional<bool> detected;
 tessera::api::Client& localClient() {
     thread_local tessera::api::Client client;
     return client;
+}
+
+struct CtmExports {
+    HMODULE owner{};
+    tessera_ctm_face_fn face{};
+    ~CtmExports() { if (owner) FreeLibrary(owner); }
+};
+
+std::shared_ptr<const CtmExports> ctmExports() {
+    static std::mutex mutex;
+    static std::weak_ptr<const CtmExports> cached;
+    std::lock_guard lock(mutex);
+    if (auto exports = cached.lock()) return exports;
+    auto exports = std::make_shared<CtmExports>();
+    if (!GetModuleHandleExW(0, L"Tessera.dll", &exports->owner)) return {};
+    exports->face = reinterpret_cast<tessera_ctm_face_fn>(GetProcAddress(exports->owner, "tessera_ctm_face"));
+    if (!exports->face) return {};
+    cached = exports;
+    return exports;
 }
 
 } // namespace
@@ -58,11 +78,12 @@ std::shared_ptr<lod::TesseraVisuals const> snapshot(std::uint64_t revision) {
         return localClient().texturePng(key.c_str());
     };
     visuals->ctmTextures = [] { return localClient().ctmTextures(); };
-    visuals->ctm         = [](std::string_view block, unsigned face, std::uint8_t neighbours, int x, int y, int z,
-                       bool aboveSame) {
-        std::string const name(block);
-        return localClient().ctmFace(name.c_str(), nullptr, int(face), neighbours, x, y, z, aboveSame);
-    };
+    if (auto exports = ctmExports()) {
+        visuals->ctmRaw = [exports = std::move(exports)](const char* block, unsigned face, std::uint8_t neighbours,
+                                    int x, int y, int z, bool aboveSame, char* out, int capacity) {
+            return exports->face(block, nullptr, int(face), neighbours, x, y, z, aboveSame, out, capacity);
+        };
+    }
     return visuals;
 }
 

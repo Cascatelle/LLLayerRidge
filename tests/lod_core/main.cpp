@@ -2238,6 +2238,72 @@ static void meshBenchmark(bool verify) {
     }
 }
 
+static void testNeighborLightSlices() {
+    using namespace horizon::lod::v2;
+    const ColorLut colors;
+    const auto material = "minecraft:glowstone";
+    check(colors.emission(material) == 15, "Light slice fixture needs an emission-15 block");
+    for (unsigned lod = 0; lod < 4; ++lod) for (unsigned face = 0; face < 6; ++face) {
+        OwnedVoxelNode center, neighbor;
+        center.key.lod = neighbor.key.lod = static_cast<std::uint8_t>(lod);
+        center.materialPalette.push_back("minecraft:stone");
+        neighbor.materialPalette.push_back(material);
+        center.voxels.resize(kNodeVoxelCount);
+        neighbor.voxels.resize(kNodeVoxelCount);
+        const auto axis = face / 2;
+        const bool positive = (face & 1) != 0;
+        std::array<unsigned, 3> rock{16, 16, 16}, lamp = rock;
+        rock[axis] = positive ? 31 : 0;
+        center.voxels[voxelIndex(rock[0], rock[1], rock[2])].materialId = 1;
+        auto neighborView = neighbor.view();
+        std::array<const VoxelNodeView*, 6> neighbors{};
+        neighbors[face] = &neighborView;
+        const unsigned step = 1u << lod;
+        const unsigned depth = (15 + step - 1) / step;
+        for (const unsigned distance : {1u, depth - 1, depth}) {
+            lamp[axis] = positive ? distance : 31 - distance;
+            auto& voxel = neighbor.voxels[voxelIndex(lamp[0], lamp[1], lamp[2])];
+            voxel.materialId = 1;
+            QuadStyleTable styles;
+            const auto mesh = buildNodeQuadMesh(center.view(neighbors), colors, styles);
+            voxel.materialId = 0;
+            const auto& opaque = mesh.channels[unsigned(MaterialChannel::Opaque)];
+            const auto quad = std::ranges::find_if(opaque, [&](CompactQuad q) { return unsigned(unpackQuad(q).face) == face; });
+            check(quad != opaque.end(), "Boundary test stone must expose the facing quad");
+            unsigned expected = distance < depth ? 15 - distance * step : 0;
+            if (lod == 2) expected = (expected + 1) & ~1u;
+            if (lod == 3) expected = (expected + 2) & ~3u;
+            check(unpackQuad(*quad).blockLight == expected,
+                  "Boundary light must match the original reach and quantization for this face and LOD");
+        }
+    }
+    std::cout << "PASS neighbor light slice reach on all faces at LOD0-3\n";
+}
+
+static void testStyleCacheGeneration() {
+    using horizon::lod::v2::QuadStyleTable;
+    const std::string material = "minecraft:stone";
+    ColorLut colors;
+    auto style = colors.lookup(material);
+    style.faces[3] = 42;
+    colors.replaceOverrides({{material, style}});
+    QuadStyleTable first, second;
+    const auto firstId = first.intern(material, "minecraft:plains", 0, colors);
+    const auto cachedId = second.intern(material, "minecraft:plains", 0, colors);
+    check(first.entries()[firstId].faceTextures[3] == 42 && second.entries()[cachedId].faceTextures[3] == 42,
+          "Identical LUT generations can reuse their computed style in different tables");
+    style.faces[3] = 43;
+    colors.replaceOverrides({{material, style}});
+    const auto changedId = second.intern(material, "minecraft:plains", 0, colors);
+    check(second.entries()[changedId].faceTextures[3] == 43 && second.entries()[cachedId].faceTextures[3] == 42,
+          "LUT mutation invalidates cached lookups without changing previously emitted styles");
+    colors = ColorLut();
+    const auto assignedId = second.intern(material, "minecraft:plains", 0, colors);
+    check(second.entries()[assignedId].faceTextures[3] == colors.lookup(material).faces[3],
+          "Assignment also invalidates the destination LUT's style cache");
+    std::cout << "PASS mesh style cache generation and stable old indices\n";
+}
+
 static void testTesseraCtm() {
     namespace fs = std::filesystem;
     using namespace horizon::lod::v2;
@@ -2358,6 +2424,38 @@ static void testTesseraCtm() {
     }
     check(worldMatches == 2, "Coordinate-sensitive CTM variants must remain separate quads");
 
+    auto raw = std::make_shared<TesseraVisuals>(*visuals);
+    unsigned rawCalls{};
+    raw->ctm = [](auto...) -> std::string {
+        throw std::runtime_error("Raw CTM must bypass the legacy string callback");
+    };
+    raw->ctmRaw = [&](const char* id, unsigned face, std::uint8_t mask, int x, int y, int z, bool above,
+                      char* buffer, int capacity) {
+        ++rawCalls;
+        check(capacity == 256, "Ordinary raw queries use the fixed-size output buffer");
+        const std::string_view block(id);
+        std::string_view target;
+        if (block == "minecraft:stone") target = face == 3 && mask == 0xff ? "ctm_a" : "ctm_b";
+        if (block == "minecraft:dirt" && face == 3 && !mask && !above) target = "plain";
+        if (block == "minecraft:deepslate" && face == 3)
+            target = x < 0 && x % 8 == -4 && y == 320 && z == 400 ? "ctm_b" : "ctm_a";
+        std::ranges::copy(target, buffer);
+        return static_cast<int>(target.size());
+    };
+    ColorLut rawColors;
+    rawColors.loadResourcePack(rp, {}, {}, true, raw);
+    QuadStyleTable rawStyles;
+    const auto rawMesh = buildNodeQuadMesh(node.view(), rawColors, rawStyles);
+    check(rawCalls != 0 && rawMesh.channels == mesh.channels && rawColors.meshFingerprint() == colors.meshFingerprint(),
+          "Stack-buffer CTM matches the legacy mesh and keeps the cache fingerprint");
+    OwnedVoxelNode noCtm = node;
+    noCtm.materialPalette[1] = "minecraft:oak_planks";
+    const auto previousCalls = rawCalls;
+    const auto noCtmMesh = buildNodeQuadMesh(noCtm.view(), rawColors, rawStyles);
+    check(noCtmMesh.hasGeometry() && rawCalls == previousCalls,
+          "A center palette without CTM must skip all face queries after a CTM page");
+    std::cout << "PASS raw CTM buffer, legacy parity and no-CTM page bypass\n";
+
     const auto fingerprint = colors.meshFingerprint();
     ColorLut reloaded;
     auto revised = std::make_shared<TesseraVisuals>(*visuals);
@@ -2379,6 +2477,8 @@ int main(int argc, char** argv) {
     try {
         meshBenchmark(true);
         testTesseraCtm();
+        testNeighborLightSlices();
+        testStyleCacheGeneration();
         testInvisibleTechnicalBlocks();
         testLayerCoverageAndWaterDepth();
         testPhotonMaterials();

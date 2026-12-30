@@ -382,30 +382,67 @@ SampledVoxel classifyVoxel(const VoxelNodeView& node, const Cell& cell, const Co
 
 // Packed nodes classify each distinct voxel once. Decode the frequently sampled center
 // into compact indices, and access the six neighbors directly for boundary and AO samples.
-struct MeshSamples {
+struct MeshWorkspace {
+    template<class Key, class Value>
+    struct Entry {
+        Key key{};
+        Value value{};
+        std::uint32_t generation{};
+    };
+
     std::array<std::vector<SampledVoxel>, 7> classified;
     std::vector<std::uint16_t> indices;
     std::array<std::vector<std::uint8_t>, 7> inferredLight;
+    std::array<std::vector<unsigned>, 16> lightBuckets;
+    std::array<std::vector<std::uint16_t>, 7> ctmPalette;
+    std::array<Entry<unsigned, SampledVoxel>, 512> materials{};
+    std::array<Entry<std::uint64_t, std::uint16_t>, 512> ids{};
+    // A column's biome may differ with height. Keep the last Y at each X/Z and footprint.
+    std::array<std::array<Entry<int, std::uint32_t>, 34 * 34>, 6> sampledTints{};
+    std::array<std::array<Entry<std::string_view, std::array<float, 3>>, 64>, 3> biomeTints{};
+    std::uint32_t generation{};
+
+    std::uint32_t advance() {
+        if (++generation == 0) {
+            for (auto& entry : materials) entry.generation = 0;
+            for (auto& entry : ids) entry.generation = 0;
+            for (auto& plane : sampledTints) for (auto& entry : plane) entry.generation = 0;
+            for (auto& table : biomeTints) for (auto& entry : table) entry.generation = 0;
+            generation = 1;
+        }
+        return generation;
+    }
+};
+
+struct MeshSamples {
+    MeshWorkspace& workspace;
+    std::array<std::vector<SampledVoxel>, 7>& classified;
+    std::vector<std::uint16_t>& indices;
+    std::array<std::vector<std::uint8_t>, 7>& inferredLight;
     const VoxelNodeView& node;
     const ColorLut& colors;
 
-    MeshSamples(const VoxelNodeView& source, const ColorLut& lut, QuadStyleTable& styles) : node(source), colors(lut) {
+    MeshSamples(const VoxelNodeView& source, const ColorLut& lut, QuadStyleTable& styles, MeshWorkspace& work)
+        : workspace(work), classified(work.classified), indices(work.indices), inferredLight(work.inferredLight),
+          node(source), colors(lut) {
+        for (auto& samples : classified) samples.clear();
+        for (auto& light : inferredLight) light.clear();
+        indices.clear();
         for (unsigned slot = 0; slot < classified.size(); ++slot) {
             const auto* view = slot ? node.neighbors[slot - 1] : &node;
             if (!view) continue;
             auto& samples = classified[slot];
-            std::unordered_map<unsigned,SampledVoxel> materials;
-            std::unordered_map<std::uint64_t,std::uint16_t> ids;
+            const auto generation = workspace.advance();
             const auto classify = [&](auto cell) {
                 const unsigned key = unsigned(cell.materialId) << 8 | cell.shape;
-                auto [it, fresh] = materials.try_emplace(key);
-                if (fresh) {
+                auto& entry = workspace.materials[(cell.materialId * 131u + cell.shape) % workspace.materials.size()];
+                if (entry.generation != generation || entry.key != key) {
                     auto base = cell;
                     base.extraMaterialId = kAirMaterialId;
                     if constexpr (requires {base.partial;}) base.partial = false;
-                    it->second = classifyVoxel(*view,base,colors);
+                    entry = {key, classifyVoxel(*view, base, colors), generation};
                 }
-                auto sample = it->second;
+                auto sample = entry.value;
                 if (cell.materialId == kUnknownMaterialId) return sample;
                 sample.mainBiomeId = cell.biomeId;
                 sample.skyLight = std::min<unsigned>(cell.skyLight,15);
@@ -421,11 +458,13 @@ struct MeshSamples {
                 }
                 const auto id = [&](unsigned mat, unsigned shape) {
                     const auto k = (std::uint64_t(mat) << 24) | (unsigned(cell.biomeId) << 8) | shape;
-                    auto [pos, added] = ids.try_emplace(k);
-                    if (added) pos->second = styles.intern(view->materialPalette[mat],
-                        cell.biomeId < view->biomePalette.size() ? std::string_view(view->biomePalette[cell.biomeId]) :
-                        std::string_view("minecraft:plains"), shape, colors);
-                    return pos->second;
+                    auto& pos = workspace.ids[(mat * 131u + cell.biomeId * 17u + shape) % workspace.ids.size()];
+                    if (pos.generation != generation || pos.key != k) {
+                        pos = {k, styles.intern(view->materialPalette[mat],
+                            cell.biomeId < view->biomePalette.size() ? std::string_view(view->biomePalette[cell.biomeId]) :
+                            std::string_view("minecraft:plains"), shape, colors), generation};
+                    }
+                    return pos.value;
                 };
                 if (!slot && sample.hasMain && !sample.model) sample.styleId = id(sample.mainMaterialId,sample.mainShape);
                 if (!slot && sample.hasExtraWater) sample.extraStyleId = id(sample.extraMaterialId,sample.extraShape);
@@ -447,8 +486,18 @@ struct MeshSamples {
             const auto paletteCount = classified[0].size();
             indices.resize(kNodeVoxelCount);
             bool anyInvalid = false;
+            const unsigned bits = node.packed->bits;
+            const auto* words = node.packed->words.data();
+            const bool validWords = bits <= 16 && node.packed->words.size() >= (kNodeVoxelCount * bits + 63) / 64;
             for (unsigned i = 0; i < indices.size(); ++i) {
-                auto index = node.packed->paletteIndex(i);
+                auto index = paletteCount;
+                if (validWords) {
+                    const unsigned offset = i * bits, shift = offset % 64;
+                    const auto* word = words + offset / 64;
+                    auto value = *word >> shift;
+                    if (shift + bits > 64) value |= word[1] << (64 - shift);
+                    index = value & ((1u << bits) - 1);
+                }
                 if (index >= paletteCount) {
                     index = paletteCount;
                     anyInvalid = true;
@@ -517,7 +566,8 @@ struct MeshSamples {
             }
             return false;
         };
-        std::array<std::vector<unsigned>, 16> buckets;
+        auto& buckets = workspace.lightBuckets;
+        for (auto& bucket : buckets) bucket.clear();
         auto add = [&](unsigned slot, unsigned index, unsigned level) {
             auto& field = inferredLight[slot];
             if (field.empty()) field.resize(kNodeVoxelCount);
@@ -531,15 +581,22 @@ struct MeshSamples {
             if (!classified[slot].empty()) {
                 if (std::ranges::none_of(classified[slot], [&](const auto& s) { return s.emission > step; })) continue;
             } else if (std::ranges::none_of(view->materialPalette, [&](const auto& id) { return colors.emission(id) > step; })) continue;
-            for (unsigned i = 0; i < kNodeVoxelCount; ++i) {
-                if (slot) {
-                    const unsigned face = slot - 1, shift = face < 2 ? 0 : face < 4 ? 10 : 5;
-                    const int axis = (i >> shift) & 31;
-                    if (((face & 1) ? axis : 31-axis) * step >= 15) continue;
-                }
-                const auto s = slot ? rawNeighbor(slot-1,i) : rawCenter(i);
-                if (s.emission > step && needsLight(slot,i,s)) add(slot,i,s.emission);
+            // Preserve ascending voxel order. With a step of 1 the existing
+            // test admits distances 0..14, and at larger steps ceil(15/step) cells.
+            std::array<unsigned, 3> first{}, end{32, 32, 32};
+            if (slot) {
+                const auto face = slot - 1;
+                const auto depth = (15u + step - 1) / step;
+                if (face & 1) end[face / 2] = depth;
+                else first[face / 2] = 32 - depth;
             }
+            for (unsigned y = first[1]; y < end[1]; ++y)
+                for (unsigned z = first[2]; z < end[2]; ++z)
+                    for (unsigned x = first[0]; x < end[0]; ++x) {
+                        const auto i = voxelIndex(x, y, z);
+                        const auto sample = slot ? rawNeighbor(slot - 1, i) : rawCenter(i);
+                        if (sample.emission > step && needsLight(slot, i, sample)) add(slot, i, sample.emission);
+                    }
         }
         for (int level=15; level>step; --level) for (auto pos : buckets[level]) {
             const unsigned slot=pos/kNodeVoxelCount, i=pos%kNodeVoxelCount;
@@ -616,18 +673,18 @@ struct NodeBitmasks {
     std::array<std::array<std::uint32_t, 32>, 32> specAllXZ{};// [x][z], bit y
 };
 
-void buildPaddedFlags(const VoxelNodeView& node, const MeshSamples& center, NodeBitmasks& bm) {
+void buildPaddedFlags(const VoxelNodeView& node, const MeshSamples& center, NodeBitmasks& bm, bool ctm) {
     bm.flags.fill(0);
-    const bool ctm = center.colors.ctmEnabled();
-    if (ctm) bm.ctmIds.fill(0);
-    std::array<std::vector<std::uint16_t>, 7> ctmPalette;
+    auto& ctmPalette = center.workspace.ctmPalette;
     if (ctm) {
-        for (unsigned slot = 0; slot < ctmPalette.size(); ++slot) {
-            const auto* view = slot ? node.neighbors[slot - 1] : &node;
-            if (!view) continue;
+        bm.ctmIds.fill(0);
+        for (unsigned slot = 1; slot < ctmPalette.size(); ++slot) {
             auto& mapping = ctmPalette[slot];
-            mapping.reserve(view->materialPalette.size());
-            for (const auto& name : view->materialPalette) mapping.push_back(center.colors.ctmId(name));
+            mapping.clear();
+            if (const auto* view = node.neighbors[slot - 1]) {
+                mapping.reserve(view->materialPalette.size());
+                for (const auto& name : view->materialPalette) mapping.push_back(center.colors.ctmId(name));
+            }
         }
     }
     const auto ctmOf = [&](unsigned slot, const SampledVoxel& s) -> std::uint16_t {
@@ -985,10 +1042,27 @@ std::uint32_t QuadStyleTable::internResident(const GpuQuadStyle& style) {
 
 std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view biome,
                                      std::uint8_t shape, const ColorLut& colors) {
+    const auto generation = colors.styleGeneration();
+    if (colorGeneration_ != generation) {
+        lookup_.clear();
+        colorGeneration_ = generation;
+    }
     if (!shape) shape = defaultShape(material);
     StyleView key{material, biome, shape};
     if (const auto it = lookup_.find(key); it != lookup_.end()) {
         return it->second;
+    }
+    struct CachedStyle {
+        std::uint64_t generation{};
+        StyleKey key;
+        GpuQuadStyle style{};
+    };
+    thread_local std::array<CachedStyle, 512> cache;
+    auto& cached = cache[StyleKeyHash{}(key) % cache.size()];
+    if (cached.generation == generation && StyleView(cached.key) == key) {
+        const auto id = append(cached.style);
+        lookup_.emplace(cached.key, id);
+        return id;
     }
     const auto blockKey = colors.blockKey(material, shape);
     auto tinted = colors.tinted(material, biome);
@@ -1041,7 +1115,13 @@ std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view
     gpu.blockKey = blockKey;
 
     const auto id = append(gpu);
-    lookup_.emplace(StyleKey{std::string(material), std::string(biome), key.shape}, id);
+    cached.generation = 0;
+    cached.key.material.assign(material);
+    cached.key.biome.assign(biome);
+    cached.key.shape = key.shape;
+    cached.style = gpu;
+    cached.generation = generation;
+    lookup_.emplace(cached.key, id);
     return id;
 }
 
@@ -1370,7 +1450,8 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
         mesh.maxCell[2] = std::max(mesh.maxCell[2], static_cast<std::int8_t>(z + 1));
     };
 
-    MeshSamples center(node, colors, styles);
+    thread_local MeshWorkspace workspace;
+    MeshSamples center(node, colors, styles, workspace);
     center.restoreLight();
     thread_local NodeBitmasks bm;
     std::map<std::tuple<const BlockModel*,std::uint8_t,std::uint8_t,std::uint32_t>,CompiledModel> modelDraws;
@@ -1402,7 +1483,23 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
     }
 
     // Build L1-friendly 34x34x34 bitflag grid + binary surface bitmasks in one linear pass.
-    buildPaddedFlags(node, center, bm);
+    auto& ctmPalette = workspace.ctmPalette[0];
+    ctmPalette.clear();
+    bool hasCtm = false;
+    if (colors.ctmEnabled()) {
+        ctmPalette.reserve(node.materialPalette.size());
+        for (const auto& name : node.materialPalette) {
+            const auto id = colors.ctmId(name);
+            ctmPalette.push_back(id);
+            hasCtm |= id != 0;
+        }
+    }
+    buildPaddedFlags(node, center, bm, hasCtm);
+    struct CtmStyleEntry {
+        std::uint64_t key{};
+        std::uint16_t style{};
+    };
+    std::array<CtmStyleEntry, 128> ctmStyles{};
     const auto& flagsGrid = bm.flags;
     const auto ctmOrigin = nodeOriginBlock(node.key);
     const auto ctmScale = std::int64_t{1} << node.key.lod;
@@ -1410,12 +1507,6 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
         return static_cast<int>(std::clamp<std::int64_t>(ctmOrigin[axis] + cell * ctmScale,
             std::numeric_limits<int>::min(), std::numeric_limits<int>::max()));
     };
-    std::vector<std::uint16_t> ctmPalette(node.materialPalette.size(), 0);
-    if (colors.ctmEnabled()) {
-        for (std::size_t i = 0; i < ctmPalette.size(); ++i)
-            ctmPalette[i] = colors.ctmId(node.materialPalette[i]);
-    }
-
     std::array<int, 3> lo{0, 0, 0}, hi{32, 32, 32};
     if (!std::ranges::all_of(center.classified[0], occupied)) {
         lo = {32, 32, 32};
@@ -1432,16 +1523,13 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
     // Adjacent top faces evaluate their shared world-space corners with the same footprint.
     enum TintSource { Water, Grass, Foliage };
     constexpr std::array tintMaterials{"minecraft:water", "minecraft:short_grass", "minecraft:oak_leaves"};
-    std::array<std::unordered_map<std::string_view,std::array<float,3>>,3> biomeTints;
+    auto& biomeTints = workspace.biomeTints;
     // Corner and 3x3 cell footprints have different origins, and therefore separate cache keys.
-    std::unordered_map<std::uint32_t,std::uint32_t> sampledTints;
+    const auto tintGeneration = workspace.advance();
     const auto averageTint = [&](TintSource source, bool corner, int x, int y, int z, std::uint32_t fallback) {
-        const std::uint32_t key = (static_cast<std::uint32_t>(source) << 20U) |
-                                  (static_cast<std::uint32_t>(corner) << 19U) |
-                                  (static_cast<std::uint32_t>(x + 1) << 12U) |
-                                  (static_cast<std::uint32_t>(y + 1) << 6U) |
-                                  static_cast<std::uint32_t>(z + 1);
-        if (auto it = sampledTints.find(key); it != sampledTints.end()) return it->second;
+        auto& entry = workspace.sampledTints[unsigned(source) * 2 + unsigned(corner)]
+            [static_cast<unsigned>(x + 1) + 34 * static_cast<unsigned>(z + 1)];
+        if (entry.generation == tintGeneration && entry.key == y) return entry.value;
         std::array<float,3> sum{};
         unsigned count = 0;
         const int radius = corner && source == Water && node.key.lod == 0 ? 2 : 1;
@@ -1461,15 +1549,17 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                     cell.mainBiomeId >= cell.owner->biomePalette.size()) continue;
                 biome = cell.owner->biomePalette[cell.mainBiomeId];
             }
-            auto [it, fresh] = biomeTints[source].try_emplace(biome);
-            if (fresh) it->second = colors.tinted(tintMaterials[source],biome).textureTint;
-            for (unsigned ch=0; ch<3; ++ch) sum[ch] += it->second[ch];
+            auto& table = biomeTints[source];
+            auto& cached = table[std::hash<std::string_view>{}(biome) % table.size()];
+            if (cached.generation != tintGeneration || cached.key != biome)
+                cached = {biome, colors.tinted(tintMaterials[source], biome).textureTint, tintGeneration};
+            for (unsigned ch = 0; ch < 3; ++ch) sum[ch] += cached.value[ch];
             ++count;
         }
         if (!count) return fallback;
         std::uint32_t tint=0;
         for (unsigned ch=0; ch<3; ++ch) tint |= static_cast<std::uint32_t>(std::lround(sum[ch]*255.0F/count)) << (8*ch);
-        sampledTints.emplace(key,tint);
+        entry = {y, tint, tintGeneration};
         return tint;
     };
     const auto tintSurface = [&](MaskEntry& entry, TintSource source, int x, int y, int z) {
@@ -1856,19 +1946,24 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                             }
                             if (ch == MaterialChannel::Water && f != static_cast<std::size_t>(FaceDir::NegY))
                                 entry.styleId = waterStyle(entry.styleId, x, y, z);
-                            const auto ctmId = cur.mainMaterialId < ctmPalette.size()
+                            const auto ctmId = hasCtm && cur.mainMaterialId < ctmPalette.size()
                                                    ? ctmPalette[cur.mainMaterialId] : std::uint16_t{0};
                             if (ctmId != 0) {
                                 auto const neighbours = ctmNeighbours(bm.ctmIds, x, y, z, int(f), ctmId);
                                 bool const aboveSame = bm.ctmIds[paddedIndex(x, y + 1, z)] == ctmId;
-                                auto style = styles.entries()[entry.styleId];
-                                auto const original = style.faceTextures[f];
+                                const auto original = styles.entries()[entry.styleId].faceTextures[f];
                                 if (auto const texture = colors.ctmFaceId(ctmId, unsigned(f), neighbours,
                                         ctmCoordinate(0, x), ctmCoordinate(1, y), ctmCoordinate(2, z),
                                         aboveSame, original);
-                                    texture) {
-                                    style.faceTextures[f] = texture;
-                                    entry.styleId         = styles.internRaw(style);
+                                    texture && texture != original) {
+                                    const auto key = (std::uint64_t(texture) << 19) | (std::uint64_t(entry.styleId) << 3) | f;
+                                    auto& cached = ctmStyles[(texture * 17u + entry.styleId * 31u + f) % ctmStyles.size()];
+                                    if (cached.key != key) {
+                                        auto style = styles.entries()[entry.styleId];
+                                        style.faceTextures[f] = texture;
+                                        cached = {key, styles.internRaw(style)};
+                                    }
+                                    entry.styleId = cached.style;
                                 }
                             }
                             used[static_cast<std::size_t>(ch)] = true;
@@ -2007,9 +2102,9 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
     mesh.octantFaceQuadStarts = {};
     mesh.faceBucketed = true;
     const auto styleEntries = styles.entries();
+    thread_local std::vector<CompactQuad> scratch;
     if (mesh.key.lod == 0) {
         // O(Q) counting-sort scatter into 7 face buckets (NegX..PosZ + Unculled).
-        std::vector<CompactQuad> scratch;
         for (std::size_t ch = 0; ch < mesh.channels.size(); ++ch) {
             auto& quads = mesh.channels[ch];
             auto& starts = mesh.faceQuadStarts[ch];
@@ -2033,7 +2128,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                 const auto b = faceBucketOfQuad(ch, q, styleEntries);
                 scratch[writePos[b]++] = q;
             }
-            quads.swap(scratch);
+            std::ranges::copy(scratch, quads.begin());
         }
     } else {
         const float scale = float(1u << mesh.key.lod);
@@ -2106,7 +2201,6 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
         // O(Q) counting-sort scatter into (faceBucket * 8 + octant) buckets so whole-node draws
         // get contiguous 6-direction face culling while partial-handoff draws keep exact octant yield.
         constexpr std::size_t kSubBuckets = NodeQuadMesh::kFaceBucketCount * 8U;
-        std::vector<CompactQuad> scratch;
         for (std::size_t ch = 0; ch < mesh.channels.size(); ++ch) {
             auto& quads = mesh.channels[ch];
             auto& subStarts = mesh.octantFaceQuadStarts[ch];
@@ -2134,7 +2228,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                 const unsigned key = faceBucketOfQuad(ch, q, styleEntries) * 8U + clusterOfQuad(q);
                 scratch[writePos[key]++] = q;
             }
-            quads.swap(scratch);
+            std::ranges::copy(scratch, quads.begin());
         }
     }
     return mesh;
