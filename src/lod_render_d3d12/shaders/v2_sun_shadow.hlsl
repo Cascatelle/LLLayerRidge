@@ -2,6 +2,7 @@
 
 Texture2D<float> lodDepth : register(t0);
 Texture2D<float> sunMask : register(t1);
+Texture2D<float> sceneDepth : register(t2);
 RWTexture2D<unorm float> outShadowHalf : register(u0);
 
 cbuffer CompositeConstants : register(b0) {
@@ -108,6 +109,21 @@ void CSHalfSunShadow(uint3 tid : SV_DispatchThreadID) {
     float2 ndc = (float2(pixel) + 0.5) / fullSizeF * float2(2.0, -2.0) + float2(-1.0, 1.0);
     float4 view = mul(float4(ndc, depth, 1.0), inverseLodProjection);
     float3 viewPosition = view.xyz / view.w;
+    if ((shadowFlags & 4u) != 0u) {
+        uint sceneW, sceneH;
+        sceneDepth.GetDimensions(sceneW, sceneH);
+        const float2 uv = ndc * float2(0.5, -0.5) + 0.5;
+        const bool scaled = (depthFlags & 1024u) != 0u;
+        int2 samplePixel = scaled ? int2(uv * float2(sceneW, sceneH))
+                                  : int2(viewport.xy + uv * viewport.zw);
+        if ((depthFlags & 64u) != 0u) samplePixel.y = int(sceneH) - 1 - samplePixel.y;
+        samplePixel = clamp(samplePixel, 0, int2(sceneW, sceneH) - 1);
+        float scene = sceneDepth.Load(int3(samplePixel, 0));
+        if (abs(scene - sceneClearValue) > 1e-6 && viewSpaceZ(ndc, scene, inverseSceneProjection) < abs(viewPosition.z)) {
+            outShadowHalf[tid.xy] = 0.0;
+            return;
+        }
+    }
     float dist = length(viewPosition);
     bool ultra = (shadowFlags & 1u) != 0u;
     float maxShadowDist = ultra ? 2600.0 : 1800.0;

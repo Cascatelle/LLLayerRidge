@@ -92,6 +92,8 @@ rule("hlsl_dxc")
             {source = "v2_hiz", stage = "cs", entry = "CSHiZCaptureHalfOnly", name = "v2_hiz_capture_half_cs"},
             {source = "v2_hiz", stage = "cs", entry = "CSHiZFilterHalf", name = "v2_hiz_filter_cs"},
             {source = "v2_hiz", stage = "cs", entry = "CSHiZTail", name = "v2_hiz_reduce_cs"},
+            {source = "v2_atlas_upload", stage = "cs", entry = "CSScatterAtlas", name = "v2_atlas_upload_cs"},
+            {source = "v2_atlas_upload", stage = "cs", entry = "CSScatterAtlas", name = "v2_atlas_upload_wide_cs", define = "ATLAS_WIDE"},
             {source = "v2_sun_shadow", stage = "cs", entry = "CSHalfSunShadow", name = "v2_sun_shadow_cs"},
             {source = "v2_hierarchy_filter", stage = "cs", entry = "CSPrepareDispatch", name = "v2_hierarchy_prep_cs"},
             {source = "v2_hierarchy_filter", stage = "cs", entry = "CSHierarchyStep", name = "v2_hierarchy_step_cs"},
@@ -124,6 +126,9 @@ rule("hlsl_dxc")
             local source = path.join(root, "src", "lod_render_d3d12", "shaders", item.source .. ".hlsl")
             local header = path.join(output, item.name .. ".hpp")
             local inputs = {source, dxc, path.join(root, "xmake.lua")}
+            if item.source == "v2_select_cull" or item.source == "v2_hierarchy_filter" then
+                table.insert(inputs, path.join(path.directory(source), "cull_common.hlsli"))
+            end
             if item.source == "v2_select_cull" or item.source == "v2_quad_mesh" then
                 table.insert(inputs, path.join(path.directory(source), "mesh_dispatch.hlsli"))
             end

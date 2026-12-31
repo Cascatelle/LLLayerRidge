@@ -854,6 +854,7 @@ void testArkeHostState(GpuHarness& gpu) {
 }
 
 #include "mesh_indirect.hpp"
+#include "renderer_overhaul.hpp"
 
 void testGpuRhWindingAndOcclusion(UINT& nextAdapter) {
     GpuHarness gpu(nextAdapter);
@@ -2362,6 +2363,7 @@ void testV2B1B2B3() {
     for (UINT adapterIdx = 0; ;) {
     GpuHarness gpu(adapterIdx);
     testArkeHostState(gpu);
+    renderer_overhaul::run(gpu);
     if (adapterIdx == 1 || forceWarp()) testGpuMemoryMaintenance(gpu);
     if (adapterIdx == 1) mesh_indirect::run(gpu);
     constexpr UINT W = 256, H = 256;
@@ -5136,11 +5138,20 @@ void testPredictionOverlapPolicy() {
 int main() {
     try {
         testPredictionOverlapPolicy();
+        if (GetEnvironmentVariableW(L"LLLAYER_WO_LL6_TESTS", nullptr, 0)) {
+            UINT adapter = 0;
+            do {
+                GpuHarness gpu(adapter);
+                renderer_overhaul::run(gpu);
+            } while (adapter != UINT_MAX);
+            return 0;
+        }
         if (GetEnvironmentVariableW(L"LLLAYER_MESH_INDIRECT", nullptr, 0)) {
             UINT adapter = 0;
             do {
                 GpuHarness gpu(adapter);
-                if (!mesh_indirect::run(gpu)) testTexturedRidges(gpu, false);
+                mesh_indirect::run(gpu);
+                testTexturedRidges(gpu, false);
                 gpu.checkDebugClean();
             } while (adapter != UINT_MAX);
             return 0;

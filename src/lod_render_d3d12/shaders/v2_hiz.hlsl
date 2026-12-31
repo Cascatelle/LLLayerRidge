@@ -5,6 +5,7 @@ cbuffer HiZConstants : register(b0) {
     uint flipY;
     uint mipCount;
     float maxHistoryDepth;
+    uint firstTailMip;
 };
 
 Texture2D<float> srcDepth : register(t0);
@@ -14,13 +15,6 @@ RWTexture2D<float2> dstHalfMinMax : register(u14);
 groupshared float tile[256];
 
 float farthest(float a, float b) { return reverseZ ? min(a,b) : max(a,b); }
-
-float source(uint2 p) {
-    p = min(p, srcSize - 1u);
-    if (flipY) p.y = srcSize.y - 1u - p.y;
-    float d = srcDepth.Load(int3(p, 0));
-    return d > maxHistoryDepth ? 0.0 : d;
-}
 
 float sourceRaw(uint2 p) {
     p = min(p, srcSize - 1u);
@@ -44,46 +38,55 @@ void reduceTileMips(uint2 xy, uint2 localXy, uint lane, float value) {
     }
 }
 
-// A group owns a 32x32 source footprint and all five of its first reductions.
+// Overlap the last complete pair with the odd edge. Padded texels clamp
+// to the same edge, so no source texel is lost even at very small sizes.
+uint2 sourceFootprint(uint2 p) {
+    return uint2(2u, 2u) + ((srcSize & 1u) & uint2(p + 3u == srcSize));
+}
+
+float2 includeDepth(float2 mm, float depth) {
+    return float2(min(mm.x, depth), max(mm.y, depth));
+}
+
+float2 sourceMinMax(uint2 p) {
+    float d00 = sourceRaw(p);
+    float d10 = sourceRaw(p + uint2(1, 0));
+    float d01 = sourceRaw(p + uint2(0, 1));
+    float d11 = sourceRaw(p + 1u);
+    float2 mm = float2(min(min(d00, d10), min(d01, d11)), max(max(d00, d10), max(d01, d11)));
+    uint2 footprint = sourceFootprint(p);
+    if (footprint.x == 3u) {
+        mm = includeDepth(mm, sourceRaw(p + uint2(2, 0)));
+        mm = includeDepth(mm, sourceRaw(p + uint2(2, 1)));
+    }
+    if (footprint.y == 3u) {
+        mm = includeDepth(mm, sourceRaw(p + uint2(0, 2)));
+        mm = includeDepth(mm, sourceRaw(p + uint2(1, 2)));
+        if (footprint.x == 3u) mm = includeDepth(mm, sourceRaw(p + 2u));
+    }
+    return mm;
+}
+
 [numthreads(16,16,1)]
 void CSHiZTiles(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex) {
     uint2 xy = group.xy * 16u + local.xy;
-    uint2 p = xy * 2u;
-    float value = farthest(farthest(source(p), source(p + uint2(1,0))),
-                           farthest(source(p + uint2(0,1)), source(p + 1u)));
+    float2 mm = sourceMinMax(xy * 2u);
+    float value = reverseZ ? (mm.y > maxHistoryDepth ? 0.0 : mm.x) : mm.y;
     reduceTileMips(xy, local.xy, lane, value);
 }
 
-// Captures opaque Reverse-Z depth directly into half-res (min, max) history AND builds mips 0..4
-// in a single pass, eliminating the full-resolution D32 opaqueHistory CopyResource.
 [numthreads(16,16,1)]
 void CSHiZCaptureHalf(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, uint lane : SV_GroupIndex) {
     uint2 xy = group.xy * 16u + local.xy;
-    uint2 p = xy * 2u;
-    float d00 = sourceRaw(p);
-    float d10 = sourceRaw(p + uint2(1,0));
-    float d01 = sourceRaw(p + uint2(0,1));
-    float d11 = sourceRaw(p + 1u);
-    float minD = min(min(d00, d10), min(d01, d11));
-    float maxD = max(max(d00, d10), max(d01, d11));
-    if (all(xy < baseSize)) dstHalfMinMax[xy] = float2(minD, maxD);
-    reduceTileMips(xy, local.xy, lane, minD);
+    float2 mm = sourceMinMax(xy * 2u);
+    if (all(xy < baseSize)) dstHalfMinMax[xy] = mm;
+    reduceTileMips(xy, local.xy, lane, mm.x);
 }
 
-// Moving-camera capture: writes only half-res (min, max) opaque history without building the
-// 12-level Hi-Z pyramid that the next moving frame would immediately discard and rebuild.
 [numthreads(16,16,1)]
 void CSHiZCaptureHalfOnly(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID) {
     uint2 xy = group.xy * 16u + local.xy;
-    if (any(xy >= baseSize)) return;
-    uint2 p = xy * 2u;
-    float d00 = sourceRaw(p);
-    float d10 = sourceRaw(p + uint2(1,0));
-    float d01 = sourceRaw(p + uint2(0,1));
-    float d11 = sourceRaw(p + 1u);
-    float minD = min(min(d00, d10), min(d01, d11));
-    float maxD = max(max(d00, d10), max(d01, d11));
-    dstHalfMinMax[xy] = float2(minD, maxD);
+    if (all(xy < baseSize)) dstHalfMinMax[xy] = sourceMinMax(xy * 2u);
 }
 
 // Re-filters half-res opaque history (min, max) with motion maxHistoryDepth (bit-exact to full-res clamp).
@@ -95,30 +98,37 @@ void CSHiZFilterHalf(uint3 group : SV_GroupID, uint3 local : SV_GroupThreadID, u
     reduceTileMips(xy, local.xy, lane, value);
 }
 
-// Each remaining texel independently reduces its footprint in mip 4. No inter-group
-// synchronization or reads from mips being produced in this dispatch.
+// Dispatch 5..8 from mip 4, then 9..N from mip 8 after a UAV barrier.
+// The last texel on each axis absorbs any odd tail of the input mip.
 [numthreads(64,1,1)]
 void CSHiZTail(uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
     uint index = group.x + 1024u * group.y;
-    uint mip = 5u;
-    for (; mip < mipCount; ++mip) {
-        uint2 dims = max(1u, baseSize >> mip);
+    uint lastMip = firstTailMip == 5u ? min(mipCount, 9u) : mipCount;
+    uint mip = firstTailMip;
+    uint2 dims;
+    for (; mip < lastMip; ++mip) {
+        dims = max(1u, baseSize >> mip);
         uint count = dims.x * dims.y;
         if (index < count) break;
         index -= count;
     }
-    if (mip == mipCount) return;
-    uint width = max(1u, baseSize.x >> mip);
-    uint2 dst = uint2(index % width, index / width);
-    uint size = 1u << (mip - 4u);
-    uint2 extent = min(size, max(1u, baseSize >> 4u));
+    if (mip == lastMip) return;
+    uint2 dst = uint2(index % dims.x, index / dims.x);
+    uint srcMip = firstTailMip - 1u;
+    uint2 srcDims = max(1u, baseSize >> srcMip);
+    uint stride = 1u << (mip - srcMip);
+    uint2 begin = dst * stride;
+    uint2 end = min(begin + stride, srcDims);
+    if (dst.x + 1u == dims.x) end.x = srcDims.x;
+    if (dst.y + 1u == dims.y) end.y = srcDims.y;
+    uint2 extent = end - begin;
     float value = reverseZ ? 1.0 : 0.0;
     for (uint i = lane; i < extent.x * extent.y; i += 64u)
-        value = farthest(value, pyramid[4][dst * size + uint2(i % extent.x, i / extent.x)]);
+        value = farthest(value, pyramid[srcMip][begin + uint2(i % extent.x, i / extent.x)]);
     tile[lane] = value;
-    [unroll] for (uint stride = 32u; stride; stride >>= 1u) {
+    [unroll] for (uint offset = 32u; offset; offset >>= 1u) {
         GroupMemoryBarrierWithGroupSync();
-        if (lane < stride) tile[lane] = farthest(tile[lane], tile[lane + stride]);
+        if (lane < offset) tile[lane] = farthest(tile[lane], tile[lane + offset]);
     }
     if (lane == 0) pyramid[mip][dst] = tile[0];
 }

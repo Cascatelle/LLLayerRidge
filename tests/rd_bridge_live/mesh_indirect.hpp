@@ -300,7 +300,7 @@ void testLargeGrid(GpuHarness& gpu) {
 }
 
 bool run(GpuHarness& gpu) {
-    if (gpu.software) {
+    if (gpu.software && !GetEnvironmentVariableW(L"LLLAYER_TEST_WARP_MESH", nullptr, 0)) {
         std::clog << "SKIP Arke mesh indirect on WARP; software fallback is tested with DrawIndexed\n";
         return false;
     }

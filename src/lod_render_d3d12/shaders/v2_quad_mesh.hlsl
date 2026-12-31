@@ -74,23 +74,24 @@ void ASMain(uint3 gid : SV_GroupID, uint gtid : SV_GroupThreadID) {
         span = drawMeta[metaBaseOffset + baseIndex + gtid];
         groups = (span.z + kQuadsPerGroup - 1u) / kQuadsPerGroup;
     }
-    sGroupCounts[gtid] = groups;
-    GroupMemoryBarrierWithGroupSync();
-    // Wave-size-agnostic inclusive prefix sum (exact on 16-wide Intel Xe, 32-wide NV, 64-wide AMD, and WARP).
-    [unroll] for (uint stride = 1u; stride < kSpansPerAsGroup; stride <<= 1u) {
-        uint add = gtid >= stride ? sGroupCounts[gtid - stride] : 0u;
+    const uint waveBase = WaveReadLaneFirst(gtid);
+    const bool ordered = WaveActiveAllTrue(gtid == waveBase + WaveGetLaneIndex());
+    uint prefixEnd = WavePrefixSum(groups) + groups;
+    if (WaveGetLaneCount() < kSpansPerAsGroup || !ordered) {
+        // Merge the wave prefixes in group-index order, including Wave16.
+        sGroupCounts[gtid] = groups;
         GroupMemoryBarrierWithGroupSync();
-        sGroupCounts[gtid] += add;
-        GroupMemoryBarrierWithGroupSync();
+        const uint end = ordered ? waveBase : gtid;
+        if (!ordered) prefixEnd = groups;
+        for (uint i = 0u; i < end; ++i) prefixEnd += sGroupCounts[i];
     }
-    uint prefixEnd = sGroupCounts[gtid];
     batchPayload.spans[gtid] = uint4(span.x, span.y, span.z, prefixEnd);
     if (gtid == kSpansPerAsGroup - 1u) {
         batchPayload.totalGroups = prefixEnd;
         batchPayload.spanCount = validSpans;
     }
     GroupMemoryBarrierWithGroupSync();
-    uint3 grid = meshGrid(sGroupCounts[kSpansPerAsGroup - 1u]);
+    uint3 grid = meshGrid(max(1u, batchPayload.totalGroups));
     DispatchMesh(grid.x, grid.y, grid.z, batchPayload);
 }
 
@@ -204,7 +205,10 @@ float axisComponent(float3 v, uint axis) {
 // Compact per-quad unpacked data: avoids allocating VSOutput quadVerts[4] (~88 VGPRs) on the stack
 // and pre-computes axis-aligned clip base + basis increments (1 matrix mul instead of 4 per quad).
 struct QuadSetup {
-    GpuQuadStyle style;
+    uint4 cornerData;
+    uint2 modelUv;
+    uint lastCornerTint;
+    uint blockKey;
     float3 originRel;
     float3 cell;
     float3 bMin;
@@ -268,18 +272,18 @@ QuadSetup setupQuad(uint3 span, uint localQuad, bool encodeTerrainSrgb, bool enc
     q.ao3 = (q.hi >> 26u) & 3u;
     q.aux = (q.hi >> 28u) & 15u;
 
-    q.style = styleTable[styleId];
-    q.styleFlags = q.style.channelAndFlags >> 8u;
+    GpuQuadStyle style = styleTable[styleId];
+    q.styleFlags = style.channelAndFlags >> 8u;
     q.flip = (q.ao0 + q.ao3) < (q.ao1 + q.ao2);
 
     q.bMin = float3(
-        float(q.style.boxMinMax & 15u),
-        float((q.style.boxMinMax >> 4u) & 15u),
-        float((q.style.boxMinMax >> 8u) & 15u)) / 16.0;
+        float(style.boxMinMax & 15u),
+        float((style.boxMinMax >> 4u) & 15u),
+        float((style.boxMinMax >> 8u) & 15u)) / 16.0;
     float3 bMax = float3(
-        float(((q.style.boxMinMax >> 12u) & 15u) + 1u),
-        float(((q.style.boxMinMax >> 16u) & 15u) + 1u),
-        float(((q.style.boxMinMax >> 20u) & 15u) + 1u)) / 16.0;
+        float(((style.boxMinMax >> 12u) & 15u) + 1u),
+        float(((style.boxMinMax >> 16u) & 15u) + 1u),
+        float(((style.boxMinMax >> 20u) & 15u) + 1u)) / 16.0;
 
     if ((q.styleFlags & 128u) != 0u) {
         q.bMin = 0.5 * float3(q.aux & 1u, (q.aux >> 2u) & 1u, (q.aux >> 1u) & 1u);
@@ -289,7 +293,7 @@ QuadSetup setupQuad(uint3 span, uint localQuad, bool encodeTerrainSrgb, bool enc
     } else if ((q.styleFlags & 1u) != 0u) {
         bMax.y = 1.0 - (1.0 - bMax.y) / q.scale;
     }
-    if ((q.styleFlags & 1u) != 0u) bMax.y -= float(q.style.channelAndFlags >> 20u) / q.scale;
+    if ((q.styleFlags & 1u) != 0u) bMax.y -= float(style.channelAndFlags >> 20u) / q.scale;
 
     q.plant = (q.styleFlags & 32u) != 0u;
     q.model = (q.styleFlags & 512u) != 0u;
@@ -321,7 +325,7 @@ QuadSetup setupQuad(uint3 span, uint localQuad, bool encodeTerrainSrgb, bool enc
 
     float3 modelNormal = 0.0;
     if (q.model) {
-        uint normal = q.style.faceTextures[4];
+        uint normal = style.faceTextures[4];
         modelNormal = (float3(normal & 255u, (normal >> 8u) & 255u, (normal >> 16u) & 255u) - 127.0)
                     * (q.aux != 0u ? -1.0 / 127.0 : 1.0 / 127.0);
     }
@@ -334,16 +338,16 @@ QuadSetup setupQuad(uint3 span, uint localQuad, bool encodeTerrainSrgb, bool enc
     q.lamp = effBlockLight > 0u ? pow(float(effBlockLight) / 15.0, lerp(2.4, 1.5, classicNight)) : 0.0;
 
     uint faceId = (q.model || q.plant) ? 6u : q.face;
-    q.outFaceTexture = q.style.faceTextures[q.model ? 5u : q.face];
+    q.outFaceTexture = style.faceTextures[q.model ? 5u : q.face];
     bool flatDistantTerrain = nodeLod >= 3u && channelIndex == 0u &&
                               (q.styleFlags & (1u | 2u | 4u | 32u | 64u | 512u | 262144u)) == 0u;
     if (flatDistantTerrain) q.outFaceTexture = 0u;
-    uint materialId = (q.model ? q.style.faceTextures[4] : q.style.textureTintRgb) >> 24u;
+    uint materialId = (q.model ? style.faceTextures[4] : style.textureTintRgb) >> 24u;
     q.outStyleFlags = q.styleFlags | (materialId << 24u);
 
-    q.baseColor = float4((q.face == 3u) ? q.style.topColor.rgb : q.style.sideColor, q.style.topColor.a);
+    q.baseColor = float4((q.face == 3u) ? style.topColor.rgb : style.sideColor, style.topColor.a);
     if ((q.outFaceTexture & 65535u) != 0u) {
-        uint tint = q.style.textureTintRgb;
+        uint tint = style.textureTintRgb;
         q.baseColor.rgb = (q.outFaceTexture & (1u << 16u)) != 0u ?
             float3(tint & 255u, (tint >> 8u) & 255u, (tint >> 16u) & 255u) / 255.0 : 1.0;
     }
@@ -358,6 +362,10 @@ QuadSetup setupQuad(uint3 span, uint localQuad, bool encodeTerrainSrgb, bool enc
                               (faceId << 8u) | (preEncodeSrgb ? (1u << 11u) : 0u) |
                               ((nodeLod & 15u) << 12u);
     q.jitter = ((renderFlags & 1024u) != 0u) ? arkeJitter.Load(int3(0, 0, 0)) : float2(0.0, 0.0);
+    q.cornerData = uint4(style.faceTextures[0], style.faceTextures[1], style.faceTextures[2], style.faceTextures[3]);
+    q.modelUv = uint2(style.boxMinMax, style.textureTintRgb);
+    q.lastCornerTint = style.faceTextures[4];
+    q.blockKey = style.blockKey;
     return q;
 }
 
@@ -380,10 +388,10 @@ void computeCornerGeometry(QuadSetup q, uint c, out float4 outPos, out float3 ou
     } else {
         if (q.model) {
             uint modelCorner = cornerIdx ^ (q.aux & 1u);
-            uint packedPosition = q.style.faceTextures[modelCorner];
+            uint packedPosition = q.cornerData[modelCorner];
             float3 offset = float3(packedPosition & 1023u, (packedPosition >> 10u) & 1023u, (packedPosition >> 20u) & 1023u) - 256.0;
             local = (q.cell + offset / 16.0) * q.scale;
-            uint uv = (modelCorner < 2u ? q.style.boxMinMax : q.style.textureTintRgb) >> (16u * (modelCorner & 1u));
+            uint uv = q.modelUv[modelCorner >> 1u] >> (16u * (modelCorner & 1u));
             modelUv = float2(uv & 255u, (uv >> 8u) & 255u) / 255.0;
         } else {
             float inset = (q.scale - 1.0) * 0.5;
@@ -405,7 +413,7 @@ void computeCornerGeometry(QuadSetup q, uint c, out float4 outPos, out float3 ou
     if (q.plant) outAo = q.aux == 0u && !q.head ? 0.4 * (1.0 - cv) : 0.0;
     outColor = q.baseColor;
     if ((q.styleFlags & 64u) != 0u) {
-        uint tint = q.style.faceTextures[cornerIdx == 3u ? 4u : cornerIdx];
+        uint tint = (cornerIdx == 3u ? q.lastCornerTint : q.cornerData[cornerIdx]);
         outColor.rgb = float3(tint & 255u, (tint >> 8u) & 255u, (tint >> 16u) & 255u) / 255.0;
     }
 }
@@ -439,7 +447,7 @@ void MSMainArke(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, in payload
     QuadSetup q = setupQuad(span, groupBase + gtid, false, true);
     uint2 light = uint2(q.outPackedLightAndFace & 15u, (q.outPackedLightAndFace >> 4u) & 15u);
     uint nodeLod = (q.outPackedLightAndFace >> 12u) & 15u;
-    uint baseDataZ = (q.style.blockKey & 65535u) | (light.y << 20u) | (light.x << 24u) | ((nodeLod & 15u) << 28u);
+    uint baseDataZ = (q.blockKey & 65535u) | (light.y << 20u) | (light.x << 24u) | ((nodeLod & 15u) << 28u);
     uint defaultFace = arkeFace(q.outNormal);
     bool flipTwoSided = (q.outStyleFlags & 1024u) != 0u;
     uint vBase = gtid * 4u;
@@ -476,7 +484,7 @@ void MSMainArkeRadial(uint gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, in p
     QuadSetup q = setupQuad(span, groupBase + gtid, false, true);
     uint2 light = uint2(q.outPackedLightAndFace & 15u, (q.outPackedLightAndFace >> 4u) & 15u);
     uint nodeLod = (q.outPackedLightAndFace >> 12u) & 15u;
-    uint baseDataZ = (q.style.blockKey & 65535u) | (light.y << 20u) | (light.x << 24u) | ((nodeLod & 15u) << 28u);
+    uint baseDataZ = (q.blockKey & 65535u) | (light.y << 20u) | (light.x << 24u) | ((nodeLod & 15u) << 28u);
     uint defaultFace = arkeFace(q.outNormal);
     bool flipTwoSided = (q.outStyleFlags & 1024u) != 0u;
     uint vBase = gtid * 4u;

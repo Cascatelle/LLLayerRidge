@@ -6,27 +6,7 @@ struct GpuNodeRecord {
     uint4 hierarchy;
 };
 
-cbuffer CullConstants : register(b0) {
-    row_major float4x4 hiZViewProj;
-    row_major float4x4 legacyClipViewProj;
-    float4 frustumPlanes[6];
-    float4 hiZSize;
-    float4 lodParams;           // x = subdividePxSq, y = coarsenPxSq, z = maxRadiusBlocks, w = shaderpackEdgeRadius
-    uint4 configFlags;          // x = nodeCount, y = enableHiZ, z = hiZReverseZ, w = hiZMipCount
-    uint4 limits;               // x = maxIndirectPerChannel, y = maxPageRequests, z = worldEpochLow, w = enableLodSelect
-    int4 cameraBlockAndFlags;   // xyz = int3(floor(cameraPos)), w = bit0:legacyError, bits1..2:twoPhaseMode, bit3:useCandidateList
-    float4 cameraFracAndFocal;  // xyz = float3(cameraPos - cameraBlock), w = focalLengthPx
-    float4 detailParams;        // x = blockDetailDistance, y = innerNativeRelaxRadius, zw = reserved
-    uint requestWindowStart;
-    uint requestWindowSize;
-    uint waitForFineCoverage;
-    uint squareTerrainRadius;
-    uint traceSelectedKeys;
-    uint focusedRequestLimit;
-    uint centerRequestLimit;
-    uint _pad;
-    float4 crosshairRay;
-};
+#include "cull_common.hlsli"
 
 cbuffer HierarchyStepConstants : register(b1) {
     uint srcQueueIdx;           // 0 = queue0, 1 = queue1, 2 = candidateCount (for CSPrepareDispatch)
@@ -50,11 +30,11 @@ struct CullStats {
     uint watchedChildren;
     uint focusedMissCount;
     uint centerMissCount;
+    uint hierarchyLodPruned;
 };
 
 StructuredBuffer<GpuNodeRecord> nodes : register(t0);
-Texture2D<float> hiZPyramid : register(t1);
-StructuredBuffer<uint3> nodeChildRanges : register(t2); // x=start, y=count, z=subtreeActiveCount
+StructuredBuffer<uint4> nodeChildRanges : register(t2); // x=start, y=count, z=subtreeActiveCount, w=residentChildOctants
 StructuredBuffer<uint> childSlots : register(t3);
 
 RWStructuredBuffer<uint> queue0 : register(u0);
@@ -84,65 +64,6 @@ bool aabbInFrustum(float3 bmin, float3 bmax) {
     return true;
 }
 
-bool hiZOccluded(float3 bmin, float3 bmax) {
-    if (configFlags.y == 0u || configFlags.w == 0u) return false;
-    float2 minUv = float2(1.0, 1.0);
-    float2 maxUv = float2(0.0, 0.0);
-    float nearestZ = configFlags.z != 0u ? 0.0 : 1.0;
-
-    [loop]
-    for (uint i = 0u; i < 8u; ++i) {
-        float3 corner = float3(
-            (i & 1u) ? bmax.x : bmin.x,
-            (i & 2u) ? bmax.y : bmin.y,
-            (i & 4u) ? bmax.z : bmin.z);
-        float4 clip = mul(float4(corner, 1.0), hiZViewProj);
-        if (clip.w <= 0.05) return false;
-        float invW = rcp(clip.w);
-        float3 ndc = clip.xyz * invW;
-        if (configFlags.z != 0u) {
-            if (ndc.z >= 1.0) return false;
-            nearestZ = max(nearestZ, saturate(ndc.z));
-        } else {
-            if (ndc.z <= 0.0) return false;
-            nearestZ = min(nearestZ, saturate(ndc.z));
-        }
-        float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-        minUv = min(minUv, uv);
-        maxUv = max(maxUv, uv);
-    }
-
-    if (hiZSize.z > 0) {
-        minUv -= hiZSize.zw;
-        maxUv += hiZSize.zw;
-        if (any(minUv < 0) || any(maxUv > 1)) return false;
-    }
-    minUv = saturate(minUv);
-    maxUv = saturate(maxUv);
-    if (maxUv.x <= minUv.x || maxUv.y <= minUv.y) return false;
-
-    float2 baseExtent = 0.5 * hiZSize.xy;
-    float2 sizePx = (maxUv - minUv) * baseExtent;
-    float maxExtent = max(sizePx.x, sizePx.y);
-    uint mip = min(configFlags.w - 1u, uint(ceil(log2(max(1.0, maxExtent)))));
-    float2 extent = baseExtent / float(1u << mip);
-    uint2 last = uint2(ceil(extent)) - 1u;
-    uint2 p0 = min(uint2(minUv * extent), last);
-    uint2 p1 = min(uint2(maxUv * extent), last);
-
-    float d00 = hiZPyramid.Load(int3(p0.x, p0.y, mip));
-    float d10 = hiZPyramid.Load(int3(p1.x, p0.y, mip));
-    float d01 = hiZPyramid.Load(int3(p0.x, p1.y, mip));
-    float d11 = hiZPyramid.Load(int3(p1.x, p1.y, mip));
-
-    if (configFlags.z != 0u) {
-        float farthest = min(min(d00, d10), min(d01, d11));
-        return nearestZ < farthest - 1e-5;
-    }
-    float farthest = max(max(d00, d10), max(d01, d11));
-    return nearestZ > farthest + 1e-5;
-}
-
 [numthreads(1, 1, 1)]
 void CSPrepareDispatch(uint3 tid : SV_DispatchThreadID) {
     uint count = counters.Load(srcQueueIdx * 4u);
@@ -170,7 +91,7 @@ void CSHierarchyStep(uint3 tid : SV_DispatchThreadID) {
         if (slot < nodeCapacity) {
             GpuNodeRecord node = nodes[slot];
             uint flags = node.hierarchy.x;
-            uint3 range = nodeChildRanges[slot];
+            uint4 range = nodeChildRanges[slot];
             uint subtreeCount = max(1u, range.z);
             uint lod = uint(node.originBlockAndLod.w);
             float scale = float(1u << lod);
@@ -220,8 +141,9 @@ void CSHierarchyStep(uint3 tid : SV_DispatchThreadID) {
                     bool conservativeWantsSub = (flags & 16u) != 0u || (effErrPxSq > lodParams.y);
                     uint totalQuads = node.channelCounts.x + node.channelCounts.y + node.channelCounts.z + node.channelCounts.w;
                     uint faceOctants = (node.hierarchy.y >> 24u) & 255u;
+                    uint coverageMask = childMask | range.w;
                     bool coversAllChildren = (limits.w != 0u) && (flags & 17u) == 1u && (flags & 2u) == 0u &&
-                        totalQuads > 0u && faceOctants == 255u && cellInView &&
+                        totalQuads > 0u && (faceOctants & coverageMask) == coverageMask && cellInView &&
                         insideCullRadius(clamp(float2(0.0, 0.0), bmin.xz, bmax.xz)) &&
                         aabbInFrustum(bmin, bmax) && !hiZOccluded(bmin, bmax) &&
                         ((cameraBlockAndFlags.w & 1) == 0) &&
@@ -241,6 +163,7 @@ void CSHierarchyStep(uint3 tid : SV_DispatchThreadID) {
     WAVE_ADD(frustumCulled, prunedFrustum);
     WAVE_ADD(hiZCulled, prunedHiZ);
     WAVE_ADD(lodSkipped, prunedLod);
+    WAVE_ADD(hierarchyLodPruned, prunedLod);
 
     // Wave-aggregated append to candidateSlots[]
     uint candTotal = WaveActiveCountBits(emitCandidate);

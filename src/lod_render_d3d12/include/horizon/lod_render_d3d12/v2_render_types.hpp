@@ -24,6 +24,8 @@ struct MegaBufferStats {
     std::uint32_t pageCount{};
     std::uint32_t residentNodes{};
     std::uint32_t residentQuads{};
+    std::uint64_t replacementCopyBytes{};
+    bool reservedResource{};
 };
 
 struct BudgetFeedback {
@@ -60,6 +62,7 @@ struct GpuFrameStats {
     bool watchedResident{}, watchedSelected{};
     std::uint8_t watchedSkipReason{}; // Matches the GPU cull diagnostic codes.
     std::array<std::uint8_t, 5> watchedChildMasks{}; // Required, ready, resident, selected direct, selected deeper.
+    std::uint32_t hierarchyLodPruned{};
 };
 
 struct PageMissRequest {

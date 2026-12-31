@@ -68,6 +68,10 @@ public:
     bool releaseWorldResources(std::uint64_t completedFence) noexcept;
 
     [[nodiscard]] std::uint64_t compositeSurfaceBytes() const noexcept;
+    struct PipelineCacheStats {
+        std::uint32_t hits{}, compilations{};
+    };
+    [[nodiscard]] PipelineCacheStats pipelineCacheStats() const noexcept;
     [[nodiscard]] MegaBufferStats megaBufferStats() const noexcept;
     [[nodiscard]] GpuFrameStats lastFrameStats() const noexcept;
     [[nodiscard]] std::uint32_t shaderpackExportSerial() const noexcept;
