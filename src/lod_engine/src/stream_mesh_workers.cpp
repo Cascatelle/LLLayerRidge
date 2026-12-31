@@ -8,8 +8,9 @@ namespace horizon::lod_engine {
 namespace {
 using namespace lod::v2;
 
-std::vector<NodeKey> meshKeys(NodeKey center) {
-    std::vector<NodeKey> keys(center.lod <= 1 ? 11 : 7, center);
+std::array<NodeKey, 11> meshKeys(NodeKey center) {
+    std::array<NodeKey, 11> keys;
+    keys.fill(center);
     --keys[1].x;
     ++keys[2].x;
     --keys[3].y;
@@ -33,14 +34,9 @@ std::uint64_t haloStamp(const Range& neighbors, Stamp getStamp) {
     }
     return stamp;
 }
-bool waterSourcesCurrent(const lod_storage::NodeStore& store, std::span<const lod_storage::MeshSource> sources) {
-    if (sources.empty()) return true;
-    std::vector<NodeKey> keys;
-    keys.reserve(sources.size());
-    for (const auto& source : sources) keys.push_back(source.key);
-    const auto stamps = store.readStamps(keys);
-    return std::ranges::equal(stamps, sources, [](const auto& value, const auto& source) {
-        return value.value_or(0) == source.stamp;
+bool waterSourcesCurrent(const lod_storage::NodeStore::StampLookup& stamp, std::span<const lod_storage::MeshSource> sources) {
+    return std::ranges::all_of(sources, [&](const auto& source) {
+        return stamp(source.key).value_or(0) == source.stamp;
     });
 }
 } // namespace
@@ -57,6 +53,7 @@ VoxelStream::MeshWorkers::MeshWorkers(std::shared_ptr<lod_storage::NodeStore> st
     const auto maxHw = std::clamp(std::thread::hardware_concurrency(), 4u, 8u);
     const auto count = std::clamp(config.meshWorkers, 1u, maxHw);
     capacity_ = count * 10;
+    queuedCapacity_ = count * 2;
     for (unsigned i = 0; i < count; ++i) {
         threads_.emplace_back([this](std::stop_token stop) { run(stop); });
     }
@@ -75,12 +72,23 @@ VoxelStream::MeshWorkers::~MeshWorkers() {
     }
 }
 
+std::size_t VoxelStream::MeshWorkers::jobSlots() const {
+    std::lock_guard lock(mutex_);
+    return std::min(queuedCapacity_ - jobs_.size(), capacity_ - inFlight.size() - completed.size());
+}
+
 bool VoxelStream::MeshWorkers::submit(Key key, Clock::time_point requested) {
-    if (inFlight.size() + completed.size() >= capacity_) return false;
-    if (!inFlight.insert(key).second) return true;
+    if (resultsSaturated()) return false;
     {
         std::lock_guard lock{mutex_};
-        jobs_.push_back({key, requested});
+        if (jobs_.size() >= queuedCapacity_) return false;
+        if (!inFlight.insert(key).second) return true;
+        try {
+            jobs_.push_back({key, requested});
+        } catch (...) {
+            inFlight.erase(key);
+            throw;
+        }
     }
     available_.notify_one();
     return true;
@@ -124,41 +132,55 @@ void VoxelStream::MeshWorkers::collect() {
     }
 }
 
+VoxelStream::MeshWorkers::HotStripe& VoxelStream::MeshWorkers::hotStripe(Key key) noexcept {
+    const auto hash = static_cast<unsigned>(key.x) * 17u + static_cast<unsigned>(key.y) * 7u +
+                      static_cast<unsigned>(key.z) * 31u + key.lod;
+    return hot_[hash % hot_.size()];
+}
+
+bool VoxelStream::MeshWorkers::hasHotMesh(Key key) {
+    auto& stripe = hotStripe(key);
+    std::lock_guard lock(stripe.mutex);
+    return stripe.index.contains(key);
+}
+
 std::shared_ptr<const lod_storage::MeshPage> VoxelStream::MeshWorkers::lookupHotMesh(
     Key key, std::uint64_t centerStamp, std::uint64_t hStamp) {
-    std::lock_guard lock{hotCacheMutex_};
-    const auto it = hotIndex_.find(key);
-    if (it == hotIndex_.end()) return nullptr;
+    auto& stripe = hotStripe(key);
+    std::lock_guard lock{stripe.mutex};
+    const auto it = stripe.index.find(key);
+    if (it == stripe.index.end()) return nullptr;
     if (it->second->centerStamp != centerStamp || it->second->haloStamp != hStamp) {
-        hotCacheBytes_ -= it->second->bytes;
-        hotLru_.erase(it->second);
-        hotIndex_.erase(it);
+        stripe.bytes -= it->second->bytes;
+        stripe.lru.erase(it->second);
+        stripe.index.erase(it);
         return nullptr;
     }
-    hotLru_.splice(hotLru_.begin(), hotLru_, it->second);
+    stripe.lru.splice(stripe.lru.begin(), stripe.lru, it->second);
     return it->second->page;
 }
 
 void VoxelStream::MeshWorkers::storeHotMesh(
     Key key, std::uint64_t centerStamp, std::uint64_t hStamp,
     std::shared_ptr<const lod_storage::MeshPage> page, std::size_t bytes) {
-    constexpr std::size_t kMaxHotBytes = 64u << 20;
-    constexpr std::size_t kMaxHotEntries = 2048;
-    if (!page || bytes > kMaxHotBytes / 4) return;
-    std::lock_guard lock{hotCacheMutex_};
-    if (const auto it = hotIndex_.find(key); it != hotIndex_.end()) {
-        hotCacheBytes_ -= it->second->bytes;
-        hotLru_.erase(it->second);
-        hotIndex_.erase(it);
+    constexpr std::size_t kMaxHotBytes = 4u << 20;
+    constexpr std::size_t kMaxHotEntries = 128;
+    if (!page || bytes > kMaxHotBytes) return;
+    auto& stripe = hotStripe(key);
+    std::lock_guard lock{stripe.mutex};
+    if (const auto it = stripe.index.find(key); it != stripe.index.end()) {
+        stripe.bytes -= it->second->bytes;
+        stripe.lru.erase(it->second);
+        stripe.index.erase(it);
     }
-    while ((!hotLru_.empty() && hotCacheBytes_ + bytes > kMaxHotBytes) || hotLru_.size() >= kMaxHotEntries) {
-        hotCacheBytes_ -= hotLru_.back().bytes;
-        hotIndex_.erase(hotLru_.back().key);
-        hotLru_.pop_back();
+    while ((!stripe.lru.empty() && stripe.bytes + bytes > kMaxHotBytes) || stripe.lru.size() >= kMaxHotEntries) {
+        stripe.bytes -= stripe.lru.back().bytes;
+        stripe.index.erase(stripe.lru.back().key);
+        stripe.lru.pop_back();
     }
-    hotLru_.push_front({key, centerStamp, hStamp, std::move(page), bytes});
-    hotIndex_.emplace(key, hotLru_.begin());
-    hotCacheBytes_ += bytes;
+    stripe.lru.push_front({key, centerStamp, hStamp, std::move(page), bytes});
+    stripe.index.emplace(key, stripe.lru.begin());
+    stripe.bytes += bytes;
 }
 
 bool VoxelStream::MeshWorkers::recentlyPersistedLocked(Key key, Clock::time_point now) noexcept {
@@ -211,36 +233,33 @@ void VoxelStream::MeshWorkers::run(std::stop_token stop) {
         bool canCacheHot = false;
         try {
             const auto readStart = Clock::now();
-            const auto keys = meshKeys(job.key);
-            const auto neighbors = std::span{keys}.subspan(1);
+            const auto storage = meshKeys(job.key);
+            const auto keys = std::span(storage).first(job.key.lod <= 1 ? 11 : 7);
+            const auto neighbors = keys.subspan(1);
             const bool hotCacheableLod = job.key.lod <= 1;
             const bool diskCacheableLod = cache_ && job.key.lod >= 2;
-            bool centerMissing = false;
-            if (hotCacheableLod || diskCacheableLod) {
-                const auto stamps = store_->readStamps(keys);
-                if (const auto center = stamps.front()) {
-                    const auto hStamp = haloStamp(std::span{stamps}.subspan(1), std::identity{});
+            lod_storage::NodeStore::BatchProbe probe;
+            if ((hotCacheableLod && hasHotMesh(job.key)) || diskCacheableLod) {
+                probe = [&](const auto& stamp) {
+                    const auto center = stamp(job.key);
+                    if (!center) return true; // No center and nothing to build.
+                    const auto hStamp = haloStamp(neighbors, stamp);
                     if (hotCacheableLod) {
                         if (auto page = lookupHotMesh(job.key, *center, hStamp);
-                            page && waterSourcesCurrent(*store_, page->waterSources)) {
-                            result.page = std::move(page);
-                        }
+                            page && waterSourcesCurrent(stamp, page->waterSources)) result.page = std::move(page);
                     } else {
-                        const lod_storage::MeshPageKey probe{job.key, *center, hStamp, fingerprint_};
-                        if (auto page = cache_->get(probe); page && waterSourcesCurrent(*store_, page->waterSources)) {
+                        const lod_storage::MeshPageKey key{job.key, *center, hStamp, fingerprint_};
+                        if (auto page = cache_->get(key); page && waterSourcesCurrent(stamp, page->waterSources))
                             result.page = std::make_shared<lod_storage::MeshPage>(std::move(*page));
-                        }
                     }
-                    result.cacheHit = static_cast<bool>(result.page);
-                } else {
-                    centerMissing = true;
-                }
+                    result.cacheHit = bool(result.page);
+                    return result.cacheHit;
+                };
             }
-            if (!result.page && !centerMissing) {
-                auto batch = store_->readBatch(keys);
+            auto batch = store_->readBatchIfMiss(keys, probe);
+            if (!result.page) {
                 const auto center = batch.stamp(job.key);
-                // A writer may commit between the stamp probe and this snapshot.
-                // Cache any newly built mesh under the snapshot actually decoded.
+                // Cache the mesh under the same snapshot used for its halo.
                 if (center && (hotCacheableLod || diskCacheableLod)) {
                     const auto hStamp = haloStamp(neighbors, [&](const auto& key) { return batch.stamp(key); });
                     if (diskCacheableLod) cacheKey = lod_storage::MeshPageKey{job.key, *center, hStamp, fingerprint_};

@@ -17,5 +17,8 @@ struct DecodedSubChunk {
 
 // Unsupported versions and runtime-ID palettes return nullopt. Malformed persistent data throws.
 [[nodiscard]] std::optional<DecodedSubChunk> decodeSubChunk(const RawSubChunkRecord& record);
+// Appends a fully decoded snapshot and reports whether its overlay contains water.
+[[nodiscard]] std::optional<bool> appendDecodedSubChunk(const RawSubChunkRecord& record,
+                                                       std::vector<lod::SubChunkSnapshot>& out);
 
 } // namespace horizon::leveldb_importer

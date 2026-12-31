@@ -5,6 +5,8 @@
 #include "horizon/lod_core/ingest.hpp"
 #include "horizon/lod_storage/tile_database.hpp"
 #include "../fixtures/bedrock_world.hpp"
+#include "../../src/lod_engine/src/stream_mesh_workers.hpp"
+#include <semaphore>
 #include "horizon/lod_engine/auto_column_repair.hpp"
 
 #include <sqlite3.h>
@@ -24,6 +26,118 @@
 namespace horizon::lod_engine {
 
 struct VoxelStreamTestAccess {
+    static void testPrioritizedQueue(const std::filesystem::path& path) {
+        using namespace std::chrono_literals;
+        using namespace lod::v2;
+        using horizon::tests::check;
+        WorldSessionConfig config;
+        config.dbPath = path;
+        config.worldHash = 91;
+        config.worldEpoch = 1;
+        config.lodRadiusChunks = 32;
+        config.meshWorkers = 1;
+        config.cacheCoarseMeshes = true;
+        config.prefetchCachedChildren = false;
+        config.nodeOutput = [](auto&&...) { return true; };
+        config.sharedMeshOutput = [](auto&&...) { return true; };
+        auto store = lod_storage::NodeStore::openShared(path);
+        lod::SubChunkSnapshot section;
+        section.chunkX = 128;
+        section.materialPalette.emplace_back("minecraft:stone");
+        section.mainLayer.fill(1);
+        store->ingest(config.worldHash, 0, std::array<const lod::SubChunkSnapshot*, 1>{&section});
+        const auto center = parentKey(parentKey(leafKey(config.worldHash, 0, section)));
+
+        const lod::ColorLut colors;
+        Camera scoped;
+        scoped.epoch = 1;
+        scoped.y = 16;
+        scoped.forwardX = 1;
+        scoped.verticalProjectionScale = 6;
+        std::binary_semaphore started(0), resume(0);
+        std::atomic_bool parked{};
+        VoxelStream stream(store, config);
+        stream.publish(scoped, colors);
+        struct Resume {
+            std::binary_semaphore& gate;
+            ~Resume() { gate.release(); }
+        } release{resume};
+        stream.startMeshWorkers(colors, [&] {
+            if (!parked.exchange(true)) {
+                started.release();
+                resume.acquire();
+            }
+        });
+        auto& workers = *stream.meshWorkers_;
+        const auto now = VoxelStream::MeshWorkers::Clock::now();
+        const auto before = store->readStats();
+        check(workers.submit(center, now) && started.try_acquire_for(5s), "Worker did not produce its cold sidecar miss");
+        const auto after = store->readStats();
+        check(after.batchReads == before.batchReads + 1 && after.batchLookups == before.batchLookups + 7,
+              "A cold disk-cache miss must read the center and six halo keys in one LMDB transaction");
+
+        const auto staged = [&](NodeKey key, bool speculative = false) {
+            stream.prioritize(key);
+            if (speculative) stream.scopedDescended_.insert(key);
+            stream.unranked_.erase(key);
+            check(workers.submit(key, now), "Unable to stage queued work behind the parked worker");
+        };
+        const auto firstJob = [&]() -> std::optional<NodeKey> {
+            std::lock_guard lock(workers.mutex_);
+            if (workers.jobs_.empty()) return {};
+            check(workers.jobs_.size() <= 2, "Posting crossed the two-per-worker cap");
+            return workers.jobs_.front().key;
+        };
+        const NodeKey spy{config.worldHash,0,0,1,0,1};
+        staged(spy, true);
+        auto east = scoped;
+        east.verticalProjectionScale = 1;
+        stream.publish(east, colors);
+        check(!workers.inFlight.contains(spy) && !stream.hasFlag(spy, VoxelStream::Pending) &&
+              !stream.unranked_.contains(spy) && firstJob() != spy,
+              "Exiting spyglass requeued a speculative job that was never opened");
+
+        const NodeKey old{config.worldHash,0,0,8,0,0}, incoming{config.worldHash,0,0,-8,0,0};
+        staged(old);
+        stream.prioritize(incoming);
+        auto west = east;
+        west.forwardX = -1;
+        stream.publish(west, colors);
+        check(firstJob() == incoming, "A turn in normal view did not preempt old unstarted FIFO work");
+
+        const NodeKey commit{config.worldHash,0,0,-7,0,0};
+        const auto requestedChunk = commit.x * 2;
+        const std::array<std::array<int, 2>, 1> requestedColumns{{{requestedChunk, 0}}};
+        stream.changed(std::array{commit}, &west, requestedColumns);
+        stream.publish(west, colors);
+        check(firstJob() == commit, "A committed column did not preempt old unstarted FIFO work");
+        std::cout << "PASS queued spyglass cancellation, normal-view turn and committed-demand preemption; cold mesh miss one read transaction\n";
+    }
+
+    static void testSavedMissReplay() {
+        using namespace lod::v2;
+        using horizon::tests::check;
+        WorldSessionConfig config;
+        VoxelStream stream(nullptr, config);
+        std::array<NodeKey, 1024> distant, nearby;
+        for (int i = 0; i < 1024; ++i) {
+            distant[i] = {0,0,0,10000+i,0,0};
+            nearby[i] = {0,0,0,i % 32,0,i / 32};
+        }
+        Camera camera;
+        camera.y = 16;
+        stream.restoreSavedSourceMisses(camera, distant);
+        const auto now = std::chrono::steady_clock::now();
+        stream.restoreSavedSourceMisses(camera, nearby);
+        const auto elapsed = std::chrono::steady_clock::now() - now;
+        const auto restored = stream.takeSavedSourceMisses(camera);
+        check(restored.size() == 1024 && std::ranges::all_of(restored, [](auto key) { return key.x < 32; }),
+              "Bounded saved-source heap lost nearer keys or exceeded its capacity");
+        const auto ms = std::chrono::duration<double, std::milli>(elapsed).count();
+        check(ms < 5, "Restoring 1024 saved misses exceeded the 5 ms budget");
+        std::cout << "PASS replayed 1024 saved-source misses into a full queue in " << ms << " ms\n";
+    }
+
     static void testAbsenceOverflow() {
         using lod::v2::NodeKey;
         using horizon::tests::check;
@@ -44,17 +158,17 @@ struct VoxelStreamTestAccess {
             stream.absenceOverflow_ = true;
         };
         fill();
-        stream.requested_.insert(far);
+        stream.mark(far, VoxelStream::Requested);
         stream.trimMisses({});
         check(!stream.absenceOverflow_ && stream.absent_.size() < 49152 &&
                   stream.absent_.contains(near) && !stream.absent_.contains(far),
               "Clearing overflow keeps near misses and removes out-of-radius misses");
         check(stream.directLeafRequests_.contains(near) && !stream.directLeafRequests_.contains(far) &&
-                  !stream.requested_.contains(far), "Distance pruning also bounds direct misses and request flags");
+                  !stream.hasFlag(far, VoxelStream::Requested), "Distance pruning also bounds direct misses and request flags");
         stream.roots_.insert({0, 0, lod::v2::kMaxNodeLod, 0, 0, 0});
         const std::array changed{near, far};
         stream.changed(changed);
-        check(stream.pending_.contains(near) && !stream.pending_.contains(far),
+        check(stream.hasFlag(near, VoxelStream::Pending) && !stream.hasFlag(far, VoxelStream::Pending),
               "After overflow recovery only the tracked near miss is requeued on commit");
 
         config.lodRadiusChunks = 4096;
@@ -2624,6 +2738,8 @@ int main(int argc, char** argv) {
         testCommittedColumnBeforeRootRefresh(scratch.path / "v2" / "generated-root-refresh-async.mdb", true);
         testRetirementBackpressureAllowsMeshPreparation(scratch.path / "v2" / "retirement-backpressure.mdb");
         VoxelStreamTestAccess::testAbsenceOverflow();
+        VoxelStreamTestAccess::testSavedMissReplay();
+        VoxelStreamTestAccess::testPrioritizedQueue(scratch.path / "v2" / "queued-preemption.mdb");
         std::cout << "PASS voxel stream distance pruning, absence overflow recovery and reset\n";
         testVoxelStream(scratch.path/"v2"/"stream.mdb");
         testAbsentStreamWake(scratch.path/"v2"/"absent-node.mdb", false);

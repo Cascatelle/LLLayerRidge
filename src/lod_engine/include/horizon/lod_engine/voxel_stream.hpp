@@ -55,7 +55,7 @@ class VoxelStream {
     bool publish(const Camera& camera, const lod::ColorLut& colors);
 
     std::size_t active() const noexcept { return resident_.size(); }
-    bool hasPendingWork() const noexcept { return !pending_.empty() || !retiring_.empty(); }
+    bool hasPendingWork() const noexcept { return pendingCount_ != 0 || !retiring_.empty(); }
 
   private:
     friend struct VoxelStreamTestAccess;
@@ -74,8 +74,19 @@ class VoxelStream {
         bool operator()(const Candidate& a, const Candidate& b) const;
     };
     using Ranked = std::vector<Candidate>;
-    static Ranked::iterator findWaiting(Ranked& waiting, Key key);
-    static void eraseWaiting(Ranked& waiting, Ranked::iterator position);
+    enum Flag : std::uint8_t { Pending = 1, Requested = 2, Committed = 4 };
+    struct NodeState {
+        static constexpr std::size_t noPosition = SIZE_MAX;
+        std::size_t position{noPosition};
+        std::uint8_t flags{};
+        bool refresh{};
+    };
+    bool hasFlag(Key key, Flag flag) const;
+    bool mark(Key key, Flag flag);
+    void unmark(Key key, Flag flag);
+    [[nodiscard]] Ranked::iterator findWaiting(Ranked& waiting, Key key);
+    void addWaiting(Candidate candidate, bool refresh);
+    void eraseWaiting(Ranked& waiting, Ranked::iterator position);
     /// Camera-derived view cone, cached until the view direction changes noticeably.
     struct RankingView {
         explicit RankingView(const Camera& camera);
@@ -89,7 +100,8 @@ class VoxelStream {
     void prioritize(Key key, bool committedDemand = false);
     void descendScopedFocus(const RankingView& view, Key seed, std::size_t& budget, bool& newFocusedDemand);
     Candidate rankPending(const RankingView& view, Key key) const;
-    bool savedMissBefore(const RankingView& view, Key a, Key b) const;
+    static bool savedMissBefore(const Candidate& a, const Candidate& b);
+    void rebuildSavedHeap(const RankingView& view);
     void offerSavedMiss(const RankingView& view, Key key);
     void rankWaiting(const Camera& camera);
     void forgetWaiting(Key key);
@@ -100,13 +112,18 @@ class VoxelStream {
     std::shared_ptr<lod_storage::NodeStore> store_;
     const WorldSessionConfig& config_;
     std::unordered_map<Key, std::size_t, lod::v2::NodeKeyHash> resident_; ///< Key to resident bytes.
-    KeySet roots_, pending_, retiring_, residentWater_;
+    KeySet roots_, retiring_, residentWater_;
+    std::unordered_map<Key, NodeState, lod::v2::NodeKeyHash> states_;
+    std::size_t pendingCount_{}, committedCount_{};
     KeySet deferred_, absent_, corrupt_, savedSourceMisses_;
     bool savedSourceDemand_{};
     bool absenceOverflow_{}, singleSlotRefresh_{};
     std::optional<RankingView> rankingView_;
-    KeySet unranked_, requested_, committedDemand_, directLeafRequests_, scopedDescended_;
-    Ranked waitingMissing_, waitingRefresh_;
+    KeySet unranked_, directLeafRequests_, scopedDescended_;
+    Ranked waitingMissing_, waitingRefresh_, dispatchScratch_;
+    Ranked savedMissHeap_;
+    std::optional<Camera> savedMissView_;
+    bool priorityRequeue_{}, victimWindowTruncated_{};
     std::vector<Candidate> victimCache_;
     std::optional<Camera> victimView_;
     Camera admissionView_{};

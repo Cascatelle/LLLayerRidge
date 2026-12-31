@@ -608,20 +608,29 @@ struct Session {
         }
     }
 
-    void flushCoarse(bool force = false) {
-        if (!nodes) return;
-        const auto count = nodes->deferredCoarseCount(config.worldHash, config.dimension);
-        if (count == 0) {
-            updateCoarseDeadline(false);
-            return;
-        }
+    bool coarseDue() const {
+        if (deferredCoarseMaxDue == Clock::time_point{}) return false;
         const auto now = Clock::now();
-        if (!force && count < kCoarseParentsLimit && now < deferredCoarseIdleDue && now < deferredCoarseMaxDue)
-            return;
+        return now >= deferredCoarseIdleDue || now >= deferredCoarseMaxDue ||
+            nodes->deferredCoarseCount(config.worldHash, config.dimension) >= kCoarseParentsLimit;
+    }
+
+    bool liveDue() const {
+        const auto now = Clock::now();
+        return !dirty.empty() && (sectionCount >= kSectionCapacity ||
+            std::ranges::any_of(dirty, [&](const auto& entry) { return entry.second <= now; }));
+    }
+
+    bool flushCoarse(bool force = false) {
+        if (!nodes || (!force && !coarseDue())) return false;
         lod_storage::NodeStore::BoundaryMasks boundaries;
-        const auto changed = nodes->flushDeferredCoarse(config.worldHash, config.dimension, &boundaries);
-        updateCoarseDeadline(false);
+        const auto changed = nodes->flushDeferredCoarse(config.worldHash, config.dimension, &boundaries,
+                                                        force ? SIZE_MAX : 1);
+        const bool remaining = nodes->hasDeferredCoarse(config.worldHash, config.dimension);
+        if (remaining) deferredCoarseIdleDue = Clock::time_point::min();
+        else updateCoarseDeadline(false);
         if (!changed.empty()) stream->changed(changed, nullptr, {}, boundaries);
+        return remaining;
     }
 
     bool generateNodes(bool force) {
@@ -1466,19 +1475,26 @@ struct LodEngine::Impl {
         : output(std::move(outputValue)), error(std::move(errorValue)), importSetup(std::move(setupValue)),
           worker([this](std::stop_token stop) { run(stop); }) {}
 
-    using RetiredIndices = std::array<std::optional<decltype(Shard::index)>, 32>;
-    void drain(Queue& work, RetiredIndices& retired, bool throttled = false) {
+    void drain(Queue& work, std::size_t limit, bool oneShard = false) {
         if (!queued.load()) return;
-        for (std::size_t scannedShards = 0; scannedShards < shards.size(); ++scannedShards) {
+        for (std::size_t scanned = 0; scanned < shards.size() && limit; ++scanned) {
             const auto i = drainCursor;
             drainCursor = (drainCursor + 1) % shards.size();
             auto& shard = shards[i];
             std::lock_guard lock(shard.mutex);
-            if (shard.queue.empty()) continue;
-            queued.fetch_sub(shard.queue.size());
-            retired[i].emplace(std::move(shard.index));
-            work.splice(work.end(), shard.queue);
-            if (throttled) break;
+            const auto count = std::min(limit, shard.queue.size());
+            if (!count) continue;
+            if (count == shard.queue.size()) {
+                shard.index.clear(); // Keep the hash buckets for subsequent producers.
+                work.splice(work.end(), shard.queue);
+            } else {
+                auto last = shard.queue.begin();
+                for (std::size_t n = 0; n < count; ++n, ++last) shard.index.erase(last->first);
+                work.splice(work.end(), shard.queue, shard.queue.begin(), last);
+            }
+            queued.fetch_sub(count);
+            limit -= count;
+            if (oneShard) break;
         }
     }
 
@@ -1534,13 +1550,13 @@ struct LodEngine::Impl {
         horizon::setCurrentThreadBelowNormal();
         std::unique_ptr<Session> session;
         bool streamReady = false;
+        bool preferImport = false;
         do {
             std::optional<WorldSessionConfig> config;
             std::optional<std::pair<std::int64_t, CacheAction>> dimensionWork;
             std::optional<Camera> camera;
             std::optional<std::pair<std::int64_t, LoadedChunks>> loaded;
             Queue work;
-            RetiredIndices retired;
             std::optional<std::packaged_task<void()>> cacheWork;
             std::deque<GeneratedColumn> columns;
             std::optional<std::pair<std::int64_t, unsigned>> radius;
@@ -1571,11 +1587,13 @@ struct LodEngine::Impl {
                 refreshEpoch = std::exchange(nextRefresh, 0);
                 uploadEpoch = std::exchange(nextUpload, 0);
                 targetEpoch = desiredEpoch.load();
-                const bool throttled = atSectionCapacity && !stop.stop_requested() && !dimensionWork &&
-                    session->config.worldEpoch == targetEpoch;
+                const bool fullDrain = stop.stop_requested() || dimensionWork ||
+                    (session && session->config.worldEpoch != targetEpoch);
+                const bool throttled = atSectionCapacity && !fullDrain;
                 // Legacy sessions can retain a full clean cache. Let one shard through so they
                 // can replace or evict cached columns. World changes and shutdown bypass this limit.
-                if (!throttled || session->dirty.empty()) drain(work, retired, throttled);
+                if (!throttled || session->dirty.empty())
+                    drain(work, fullDrain ? SIZE_MAX : 384, throttled);
                 columns.swap(generated);
             }
             try {
@@ -1733,20 +1751,31 @@ struct LodEngine::Impl {
                     session->scheduleDirty = true;
                 }
                 const auto before = session->available.size();
-                if (!session->stream) session->startImport(error, importSetup);
-                const bool moreGenerated = session->generate();
-                session->mergeImport();
-                session->flushCoarse();
                 if (session->stream) {
-                    // 已排队的存档工作不依赖游戏 tick 或下一帧相机事件。
+                    const bool currentCamera = session->camera && desiredEpoch == cfg.worldEpoch;
+                    if (currentCamera) streamReady = session->stream->publish(*session->camera, session->colors);
+                    bool importing;
                     {
                         std::lock_guard lock(session->importMutex);
-                        streamReady = moreGenerated || !session->incomingSections.empty();
+                        importing = !session->incomingSections.empty();
                     }
-                    if (session->camera && desiredEpoch == cfg.worldEpoch) {
-                        streamReady |= session->stream->publish(*session->camera, session->colors);
-                        if (!session->startDemandImport(importSetup)) session->startImport(error, importSetup);
+                    const bool live = session->liveDue();
+                    // Reserve one storage batch after giving prepared GPU pages a delivery turn.
+                    // A live receipt and a queued importer alternate when both are ready.
+                    if (session->coarseDue()) {
+                        streamReady = session->flushCoarse() || streamReady;
+                    } else if (live && (!importing || !preferImport)) {
+                        streamReady = session->generate() || streamReady;
+                        preferImport = importing;
+                    } else if (importing) {
+                        session->mergeImport();
+                        preferImport = false;
                     }
+                    {
+                        std::lock_guard lock(session->importMutex);
+                        streamReady |= session->liveDue() || !session->incomingSections.empty();
+                    }
+                    if (currentCamera && !session->startDemandImport(importSetup)) session->startImport(error, importSetup);
                     const bool sampled = session->sampleNodeCount();
                     if (session->finishingClear && !session->stream->awaitingClearRemovals()) {
                         session->finishingClear = false;
@@ -1758,6 +1787,9 @@ struct LodEngine::Impl {
                     scanned=session->scanned.size();
                     continue;
                 }
+                session->startImport(error, importSetup);
+                session->generate();
+                session->mergeImport();
                 if (!session->skyIndexReady && cfg.dimension == 0) {
                     constexpr unsigned batch = 16;
                     const auto checked = session->db->backfillGeneratedSky(cfg.worldHash,batch);
@@ -1811,8 +1843,7 @@ struct LodEngine::Impl {
                 for (auto& column : remainingColumns)
                     if (column.epoch == session->config.worldEpoch && column.dimension == session->config.dimension)
                         session->rememberGenerated(column);
-                RetiredIndices retired;
-                drain(remaining,retired);
+                drain(remaining, SIZE_MAX);
                 for (auto& [_, sample] : remaining) {
                     if (sample.epoch == session->config.worldEpoch && sample.dimension == session->config.dimension)
                         session->remember(std::move(sample));

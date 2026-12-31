@@ -3,7 +3,7 @@
 #include "offline_io/binary.hpp"
 
 #include <array>
-#include <map>
+#include <unordered_map>
 
 namespace horizon::leveldb_importer {
 namespace {
@@ -161,7 +161,36 @@ BlockEntry readBlockEntry(Cursor& input) {
 }
 
 using Layer = std::array<std::uint16_t, kSectionBlockCount>;
-using MaterialIds = std::map<std::pair<std::string_view, std::uint8_t>, std::uint16_t>;
+class MaterialIds {
+    using Key = std::pair<std::string_view, std::uint8_t>;
+    using Value = std::pair<Key, std::uint16_t>;
+    struct Hash {
+        std::size_t operator()(Key key) const noexcept {
+            return std::hash<std::string_view>{}(key.first) ^ (std::size_t{key.second} * 131);
+        }
+    };
+    std::array<Value, 32> small_{};
+    std::size_t count_{};
+    std::unordered_map<Key, std::uint16_t, Hash> spill_;
+
+public:
+    std::optional<std::uint16_t> find(Key key) const {
+        if (!spill_.empty()) {
+            if (const auto it = spill_.find(key); it != spill_.end()) return it->second;
+        } else {
+            for (std::size_t i = 0; i < count_; ++i) if (small_[i].first == key) return small_[i].second;
+        }
+        return {};
+    }
+    void add(Key key, std::uint16_t id) {
+        if (count_ < small_.size()) {
+            small_[count_++] = {key, id};
+        } else {
+            if (spill_.empty()) spill_.insert(small_.begin(), small_.end());
+            spill_.emplace(key, id);
+        }
+    }
+};
 
 bool readLayer(Cursor& input, std::uint8_t version, Layer* layer, SubChunkSnapshot& snapshot,
     MaterialIds& materialIds, bool* hasWater) {
@@ -184,8 +213,11 @@ bool readLayer(Cursor& input, std::uint8_t version, Layer* layer, SubChunkSnapsh
     if (count == 0 || count > (1U << bits) || count > input.remaining() / 4) {
         invalid("Invalid Bedrock block palette count");
     }
-    std::vector<std::uint16_t> palette;
-    palette.reserve(count);
+    struct PaletteEntry { std::uint16_t id; bool water; };
+    std::array<PaletteEntry, 32> local;
+    std::vector<PaletteEntry> spill;
+    if (count > local.size()) spill.resize(count);
+    const auto palette = (spill.empty() ? std::span(local).first(count) : std::span(spill));
     for (std::uint32_t i = 0; i < count; ++i) {
         const auto entry = readBlockEntry(input);
         const auto name = entry.name;
@@ -219,8 +251,8 @@ bool readLayer(Cursor& input, std::uint8_t version, Layer* layer, SubChunkSnapsh
             if (isFenceGate(name)) shape = gateShape(entry.cardinal,entry.facing,entry.open,entry.inWall);
             if (name == "minecraft:end_rod") shape = static_cast<std::uint8_t>(0xb0 + std::clamp(entry.facing, 0, 5));
             const auto key = std::pair{name, shape};
-            if (const auto found = materialIds.find(key); found != materialIds.end()) {
-                id = found->second;
+            if (const auto found = materialIds.find(key)) {
+                id = *found;
             } else {
                 if (snapshot.materialPalette.size() >= kUnknownMaterialId) {
                     invalid("Bedrock subchunk material palette exhausted");
@@ -228,46 +260,42 @@ bool readLayer(Cursor& input, std::uint8_t version, Layer* layer, SubChunkSnapsh
                 id = static_cast<std::uint16_t>(snapshot.materialPalette.size());
                 snapshot.materialPalette.emplace_back(name);
                 snapshot.materialShapes.push_back(shape);
-                materialIds.emplace(key, id);
+                materialIds.add(key, id);
             }
         }
-        palette.push_back(id);
+        palette[i] = {id, hasWater && isWater(name)};
     }
     if (bits == 0) {
         if (layer) {
-            layer->fill(palette.front());
-            if (hasWater) {
-                *hasWater = isWater(snapshot.materialPalette[palette.front()]);
-            }
+            layer->fill(palette.front().id);
+            if (hasWater) *hasWater = palette.front().water;
         }
         return true;
     }
     const auto mask = (1U << bits) - 1;
-    std::uint32_t word{};
-    for (std::size_t diskIndex = 0; diskIndex < kSectionBlockCount; ++diskIndex) {
-        const auto inWord = diskIndex % blocksPerWord;
-        if (inWord == 0) {
-            word = words.le<std::uint32_t>();
-        }
-        const auto index = (word >> (inWord * bits)) & mask;
-        if (index >= palette.size()) {
-            invalid("Bedrock block index exceeds palette");
-        }
-        if (layer) {
-            const auto local = SubChunkSnapshot::blockIndex(diskIndex >> 8, diskIndex & 15, (diskIndex >> 4) & 15);
-            const auto id = palette[index];
-            (*layer)[local] = id;
-            if (hasWater && !*hasWater) {
-                *hasWater = isWater(snapshot.materialPalette[id]);
+    bool water = false;
+    for (std::size_t diskIndex = 0; diskIndex < kSectionBlockCount;) {
+        auto word = words.le<std::uint32_t>();
+        const auto end = std::min(kSectionBlockCount, diskIndex + blocksPerWord);
+        for (; diskIndex < end; ++diskIndex, word >>= bits) {
+            const auto index = word & mask;
+            if (index >= palette.size()) invalid("Bedrock block index exceeds palette");
+            if (layer) {
+                const auto local = SubChunkSnapshot::blockIndex(diskIndex >> 8, diskIndex & 15, (diskIndex >> 4) & 15);
+                const auto entry = palette[index];
+                (*layer)[local] = entry.id;
+                water |= entry.water;
             }
         }
     }
+    if (hasWater) *hasWater = water;
     return true;
 }
 
 } // namespace
 
-std::optional<DecodedSubChunk> decodeSubChunk(const RawSubChunkRecord& record) {
+namespace {
+std::optional<bool> decodeInto(const RawSubChunkRecord& record, SubChunkSnapshot& snapshot) {
     try {
         Cursor input(record.payload);
         const auto version = input.le<std::uint8_t>();
@@ -278,12 +306,11 @@ std::optional<DecodedSubChunk> decodeSubChunk(const RawSubChunkRecord& record) {
         if (version == 9 && input.le<std::int8_t>() != record.key.subChunkY) {
             invalid("Bedrock v9 subchunk Y disagrees with its key");
         }
-        DecodedSubChunk result;
-        auto& snapshot = result.snapshot;
+        bool water = false;
         snapshot.chunkX = record.key.chunkX;
         snapshot.chunkZ = record.key.chunkZ;
         snapshot.sectionY = record.key.subChunkY;
-        snapshot.skyLight.fill(record.key.dimension == 0 ? std::uint8_t{15} : std::uint8_t{0});
+        if (record.key.dimension == 0) snapshot.skyLight.fill(15);
         if (layers == 0) {
             snapshot.mainLayer.fill(kAirMaterialId);
         }
@@ -295,19 +322,41 @@ std::optional<DecodedSubChunk> decodeSubChunk(const RawSubChunkRecord& record) {
             } else if (i == 1) {
                 layer = &snapshot.extraLayer.emplace();
             }
-            if (!readLayer(input, version, layer, snapshot, materials, i == 1 ? &result.hasWaterOverlay : nullptr)) {
+            if (!readLayer(input, version, layer, snapshot, materials, i == 1 ? &water : nullptr)) {
                 return std::nullopt;
             }
         }
         if (input.remaining() != 0) {
             invalid("Trailing Bedrock subchunk bytes");
         }
-        return result;
+        return water;
     } catch (const SubChunkDecodeError&) {
         throw;
     } catch (const std::runtime_error& error) {
         throw SubChunkDecodeError(error.what());
     }
+}
+} // namespace
+
+std::optional<DecodedSubChunk> decodeSubChunk(const RawSubChunkRecord& record) {
+    DecodedSubChunk result{lod::SubChunkSnapshot(lod::SubChunkSnapshot::OverwriteMainLayer{}), false};
+    if (const auto water = decodeInto(record, result.snapshot)) {
+        result.hasWaterOverlay = *water;
+        return result;
+    }
+    return {};
+}
+
+std::optional<bool> appendDecodedSubChunk(const RawSubChunkRecord& record, std::vector<lod::SubChunkSnapshot>& out) {
+    auto& snapshot = out.emplace_back(lod::SubChunkSnapshot::OverwriteMainLayer{});
+    try {
+        if (auto water = decodeInto(record, snapshot)) return water;
+    } catch (...) {
+        out.pop_back();
+        throw;
+    }
+    out.pop_back();
+    return {};
 }
 
 } // namespace horizon::leveldb_importer

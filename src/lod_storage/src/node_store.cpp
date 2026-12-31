@@ -861,40 +861,75 @@ std::optional<VoxelNode> NodeStore::get(NodeKey key) const {
     }
 }
 NodeStore::ReadBatch NodeStore::readBatch(std::span<const NodeKey> keys) const {
+    return readBatchIfMiss(keys, {});
+}
+
+NodeStore::ReadBatch NodeStore::readBatchIfMiss(std::span<const NodeKey> keys, const BatchProbe& probe) const {
     ReadBatch batch;
-    if (keys.empty())
-        return batch;
+    if (keys.empty()) return batch;
     batch.cache_ = impl_->decoded;
     batch.decodes_ = impl_->batchDecodes;
-    batch.entries_.reserve(keys.size());
-    for (auto key : keys)
-        batch.entries_.try_emplace(key);
 
-    std::vector<NodeKey> ordered;
-    ordered.reserve(batch.entries_.size());
-    for (const auto& [key, _] : batch.entries_) ordered.push_back(key);
-    std::ranges::sort(ordered, {}, keyBytes);
-    auto t = impl_->begin(MDB_RDONLY);
+    struct Record {
+        KeyBytes raw;
+        NodeKey key;
+        std::optional<MDB_val> value;
+    };
+    std::array<Record, ReadBatch::inlineCapacity> local;
+    std::vector<Record> overflow;
+    if (keys.size() > local.size()) overflow.resize(keys.size());
+    auto ordered = overflow.empty() ? std::span<Record>(local).first(keys.size()) : std::span<Record>(overflow);
+    for (std::size_t i = 0; i < keys.size(); ++i) ordered[i] = {keyBytes(keys[i]), keys[i], {}};
+    std::ranges::sort(ordered, {}, &Record::raw);
+    const auto duplicates = std::ranges::unique(ordered, {}, &Record::raw);
+    ordered = ordered.first(duplicates.begin() - ordered.begin());
+    batch.size_ = ordered.size();
+    if (batch.size_ > batch.inlineCapacity) batch.overflow_.resize(batch.size_);
+
+    auto txn = impl_->begin(MDB_RDONLY);
+    std::size_t lookups = 0;
     std::uint64_t bytes = 0;
-    for (const auto key : ordered) {
-        auto& entry = batch.entries_.at(key);
-        const auto value = lookup(t.get(), impl_->nodes, key);
-        if (!value)
-            continue;
-        bytes += value->mv_size;
-        if (const auto stamp = headerStamp({static_cast<const std::uint8_t*>(value->mv_data), value->mv_size})) {
-            entry.stamp = stamp;
-            if (auto cached = impl_->decoded->find(key, *stamp)) {
-                entry.node = std::move(cached);
-                continue;
-            }
+    const auto stampOf = [](MDB_val value) {
+        const Bytes raw(static_cast<const std::uint8_t*>(value.mv_data), value.mv_size);
+        if (const auto stamp = headerStamp(raw)) return *stamp;
+        return fnv1a64(raw.data(), raw.size());
+    };
+    for (std::size_t i = 0; i < ordered.size(); ++i) {
+        auto& record = ordered[i];
+        auto& entry = batch.entries()[i];
+        entry.key = record.key;
+        auto k = val(record.raw);
+        MDB_val value{};
+        const auto rc = mdb_get(txn.get(), impl_->nodes, &k, &value);
+        ++lookups;
+        if (rc == MDB_NOTFOUND) continue;
+        check(rc);
+        record.value = value;
+        entry.stamp = stampOf(value);
+    }
+    const bool hit = probe && probe([&](NodeKey key) -> std::optional<std::uint64_t> {
+        const auto entries = batch.entries();
+        if (auto it = std::ranges::find(entries, key, &ReadBatch::Entry::key); it != entries.end())
+            return it->stamp;
+        ++lookups;
+        if (const auto value = lookup(txn.get(), impl_->nodes, key)) return stampOf(*value);
+        return {};
+    });
+    if (!hit) {
+        for (std::size_t i = 0; i < ordered.size(); ++i) {
+            const auto& record = ordered[i];
+            if (!record.value) continue;
+            auto& entry = batch.entries()[i];
+            const auto value = *record.value;
+            entry.node = impl_->decoded->find(entry.key, *entry.stamp);
+            if (entry.node) continue;
+            entry.compressed.emplace(value.mv_size);
+            if (value.mv_size) std::memcpy(entry.compressed->data(), value.mv_data, value.mv_size);
+            bytes += value.mv_size;
         }
-        entry.compressed.emplace(value->mv_size);
-        if (value->mv_size)
-            std::memcpy(entry.compressed->data(), value->mv_data, value->mv_size);
     }
     impl_->batchReads.fetch_add(1, std::memory_order_relaxed);
-    impl_->batchLookups.fetch_add(batch.entries_.size(), std::memory_order_relaxed);
+    impl_->batchLookups.fetch_add(lookups, std::memory_order_relaxed);
     impl_->compressedReadBytes.fetch_add(bytes, std::memory_order_relaxed);
     return batch;
 }
@@ -915,40 +950,37 @@ std::vector<std::optional<std::uint64_t>> NodeStore::readStamps(std::span<const 
 }
 
 std::optional<std::uint64_t> NodeStore::ReadBatch::stamp(NodeKey key) const {
-    const auto it = entries_.find(key);
-    if (it == entries_.end() || (!it->second.compressed && !it->second.node))
-        return {};
-    const auto& entry = it->second;
-    if (!entry.stamp) {
-        const auto& bytes = *entry.compressed;
-        // HBN1 has no stamp in front of its compressed frame.
-        entry.stamp = fnv1a64(bytes.data(), bytes.size());
-    }
-    return entry.stamp;
+    const auto slots = entries();
+    const auto it = std::ranges::find(slots, key, &Entry::key);
+    return it == slots.end() ? std::nullopt : it->stamp;
 }
 const VoxelNode* NodeStore::ReadBatch::decode(NodeKey key) {
-    const auto it = entries_.find(key);
-    if (it == entries_.end() || (!it->second.compressed && !it->second.node) || it->second.corrupt)
-        return nullptr;
-    auto& entry = it->second;
-    if (!entry.node) {
-        const auto version = *stamp(key);
-        entry.node = cache_->find(key,version);
+    const auto slots = entries();
+    const auto it = std::ranges::find(slots, key, &Entry::key);
+    if (it == slots.end() || it->corrupt) return nullptr;
+    auto& entry = *it;
+    if (!entry.node && entry.compressed) {
+        const auto version = *entry.stamp;
+        entry.node = cache_->find(key, version);
         if (!entry.node) {
-            const auto stripe = (unsigned(key.x)*17u + unsigned(key.y)*7u + unsigned(key.z) + key.lod) % cache_->fills.size();
+            const auto stripe = DecodedCache::stripeOf(key);
             std::lock_guard fill(cache_->fills[stripe]);
-            if ((entry.node = cache_->find(key,version))) return entry.node.get();
-            try {
-                entry.node = std::make_shared<VoxelNode>(decodeChecked(key, val(*entry.compressed)));
-            } catch (const CorruptNode&) {
-                entry.corrupt = true;
-                return nullptr;
+            entry.node = cache_->find(key, version);
+            if (!entry.node) {
+                try {
+                    entry.node = std::make_shared<VoxelNode>(decodeChecked(key, val(*entry.compressed)));
+                } catch (const CorruptNode&) {
+                    entry.corrupt = true;
+                    entry.compressed.reset();
+                    return nullptr;
+                }
+                cache_->insert({key, version, entry.node});
+                decodes_->fetch_add(1, std::memory_order_relaxed);
             }
-            cache_->insert({key,version,entry.node});
-            decodes_->fetch_add(1,std::memory_order_relaxed);
         }
+        entry.compressed.reset();
     }
-    return &*entry.node;
+    return entry.node.get();
 }
 NodeStore::ReadStats NodeStore::readStats() const noexcept {
     return {impl_->pointReads.load(std::memory_order_relaxed),
@@ -1130,7 +1162,8 @@ void NodeStore::forgetSurveyedTiles(std::uint64_t world, int dim, std::span<cons
     });
 }
 
-std::vector<NodeKey> NodeStore::flushDeferredCoarse(std::uint64_t world, int dim, BoundaryMasks* boundaries) {
+std::vector<NodeKey> NodeStore::flushDeferredCoarse(std::uint64_t world, int dim, BoundaryMasks* boundaries,
+                                                  std::size_t maxBatches) {
     std::lock_guard writer(impl_->writer);
     const auto defIt = impl_->deferredCoarse.find({world, dim});
     if (defIt == impl_->deferredCoarse.end()) {
@@ -1139,7 +1172,7 @@ std::vector<NodeKey> NodeStore::flushDeferredCoarse(std::uint64_t world, int dim
     }
     auto& work = defIt->second;
     auto batchLimit = coarseBatchSize;
-    while (!work.pending.empty()) {
+    while (maxBatches && !work.pending.empty()) {
         // NodeKey orders LOD before coordinates, so all children are committed before
         // any parent at the following level is prepared.
         std::vector<Impl::Parent> batch;
@@ -1161,6 +1194,7 @@ std::vector<NodeKey> NodeStore::flushDeferredCoarse(std::uint64_t world, int dim
             });
             sortWrites(records);
             impl_->commit(records, *version);
+            --maxBatches;
             for (const auto& [key, _] : batch) work.pending.erase(key);
             work.pending.merge(next);
             for (const auto& [key, mask] : next) work.pending.find(key)->second |= mask;
@@ -1178,8 +1212,13 @@ std::vector<NodeKey> NodeStore::flushDeferredCoarse(std::uint64_t world, int dim
     result.reserve(work.committed.size());
     for (const auto& [key, _] : work.committed) result.push_back(key);
     impl_->decoded->forget(result);
-    if (boundaries) boundaries->swap(work.committed);
-    impl_->deferredCoarse.erase(defIt);
+    if (boundaries) {
+        boundaries->clear();
+        boundaries->swap(work.committed);
+    } else {
+        work.committed.clear();
+    }
+    if (work.pending.empty()) impl_->deferredCoarse.erase(defIt);
     return result;
 }
 

@@ -34,7 +34,8 @@ struct VoxelStream::MeshWorkers {
     ~MeshWorkers();
     bool submit(Key key, Clock::time_point requested);
     [[nodiscard]] bool ready() const;
-    [[nodiscard]] std::size_t jobSlots() const noexcept { return capacity_ - inFlight.size() - completed.size(); }
+    [[nodiscard]] std::size_t jobSlots() const;
+    [[nodiscard]] bool resultsSaturated() const noexcept { return inFlight.size() + completed.size() >= capacity_; }
     void collect();
     void discardQueuedOutside(const KeySet& roots);
     void returnQueuedJobs(KeySet& waiting);
@@ -44,6 +45,7 @@ struct VoxelStream::MeshWorkers {
     std::unordered_map<Key, Result, lod::v2::NodeKeyHash> completed;
 
 private:
+    friend struct VoxelStreamTestAccess;
     struct CacheWrite {
         lod_storage::MeshPageKey key;
         std::shared_ptr<const lod_storage::MeshPage> page;
@@ -65,6 +67,14 @@ private:
     void writeCache(std::stop_token stop);
     bool recentlyPersistedLocked(Key key, Clock::time_point now) noexcept;
     void recordPersistedLocked(Key key, Clock::time_point now);
+    struct HotStripe {
+        std::mutex mutex;
+        std::list<HotMeshEntry> lru;
+        std::unordered_map<Key, std::list<HotMeshEntry>::iterator, lod::v2::NodeKeyHash> index;
+        std::size_t bytes{};
+    };
+    HotStripe& hotStripe(Key key) noexcept;
+    bool hasHotMesh(Key key);
     std::shared_ptr<const lod_storage::MeshPage> lookupHotMesh(Key key, std::uint64_t centerStamp, std::uint64_t haloStamp);
     void storeHotMesh(Key key, std::uint64_t centerStamp, std::uint64_t haloStamp,
                       std::shared_ptr<const lod_storage::MeshPage> page, std::size_t bytes);
@@ -74,12 +84,9 @@ private:
     std::function<void()> wake_;
     std::optional<lod_storage::MeshPageCache> cache_;
     std::uint64_t fingerprint_{};
-    std::size_t capacity_{};
+    std::size_t capacity_{}, queuedCapacity_{};
     std::atomic_bool burstPriority_{false};
-    mutable std::mutex hotCacheMutex_;
-    std::list<HotMeshEntry> hotLru_;
-    std::unordered_map<Key, std::list<HotMeshEntry>::iterator, lod::v2::NodeKeyHash> hotIndex_;
-    std::size_t hotCacheBytes_{};
+    std::array<HotStripe, 16> hot_;
     mutable std::mutex mutex_;
     std::condition_variable_any available_;
     std::deque<Job> jobs_;

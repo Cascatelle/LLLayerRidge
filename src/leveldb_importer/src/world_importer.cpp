@@ -128,18 +128,15 @@ void applyOfflineSky(std::span<SubChunkSnapshot> snapshots, std::int32_t dimensi
             opaque.push_back(!decorBoxShape(material) && !isTorch(material) && !isFenceGate(material) &&
                 !material.ends_with("_wall") && material != "minecraft:wheat" && colors.blocksLight(material));
         }
-        for (std::size_t x = 0; x < kSectionSize; ++x) {
-            for (std::size_t z = 0; z < kSectionSize; ++z) {
-                auto& columnOpen = open[z * kSectionSize + x];
-                if (!columnOpen) continue;
-                for (std::size_t y = kSectionSize; y-- > 0;) {
-                    const auto index = SubChunkSnapshot::blockIndex(x, y, z);
-                    snapshot.skyLight[index] = 15;
-                    if (opaque[snapshot.mainLayer[index]]) {
-                        columnOpen = false;
-                        --openColumns;
-                        break;
-                    }
+        for (std::size_t y = kSectionSize; y-- > 0 && openColumns;) {
+            const auto plane = y * kSectionColumnCount;
+            for (std::size_t column = 0; column < open.size(); ++column) {
+                if (!open[column]) continue;
+                const auto index = plane + column;
+                snapshot.skyLight[index] = 15;
+                if (opaque[snapshot.mainLayer[index]]) {
+                    open[column] = false;
+                    --openColumns;
                 }
             }
         }
@@ -180,7 +177,7 @@ void ingestStagedSubChunks(sqlite3* raw, TileDatabase* tiles, const ImportOption
             const unsigned bit = 1U << (2 * (static_cast<unsigned>(key.chunkZ) & 1U) +
                                             (static_cast<unsigned>(key.chunkX) & 1U));
             try {
-                auto decoded = decodeSubChunk({key, sequence, read.blob(4)});
+                auto decoded = appendDecodedSubChunk({key, sequence, read.blob(4)}, snapshots);
                 if (!decoded) {
                     incompleteChunks |= bit;
                     ++result.stats.skippedSubChunks;
@@ -196,12 +193,11 @@ void ingestStagedSubChunks(sqlite3* raw, TileDatabase* tiles, const ImportOption
                         biomeGrid = decodeBiomes(static_cast<unsigned>(biome.integer(0)),biome.blob(1));
                     biome.reset();
                 }
-                biomeGrid.apply(decoded->snapshot,opts.dimension);
+                biomeGrid.apply(snapshots.back(),opts.dimension);
                 ++result.stats.decodedSubChunks;
                 result.stats.negativeYSubChunks += key.subChunkY < 0 ? 1U : 0U;
-                result.stats.waterLayerSubChunks += decoded->hasWaterOverlay ? 1U : 0U;
+                result.stats.waterLayerSubChunks += *decoded ? 1U : 0U;
                 revision = std::max(revision, sequence);
-                snapshots.push_back(std::move(decoded->snapshot));
                 decodedChunks |= bit;
             } catch (const SubChunkDecodeError&) {
                 incompleteChunks |= bit;
@@ -329,10 +325,11 @@ struct RawTile {
     struct Section {
         SubChunkKey key;
         std::uint64_t sequence;
-        std::vector<std::uint8_t> bytes;
+        std::size_t offset, size;
     };
     TileKey key;
     std::vector<Section> sections;
+    std::vector<std::uint8_t> slab;
     std::array<std::map<std::uint8_t, std::vector<std::uint8_t>>, 4> biomes;
     bool completeWal{true};
 };
@@ -410,19 +407,19 @@ DecodedSurveyTile decodeSurveyTile(RawTile raw, const ImportOptions& opts, const
         const auto column = tileColumn(section.key);
         const auto bit = 1u << column;
         try {
-            auto decoded = decodeSubChunk({section.key, section.sequence, section.bytes});
+            auto decoded = appendDecodedSubChunk({section.key, section.sequence,
+                std::span(raw.slab).subspan(section.offset, section.size)}, snapshots);
             if (!decoded) {
                 incompleteColumns |= bit;
                 ++result.stats.skippedSubChunks;
                 continue;
             }
-            biomeGrids[column].apply(decoded->snapshot, opts.dimension);
+            biomeGrids[column].apply(snapshots.back(), opts.dimension);
             ++result.stats.decodedSubChunks;
             result.stats.negativeYSubChunks += section.key.subChunkY < 0 ? 1u : 0u;
-            result.stats.waterLayerSubChunks += decoded->hasWaterOverlay ? 1u : 0u;
+            result.stats.waterLayerSubChunks += *decoded ? 1u : 0u;
             revision = std::max(revision, section.sequence);
             decodedColumns |= bit;
-            snapshots.push_back(std::move(decoded->snapshot));
         } catch (const SubChunkDecodeError&) {
             incompleteColumns |= bit;
             ++result.stats.failedSubChunks;
@@ -547,7 +544,8 @@ void streamImport(const BedrockLevelDb& levelDb, const ImportOptions& opts, std:
         entry.completeWal = record.completeWal;
         rawBytes += record.payload.size();
         if (key.tag == 47) {
-            entry.sections.push_back({key, record.sequence, {record.payload.begin(), record.payload.end()}});
+            entry.sections.push_back({key, record.sequence, entry.slab.size(), record.payload.size()});
+            entry.slab.insert(entry.slab.end(), record.payload.begin(), record.payload.end());
         } else {
             auto& data = entry.biomes[tileColumn(key)][key.tag];
             data.assign(record.payload.begin(), record.payload.end());
@@ -556,7 +554,7 @@ void streamImport(const BedrockLevelDb& levelDb, const ImportOptions& opts, std:
     };
     stats.levelDb = levelDb.forEachSubChunk(collect, [&](const SubChunkKey& key) {
         return selectedColumn(opts, stats.worldHash, exact, key);
-    }, stop, prefixes, collect, BedrockLevelDb::ScanOrder::Tile);
+    }, stop, prefixes, collect, BedrockLevelDb::ScanOrder::Tile, exact.empty() ? std::nullopt : std::optional(opts.dimension));
     emitSlice();
 }
 

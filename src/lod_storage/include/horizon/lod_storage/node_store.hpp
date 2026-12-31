@@ -38,17 +38,32 @@ class NodeStore {
       private:
         friend class NodeStore;
         struct Entry {
+            NodeKey key{};
             std::optional<std::vector<std::uint8_t>> compressed;
-            mutable std::optional<std::uint64_t> stamp;
+            std::optional<std::uint64_t> stamp;
             std::shared_ptr<const VoxelNode> node;
             bool corrupt{};
         };
         ReadBatch() = default;
         std::shared_ptr<DecodedCache> cache_;
-        std::unordered_map<NodeKey, Entry, lod::v2::NodeKeyHash> entries_;
+        static constexpr std::size_t inlineCapacity = 12;
+        std::array<Entry, inlineCapacity> inline_;
+        std::vector<Entry> overflow_;
+        std::size_t size_{};
+        std::span<Entry> entries() {
+            return overflow_.empty() ? std::span<Entry>(inline_).first(size_) : std::span<Entry>(overflow_);
+        }
+        std::span<const Entry> entries() const {
+            return overflow_.empty() ? std::span<const Entry>(inline_).first(size_) : std::span<const Entry>(overflow_);
+        }
         std::shared_ptr<std::atomic_uint64_t> decodes_;
     };
     [[nodiscard]] ReadBatch readBatch(std::span<const NodeKey> keys) const;
+    using StampLookup = std::function<std::optional<std::uint64_t>(NodeKey)>;
+    using BatchProbe = std::function<bool(const StampLookup&)>;
+    // A true probe result skips frame copies. The probe runs inside this read
+    // snapshot and must use its supplied lookup for additional dependencies.
+    [[nodiscard]] ReadBatch readBatchIfMiss(std::span<const NodeKey> keys, const BatchProbe& probe) const;
     // Same order as keys, with nullopt for a missing key. Reads only content stamps.
     [[nodiscard]] std::vector<std::optional<std::uint64_t>> readStamps(std::span<const NodeKey> keys) const;
     [[nodiscard]] std::optional<NodeKey> firstLeaf(int dimension, std::optional<std::uint64_t> world = {}) const;
@@ -83,7 +98,8 @@ class NodeStore {
     [[nodiscard]] bool hasDeferredCoarse(std::uint64_t world, int dim) const { return deferredCoarseCount(world, dim) != 0; }
     [[nodiscard]] std::vector<lod::TileKey> surveyedTiles(std::uint64_t world, int dim) const;
     void forgetSurveyedTiles(std::uint64_t world, int dim, std::span<const lod::TileKey> tiles);
-    std::vector<NodeKey> flushDeferredCoarse(std::uint64_t world, int dim, BoundaryMasks* boundaries = nullptr);
+    std::vector<NodeKey> flushDeferredCoarse(std::uint64_t world, int dim, BoundaryMasks* boundaries = nullptr,
+                                               std::size_t maxBatches = SIZE_MAX);
     std::vector<NodeKey> ingest(std::uint64_t world, int dim, std::span<const lod::SubChunkSnapshot* const> sections,
                                 std::span<const std::array<int, 2>> generatedColumns = {},
                                 std::span<const std::uint64_t> sourceRevisions = {}, bool fromDisk = false,

@@ -10,6 +10,7 @@
 #include "../fixtures/bedrock_world.hpp"
 #include "mesh_page_cache_test.hpp"
 #include "lmdb_overhaul_test.hpp"
+#include "leveldb_seek_test.hpp"
 #include <sqlite3.h>
 #include <lmdb.h>
 #include <zstd.h>
@@ -1020,6 +1021,8 @@ int main(int argc,char** argv) {
         const auto world = scratch.path / "bedrock";
         writeWorld(world);
         testReader(world);
+        leveldb_restarts::testBloomSeek(scratch.path);
+        leveldb_restarts::testLiveWal(scratch.path);
         testDecorationStates();
         std::cout << "PASS Bedrock SSTable compression, fragmented WAL and tombstones\n";
         testImport(world, scratch.path / "import.sqlite");

@@ -30,6 +30,7 @@ struct LevelDbStats {
     std::uint64_t sstables{}, walFiles{};
     std::uint64_t rawBlocks{}, snappyBlocks{}, zlibBlocks{}, zlibRawBlocks{};
     std::uint64_t records{}, filtered{}, tombstones{}, incompleteWalTails{};
+    std::uint64_t dataBlocks{}, bloomRejectedBlocks{}, restartSeeks{}, walBytesRead{};
 };
 
 [[nodiscard]] std::optional<SubChunkKey> parseSubChunkKey(std::span<const std::uint8_t> key);
@@ -41,11 +42,12 @@ public:
     using Filter = std::function<bool(const SubChunkKey&)>;
     enum class ScanOrder { Key, Tile };
 
-    // Reads a closed world or a consistent snapshot. Returning false stops enumeration.
+    // Returning false stops enumeration. A nonempty prefix list limits the scan to those
+    // columns; exactDimension also enables user-key Bloom probes for narrow requests.
     [[nodiscard]] LevelDbStats forEachSubChunk(
         const Visitor& visit, const Filter& filter = {}, std::stop_token stop = {},
         std::span<const std::uint64_t> sortedChunkPrefixes = {}, const Visitor& biomeVisitor = {},
-        ScanOrder order = ScanOrder::Key) const;
+        ScanOrder order = ScanOrder::Key, std::optional<std::int32_t> exactDimension = {}) const;
 
 private:
     std::filesystem::path directory_;

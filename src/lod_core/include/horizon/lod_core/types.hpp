@@ -422,11 +422,11 @@ struct SubChunkSnapshot {
     std::int32_t chunkZ{};
     std::int16_t sectionY{};
     bool isPlaceholder{};
-    std::array<std::uint16_t, kSectionBlockCount> mainLayer = [] {
-        std::array<std::uint16_t, kSectionBlockCount> blocks{};
-        blocks.fill(kUnknownMaterialId);
-        return blocks;
-    }();
+    std::array<std::uint16_t, kSectionBlockCount> mainLayer;
+    SubChunkSnapshot() { mainLayer.fill(kUnknownMaterialId); }
+    struct OverwriteMainLayer {};
+    // Used by a persistent decoder that fully overwrites this layer before publishing the snapshot.
+    explicit SubChunkSnapshot(OverwriteMainLayer) {}
     SnapshotExtraLayer extraLayer;
     std::array<std::uint8_t, kSectionBlockCount> skyLight{};
     std::array<std::uint8_t, kSectionBlockCount> blockLight{};
