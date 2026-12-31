@@ -402,6 +402,10 @@ MaterialStyle ColorLut::lookup(const Data& data, const BlockEntry* entry, std::s
     if (isSingleFlower(material) || isTallFlower(material)) return style(0x839858, 0x839858);
     if (material == "minecraft:iron_bars") return style(0x898b8b, 0x898b8b);
     if (material == "minecraft:moss_carpet") return style(0x627a32, 0x627a32);
+    if (material == "minecraft:end_portal" || material == "minecraft:end_gateway") return style(0x060b10, 0x060b10);
+    if (material == "minecraft:end_portal_frame") return style(0x4b7766, 0x5c806a);
+    if (material == "minecraft:daylight_detector_inverted") return style(0x8798a8, 0x796043);
+    if (material == "minecraft:lava_cauldron") return style(0xe95115, 0x444444);
     if (entry && entry->defaults) return *entry->defaults;
     const auto colon = material.find(':');
     auto name = material.substr(colon == material.npos ? 0 : colon + 1);

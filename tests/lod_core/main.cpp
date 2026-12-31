@@ -1829,6 +1829,141 @@ void testDecorativeBoxes() {
           "Vanilla lily pad texture needs its green tint");
 }
 
+void testEndPortalAndHopperRendering() {
+    using namespace horizon::lod::v2;
+    namespace fs = std::filesystem;
+    const fs::path root = fs::temp_directory_path() / "horizon_portal_hopper_test";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    fs::create_directories(root / "textures" / "blocks");
+    const auto writeTga = [](const fs::path& path, int w, int h, auto pixel) {
+        std::vector<std::uint8_t> bytes(18 + static_cast<std::size_t>(w) * h * 4, 0);
+        bytes[2] = 2; // uncompressed true-color TGA
+        bytes[12] = static_cast<std::uint8_t>(w & 255);
+        bytes[13] = static_cast<std::uint8_t>(w >> 8);
+        bytes[14] = static_cast<std::uint8_t>(h & 255);
+        bytes[15] = static_cast<std::uint8_t>(h >> 8);
+        bytes[16] = 32;
+        bytes[17] = 0x28; // top-left origin, 8-bit alpha
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const auto [r, g, b, a] = pixel(x, y);
+                const auto off = 18 + 4 * (static_cast<std::size_t>(y) * w + x);
+                bytes[off + 0] = b;
+                bytes[off + 1] = g;
+                bytes[off + 2] = r;
+                bytes[off + 3] = a;
+            }
+        }
+        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    };
+    // 16x17 oval icon with transparent corners (vanilla end_portal.png & end_gateway.png layout).
+    writeTga(root / "textures" / "blocks" / "end_portal.tga", 16, 17, [](int x, int y) {
+        const bool corner = (y < 3 || y >= 14) && (x < 4 || x >= 12);
+        return std::array<std::uint8_t, 4>{10, 40, 50, corner ? std::uint8_t{0} : std::uint8_t{255}};
+    });
+    writeTga(root / "textures" / "blocks" / "end_gateway.tga", 16, 17, [](int x, int y) {
+        const bool inside = x >= 3 && x < 13 && y >= 3 && y < 14;
+        return std::array<std::uint8_t, 4>{12, 32, 64, inside ? std::uint8_t{255} : std::uint8_t{0}};
+    });
+    // 16x16 hopper_top with 10x10 transparent hole in center, plus solid inside/outside.
+    writeTga(root / "textures" / "blocks" / "hopper_top.tga", 16, 16, [](int x, int y) {
+        const bool hole = x >= 3 && x < 13 && y >= 3 && y < 13;
+        return std::array<std::uint8_t, 4>{90, 90, 95, hole ? std::uint8_t{0} : std::uint8_t{255}};
+    });
+    writeTga(root / "textures" / "blocks" / "hopper_inside.tga", 16, 16, [](int, int) {
+        return std::array<std::uint8_t, 4>{35, 35, 38, 255};
+    });
+    writeTga(root / "textures" / "blocks" / "hopper_outside.tga", 16, 16, [](int, int) {
+        return std::array<std::uint8_t, 4>{72, 72, 76, 255};
+    });
+    writeTga(root / "textures" / "blocks" / "endframe_side.tga", 16, 16, [](int, int y) {
+        return std::array<std::uint8_t, 4>{70, 120, 100, y < 3 ? std::uint8_t{0} : std::uint8_t{255}};
+    });
+    writeTga(root / "textures" / "blocks" / "cauldron_top.tga", 16, 16, [](int x, int y) {
+        const bool hole = x >= 3 && x < 13 && y >= 3 && y < 13;
+        return std::array<std::uint8_t, 4>{60, 60, 64, hole ? std::uint8_t{0} : std::uint8_t{255}};
+    });
+    writeTga(root / "textures" / "blocks" / "cauldron_inner.tga", 16, 16, [](int, int) {
+        return std::array<std::uint8_t, 4>{30, 30, 32, 255};
+    });
+    std::ofstream(root / "textures" / "terrain_texture.json") << R"({"texture_data":{
+        "end_portal":{"textures":"textures/blocks/end_portal"},
+        "end_gateway":{"textures":"textures/blocks/end_gateway"},
+        "hopper_top":{"textures":"textures/blocks/hopper_top"},
+        "hopper_inside":{"textures":"textures/blocks/hopper_inside"},
+        "hopper_outside":{"textures":"textures/blocks/hopper_outside"},
+        "endframe_side":{"textures":"textures/blocks/endframe_side"},
+        "cauldron_top":{"textures":"textures/blocks/cauldron_top"},
+        "cauldron_bottom":{"textures":"textures/blocks/cauldron_top"},
+        "cauldron_inner":{"textures":"textures/blocks/cauldron_inner"},
+        "cauldron_side":{"textures":"textures/blocks/hopper_outside"}
+    }})";
+    std::ofstream(root / "blocks.json") << R"({
+        "end_portal":{"textures":"end_portal"},
+        "end_gateway":{"textures":"end_gateway"},
+        "end_portal_frame":{"textures":{"up":"endframe_side","down":"endframe_side","side":"endframe_side"}},
+        "hopper":{"textures":{"up":"hopper_top","down":"hopper_inside","side":"hopper_outside"}},
+        "cauldron":{"textures":{"up":"cauldron_top","down":"cauldron_bottom","side":"cauldron_side"}}
+    })";
+
+    ColorLut colors;
+    colors.loadResourcePack(root);
+    for (const char* id : {"minecraft:end_portal", "minecraft:end_gateway", "minecraft:hopper",
+                           "minecraft:end_portal_frame", "minecraft:cauldron"}) {
+        const auto s = colors.lookup(id);
+        check(std::ranges::all_of(s.faces, [](std::uint32_t f) { return f != 0 && (f & kFaceCutout) == 0; }),
+              "End portal, gateway, hopper, frame and cauldron must stay opaque without kFaceCutout holes");
+    }
+    const auto hopperTopFace = colors.lookup("minecraft:hopper").faces[3] & 65535u;
+    const auto& hopperTopMips = colors.atlas()->faces.at(hopperTopFace - 1);
+    check(std::ranges::all_of(hopperTopMips, [](std::uint32_t px) { return (px >> 24) == 255; }),
+          "Composited hopper top texture must have 100% opaque alpha across all mips");
+
+    // Verify geometry: end_portal emits ONLY +Y face at y=11..12/16 (zero side/bottom quads),
+    // hopper emits its 3-box tapered funnel with facing spout in Opaque, and frame is 13/16 tall.
+    OwnedVoxelNode page;
+    page.voxels.resize(kNodeVoxelCount);
+    page.materialPalette = {"minecraft:air", "minecraft:end_portal", "minecraft:end_gateway",
+                            "minecraft:hopper", "minecraft:end_portal_frame"};
+    page.voxels[voxelIndex(4, 4, 4)] = {.materialId = 1, .shape = 0}; // end_portal (legacy shape=0 -> defaultShape)
+    page.voxels[voxelIndex(8, 4, 4)] = {.materialId = 2, .shape = 0}; // end_gateway
+    page.voxels[voxelIndex(12, 4, 4)] = {.materialId = 3, .shape = hopperShape(0)}; // hopper down
+    page.voxels[voxelIndex(16, 4, 4)] = {.materialId = 3, .shape = hopperShape(5)}; // hopper east (+X)
+    page.voxels[voxelIndex(20, 4, 4)] = {.materialId = 4, .shape = 0}; // end_portal_frame
+    QuadStyleTable styles;
+    const auto mesh = buildNodeQuadMesh(page.view(), colors, styles);
+    check(mesh.channels[static_cast<unsigned>(MaterialChannel::Cutout)].empty(),
+          "None of end_portal, end_gateway, hopper or end_portal_frame may enter Cutout channel");
+
+    unsigned portalQuads = 0;
+    for (auto quad : mesh.channels[static_cast<unsigned>(MaterialChannel::Opaque)]) {
+        const auto q = unpackQuad(quad);
+        if (q.x == 4 && q.y == 4 && q.z == 4) {
+            ++portalQuads;
+            check(q.face == FaceDir::PosY && styles.entries()[q.styleId].boxMinMax == packBoxSixteenths(0, 11, 0, 16, 12, 16),
+                  "end_portal must emit only its +Y top face at y=12/16");
+        }
+    }
+    check(portalQuads == 1, "Isolated end_portal must emit exactly 1 quad (top face only, zero side/bottom faces)");
+    check(boxesAt(mesh, styles, 8, 4, 4, MaterialChannel::Opaque) == BoxSet{packBoxSixteenths(0, 0, 0, 16, 16, 16)},
+          "end_gateway must remain a solid full cube");
+    check(boxesAt(mesh, styles, 12, 4, 4, MaterialChannel::Opaque) == BoxSet{
+              packBoxSixteenths(0, 10, 0, 16, 16, 16),
+              packBoxSixteenths(4, 4, 4, 12, 10, 12),
+              packBoxSixteenths(6, 0, 6, 10, 4, 10)},
+          "Downward hopper must emit 3-box tapered funnel");
+    check(boxesAt(mesh, styles, 16, 4, 4, MaterialChannel::Opaque) == BoxSet{
+              packBoxSixteenths(0, 10, 0, 16, 16, 16),
+              packBoxSixteenths(4, 4, 4, 12, 10, 12),
+              packBoxSixteenths(12, 4, 6, 16, 8, 10)},
+          "East-facing hopper must orient its spout toward +X");
+    check(boxesAt(mesh, styles, 20, 4, 4, MaterialChannel::Opaque) == BoxSet{packBoxSixteenths(0, 0, 0, 16, 13, 16)},
+          "end_portal_frame must be 13/16 tall");
+    fs::remove_all(root, ec);
+    std::cout << "PASS end_portal (+Y only, opaque starry core), end_gateway, hopper funnel, frame and cauldron\n";
+}
+
 void testWallConnections() {
     using namespace horizon::lod::v2;
     OwnedVoxelNode page, east;
@@ -2971,6 +3106,7 @@ int main(int argc, char** argv) {
         testWaterHeightAcrossLods();
         testStreamedPartialShapes();
         testDecorativeBoxes();
+        testEndPortalAndHopperRendering();
         testWallConnections();
         testGateStates();
         std::cout << "PASS decorative geometry, neighboring solid faces, wall connections and all 16 gate states\n";

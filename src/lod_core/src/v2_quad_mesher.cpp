@@ -99,13 +99,18 @@ std::uint8_t defaultShape(std::string_view name) noexcept {
 }
 
 bool compoundBoxShape(std::uint8_t shape) noexcept {
-    return isGateShape(shape) || shape == kLanternShape || shape == kHangingLanternShape || (shape & 0xfe) == kAnvilShape;
+    return isGateShape(shape) || isHopperShape(shape) || shape == kLanternShape || shape == kHangingLanternShape ||
+           (shape & 0xfe) == kAnvilShape;
 }
 
 template<class Emit>
 void forEachCompoundBox(std::uint8_t shape, Emit emit) {
     if (isGateShape(shape)) {
         detail::forEachGateBox(shape,[&](int x0,int y0,int z0,int x1,int y1,int z1) {
+            emit(packBoxSixteenths(x0,y0,z0,x1,y1,z1));
+        });
+    } else if (isHopperShape(shape)) {
+        detail::forEachHopperBox(shape,[&](int x0,int y0,int z0,int x1,int y1,int z1) {
             emit(packBoxSixteenths(x0,y0,z0,x1,y1,z1));
         });
     } else if ((shape & 0xfe) == kAnvilShape) {
@@ -224,7 +229,7 @@ std::uint32_t boxForShape(std::string_view name, std::uint8_t shape, bool& nonFu
         return shape == kWallShape ? packBoxSixteenths(4, 0, 4, 12, 16, 12)
                              : packBoxSixteenths(6, 0, 6, 10, 16, 10);
     }
-    if (isGateShape(shape)) {
+    if (isGateShape(shape) || isHopperShape(shape)) {
         nonFull = true;
         return packBoxSixteenths(0, 0, 0, 16, 16, 16); // compound parts supply the actual bounds
     }
@@ -341,6 +346,9 @@ SampledVoxel classifyVoxel(const VoxelNodeView& node, const Cell& cell, const Co
                     if (style.faces[d]&kFaceGlass) out.glassFaces |= 1u<<d;
                     if (style.faces[d]&kFaceCutout) out.cutoutFaces |= 1u<<d;
                 }
+            } else if (out.mainShape == kEndPortalShape) {
+                // Vanilla Bedrock's EndPortalBlockActor draws only the horizontal y=12/16 top plane.
+                out.visibleFaces = 1u << static_cast<unsigned>(FaceDir::PosY);
             }
             if (node.key.lod == 0 || style.bakedFaces < 0) out.model = material.model;
             if (out.model) {
@@ -2062,7 +2070,8 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                         } else if (emit) {
                             const auto styleId = cur.styleId;
                             MaskEntry entry{};
-                            entry.mergeable = cur.fullWidthLayer || (cur.mainWater && axis == 1) || cur.mainBox == packBoxSixteenths(0,0,0,16,16,16);
+                            entry.mergeable = cur.fullWidthLayer || cur.mainShape == kEndPortalShape ||
+                                (cur.mainWater && axis == 1) || cur.mainBox == packBoxSixteenths(0,0,0,16,16,16);
                             entry.styleId = styleId;
                             if ((cur.glassFaces || cur.cutoutFaces || opaqueFoliage) &&
                                 (styles.entries()[styleId].channelAndFlags & 3u) != static_cast<unsigned>(ch)) {

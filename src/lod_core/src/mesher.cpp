@@ -126,7 +126,7 @@ std::vector<Column> visibleColumns(const LodTile& tile, const ColorLut& colors,
                 if (!tile.key.lod) column.chorus.push_back(span);
                 continue;
             }
-            if (isDecorBoxShape(span.shape) || (span.shape & 0xfe) == kAnvilShape || isBambooShape(span.shape) || span.shape == kBeaconShape ||
+            if (isDecorBoxShape(span.shape) || isHopperShape(span.shape) || (span.shape & 0xfe) == kAnvilShape || isBambooShape(span.shape) || span.shape == kBeaconShape ||
                 (span.shape >= kChainShape && span.shape <= kHangingLanternShape)) {
                 if (!tile.key.lod) column.narrow.push_back(span);
                 continue;
@@ -762,7 +762,12 @@ TileMesh buildTileMesh(const LodTile& tile, const ColorLut& colors, const TileNe
                         const auto b = detail::decorBox(span.shape);
                         auto boxMaterial = material;
                         if (span.shape == kExtinguishedCampfireShape) detail::useUnlitLogs(boxMaterial);
-                        emitBox(mesh,span,boxMaterial,x,y,z,b.x0,b.y0,b.z0,b.x1,b.y1,b.z1);
+                        const unsigned hiddenFaces = span.shape == kEndPortalShape ? (63u & ~(1u << 3)) : 0u;
+                        emitBox(mesh,span,boxMaterial,x,y,z,b.x0,b.y0,b.z0,b.x1,b.y1,b.z1,-1,hiddenFaces);
+                    } else if (isHopperShape(span.shape)) {
+                        detail::forEachHopperBox(span.shape, [&](int x0, int y0, int z0, int x1, int y1, int z1) {
+                            emitBox(mesh,span,material,x,y,z,x0,y0,z0,x1,y1,z1);
+                        });
                     } else if ((span.shape & 0xfe) == kAnvilShape) {
                         const auto box = [&](int x0,int y0,int z0,int x1,int y1,int z1) {
                             auto rotated = material;

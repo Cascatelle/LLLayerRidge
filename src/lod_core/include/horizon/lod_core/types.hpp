@@ -244,14 +244,26 @@ inline std::uint8_t gateShape(std::string_view facing, int legacy, bool open, bo
     return static_cast<std::uint8_t>(kGateShape | dir | (open ? 4 : 0) | (inWall ? 8 : 0));
 }
 // Persistent shape bytes. A zero in an older node uses the material's default shape.
+constexpr std::uint8_t kEndPortalFrameShape = 0x8a, kEnchantingTableShape = 0x8b;
 constexpr std::uint8_t kLadderShape = 0x8c; // north, south, west, east (outward facing)
 constexpr std::uint8_t kChestShape = 0x95, kBedShape = 0x96, kLilyPadShape = 0x97;
 constexpr std::uint8_t kCampfireShape = 0x9e, kExtinguishedCampfireShape = 0x9f;
+constexpr std::uint8_t kStonecutterShape = 0xa6, kDaylightDetectorShape = 0xa7;
+constexpr std::uint8_t kConduitShape = 0xc7;
+constexpr std::uint8_t kEndPortalShape = 0xe0;
+constexpr std::uint8_t kHopperShape = 0xe3; // down, north, south, west, east
 
+inline bool isHopperShape(std::uint8_t shape) noexcept { return shape >= kHopperShape && shape <= kHopperShape + 4; }
+inline std::uint8_t hopperShape(int facing) noexcept {
+    return facing >= 2 && facing <= 5 ? static_cast<std::uint8_t>(kHopperShape + facing - 1) : kHopperShape;
+}
 inline bool isLadderShape(std::uint8_t shape) noexcept { return (shape & 0xfc) == kLadderShape; }
 inline bool isDecorBoxShape(std::uint8_t shape) noexcept {
     return isLadderShape(shape) || (shape >= kChestShape && shape <= kLilyPadShape) ||
-           shape == kCampfireShape || shape == kExtinguishedCampfireShape;
+           shape == kCampfireShape || shape == kExtinguishedCampfireShape ||
+           shape == kEndPortalFrameShape || shape == kEnchantingTableShape ||
+           shape == kStonecutterShape || shape == kDaylightDetectorShape ||
+           shape == kConduitShape || shape == kEndPortalShape;
 }
 inline std::uint8_t ladderShape(std::string_view cardinal, int facing) noexcept {
     if (cardinal == "north") return kLadderShape;
@@ -266,10 +278,17 @@ inline std::uint8_t decorBoxShape(std::string_view name) noexcept {
     if (name == "minecraft:waterlily") return kLilyPadShape;
     if (name == "minecraft:ladder") return kLadderShape;
     if (name == "minecraft:campfire" || name == "minecraft:soul_campfire") return kCampfireShape;
+    if (name == "minecraft:end_portal") return kEndPortalShape;
+    if (name == "minecraft:end_portal_frame") return kEndPortalFrameShape;
+    if (name == "minecraft:enchanting_table") return kEnchantingTableShape;
+    if (name == "minecraft:stonecutter_block") return kStonecutterShape;
+    if (name == "minecraft:daylight_detector" || name == "minecraft:daylight_detector_inverted") return kDaylightDetectorShape;
+    if (name == "minecraft:conduit") return kConduitShape;
     return 0;
 }
 inline std::uint8_t staticModelShape(std::string_view name) noexcept {
     if (const auto shape = decorBoxShape(name)) return shape;
+    if (name == "minecraft:hopper") return kHopperShape;
     if (name.ends_with("_wall")) return kWallShape;
     if (isFenceGate(name)) return kGateShape;
     if (name == "minecraft:wheat") return kWheatShape;

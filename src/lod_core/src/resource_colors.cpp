@@ -649,6 +649,10 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
         if (const auto path = paths.find(std::string(key)); path != paths.end()) cropSources.insert(path->second);
     };
     requestCrop("end_rod");
+    for (const char* key : {"end_portal", "end_gateway", "conduit", "hopper_top", "hopper_inside",
+                            "cauldron_top", "cauldron_bottom", "cauldron_inner", "still_lava",
+                            "composter_top", "composter_bottom"})
+        requestCrop(key);
     for (unsigned i = 0; i < data->wheatFaces.size(); ++i) requestCrop("horizon:wheat_" + std::to_string(i));
     for (auto block : {"minecraft:chain", "minecraft:iron_chain", "minecraft:lantern", "minecraft:soul_lantern"})
         if (const auto face = faces.find(block); face != faces.end()) requestCrop(face->second[0]);
@@ -870,6 +874,32 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
         auto face = resolve(key,pixels);
         return face ? face | kFaceModelUv : 0u;
     };
+    const auto compositeOver = [&](const char* topKey, const char* bottomKey) -> std::uint32_t {
+        if (atlas->faces.size() >= 65535) return 0;
+        const auto top = imageFor(topKey);
+        const auto bottom = imageFor(bottomKey);
+        if (!top || !bottom) return 0;
+        constexpr int size = FaceTextureAtlas::width;
+        std::array<unsigned char, size * size * 4> rgba{};
+        for (int y = 0; y < size; ++y) {
+            const int ty = std::min(top.height - 1, (y * top.height) / size);
+            const int by = std::min(bottom.height - 1, (y * bottom.height) / size);
+            for (int x = 0; x < size; ++x) {
+                const int tx = std::min(top.width - 1, (x * top.width) / size);
+                const int bx = std::min(bottom.width - 1, (x * bottom.width) / size);
+                const auto* t = top.rgba.data() + 4 * (ty * top.width + tx);
+                const auto* b = bottom.rgba.data() + 4 * (by * bottom.width + bx);
+                auto* out = rgba.data() + 4 * (y * size + x);
+                const unsigned a = t[3];
+                for (int c = 0; c < 3; ++c) {
+                    out[c] = static_cast<unsigned char>((t[c] * a + b[c] * (255u - a) + 127u) / 255u);
+                }
+                out[3] = 255;
+            }
+        }
+        atlas->faces.push_back(bakeFrame(rgba.data(), size, size, false).mips);
+        return static_cast<std::uint32_t>(atlas->faces.size());
+    };
     for (auto const& name : ctmTextureNames) {
         const auto& path = paths.at(name);
         if (const auto face = indices.find({path, std::string{}, std::nullopt}); face != indices.end()) {
@@ -898,6 +928,48 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
             if (key != faces.end()) {
                 if (auto face = modelFace(key->second[0].c_str(),{0,1,6,7})) lamp->second.faces.fill(face);
             }
+        }
+    }
+    // Bedrock's end_portal / end_gateway block textures are 16x17 oval/crystal icon sprites with
+    // transparent corners; crop their opaque starry core and keep them opaque (never cutout discs).
+    for (const auto& [id, key] : {std::pair{"minecraft:end_portal", "end_portal"},
+                                  std::pair{"minecraft:end_gateway", "end_gateway"}}) {
+        if (auto it = table.find(id); it != table.end()) {
+            if (const auto core = resolve(key, {0.25F, 0.25F, 0.50F, 0.50F})) {
+                it->second.faces.fill(core);
+            } else {
+                for (auto& face : it->second.faces) face &= ~kFaceCutout;
+            }
+        }
+    }
+    // Hoppers, cauldrons and composters have a transparent opening in their top/bottom rim PNGs.
+    // Composite the rim over the interior texture so LOD renders solid opaque basins without cutout holes.
+    if (auto it = table.find("minecraft:hopper"); it != table.end()) {
+        if (const auto top = compositeOver("hopper_top", "hopper_inside")) it->second.faces[3] = top;
+        for (auto& face : it->second.faces) face &= ~kFaceCutout;
+    }
+    for (const char* id : {"minecraft:cauldron", "minecraft:lava_cauldron"}) {
+        if (auto it = table.find(id); it != table.end()) {
+            const char* fill = std::string_view(id) == "minecraft:lava_cauldron" ? "still_lava" : "cauldron_inner";
+            if (const auto top = compositeOver("cauldron_top", fill)) it->second.faces[3] = top;
+            else if (const auto fallbackTop = compositeOver("cauldron_top", "cauldron_inner")) it->second.faces[3] = fallbackTop;
+            if (const auto bottom = compositeOver("cauldron_bottom", "cauldron_inner")) it->second.faces[2] = bottom;
+            for (auto& face : it->second.faces) face &= ~kFaceCutout;
+        }
+    }
+    if (auto it = table.find("minecraft:composter"); it != table.end()) {
+        if (const auto top = compositeOver("composter_top", "composter_bottom")) it->second.faces[3] = top;
+        for (auto& face : it->second.faces) face &= ~kFaceCutout;
+    }
+    if (auto it = table.find("minecraft:conduit"); it != table.end()) {
+        if (const auto side = resolve("conduit", {0.0F, 0.5F, 0.25F, 0.5F})) it->second.faces.fill(side);
+        for (auto& face : it->second.faces) face &= ~kFaceCutout;
+    }
+    // Partial-height solid blocks carry transparent padding at the top of their side PNGs,
+    // which their sub-block box heights already clip via UV without two-sided cutout rendering.
+    for (const char* id : {"minecraft:end_portal_frame", "minecraft:enchanting_table", "minecraft:stonecutter_block"}) {
+        if (auto it = table.find(id); it != table.end()) {
+            for (auto& face : it->second.faces) face &= ~kFaceCutout;
         }
     }
     const auto resolveModel = [&](std::span<const detail::ModelRegion> faces) {

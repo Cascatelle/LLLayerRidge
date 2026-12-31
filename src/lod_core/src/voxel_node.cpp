@@ -195,7 +195,7 @@ SampleKind sampleKind(std::string_view name) {
     if (crossedPlant(name) || isGroundCover(name)) return SampleKind::Plant;
     // Thin upper decorations still vote, but must not displace a whole bank or lake
     // merely because they occupy one exposed upper sample.
-    if (decorBoxShape(name) || isTorch(name) || isFenceGate(name) || name.ends_with("_wall")) return SampleKind::Other;
+    if (decorBoxShape(name) || name == "minecraft:hopper" || isTorch(name) || isFenceGate(name) || name.ends_with("_wall")) return SampleKind::Other;
     if (isWaterBlock(name)) return SampleKind::Water;
     if (name == "minecraft:air" || name == "minecraft:lava" || name == "minecraft:flowing_lava")
         return SampleKind::Other;

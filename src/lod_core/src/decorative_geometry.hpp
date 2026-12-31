@@ -16,7 +16,26 @@ inline DecorBox decorBox(std::uint8_t shape) noexcept {
     case kLadderShape+1: return {0,0,0,16,16,2};
     case kLadderShape+2: return {14,0,0,16,16,16};
     case kLadderShape+3: return {0,0,0,2,16,16};
+    case kEndPortalShape: return {0,11,0,16,12,16};
+    case kEndPortalFrameShape: return {0,0,0,16,13,16};
+    case kEnchantingTableShape: return {0,0,0,16,12,16};
+    case kStonecutterShape: return {0,0,0,16,9,16};
+    case kDaylightDetectorShape: return {0,0,0,16,6,16};
+    case kConduitShape: return {5,5,5,11,11,11};
     default: return {0,0,0,16,7,16}; // campfire, lit or extinguished
+    }
+}
+
+template<class Emit>
+void forEachHopperBox(std::uint8_t shape, Emit emit) {
+    emit(0, 10, 0, 16, 16, 16);
+    emit(4, 4, 4, 12, 10, 12);
+    switch (shape - kHopperShape) {
+    case 1: emit(6, 4, 0, 10, 8, 4); break;   // north (-Z)
+    case 2: emit(6, 4, 12, 10, 8, 16); break; // south (+Z)
+    case 3: emit(0, 4, 6, 4, 8, 10); break;   // west (-X)
+    case 4: emit(12, 4, 6, 16, 8, 10); break; // east (+X)
+    default: emit(6, 0, 6, 10, 4, 10); break; // down (-Y)
     }
 }
 

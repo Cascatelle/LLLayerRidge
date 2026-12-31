@@ -249,6 +249,7 @@ bool readLayer(Cursor& input, std::uint8_t version, Layer* layer, SubChunkSnapsh
             if (name == "minecraft:portal") shape = 0x92 | entry.portalAlongZ;
             if (isTrapdoor(name)) shape = trapdoorShape(entry.open, entry.upperSlab, entry.facing);
             if (isFenceGate(name)) shape = gateShape(entry.cardinal,entry.facing,entry.open,entry.inWall);
+            if (name == "minecraft:hopper") shape = hopperShape(entry.facing);
             if (name == "minecraft:end_rod") shape = static_cast<std::uint8_t>(0xb0 + std::clamp(entry.facing, 0, 5));
             const auto key = std::pair{name, shape};
             if (const auto found = materialIds.find(key)) {
