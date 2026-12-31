@@ -2289,6 +2289,104 @@ static void testNeighborLightSlices() {
     std::cout << "PASS neighbor light slice reach on all faces at LOD0-3\n";
 }
 
+static void testNativeLightAgainstThinWall() {
+    using namespace horizon::lod::v2;
+    const ColorLut colors;
+    for (unsigned lod = 0; lod < 4; ++lod) {
+        OwnedVoxelNode node;
+        node.key.lod = static_cast<std::uint8_t>(lod);
+        node.materialPalette.insert(node.materialPalette.end(),
+            {"minecraft:stone", "minecraft:grass_block", "minecraft:glowstone", "minecraft:torch"});
+        node.voxels.resize(kNodeVoxelCount);
+        const auto set = [&](unsigned x, unsigned y, unsigned z, std::uint16_t id, bool lit) {
+            auto& cell = node.voxels[voxelIndex(x, y, z)];
+            cell.materialId = id;
+            cell.skyLight = lit ? 15 : 0;
+            cell.blockLight = lit ? 15 : 0;
+        };
+        for (unsigned y = 0; y < 32; ++y) for (unsigned z = 0; z < 32; ++z) {
+            set(16, y, z, 1, false);
+            for (unsigned x = 0; x < 16; ++x) set(x, y, z, 0, true);
+        }
+        // Leave native zeroes on the terrain and source. The sampled air carries both light channels.
+        set(7, 10, 8, 2, false);
+        set(10, 10, 8, 3, false);
+        set(14, 10, 10, 4, false);
+        QuadStyleTable styles;
+        const auto mesh = buildNodeQuadMesh(node.view(), colors, styles);
+        unsigned exterior{}, interior{};
+        bool grass = false, lamp = false;
+        for (const auto packed : mesh.channels[unsigned(MaterialChannel::Opaque)]) {
+            const auto q = unpackQuad(packed);
+            if (q.x == 16 && q.face == FaceDir::NegX) {
+                check(q.skyLight == 15 && q.blockLight == 15, "Exterior wall keeps native daylight and block light");
+                ++exterior;
+            }
+            if (q.x == 16 && q.face == FaceDir::PosX) {
+                check(q.skyLight == 0 && q.blockLight == 0, "A one-cell opaque wall does not pass either light channel");
+                ++interior;
+            }
+            if (q.face == FaceDir::PosY && q.y == 10 && q.z == 8 && (q.x == 7 || q.x == 10)) {
+                check(q.skyLight == 15 && q.blockLight == 15, "Exterior grass and light sources retain full brightness at LOD0-3");
+                if (q.x == 7) grass = true;
+                else lamp = true;
+            }
+        }
+        check(exterior && interior && grass && lamp, "Native light fixture includes both sides and both exterior materials");
+    }
+
+    // An all-air neighbor can carry sunlight or darkness across a packed node
+    // boundary even when it has no geometry of its own.
+    VoxelNode wall, light, dark;
+    wall.materialPalette.push_back("minecraft:stone");
+    wall.palette[0].materialId = 1;
+    light.knownEmpty = dark.knownEmpty = true;
+    light.palette[0] = {0, 0, 0, 0, 0, 15, 15};
+    dark.palette[0] = {0, 0, 0, 0, 0, 0, 0};
+    NodeNeighbors halo;
+    halo.faces[0] = &dark;
+    halo.faces[1] = &light;
+    for (unsigned lod = 0; lod < 4; ++lod) {
+        wall.key.lod = light.key.lod = dark.key.lod = static_cast<std::uint8_t>(lod);
+        QuadStyleTable styles;
+        const auto mesh = buildNodeQuadMesh(wall, halo, colors, styles);
+        unsigned lit = 0, unlit = 0;
+        for (const auto packed : mesh.channels[unsigned(MaterialChannel::Opaque)]) {
+            const auto q = unpackQuad(packed);
+            if (q.face == FaceDir::NegX) {
+                check(q.skyLight == 0 && q.blockLight == 0, "The dark all-air neighbor stays dark");
+                ++unlit;
+            } else if (q.face == FaceDir::PosX) {
+                check(q.skyLight == 15 && q.blockLight == 15, "The lit all-air neighbor lights the exterior face");
+                ++lit;
+            }
+        }
+        check(lit && unlit, "The packed air halo fixture emits both test faces");
+    }
+
+    // The coarse sampler inherits the max light of the local samples even when
+    // the winning opaque material originates in a zero-light solid cell.
+    auto section = airSection(0, 0);
+    for (unsigned z = 0; z < 16; ++z) for (unsigned x = 0; x < 16; ++x) {
+        for (unsigned y = 0; y < 15; ++y) {
+            const auto i = SubChunkSnapshot::blockIndex(x, y, z);
+            section.mainLayer[i] = 1;
+            section.skyLight[i] = 0;
+        }
+        section.blockLight[SubChunkSnapshot::blockIndex(x, 15, z)] = 15;
+    }
+    const std::array<const SubChunkSnapshot*, 1> input{&section};
+    auto node = ingestSections(leafKey(13, 0, section), input, 1);
+    for (unsigned lod = 1; lod < 4; ++lod) {
+        const std::array<const VoxelNode*, 8> children{&node};
+        node = downsample(parentKey(node.key), children, lod + 1);
+        const auto surface = node.at(0, 15 >> lod, 0);
+        check(surface.coverage() == Coverage::Occupied && surface.skyLight == 15 && surface.blockLight == 15,
+              "Coarse surface keeps the exterior air light while retaining the solid representative");
+    }
+    std::cout << "PASS native one-cell wall isolates daylight and block light; exterior and coarse surfaces stay bright\n";
+}
+
 static void testStyleCacheGeneration() {
     using horizon::lod::v2::QuadStyleTable;
     const std::string material = "minecraft:stone";
@@ -2846,6 +2944,7 @@ int main(int argc, char** argv) {
         testResourcePackWinners();
         testTesseraCtm();
         testNeighborLightSlices();
+        testNativeLightAgainstThinWall();
         testStyleCacheGeneration();
         testInvisibleTechnicalBlocks();
         testLayerCoverageAndWaterDepth();

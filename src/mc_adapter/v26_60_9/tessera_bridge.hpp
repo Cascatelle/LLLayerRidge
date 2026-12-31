@@ -13,6 +13,7 @@ namespace horizon::mc::v26_60_9::tessera_bridge {
 std::uint64_t revision();
 std::shared_ptr<lod::TesseraVisuals const> snapshot(std::uint64_t revision);
 bool                                         refreshAvailability();
+void                                         reset();
 bool                                         suppress(bool suppressed);
 
 } // namespace horizon::mc::v26_60_9::tessera_bridge

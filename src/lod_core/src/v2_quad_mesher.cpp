@@ -442,7 +442,7 @@ struct MeshSamples {
         indices.clear();
         for (unsigned slot = 0; slot < classified.size(); ++slot) {
             const auto* view = slot ? node.neighbors[slot - 1] : &node;
-            if (!view) continue;
+            if (!view || view->knownEmpty) continue;
             auto& samples = classified[slot];
             const auto generation = workspace.advance();
             const auto classify = [&](auto cell) {
@@ -530,6 +530,19 @@ struct MeshSamples {
 
     SampledVoxel rawNeighbor(std::size_t face, unsigned i) const {
         const auto& view = *node.neighbors[face];
+        if (view.knownEmpty) {
+            // Empty nodes have no occlusion or geometry, but are still sampled
+            // air. Keep their native light across the node boundary.
+            SampledVoxel air{};
+            if (const auto* packed = view.packed) {
+                const auto index = packed->paletteIndex(i);
+                if (index < packed->palette.size()) {
+                    air.skyLight = std::min<std::uint8_t>(15, packed->palette[index].skyLight);
+                    air.blockLight = std::min<std::uint8_t>(15, packed->palette[index].blockLight);
+                }
+            }
+            return air;
+        }
         if (view.packed) {
             const auto index = view.packed->paletteIndex(i);
             if (index >= classified[face + 1].size()) {
@@ -886,7 +899,7 @@ SampledVoxel sampleAt(const VoxelNodeView& node, int x, int y, int z, const Mesh
     if (std::abs(ox) + std::abs(oy) + std::abs(oz) == 1) {
         const std::size_t face = ox < 0 ? 0 : ox > 0 ? 1 : oy < 0 ? 2 : oy > 0 ? 3 : oz < 0 ? 4 : 5;
         const auto state = node.neighborState[face];
-        if (state == BoundaryState::Occupied && node.neighbors[face] != nullptr) {
+        if ((state == BoundaryState::Occupied || state == BoundaryState::KnownAir) && node.neighbors[face]) {
             const int nx = (x + static_cast<int>(kNodeSize)) & 31;
             const int ny = (y + static_cast<int>(kNodeSize)) & 31;
             const int nz = (z + static_cast<int>(kNodeSize)) & 31;
@@ -1527,10 +1540,8 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNode& node, const NodeNeighbors& neigh
     for (std::size_t face = 0; face < views.size(); ++face) {
         if (const auto* neighbor = neighbors.faces[face]) {
             center.neighborState[face] = neighbor->knownEmpty ? BoundaryState::KnownAir : BoundaryState::Occupied;
-            if (!neighbor->knownEmpty) {
-                views[face] = viewOf(*neighbor);
-                center.neighbors[face] = &views[face];
-            }
+            views[face] = viewOf(*neighbor);
+            center.neighbors[face] = &views[face];
         } else {
             center.neighborState[face] = (neighbors.presentMask & (1U << face))
                 ? BoundaryState::NotResident : BoundaryState::Unsampled;
@@ -1752,7 +1763,9 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
         return view && !std::ranges::equal(node.biomePalette,view->biomePalette);
     };
     const bool blendBiomes = node.key.lod <= 1 && (node.biomePalette.size() > 1 ||
-        std::ranges::any_of(node.neighbors,otherBiomes) || std::ranges::any_of(node.biomeDiagonals,otherBiomes));
+        std::ranges::any_of(node.neighbors, [&](const VoxelNodeView* view) {
+            return view && !view->knownEmpty && otherBiomes(view);
+        }) || std::ranges::any_of(node.biomeDiagonals, otherBiomes));
     std::map<std::uint16_t,std::uint16_t> snowySides;
     const auto snowySide = [&](std::uint16_t base) {
         auto [it,fresh] = snowySides.try_emplace(base);

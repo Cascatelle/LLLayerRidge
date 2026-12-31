@@ -1,8 +1,11 @@
 #include "../../src/mc_adapter/v26_60_9/pre_generation_path.hpp"
+#include "../../src/mc_adapter/v26_60_9/section_read_lock.hpp"
 
 #include <array>
 #include <cstdlib>
 #include <limits>
+#include <iostream>
+#include <latch>
 
 namespace {
 using namespace horizon::mc::v26_60_9::pre_generation_detail;
@@ -65,9 +68,68 @@ void verifyNearCorners(unsigned radius, unsigned firstSide) {
         if (corner < total) verify(corner, total, firstSide);
     }
 }
+struct MockSectionLock {
+    const std::uint64_t mNoThreadId;
+    std::uint32_t mOwnerRefCount{};
+    std::atomic_uint64_t owner;
+    std::atomic_uint64_t* mOwnerThread{&owner};
+
+    explicit MockSectionLock(std::uint64_t empty) : mNoThreadId(empty), owner(empty) {}
+    void unlock() { if (--mOwnerRefCount == 0) owner.store(mNoThreadId); }
+};
+
+void verifyHostLockAndRetirement() {
+    using horizon::mc::v26_60_9::SectionReadGuard;
+    const auto empty = std::hash<std::thread::id>{}(std::thread::id{});
+    MockSectionLock incompatible(empty ^ 1u);
+    {
+        SectionReadGuard guard(incompatible);
+        if (guard || incompatible.owner != incompatible.mNoThreadId || incompatible.mOwnerRefCount) std::abort();
+    }
+    MockSectionLock lock(empty);
+    {
+        SectionReadGuard first(lock);
+        if (!first || lock.mOwnerRefCount != 1) std::abort();
+        {
+            SectionReadGuard recursive(lock);
+            if (!recursive || lock.mOwnerRefCount != 2) std::abort();
+            std::jthread other([&] {
+                SectionReadGuard contested(lock);
+                if (contested) std::abort();
+            });
+        }
+        if (lock.mOwnerRefCount != 1) std::abort();
+        first.release();
+    }
+    if (lock.mOwnerRefCount || lock.owner != empty) std::abort();
+
+    enum class State { Running, Cancelled };
+    struct Job { std::atomic<State> state{State::Running}; };
+    std::mutex tickMutex;
+    std::atomic<std::shared_ptr<Job>> pending{std::make_shared<Job>()};
+    std::latch entered(1), resume(1);
+    bool active = true;
+    std::jthread tick([&] {
+        std::lock_guard guard(tickMutex);
+        const auto current = pending.load();
+        entered.count_down();
+        resume.wait();
+        if (current->state != State::Cancelled || pending.load()) std::abort();
+        active = false;
+    });
+    entered.wait();
+    cancelAndForget(pending, State::Cancelled);
+    if (pending.load() || tryRetire(tickMutex, [] { std::abort(); return true; })) std::abort();
+    resume.count_down();
+    tick.join();
+    if (!tryRetire(tickMutex, [&] { return !active; })) std::abort();
+    std::cout << "PASS section lock ABI, recursion and contention; cancellation while a tick is active and safe retirement\n";
+}
+
 } // namespace
 
 int main() {
+    verifyHostLockAndRetirement();
     constexpr std::array rotations{0u, 1u, 2u, 3u, std::numeric_limits<unsigned>::max()};
     for (unsigned side : rotations) {
         verify(0, area(0), side);

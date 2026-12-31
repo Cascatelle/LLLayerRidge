@@ -34,28 +34,29 @@ public:
     [[nodiscard]] std::optional<PipelineProgress> pipelineProgress();
     void tick(Level& level, std::int64_t epoch, lod_engine::LodEngine& engine, std::atomic_uint64_t& revision,
               std::chrono::steady_clock::duration hostWork);
-    bool retire(Level* currentServer);
+    bool retired();
+    void stopServer(Level& server);
+    void retireOnTick(Level& server, bool cancelledOnly = false);
 
 private:
     struct Job;
-    void release(Level* currentServer, std::int64_t expectedEpoch = 0);
+    void release(Level* currentServer);
     void ensureArea(Level& level, ChunkPos pos);
     std::mutex mutex_;
     std::mutex tickMutex_;
     std::atomic<std::shared_ptr<Job>> job_;
+    std::atomic_bool resetScan_{true};
     std::int64_t scanEpoch_{};
     ChunkPos scanCenter_{};
     unsigned scanInner_{}, scanCursor_{};
-    // Only the integrated server tick (or clear/retire under tickMutex_) touches the active batch.
+    // The integrated server tick and shutdown own the active batch under tickMutex_.
     Level* owner_{};
-    std::int64_t areaEpoch_{};
     std::thread::id serverThread_{};
     std::shared_ptr<Job> active_;
     std::optional<mce::UUID> area_;
     unsigned areaEnd_{}, next_{};
     std::shared_ptr<LevelChunk> samplingChunk_;
     std::vector<lod::SubChunkSnapshot> sections_;
-    std::optional<LightNeighbors> neighbors_;
     std::uint64_t columnRevision_{};
     bool provisionalLight_{};
     unsigned idleTicks_{}, lastCommitted_{};

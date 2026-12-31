@@ -24,10 +24,12 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 #include "mc/options/GraphicsMode.h"
 #include "pre_generation.hpp"
 #include "mc/server/ServerLevel.h"
+#include "mc/server/ServerInstance.h"
 #include "snapshot_adapter.hpp"
 #include "native_model_baker.hpp"
 #include "tessera_bridge.hpp"
 #include "section_read_lock.hpp"
+#include "mc/platform/threading/SpinLockImpl.h"
 #include "horizon/lod_core/color_lut.hpp"
 #include "horizon/lod_core/mesher.hpp"
 #include "horizon/lod_engine/lod_engine.hpp"
@@ -78,7 +80,6 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;
 #include "mc/world/level/chunk/SubChunk.h"
 #include "mc/world/level/dimension/Dimension.h"
 #include "mc/world/level/dimension/DimensionType.h"
-#include "mc/world/level/storage/DBStorage.h"
 #include "mc/world/level/storage/LevelStorage.h"
 
 #include <Windows.h>
@@ -387,6 +388,9 @@ struct ScannedChunk {
     const LevelChunk* instance{};
     std::bitset<256> copied;
     std::array<std::uint8_t, 256> version{};
+    ChunkState lightState{ChunkState::Unloaded};
+    bool fullySampled{};
+    std::chrono::steady_clock::time_point verifyAt{};
 };
 
 struct LiveScan {
@@ -397,6 +401,7 @@ struct LiveScan {
     int radius{};
     std::vector<lod_engine::ChunkCoord> spiral;
     std::size_t cursor{}, section{};
+    bool verifiedColumn{};
     std::unordered_map<lod_engine::ChunkCoord, ScannedChunk, lod_engine::ChunkCoordHash> sampled;
     lod_engine::LoadedChunks loaded, lastPublished;
 };
@@ -422,38 +427,52 @@ public:
     void onSubChunkLoaded(ClientLevel& level, ChunkSource& source, LevelChunk& chunk, short y) noexcept;
     void onLeaveGame(ClientLevel& level) noexcept;
     void onResourcePacksChanged() noexcept;
+    void onServerStopping(Level& level) noexcept;
     void onServerTick(Level& level, std::chrono::steady_clock::duration hostWork) noexcept {
         observe([&] {
             if (!engine_) return;
+            const auto published = publishServerWorld(level);
             const auto epoch = liveEpoch_.load();
             std::vector<ChunkPos> candidates;
+            bool scanAvailable = false;
+            bool retiring = false;
+            bool cacheBusy = false;
             std::optional<lod_engine::AutoColumnRepair::Column> repair;
             int dim{};
             {
                 std::lock_guard target(targetMutex_);
-                if (!acceptingGeneration_) { generation_.retire(&level); return; }
-                if (epoch && generationEpoch_ == epoch && !generationServer_ && !generationSavePath_.empty() &&
-                    level.hasLevelStorage() && level.getLevelStorage().getFullPath().value == generationSavePath_)
-                    generationServer_ = &level;
-                if (engine_->cacheStatus(epoch).busy()) return;
-                const auto now = std::chrono::steady_clock::now();
-                dim = generationDimension_;
-                if (generationServer_ == &level) {
-                    const std::pair center{generationCenterX_.load(std::memory_order_relaxed),
-                                           generationCenterZ_.load(std::memory_order_relaxed)};
-                    repair = autoRepair_.ready(now,autoRepairEnabled_ && liveEnabled_ && showLive_ &&
-                        epoch && generationEpoch_ == epoch, center, radiusChunks_.load());
+                retiring = !acceptingGeneration_ || !published || serverWorld_.load() != published;
+                if (!retiring) {
+                    if (epoch && generationEpoch_ == epoch && !generationServer_ && generationSavePath_ == published->savePath)
+                        generationServer_ = &level;
+                    cacheBusy = engine_->cacheStatus(epoch).busy();
+                    const auto now = std::chrono::steady_clock::now();
+                    dim = generationDimension_;
+                    if (generationServer_ == &level) {
+                        const std::pair center{generationCenterX_.load(std::memory_order_relaxed),
+                                               generationCenterZ_.load(std::memory_order_relaxed)};
+                        repair = autoRepair_.ready(now, autoRepairEnabled_ && liveEnabled_ && showLive_ &&
+                            epoch && generationEpoch_ == epoch, center, radiusChunks_.load());
+                        scanAvailable = sampleAvailable_ && liveEnabled_ && showLive_ && epoch &&
+                            generationEpoch_ == epoch && hostWork < std::chrono::milliseconds(35) && now >= nextSampleAvailable_;
+                        if (scanAvailable) nextSampleAvailable_ = now + std::chrono::milliseconds(250);
+                    }
                 }
-                if (sampleAvailable_ && liveEnabled_ && showLive_ && epoch && generationEpoch_ == epoch &&
-                    generationServer_ == &level && hostWork < std::chrono::milliseconds(35) &&
-                    now >= nextSampleAvailable_) {
-                    nextSampleAvailable_ = now + std::chrono::milliseconds(250);
-                    const ChunkPos center{generationCenterX_.load(std::memory_order_relaxed),
-                                          generationCenterZ_.load(std::memory_order_relaxed)};
-                    candidates = generation_.sampleAvailable(level, epoch, generationDimension_, center,
-                        generationSide_.load(std::memory_order_relaxed),
-                        nativeRadius_.load(std::memory_order_relaxed), std::min(64u, radiusChunks_.load()));
-                }
+            }
+            if (retiring) {
+                generation_.retireOnTick(level);
+                return;
+            }
+            if (cacheBusy) {
+                generation_.retireOnTick(level, true);
+                return;
+            }
+            if (scanAvailable) {
+                const ChunkPos center{generationCenterX_.load(std::memory_order_relaxed),
+                                      generationCenterZ_.load(std::memory_order_relaxed)};
+                candidates = generation_.sampleAvailable(level, epoch, dim, center,
+                    generationSide_.load(std::memory_order_relaxed), nativeRadius_.load(std::memory_order_relaxed),
+                    std::min(64u, radiusChunks_.load()));
             }
             // Storage may be resizing its mapping. Never hold the render-thread target lock here.
             if (repair) {
@@ -515,11 +534,11 @@ private:
     void closeLiveWorld() noexcept;
     void updateLiveWorld(const LevelRenderer& renderer, const probe::ViewSample& view, rd::live::CameraState& camera);
     void scanLiveChunks(BlockSource& source, const lod_engine::Camera& camera);
-    bool submitSection(const LevelChunk& chunk, const SubChunk& section, std::int64_t epoch, std::int32_t dim, const LightNeighbors& neighbors, bool& contended, SectionReadLock& guard);
+    bool submitSection(const LevelChunk& chunk, const SubChunk& section, std::int64_t epoch,
+                       std::int32_t dim, SectionReadLock& guard);
     void noteSubmittedSection(const LevelChunk& chunk, short y, std::int64_t epoch, std::uint8_t version);
-    void submitChangedSection(LevelChunk& chunk, short y, std::int64_t epoch, std::int32_t dim, const LightNeighbors& neighbors);
     struct DeferredSection;
-    void deferSection(std::int64_t epoch, const ChunkPos& pos, short y, bool edit = false);
+    void recordSectionChange(std::int64_t epoch, const ChunkPos& pos, short y, bool edit); // retryMutex_ held
     void enqueueDeferredSection(DeferredSection entry); // retryMutex_ held
     void retryChangedSections(BlockSource& source, const lod_engine::Camera& camera);
 
@@ -551,6 +570,17 @@ private:
     std::chrono::steady_clock::time_point nextTogglePoll_{};
     std::atomic<std::int64_t> refreshScanEpoch_{};
     std::atomic<std::int64_t> missedEditEpoch_{};
+    struct ServerWorld {
+        const Level* owner{};
+        std::uint64_t seed{};
+        std::string savePath, location;
+        std::filesystem::path directory;
+    };
+    std::shared_ptr<const ServerWorld> publishServerWorld(Level& level);
+    std::mutex serverWorldMutex_;
+    std::atomic<std::shared_ptr<const ServerWorld>> serverWorld_;
+    std::weak_ptr<Bedrock::EnableNonOwnerReferences::ControlBlock> stoppingServer_;
+    std::string liveSaveLocation_; // render callback only
     PreGeneration generation_;
     std::mutex targetMutex_;
     Level* generationServer_{};
@@ -663,6 +693,8 @@ private:
     };
     std::mutex retryMutex_;
     DeferredQueue retryEdits_, retryLoads_;
+    std::int64_t dirtyScanEpoch_{};
+    std::unordered_map<lod_engine::ChunkCoord, std::bitset<256>, lod_engine::ChunkCoordHash> dirtyScan_;
     std::jthread statusThread_;
     struct PauseRequest { ui::PauseMenuAction action; nlohmann::json changes; std::int64_t epoch; };
     std::mutex pauseMutex_;
@@ -729,6 +761,7 @@ LL_TYPE_INSTANCE_HOOK(NativeTerrainBuildTrace, ll::memory::HookPriority::Highest
 LL_TYPE_INSTANCE_HOOK(ResourcePacksChangedHook, ll::memory::HookPriority::Normal, MinecraftGame,
                       &MinecraftGame::_onActiveResourcePacksChanged, void, ResourcePackManager& packs, bool fullVanilla)
 {
+    probe::HookActivity activity;
     origin(packs, fullVanilla);
     HorizonMod::instance().onResourcePacksChanged();
 }
@@ -793,6 +826,15 @@ LL_TYPE_INSTANCE_HOOK(ServerTickHook, ll::memory::HookPriority::Normal, ServerLe
     const auto start = std::chrono::steady_clock::now();
     origin();
     HorizonMod::instance().onServerTick(*this,std::chrono::steady_clock::now()-start);
+}
+
+LL_TYPE_INSTANCE_HOOK(ServerStoppingHook, ll::memory::HookPriority::Normal, ServerInstance,
+                      &ServerInstance::leaveGameSync, void) {
+    probe::HookActivity activity;
+    if (auto* minecraft = mMinecraft.get()) {
+        if (auto* level = minecraft->getLevel()) HorizonMod::instance().onServerStopping(*level);
+    }
+    origin();
 }
 
 // LeviLamina pauses the host while patching. A blocked Present or render callback
@@ -865,6 +907,7 @@ struct HookRegistrations {
             add<SubChunkLoadedHook>("ClientLevel::onSubChunkLoaded");
             add<LeaveGameHook>("ClientLevel::startLeaveGame");
             add<ServerTickHook>("ServerLevel::_subTick");
+            add<ServerStoppingHook>("ServerInstance::leaveGameSync");
         }
     }
     bool stop() {
@@ -1389,18 +1432,13 @@ bool HorizonMod::disable() noexcept {
         std::lock_guard target(targetMutex_);
         acceptingGeneration_ = false;
     }
-    for (unsigned tries = 0; ; ++tries) {
-        std::unique_lock lock(callbackMutex_);
-        const auto server = ll::service::getLevel();
-        Level* owner;
-        { std::lock_guard target(targetMutex_); owner = server ? &*server : generationServer_; }
-        if (generation_.retire(owner)) { generation_.clear(); break; }
+    generation_.clear();
+    for (unsigned tries = 0; !generation_.retired(); ++tries) {
         if (tries == 100) {
             std::lock_guard target(targetMutex_);
             acceptingGeneration_ = true;
             return false;
         }
-        lock.unlock();
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     if (pauseMenuInstalled_) {
@@ -1431,6 +1469,9 @@ bool HorizonMod::disable() noexcept {
     stopPocLoader();
     closeLiveWorld();
     delete std::exchange(engine_, nullptr);
+    clearSnapshotPool();
+    tessera_bridge::reset();
+    serverWorld_.store({});
     { std::lock_guard target(targetMutex_); acceptingGeneration_ = true; }
     auto& registry = Registry::getInstance();
     for (auto& id : subscriptions_) {
@@ -1733,6 +1774,57 @@ void HorizonMod::onResourcePacksChanged() noexcept {
     resourcePackEpoch_.fetch_add(1, std::memory_order_release);
 }
 
+std::shared_ptr<const HorizonMod::ServerWorld> HorizonMod::publishServerWorld(Level& level) {
+    const auto current = serverWorld_.load();
+    if (current && current->owner == &level) return current;
+    std::lock_guard world(serverWorldMutex_);
+    const auto& control = static_cast<const ILevel&>(level).mControlBlock;
+    if (stoppingServer_.lock() == control || !level.hasLevelStorage()) return {};
+    auto next = std::make_shared<ServerWorld>();
+    next->owner = &level;
+    next->savePath = level.getLevelStorage().getFullPath().value;
+    if (next->savePath.empty()) return {};
+    next->seed = level.getLevelSeed64().mValue;
+    next->directory = std::filesystem::path(std::u8string_view{
+        reinterpret_cast<const char8_t*>(next->savePath.data()), next->savePath.size()});
+    std::error_code ec;
+    auto folder = std::filesystem::weakly_canonical(next->directory, ec);
+    if (ec) folder = next->directory.lexically_normal();
+    if (folder.filename() == L"db") folder = folder.parent_path();
+    auto wide = folder.native();
+    if (!wide.empty()) CharLowerBuffW(wide.data(), static_cast<DWORD>(wide.size()));
+    const auto path = std::filesystem::path(wide).generic_u8string();
+    next->location = "save/" + std::string(path.begin(), path.end());
+    serverWorld_.store(next);
+    return next;
+}
+
+void HorizonMod::onServerStopping(Level& level) noexcept {
+    // ServerInstance still owns the level. Cleanup uses the world and generation
+    // locks independently so an in-flight tick can finish without a callback-gate dependency.
+    try {
+        {
+            std::lock_guard world(serverWorldMutex_);
+            stoppingServer_ = static_cast<const ILevel&>(level).mControlBlock;
+            const auto current = serverWorld_.load();
+            if (current && current->owner == &level) serverWorld_.store({});
+        }
+        {
+            std::lock_guard target(targetMutex_);
+            if (generationServer_ == &level) {
+                generationServer_ = nullptr;
+                generationSavePath_.clear();
+                generation_.clear();
+            }
+        }
+        generation_.stopServer(level);
+    } catch (const std::exception& error) {
+        observe([&] { reportObserveException(error.what()); });
+    } catch (...) {
+        observe([&] { reportObserveException("server shutdown"); });
+    }
+}
+
 void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::ViewSample& view,
                                  rd::live::CameraState& camera) {
     const auto skip = [&](UpdateSkip reason) {
@@ -1819,8 +1911,15 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
     const auto tesseraRevision = tesseraRevisionStable_;
     const bool transparentLeaves = ui::transparentLeaves(leavesMode_.load(),
         renderer.mClientInstance.getOptions().getTransparentLeaves());
+    const auto connection = renderer.mClientInstance.getGameConnectionInfo();
+    const auto publishedWorld = serverWorld_.load();
+    const std::uint64_t seed = level.getLevelSeed64().mValue;
+    const bool local = (!connection || connection->mType == Social::ConnectionType::Local) &&
+                       publishedWorld && publishedWorld->seed == seed;
+    const std::string_view saveLocation = local ? std::string_view(publishedWorld->location) : std::string_view{};
     if (reusedCache || failedSession || liveLevel_ != &level || liveDimension_ != dim || liveEpoch_ != epoch ||
-        liveTransparentLeaves_ != transparentLeaves || liveTesseraRevision_ != tesseraRevision) {
+        liveSaveLocation_ != saveLocation || liveTransparentLeaves_ != transparentLeaves ||
+        liveTesseraRevision_ != tesseraRevision) {
         if (deferredOpenEpoch_ == epoch && deferredOpenDimension_ == dim &&
             std::chrono::steady_clock::now() < retryOpenAt_) { skip(UpdateSkip::OpenDeferred); return; }
         const auto oldEpoch = liveEpoch_.load();
@@ -1841,50 +1940,12 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         session.tesseraRevision = tesseraRevision;
         if (tesseraAvailable_) session.tesseraVisuals = tessera_bridge::snapshot(tesseraRevision);
 
-        std::string savePath;
-        if (auto dbStorage = ll::service::getDBStorage()) {
-            savePath = dbStorage->getFullPath().value;
-        }
-        if (savePath.empty()) {
-            if (auto srvLevel = ll::service::getLevel(); srvLevel && srvLevel->hasLevelStorage()) {
-                savePath = srvLevel->getLevelStorage().getFullPath().value;
-            }
-        }
-        if (savePath.empty()) {
-            if (auto mc = ll::service::getMinecraft(false)) {
-                if (auto* integrated = mc->getLevel(); integrated && integrated->hasLevelStorage()) {
-                    savePath = integrated->getLevelStorage().getFullPath().value;
-                }
-            }
-        }
-        if (savePath.empty()) {
-            const auto server = renderer.mClientInstance.getServerData();
-            if (server.operator->()) {
-                if (auto* integrated = server->getLevel(); integrated && integrated->hasLevelStorage()) {
-                    savePath = integrated->getLevelStorage().getFullPath().value;
-                }
-            }
-        }
-        if (savePath.empty() && level.hasLevelStorage()) {
-            savePath = level.getLevelStorage().getFullPath().value;
-        }
-        if (!savePath.empty()) {
-            session.singleplayerWorldDir = std::filesystem::path(std::u8string_view{
-                reinterpret_cast<const char8_t*>(savePath.data()), savePath.size()});
-        }
-        // A level ID and seed can coincide across cloned saves and unrelated servers.
-        // Legacy caches have no verifiable owner. Keep them intact and build from this source.
+        // The render callback consumes only the immutable path published by the server tick.
         std::string location;
-        if (session.singleplayerWorldDir) {
-            std::error_code ec;
-            auto folder = std::filesystem::weakly_canonical(*session.singleplayerWorldDir,ec);
-            if (ec) folder = session.singleplayerWorldDir->lexically_normal();
-            if (folder.filename() == L"db") folder = folder.parent_path();
-            auto wide = folder.native();
-            if (!wide.empty()) CharLowerBuffW(wide.data(),static_cast<DWORD>(wide.size()));
-            auto path = std::filesystem::path(wide).generic_u8string();
-            location = "save/" + std::string(path.begin(),path.end());
-        } else if (const auto connection = renderer.mClientInstance.getGameConnectionInfo()) {
+        if (local) {
+            session.singleplayerWorldDir = publishedWorld->directory;
+            location = publishedWorld->location;
+        } else if (connection) {
             auto host = *connection->mUnresolvedUrl;
             if (host.empty()) host = *connection->mHostIpAddress;
             for (char& ch : host) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
@@ -1927,7 +1988,10 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         if (!session.singleplayerWorldDir) {
             const auto paths = renderer.mClientInstance.getMinecraftGame_DEPRECATED().getFilePathManager();
             const auto& worlds = paths->mWorlds->value;
-            if (!worlds.empty()) session.clientDataDir = std::filesystem::u8path(worlds).parent_path();
+            if (!worlds.empty()) {
+                const auto* bytes = reinterpret_cast<const char8_t*>(worlds.data());
+                session.clientDataDir = std::filesystem::path(std::u8string_view(bytes, worlds.size())).parent_path();
+            }
         }
         session.vanillaPackDir = worldsDir_.parent_path().parent_path().parent_path().parent_path() /
             "data" / "resource_packs" / "vanilla";
@@ -1976,9 +2040,6 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
                 session.log, stairsOnly);
         }
         session.nativeModels = models;
-        const auto server = ll::service::getLevel();
-        auto* generationServer = session.singleplayerWorldDir && server && server->hasLevelStorage() &&
-            server->getLevelStorage().getFullPath().value == savePath ? &*server : nullptr;
         if (!engine_->openWorld(session)) {
             openWorldFailures_.fetch_add(1, std::memory_order_relaxed);
             deferredOpenEpoch_ = newEpoch;
@@ -1994,11 +2055,12 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
         liveDimension_ = dim;
         liveTransparentLeaves_ = transparentLeaves;
         liveTesseraRevision_ = tesseraRevision;
+        liveSaveLocation_ = saveLocation;
         liveLevel_ = &level;
         liveEpoch_ = newEpoch;
         std::lock_guard target(targetMutex_);
-        generationServer_ = generationServer;
-        generationSavePath_ = savePath;
+        generationServer_ = nullptr;
+        generationSavePath_ = local && serverWorld_.load() == publishedWorld ? publishedWorld->savePath : std::string{};
         generationEpoch_ = newEpoch;
         generationDimension_ = dim;
         autoRepair_.reset();
@@ -2095,17 +2157,11 @@ void HorizonMod::updateLiveWorld(const LevelRenderer& renderer, const probe::Vie
     lastUpdateSkipReason_.store(UpdateSkip::None, std::memory_order_relaxed);
 }
 
-bool HorizonMod::submitSection(const LevelChunk& chunk, const SubChunk& section, std::int64_t epoch, std::int32_t dim, const LightNeighbors& neighbors, bool& contended, SectionReadLock& guard) {
-    contended = false;
-    if (!section.mIsInitialized || section.mSubChunkState == SubChunk::SubChunkState::NeedsRequest) return false;
+bool HorizonMod::submitSection(const LevelChunk& chunk, const SubChunk& section, std::int64_t epoch,
+                               std::int32_t dim, SectionReadLock& guard) {
     const auto revision = ++revision_;
-    auto snapshot = std::make_unique<lod::SubChunkSnapshot>();
-    SubChunkCopyStats stats;
-    captureSubChunkSnapshot(chunk, section, dim, epoch, revision, *snapshot, stats, guard, neighbors);
-    guard.release();
-    contended = stats.borderLightContended;
-    if (contended || snapshot->isPlaceholder || stats.unknownBlocks == lod::kSectionBlockCount) return false;
-    return engine_->submitSubChunk(epoch, dim, revision, std::move(snapshot));
+    auto snapshot = captureLiveSubChunk(chunk, section, guard);
+    return snapshot && engine_->submitSubChunk(epoch, dim, revision, std::move(snapshot));
 }
 
 void HorizonMod::noteSubmittedSection(const LevelChunk& chunk, short y, std::int64_t epoch, std::uint8_t version) {
@@ -2129,27 +2185,17 @@ void HorizonMod::noteSubmittedSection(const LevelChunk& chunk, short y, std::int
     }
 }
 
-void HorizonMod::submitChangedSection(LevelChunk& chunk, short y, std::int64_t epoch, std::int32_t dim, const LightNeighbors& neighbors) {
-    auto* section = chunk.getSubChunk(y);
-    if (!section) return;
-    bool contended{};
-    {
-        SectionReadLock lock(*section->mWriteLock);
-        if (lock) {
-            if (section->mAbsoluteIndex != y) return;
-            const auto version = static_cast<std::uint8_t>(section->mRenderChunkTrackingVersionNumber);
-            if (submitSection(chunk,*section,epoch,dim,neighbors,contended,lock)) {
-                noteSubmittedSection(chunk, y, epoch, version);
-                return;
-            }
-        }
+void HorizonMod::recordSectionChange(std::int64_t epoch, const ChunkPos& pos, short y, bool edit) {
+    if (epoch != liveEpoch_.load()) return;
+    const lod_engine::ChunkCoord column{pos.x, pos.z};
+    if (dirtyScanEpoch_ != epoch) {
+        dirtyScanEpoch_ = epoch;
+        dirtyScan_.clear();
     }
-    deferSection(epoch,*chunk.mPosition,y);
-}
-
-void HorizonMod::deferSection(std::int64_t epoch, const ChunkPos& pos, short y, bool edit) {
-    std::lock_guard lock(retryMutex_);
-    enqueueDeferredSection({{epoch, {pos.x, pos.z}, y}, 12, frameSeq_.load(), edit});
+    const auto section = static_cast<unsigned>(y + 128);
+    if (section < 256 && (dirtyScan_.size() < 4096 || dirtyScan_.contains(column))) dirtyScan_[column].set(section);
+    else if (edit) missedEditEpoch_ = epoch;
+    enqueueDeferredSection({{epoch, column, y}, 12, frameSeq_.load(), edit});
 }
 
 void HorizonMod::enqueueDeferredSection(DeferredSection entry) {
@@ -2198,13 +2244,15 @@ void HorizonMod::retryChangedSections(BlockSource& source, const lod_engine::Cam
     const auto budgetUntil = std::chrono::steady_clock::now() + std::chrono::microseconds(600);
     std::optional<lod_engine::ChunkCoord> column;
     std::shared_ptr<LevelChunk> chunk;
-    std::optional<LightNeighbors> neighbors;
     const auto invalidateSample = [&](const DeferredSectionKey& key) {
         if (scan_.epoch != key.epoch) return;
         const auto index = static_cast<unsigned>(key.y + 128);
         const auto found = scan_.sampled.find(key.chunk);
         if (index >= decltype(ScannedChunk::copied){}.size()) return;
-        if (found != scan_.sampled.end()) found->second.copied.reset(index);
+        if (found != scan_.sampled.end()) {
+            found->second.copied.reset(index);
+            found->second.fullySampled = false;
+        }
         std::lock_guard history(historyMutex_);
         if (pendingHistoryEpoch_ == key.epoch) {
             if (const auto pending = pendingHistory_.find(key.chunk); pending != pendingHistory_.end())
@@ -2236,16 +2284,14 @@ void HorizonMod::retryChangedSections(BlockSource& source, const lod_engine::Cam
             const auto* visible = source.getChunk(pos);
             chunk = visible ? source.mChunkSource.getAvailableChunk(pos) : nullptr;
             if (chunk.get() != visible) chunk.reset();
-            neighbors.reset();
         }
         bool contended{};
         if (auto* section = chunk ? chunk->getSubChunk(key.y) : nullptr) {
-            if (!neighbors) neighbors = lightNeighbors(source.mChunkSource, {key.chunk.x, key.chunk.z});
             SectionReadLock lock(*section->mWriteLock);
             if (!lock) contended = true;
             else if (section->mAbsoluteIndex == key.y) {
                 const auto version = static_cast<std::uint8_t>(section->mRenderChunkTrackingVersionNumber);
-                if (submitSection(*chunk, *section, camera.epoch, camera.dimension, *neighbors, contended, lock)) {
+                if (submitSection(*chunk, *section, camera.epoch, camera.dimension, lock)) {
                     noteSubmittedSection(*chunk, key.y, camera.epoch, version);
                     continue;
                 }
@@ -2266,7 +2312,8 @@ void HorizonMod::onSubChunkLoaded(ClientLevel& level, ChunkSource&, LevelChunk& 
         if (!epoch || !engine_ || liveLevel_ != &level) return;
         const std::int32_t dim = chunk.mDimension.getDimensionId();
         if (dim != liveDimension_) return;
-        deferSection(epoch, *chunk.mPosition, y);
+        std::lock_guard lock(retryMutex_);
+        recordSectionChange(epoch, *chunk.mPosition, y, false);
     });
 }
 
@@ -2284,8 +2331,17 @@ void HorizonMod::scanLiveChunks(BlockSource& source, const lod_engine::Camera& c
         scan.warmUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     }
     const auto distance = [](auto a, auto b) { return std::max(std::abs(a.x - b.x), std::abs(a.z - b.z)); };
+    auto missed = camera.epoch;
+    if (missedEditEpoch_.compare_exchange_strong(missed, 0)) {
+        // Camera movement can restart the list before a full lap. Recover a
+        // truncated edit without resetting the current column priority.
+        scan.sampled.clear();
+        scan.section = 0;
+    }
     const auto moved = distance(center, scan.center);
     if (scan.spiral.empty() || radius != scan.radius || moved >= 4) {
+        const auto previousCenter = scan.center;
+        const auto previousRadius = scan.radius;
         scan.center = center;
         scan.radius = radius;
         scan.visibilityCursor = scan.cursor = scan.section = 0;
@@ -2300,6 +2356,15 @@ void HorizonMod::scanLiveChunks(BlockSource& source, const lod_engine::Camera& c
             for (int z = -ring; z < ring; ++z) add(ring, z);
             for (int x = ring; x > -ring; --x) add(x, ring);
             for (int z = ring; z > -ring; --z) add(-ring, z);
+        }
+        if (previousRadius && moved >= 4) {
+            const auto priorityEnd = std::stable_partition(scan.spiral.begin(), scan.spiral.end(), [&](const auto& coord) {
+                return distance(coord, previousCenter) > previousRadius && !scan.sampled.contains(coord);
+            });
+            std::stable_partition(priorityEnd, scan.spiral.end(), [&](const auto& coord) {
+                const auto found = scan.sampled.find(coord);
+                return found == scan.sampled.end() || !found->second.fullySampled;
+            });
         }
     }
     decltype(scan.sampled) submitted;
@@ -2317,6 +2382,18 @@ void HorizonMod::scanLiveChunks(BlockSource& source, const lod_engine::Camera& c
                 if (recorded.copied[i]) history.version[i] = recorded.version[i];
             history.copied |= recorded.copied;
         }
+    }
+    decltype(dirtyScan_) changed;
+    {
+        std::lock_guard lock(retryMutex_);
+        if (dirtyScanEpoch_ == camera.epoch) changed.swap(dirtyScan_);
+    }
+    for (const auto& [coord, sections] : changed) {
+        const auto found = scan.sampled.find(coord);
+        if (found == scan.sampled.end()) continue;
+        found->second.copied &= ~sections;
+        found->second.fullySampled = false;
+        if (scan.section && scan.spiral[scan.cursor] == coord) scan.verifiedColumn = false;
     }
     const bool trackLoaded = autoRepairEnabled_.load();
     const bool warming = std::chrono::steady_clock::now() < scan.warmUntil;
@@ -2354,57 +2431,59 @@ void HorizonMod::scanLiveChunks(BlockSource& source, const lod_engine::Camera& c
                 history.instance = visible;
                 scan.section = 0;
             }
-            std::optional<LightNeighbors> neighbors;
             auto& sections = *chunk->mSubChunks;
-            while (scan.section < sections.size() && hasBudget()) {
-                auto& section = sections[scan.section++];
-                if (!neighbors) {
-                    {
-                        SectionReadLock lock(*section.mWriteLock);
-                        if (!lock) { ++skipped; continue; }
-                        const auto index = static_cast<std::size_t>(section.mAbsoluteIndex + 128);
-                        if (index < history.copied.size() && history.copied[index] &&
-                            history.version[index] == section.mRenderChunkTrackingVersionNumber) {
-                            ++skipped;
-                            continue;
-                        }
-                    }
-                    // ChunkSource can acquire its own mutex. Resolve neighbors outside every section lock.
-                    neighbors = lightNeighbors(source.mChunkSource,position);
+            const auto lightState = chunk->mLoadState->load();
+            const bool lightingReady = lightState == ChunkState::LightingFinished || lightState == ChunkState::Loaded;
+            if (history.lightState != lightState) {
+                const bool wasLit = history.lightState == ChunkState::LightingFinished || history.lightState == ChunkState::Loaded;
+                if (!wasLit || !lightingReady) {
+                    history.fullySampled = false;
+                    history.copied.reset();
+                    scan.section = 0;
                 }
-                bool contended{};
-                short y{};
-                {
+                history.lightState = lightState;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            const bool clean = !scan.section && history.fullySampled && now < history.verifyAt &&
+                               history.copied.count() == sections.size();
+            if (clean) {
+                ++skipped;
+            } else {
+                if (!scan.section) {
+                    scan.verifiedColumn = !sections.empty();
+                    history.fullySampled = false;
+                }
+                while (scan.section < sections.size() && hasBudget()) {
+                    auto& section = sections[scan.section++];
                     SectionReadLock lock(*section.mWriteLock);
-                    if (!lock) { ++skipped; continue; }
-                    y = section.mAbsoluteIndex;
-                    const auto index = static_cast<std::size_t>(y + 128);
+                    if (!lock) { scan.verifiedColumn = false; ++skipped; continue; }
+                    const auto index = static_cast<std::size_t>(section.mAbsoluteIndex + 128);
+                    if (index >= history.copied.size()) { scan.verifiedColumn = false; ++skipped; continue; }
                     const auto version = static_cast<std::uint8_t>(section.mRenderChunkTrackingVersionNumber);
-                    if (index >= history.copied.size() || (history.copied[index] && history.version[index] == version)) {
-                        ++skipped;
-                        continue;
-                    }
+                    if (history.copied[index] && history.version[index] == version) { ++skipped; continue; }
                     ++inspected;
-                    if (submitSection(*chunk,section,camera.epoch,camera.dimension,*neighbors,contended,lock)) {
+                    if (submitSection(*chunk, section, camera.epoch, camera.dimension, lock)) {
                         history.copied.set(index);
                         history.version[index] = version;
                         ++copied;
+                    } else {
+                        scan.verifiedColumn = false;
                     }
                 }
-                if (contended) deferSection(camera.epoch,position,y);
+                if (scan.section == sections.size()) {
+                    history.fullySampled = lightingReady && scan.verifiedColumn && history.copied.count() == sections.size();
+                    history.verifyAt = now + std::chrono::seconds(6);
+                }
             }
             if (trackLoaded) {
                 if (chunk->mLoadState->load() == ChunkState::Loaded || history.copied.any()) scan.loaded.insert(coord);
                 else scan.loaded.erase(coord);
             }
-            if (scan.section < sections.size()) break;
+            if (!clean && scan.section < sections.size()) break;
         }
         scan.section = 0;
         scan.cursor = (scan.cursor + 1) % scan.spiral.size();
-        if (!scan.cursor) {
-            if (missedEditEpoch_.exchange(0) == camera.epoch) scan.sampled.clear();
-            break;
-        }
+        if (!scan.cursor) break;
     }
     if (!trackLoaded) scan.loaded.clear();
     if ((warming || frameSeq_.load() % 16 == 0) && scan.lastPublished != scan.loaded) {
@@ -2510,15 +2589,21 @@ void HorizonMod::onAreaChanged(BlockSource& source, const BlockPos& min, const B
                 const ChunkPos first(min), last(max);
                 const int bottom = std::max<int>(source.getMinHeight(), min.y) >> 4;
                 const int top = std::min<int>(source.getMaxHeight() - 1, max.y) >> 4;
-                unsigned visited{}, attempted{};
-                for (int z = first.z; z <= last.z && visited < 4 && attempted < 12; ++z) {
-                    for (int x = first.x; x <= last.x && visited < 4 && attempted < 12; ++x) {
-                        ++visited;
-                        for (int y = bottom; y <= top && attempted < 12; ++y) {
-                            deferSection(epoch, ChunkPos{x, z}, static_cast<short>(y), true);
-                            ++attempted;
+                if (bottom <= top && first.x <= last.x && first.z <= last.z) {
+                    std::lock_guard lock(retryMutex_);
+                    unsigned visited{}, attempted{};
+                    for (int z = first.z; z <= last.z && visited < 4 && attempted < 12; ++z) {
+                        for (int x = first.x; x <= last.x && visited < 4 && attempted < 12; ++x) {
+                            ++visited;
+                            for (int y = bottom; y <= top && attempted < 12; ++y) {
+                                recordSectionChange(epoch, ChunkPos{x, z}, static_cast<short>(y), true);
+                                ++attempted;
+                            }
                         }
                     }
+                    const auto columns = std::min<std::int64_t>(5, std::int64_t(last.x) - first.x + 1) *
+                                         std::min<std::int64_t>(5, std::int64_t(last.z) - first.z + 1);
+                    if (visited < columns || attempted < columns * (top - bottom + 1)) missedEditEpoch_ = epoch;
                 }
             }
         }

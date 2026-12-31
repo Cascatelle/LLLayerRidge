@@ -75,7 +75,7 @@ struct Sample {
     std::int64_t epoch{};
     std::int32_t dimension{};
     std::uint64_t revision{};
-    std::unique_ptr<lod::SubChunkSnapshot> snapshot;
+    LodEngine::SnapshotPtr snapshot;
 };
 
 struct Column {
@@ -723,7 +723,7 @@ struct Session {
             leveldb_importer::applyOfflineSky(column.sections, config.dimension, colors);
         }
         for (auto& section : column.sections)
-            remember({column.epoch, column.dimension, column.revision, std::make_unique<lod::SubChunkSnapshot>(std::move(section))});
+            remember({column.epoch, column.dimension, column.revision, LodEngine::SnapshotPtr(new lod::SubChunkSnapshot(std::move(section)))});
         auto& pending = pendingCommits[key];
         pending.receipts.push_back(std::move(column.committed));
         pending.mask |= bit;
@@ -1973,11 +1973,17 @@ void LodEngine::closeWorld() noexcept {
 bool LodEngine::submitSubChunk(std::int64_t epoch, std::int32_t dimension, std::uint64_t revision,
     lod::SubChunkSnapshot&& snapshot) {
     return impl_->enqueueSnapshot(epoch, dimension, revision, snapshot,
-        [&] { return std::make_unique<lod::SubChunkSnapshot>(std::move(snapshot)); });
+        [&] { return SnapshotPtr(new lod::SubChunkSnapshot(std::move(snapshot))); });
 }
 
 bool LodEngine::submitSubChunk(std::int64_t epoch, std::int32_t dimension, std::uint64_t revision,
     std::unique_ptr<lod::SubChunkSnapshot>&& snapshot) {
+    return snapshot && impl_->enqueueSnapshot(epoch, dimension, revision, *snapshot,
+        [&] { return SnapshotPtr(snapshot.release()); });
+}
+
+bool LodEngine::submitSubChunk(std::int64_t epoch, std::int32_t dimension, std::uint64_t revision,
+    SnapshotPtr&& snapshot) {
     return snapshot && impl_->enqueueSnapshot(epoch, dimension, revision, *snapshot,
         [&] { return std::move(snapshot); });
 }

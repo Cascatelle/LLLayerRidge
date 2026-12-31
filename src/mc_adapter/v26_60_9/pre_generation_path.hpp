@@ -1,10 +1,28 @@
 #pragma once
 
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <thread>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 
 namespace horizon::mc::v26_60_9::pre_generation_detail {
+
+// Cancellation may run under the renderer's target mutex. Leave all
+// server-owned ticket and chunk cleanup to a tick or the shutdown callback.
+template<class Job, class State>
+void cancelAndForget(std::atomic<std::shared_ptr<Job>>& pending, State cancelled) noexcept {
+    if (const auto job = pending.exchange({})) job->state.store(cancelled);
+}
+
+inline bool tryRetire(std::mutex& tickMutex, const auto& retire) {
+    std::unique_lock lock(tickMutex, std::try_to_lock);
+    return lock && retire();
+}
+
 
 struct RingOffset {
     int x;

@@ -600,7 +600,7 @@ std::uint64_t ColorLut::meshFingerprint() const {
     };
 
     // Mesh generation revision. Rebuild derived pages while retaining recorded voxels.
-    add(std::uint32_t{27});
+    add(std::uint32_t{28}); // Meshing uses native light from observed all-air halos.
     add(v2::photonMaterialFingerprint());
     add(data_->lilyPadTint);
     field(&BlockEntry::emission, [&](auto value) { add(*value); });

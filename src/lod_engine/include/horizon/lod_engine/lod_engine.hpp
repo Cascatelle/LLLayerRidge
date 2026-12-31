@@ -119,6 +119,15 @@ public:
     LodEngine(const LodEngine&) = delete;
     LodEngine& operator=(const LodEngine&) = delete;
 
+    struct SnapshotDeleter {
+        void (*recycle)(lod::SubChunkSnapshot*) noexcept{};
+        void operator()(lod::SubChunkSnapshot* snapshot) const noexcept {
+            if (recycle) recycle(snapshot);
+            else delete snapshot;
+        }
+    };
+    using SnapshotPtr = std::unique_ptr<lod::SubChunkSnapshot, SnapshotDeleter>;
+
     /// @{
     /// @brief Producer entry points. They never wait for the worker; false means "retry on a later frame".
     [[nodiscard]] bool openWorld(const WorldSessionConfig& config);
@@ -131,6 +140,8 @@ public:
                                       lod::SubChunkSnapshot&& snapshot);
     [[nodiscard]] bool submitSubChunk(std::int64_t epoch, std::int32_t dimension, std::uint64_t revision,
                                       std::unique_ptr<lod::SubChunkSnapshot>&& snapshot);
+    [[nodiscard]] bool submitSubChunk(std::int64_t epoch, std::int32_t dimension, std::uint64_t revision,
+                                      SnapshotPtr&& snapshot);
     /// @}
 
     [[nodiscard]] bool requestCacheMaintenance(std::int64_t epoch, CacheAction action);

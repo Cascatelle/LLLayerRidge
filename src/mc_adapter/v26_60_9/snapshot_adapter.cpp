@@ -1,5 +1,10 @@
 #include "snapshot_adapter.hpp"
 #include "section_read_lock.hpp"
+#include "mc/platform/threading/SpinLockImpl.h"
+#include "mc/world/level/chunk/ISubChunkStoragePaletted.h"
+#include <cstring>
+#include <mutex>
+#include <shared_mutex>
 
 #include "mc/world/level/ChunkPos.h"
 #include "mc/world/level/ChunkBlockPos.h"
@@ -9,7 +14,6 @@
 #include "mc/world/level/block/Block.h"
 #include "mc/deps/nbt/CompoundTagVariant.h"
 #include "mc/world/level/chunk/LevelChunk.h"
-#include "mc/world/level/chunk/ChunkSource.h"
 #include "mc/world/level/chunk/SubChunk.h"
 #include "mc/world/level/chunk/SubChunkBrightnessStorage.h"
 #include "mc/world/level/chunk/SubChunkStorage.h"
@@ -321,85 +325,202 @@ private:
 
 } // namespace
 
-LightNeighbors lightNeighbors(ChunkSource& source, const ChunkPos& p) {
-    return {source.getAvailableChunk({p.x-1,p.z}), source.getAvailableChunk({p.x+1,p.z}),
-            source.getAvailableChunk({p.x,p.z-1}), source.getAvailableChunk({p.x,p.z+1})};
+namespace {
+using StorageType = SubChunkStorageUnit::Type;
+
+struct RawLayer {
+    std::array<const Block*, lod::kSectionBlockCount> blocks;
+    std::array<std::uint32_t, lod::kSectionBlockCount / 2> words;
+    unsigned bits{}, paletteSize{};
+    bool uniform{};
+    bool implicitAir{};
+
+    void copy(const SubChunkStorage<Block>& storage, bool usePacked) {
+        const auto type = storage.getType();
+        uniform = type == StorageType::Paletted0 || type == StorageType::Empty;
+        if (uniform) {
+            blocks[0] = &storage.getElement(0);
+            return;
+        }
+        const auto supported = type == StorageType::Paletted1 || type == StorageType::Paletted2 ||
+            type == StorageType::Paletted3 || type == StorageType::Paletted4 || type == StorageType::Paletted5 ||
+            type == StorageType::Paletted6 || type == StorageType::Paletted8 || type == StorageType::Paletted16;
+        if (usePacked && supported) {
+            const auto& paletted = storage.asPalettedStorage();
+            const auto width = paletted.getBitsPerElement();
+            if (width == static_cast<unsigned>(type)) {
+                const auto packed = paletted.getPackedElement();
+                const auto palette = paletted.getPaletteSnapshot();
+                const auto perWord = 32 / width;
+                const auto count = (blocks.size() + perWord - 1) / perWord;
+                if (count <= words.size() && packed.size() == count && !palette.empty() &&
+                    palette.size() <= blocks.size() && palette.size() <= (std::size_t{1} << width)) {
+                    std::memcpy(words.data(), packed.data(), count * sizeof(words[0]));
+                    std::memcpy(blocks.data(), palette.data(), palette.size() * sizeof(blocks[0]));
+                    bits = static_cast<unsigned>(width);
+                    paletteSize = static_cast<unsigned>(palette.size());
+                    return;
+                }
+            }
+        }
+        for (unsigned i = 0; i < blocks.size(); ++i) blocks[i] = &storage.getElement(i);
+    }
+
+    std::optional<Material> uniformMaterial(SectionPalette& palette) const {
+        if (!uniform) return std::nullopt;
+        return implicitAir ? Material{lod::kAirMaterialId} : palette.get(*blocks[0]);
+    }
+
+    struct Cursor {
+        const RawLayer& layer;
+        SectionPalette& palette;
+        std::optional<Material> flat;
+        struct Mapped {
+            std::uint16_t id;
+            bool water;
+            std::uint8_t emission;
+        };
+        std::array<Mapped, lod::kSectionBlockCount> mapped;
+        unsigned mask{}, perWord{}, left{};
+        std::uint32_t word{};
+        const std::uint32_t* nextWord;
+
+        Cursor(const RawLayer& raw, SectionPalette& out, std::optional<Material> uniformMaterial)
+            : layer(raw), palette(out), flat(uniformMaterial), nextWord(raw.words.data()) {
+            if (!raw.bits) return;
+            mask = (1u << raw.bits) - 1;
+            perWord = 32 / raw.bits;
+            for (unsigned id = 0; id < raw.paletteSize; ++id) {
+                const auto material = raw.blocks[id] ? palette.get(*raw.blocks[id]) : Material{};
+                mapped[id] = {material.id, material.water, material.emission};
+            }
+        }
+
+        Material next(unsigned i) {
+            if (flat) return *flat;
+            if (!layer.bits) return palette.get(*layer.blocks[i]);
+            if (!left) {
+                word = *nextWord++;
+                left = perWord;
+            }
+            const auto id = word & mask;
+            word >>= layer.bits;
+            --left;
+            if (id >= layer.paletteSize) return {};
+            const auto material = mapped[id];
+            return {material.id, material.water, material.emission};
+        }
+    };
+};
+
+struct RawSection {
+    RawLayer main, extra;
+    LightBytes sky, lamp;
+    bool placeholder{}, copied{};
+    short y{};
+};
+
+void copySection(const LevelChunk& chunk, const SubChunk& sub, SectionReadLock& guard,
+                 RawSection& raw, SubChunkCopyStats& stats, bool packed) {
+    raw.y = sub.mAbsoluteIndex;
+    stats.subChunkState = static_cast<std::int32_t>(sub.mSubChunkState);
+    stats.renderTrackingVersion = sub.mRenderChunkTrackingVersionNumber;
+    stats.initialized = sub.mIsInitialized;
+    const auto* main = sub.mBlocksReadPtr[0];
+    const auto* extra = sub.mBlocksReadPtr[1];
+    const auto* sky = sub.mSkyLight.get();
+    const auto* lamp = sub.mBlockLight.get();
+    stats.hasMainLayer = main != nullptr;
+    stats.hasExtraLayer = extra != nullptr;
+    stats.hasSkyLight = sky != nullptr;
+    stats.hasBlockLight = lamp != nullptr;
+    stats.hasMaxSkyLight = sub.mHasMaxSkyLight;
+    raw.placeholder = sub.mSubChunkState == SubChunk::SubChunkState::NeedsRequest ||
+                      (stats.initialized && main && sub.isPlaceHolderSubChunk());
+    if (!stats.initialized || raw.placeholder) { guard.release(); return; }
+
+    if (main) {
+        // Uniform air carries coverage and native light, so publish it without decoding a palette.
+        if (main->getType() == StorageType::Paletted0 && main->getElement(0).isAir()) {
+            raw.main.uniform = true;
+            raw.main.implicitAir = true;
+        } else {
+            raw.main.copy(*main, packed);
+        }
+    } else if (!extra && chunk.mLoadState->load() == ChunkState::Loaded) {
+        raw.main.uniform = true;
+        raw.main.implicitAir = true;
+    } else {
+        guard.release();
+        return;
+    }
+    if (extra) raw.extra.copy(*extra, packed);
+    if (sky) std::memcpy(raw.sky.data(), sky->mLightValues->data(), raw.sky.size());
+    if (lamp) std::memcpy(raw.lamp.data(), lamp->mLightValues->data(), raw.lamp.size());
+    guard.release();
+    raw.copied = true;
 }
 
-void captureSubChunkSnapshot(const LevelChunk& chunk, const SubChunk& subChunk,
-                             std::int32_t dimensionId, std::int64_t worldEpoch, std::uint64_t revision,
-                             lod::SubChunkSnapshot& out, SubChunkCopyStats& stats, SectionReadLock& guard, const LightNeighbors& neighbors,
-                             bool readBorderLight) {
+void sampleBiomes(const LevelChunk& chunk, lod::SubChunkSnapshot& out) {
+    const auto record = [&](const Biome& biome) -> std::uint16_t {
+        const auto& name = biome.mHash->getString();
+        const auto found = std::ranges::find(out.biomePalette, name);
+        const auto id = static_cast<std::uint16_t>(found - out.biomePalette.begin());
+        if (found == out.biomePalette.end()) out.biomePalette.push_back(name);
+        return id;
+    };
+    const auto fill = [&](const auto& sample) {
+        for (int z = 0; z < 16; z += 4) for (int x = 0; x < 16; x += 4) {
+            const auto id = record(sample(x + 2, z + 2));
+            for (int dz = 0; dz < 4; ++dz) std::fill_n(out.biomeIds.begin() + (z + dz) * 16 + x, 4, id);
+        }
+    };
+    const auto& biomes = *chunk.mBiomes;
+    const int section = int(out.sectionY) - (chunk.mMin->y >> 4);
+    {
+        std::shared_lock lock(const_cast<std::shared_mutex&>(*biomes.mBiomesMutex));
+        const auto& layers = *biomes.mBiomeSubchunks;
+        if (chunk.mUse3DBiomeMaps && section >= 0 && static_cast<std::size_t>(section) < layers.size()) {
+            if (const auto& layer = layers[section]) {
+                if (layer->getType() == StorageType::Paletted0)
+                    out.biomeIds.fill(record(layer->getElement(0)));
+                else
+                    fill([&](int x, int z) -> const Biome& { return layer->getElement(bedrockIndex(x, 8, z)); });
+                return;
+            }
+        }
+    }
+    // The SDK handles missing 3D layers and legacy 2D biome registry lookup.
+    fill([&](int x, int z) -> const Biome& {
+        return chunk.getBiome(ChunkBlockPos{BlockPos{x, out.sectionY * 16 + 8, z}, static_cast<short>(chunk.mMin->y)});
+    });
+}
+
+void decodeSection(const LevelChunk& chunk, const SubChunk& subChunk, const RawSection& raw,
+                   lod::SubChunkSnapshot& out, SubChunkCopyStats& stats,
+                   const LightNeighbors& neighbors, bool readBorderLight, bool nativeLight) {
     const auto& position = *chunk.mPosition;
     out.chunkX = position.x;
     out.chunkZ = position.z;
-    out.sectionY = subChunk.mAbsoluteIndex;
-
-    stats = {};
-    stats.dimensionId = dimensionId;
-    stats.worldEpoch = worldEpoch;
-    stats.revision = revision;
-    stats.subChunkState = static_cast<std::int32_t>(subChunk.mSubChunkState);
-    stats.renderTrackingVersion = subChunk.mRenderChunkTrackingVersionNumber;
-    stats.initialized = subChunk.mIsInitialized;
-
-    const auto* main = subChunk.mBlocksReadPtr[0];
-    const auto* extra = subChunk.mBlocksReadPtr[1];
-    const auto* skyStorage = subChunk.mSkyLight.get();
-    const auto* blockStorage = subChunk.mBlockLight.get();
-    stats.hasMainLayer = main != nullptr;
-    stats.hasExtraLayer = extra != nullptr;
-    stats.hasSkyLight = skyStorage != nullptr;
-    stats.hasBlockLight = blockStorage != nullptr;
-    stats.hasMaxSkyLight = subChunk.mHasMaxSkyLight;
-    if (skyStorage == nullptr && stats.hasMaxSkyLight) {
-        out.skyLight.fill(15);
-    }
-
-    // The game's placeholder query may inspect the standard layer.
-    out.isPlaceholder = subChunk.mSubChunkState == SubChunk::SubChunkState::NeedsRequest ||
-                        (stats.initialized && main != nullptr && subChunk.isPlaceHolderSubChunk());
-    if (stats.initialized && !out.isPlaceholder && !main && !extra &&
-        chunk.mLoadState->load() == ChunkState::Loaded) {
-        out.mainLayer.fill(lod::kAirMaterialId);
-        stats.mainAirBlocks = lod::kSectionBlockCount;
-        stats.knownAir = true;
-        return;
-    }
-    if (!stats.initialized || main == nullptr || out.isPlaceholder) {
-        stats.unknownBlocks = static_cast<std::uint32_t>(lod::kSectionBlockCount);
+    out.sectionY = raw.y;
+    out.isPlaceholder = raw.placeholder;
+    if (!raw.copied) {
+        stats.unknownBlocks = lod::kSectionBlockCount;
         return;
     }
 
-    // Block permutations are immutable registry entries. Only the layer storage and
-    // nibble arrays belong to the mutable subchunk.
-    struct RawLayer {
-        std::array<const Block*, lod::kSectionBlockCount> blocks;
-        bool uniform;
-        void copy(const SubChunkStorage<Block>& storage) {
-            uniform = storage.getType() == SubChunkStorageUnit::Type::Paletted0;
-            const unsigned size = uniform ? 1 : blocks.size();
-            for (unsigned i=0; i<size; ++i) blocks[i] = &storage.getElement(i);
-        }
-    };
-    RawLayer rawMain, rawExtra;
-    rawMain.copy(*main);
-    bool hasExtra = extra != nullptr;
-    if (hasExtra) rawExtra.copy(*extra);
-    LightBytes rawSky, rawLamp;
-    if (skyStorage) std::ranges::copy(*skyStorage->mLightValues,rawSky.begin());
-    if (blockStorage) std::ranges::copy(*blockStorage->mLightValues,rawLamp.begin());
-    const auto* skyLight = skyStorage ? &rawSky : nullptr;
-    const auto* blockLight = blockStorage ? &rawLamp : nullptr;
-    guard.release();
-
+    const auto* skyLight = stats.hasSkyLight ? &raw.sky : nullptr;
+    const auto* blockLight = stats.hasBlockLight ? &raw.lamp : nullptr;
     SectionPalette palette(out);
-    const auto mainUniform = rawMain.uniform ? std::optional{palette.get(*rawMain.blocks[0])} : std::nullopt;
-    const auto extraUniform = hasExtra && rawExtra.uniform ? std::optional{palette.get(*rawExtra.blocks[0])} : std::nullopt;
-    if (extraUniform && extraUniform->id == lod::kAirMaterialId) hasExtra = false;
+    const auto mainUniform = raw.main.uniformMaterial(palette);
+    const auto extraUniform = stats.hasExtraLayer ? raw.extra.uniformMaterial(palette) : std::nullopt;
+    const bool hasExtra = stats.hasExtraLayer && (!extraUniform || extraUniform->id != lod::kAirMaterialId);
     const bool mainAir = mainUniform && mainUniform->id == lod::kAirMaterialId;
     if (mainAir && !hasExtra && !skyLight && !blockLight && mainUniform->emission == 0) {
         out.mainLayer.fill(lod::kAirMaterialId);
+        out.skyLight.fill(stats.hasMaxSkyLight ? 15 : 0);
+        out.blockLight.fill(0);
+        if (nativeLight) sampleBiomes(chunk, out);
         stats.mainAirBlocks = lod::kSectionBlockCount;
         stats.knownAir = true;
         return;
@@ -435,16 +556,7 @@ void captureSubChunkSnapshot(const LevelChunk& chunk, const SubChunk& subChunk,
         }
     }
 
-    for (int z = 0; z < 16; z += 4) {
-        for (int x = 0; x < 16; x += 4) {
-            const ChunkBlockPos pos{BlockPos{x + 2, out.sectionY * 16 + 8, z + 2}, static_cast<short>(chunk.mMin->y)};
-            const auto& name = chunk.getBiome(pos).mHash->getString();
-            auto found = std::ranges::find(out.biomePalette, name);
-            const auto id = static_cast<std::uint16_t>(found - out.biomePalette.begin());
-            if (found == out.biomePalette.end()) out.biomePalette.push_back(name);
-            for (int dz = 0; dz < 4; ++dz) std::fill_n(out.biomeIds.begin() + (z + dz) * 16 + x, 4, id);
-        }
-    }
+    sampleBiomes(chunk, out);
     if (hasExtra) {
         out.extraLayer.emplace();
     }
@@ -457,7 +569,7 @@ void captureSubChunkSnapshot(const LevelChunk& chunk, const SubChunk& subChunk,
         out.mainLayer.fill(block.id);
         const auto overlay = hasExtra ? *extraUniform : Material{lod::kAirMaterialId};
         if (hasExtra) out.extraLayer->fill(overlay.id);
-        out.blockLight.fill(std::max({block.emission, overlay.emission, *flatLamp}));
+        out.blockLight.fill(nativeLight ? *flatLamp : std::max({block.emission, overlay.emission, *flatLamp}));
         stats.mainAirBlocks = block.id == lod::kAirMaterialId ? lod::kSectionBlockCount : 0;
         stats.mainWaterBlocks = block.water ? lod::kSectionBlockCount : 0;
         stats.extraWaterBlocks = overlay.water ? lod::kSectionBlockCount : 0;
@@ -465,20 +577,22 @@ void captureSubChunkSnapshot(const LevelChunk& chunk, const SubChunk& subChunk,
             ? lod::kSectionBlockCount : 0;
         extraAllAir = overlay.id == lod::kAirMaterialId;
     } else {
+        RawLayer::Cursor main(raw.main, palette, mainUniform);
+        RawLayer::Cursor extra(raw.extra, palette, extraUniform);
         for (std::size_t x = 0; x < lod::kSectionSize; ++x) {
             for (std::size_t z = 0; z < lod::kSectionSize; ++z) {
                 for (std::size_t y = 0; y < lod::kSectionSize; ++y) {
                     const auto source = bedrockIndex(x, y, z);
                     const auto dest = lod::SubChunkSnapshot::blockIndex(x, y, z);
-                    const auto block = mainUniform ? *mainUniform : palette.get(*rawMain.blocks[source]);
+                    const auto block = main.next(source);
                     out.mainLayer[dest] = block.id;
-                    out.blockLight[dest] = std::max(block.emission, flatLamp.value_or(0));
+                    out.blockLight[dest] = nativeLight ? flatLamp.value_or(0) : std::max(block.emission, flatLamp.value_or(0));
                     stats.mainAirBlocks += block.id == lod::kAirMaterialId;
                     stats.mainWaterBlocks += block.water;
                     bool unknown = block.id == lod::kUnknownMaterialId;
                     if (hasExtra) {
-                        const auto overlay = extraUniform ? *extraUniform : palette.get(*rawExtra.blocks[source]);
-                        out.blockLight[dest] = std::max(out.blockLight[dest],overlay.emission);
+                        const auto overlay = extra.next(source);
+                        if (!nativeLight) out.blockLight[dest] = std::max(out.blockLight[dest], overlay.emission);
                         (*out.extraLayer)[dest] = overlay.id;
                         stats.extraWaterBlocks += overlay.water;
                         extraAllAir = extraAllAir && overlay.id == lod::kAirMaterialId;
@@ -486,10 +600,11 @@ void captureSubChunkSnapshot(const LevelChunk& chunk, const SubChunk& subChunk,
                     }
                     stats.unknownBlocks += unknown;
                     if (!flatSky) {
-                        out.skyLight[dest] = surfaceLight(*skyLight, source, block.id != lod::kAirMaterialId);
+                        out.skyLight[dest] = nativeLight ? lightAt(*skyLight, source) : surfaceLight(*skyLight, source, block.id != lod::kAirMaterialId);
                     }
                     if (!flatLamp) {
-                        out.blockLight[dest] = std::max(out.blockLight[dest],surfaceLight(*blockLight, source, block.id != lod::kAirMaterialId));
+                        out.blockLight[dest] = nativeLight ? lightAt(*blockLight, source) :
+                            std::max(out.blockLight[dest], surfaceLight(*blockLight, source, block.id != lod::kAirMaterialId));
                     }
                 }
             }
@@ -510,6 +625,81 @@ void captureSubChunkSnapshot(const LevelChunk& chunk, const SubChunk& subChunk,
         }
     }
     stats.knownAir = stats.mainAirBlocks == lod::kSectionBlockCount && extraAllAir;
+}
+
+// A snapshot returns after consumption, replacement or queue rejection. Use a
+// bounded non-waiting free list even when the deleter runs under an engine queue lock.
+struct SnapshotPool {
+    std::mutex mutex;
+    std::array<std::unique_ptr<lod::SubChunkSnapshot>, 256> free;
+    std::size_t size{};
+};
+
+SnapshotPool& snapshotPool() {
+    static SnapshotPool pool;
+    return pool;
+}
+
+void recycleSnapshot(lod::SubChunkSnapshot* snapshot) noexcept {
+    auto& pool = snapshotPool();
+    std::unique_ptr<lod::SubChunkSnapshot> entry(snapshot);
+    std::unique_lock lock(pool.mutex, std::try_to_lock);
+    if (lock && pool.size < pool.free.size()) pool.free[pool.size++] = std::move(entry);
+}
+
+lod_engine::LodEngine::SnapshotPtr acquireSnapshot() {
+    auto& pool = snapshotPool();
+    std::unique_ptr<lod::SubChunkSnapshot> entry;
+    {
+        std::unique_lock lock(pool.mutex, std::try_to_lock);
+        if (lock && pool.size) entry = std::move(pool.free[--pool.size]);
+    }
+    if (!entry) entry = std::make_unique<lod::SubChunkSnapshot>(lod::SubChunkSnapshot::OverwriteMainLayer{});
+    entry->materialPalette.resize(1);
+    entry->materialShapes.resize(1);
+    entry->biomePalette.resize(1);
+    entry->extraLayer.reset();
+    return {entry.release(), {recycleSnapshot}};
+}
+} // namespace
+
+void captureSubChunkSnapshot(const LevelChunk& chunk, const SubChunk& section,
+                             std::int32_t dim, std::int64_t epoch, std::uint64_t revision,
+                             lod::SubChunkSnapshot& out, SubChunkCopyStats& stats,
+                             SectionReadLock& guard, const LightNeighbors& neighbors, bool readBorderLight) {
+    stats = {};
+    stats.dimensionId = dim;
+    stats.worldEpoch = epoch;
+    stats.revision = revision;
+    RawSection raw;
+    copySection(chunk, section, guard, raw, stats, false);
+    decodeSection(chunk, section, raw, out, stats, neighbors, readBorderLight, false);
+}
+
+lod_engine::LodEngine::SnapshotPtr captureLiveSubChunk(const LevelChunk& chunk, const SubChunk& section,
+                                                      SectionReadLock& guard) {
+    RawSection raw;
+    SubChunkCopyStats stats{};
+    copySection(chunk, section, guard, raw, stats, true);
+    if (!raw.copied) return {};
+    auto out = acquireSnapshot();
+    decodeSection(chunk, section, raw, *out, stats, {}, false, true);
+    if (stats.unknownBlocks == lod::kSectionBlockCount) return {};
+    return out;
+}
+
+void captureGeneratedSubChunk(const LevelChunk& chunk, const SubChunk& section, lod::SubChunkSnapshot& out,
+                              SubChunkCopyStats& stats, SectionReadLock& guard) {
+    stats = {};
+    RawSection raw;
+    copySection(chunk, section, guard, raw, stats, true);
+    decodeSection(chunk, section, raw, out, stats, {}, false, true);
+}
+
+void clearSnapshotPool() {
+    auto& pool = snapshotPool();
+    std::lock_guard lock(pool.mutex);
+    while (pool.size) pool.free[--pool.size].reset();
 }
 
 } // namespace horizon::mc::v26_60_9

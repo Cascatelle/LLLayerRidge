@@ -1,6 +1,7 @@
 #include "pre_generation.hpp"
 #include "pre_generation_path.hpp"
 #include "section_read_lock.hpp"
+#include "mc/platform/threading/SpinLockImpl.h"
 #include "snapshot_adapter.hpp"
 #include "ll/api/mod/NativeMod.h"
 #include "mc/world/level/Level.h"
@@ -106,7 +107,6 @@ bool PreGeneration::requestColumn(Level* server, std::int64_t epoch, int dimensi
 std::vector<ChunkPos> PreGeneration::sampleAvailable(Level& server, std::int64_t epoch, int dim, ChunkPos center,
                                     unsigned side, unsigned nativeRadius, unsigned detailRadius) {
     if (nativeRadius >= detailRadius) return {};
-    std::lock_guard lock(mutex_);
     auto job = job_.load();
     if (job && (!job->background || job->state == State::Running)) return {};
     // A completed manual batch retains its progress display. Native chunks inside the
@@ -114,7 +114,7 @@ std::vector<ChunkPos> PreGeneration::sampleAvailable(Level& server, std::int64_t
     const unsigned inner = nativeRadius > 2 ? nativeRadius - 2 : 0;
     const unsigned start = (2 * inner + 1) * (2 * inner + 1);
     const unsigned end = (2 * detailRadius + 1) * (2 * detailRadius + 1);
-    if (scanEpoch_ != epoch || scanInner_ != inner ||
+    if (resetScan_.exchange(false) || scanEpoch_ != epoch || scanInner_ != inner ||
         std::abs(std::int64_t{center.x} - scanCenter_.x) >= 4 ||
         std::abs(std::int64_t{center.z} - scanCenter_.z) >= 4) {
         scanEpoch_ = epoch;
@@ -149,26 +149,15 @@ void PreGeneration::requestAvailable(Level& server, std::int64_t epoch, int dim,
 }
 
 void PreGeneration::cancel() {
-    std::lock_guard lock(mutex_);
-    auto job = job_.load();
     auto running = State::Running;
-    if (job) job->state.compare_exchange_strong(running,State::Cancelled);
+    if (const auto job = job_.load()) job->state.compare_exchange_strong(running, State::Cancelled);
 }
+
 void PreGeneration::clear() {
-    {
-        std::lock_guard lock(mutex_);
-        auto job = job_.load();
-        if (job) job->state = State::Cancelled;
-        job_.store(nullptr);
-        scanEpoch_ = 0;
-    }
-    // Immediately drop LevelChunk references so integrated server shutdown never leaves dangling chunks.
-    std::lock_guard tickLock(tickMutex_);
-    sections_.clear();
-    neighbors_.reset();
-    samplingChunk_.reset();
-    active_.reset();
+    pre_generation_detail::cancelAndForget(job_, State::Cancelled);
+    resetScan_ = true;
 }
+
 ui::GenerationProgress PreGeneration::progress() {
     const auto job = job_.load();
     if (!job) return {};
@@ -190,27 +179,42 @@ std::optional<PreGeneration::PipelineProgress> PreGeneration::pipelineProgress()
         job->serverTicks.load(), Clock::time_point{Clock::duration{job->lastServerTick.load()}}};
 }
 
-void PreGeneration::release(Level* level, std::int64_t expectedEpoch) {
-    if (level && level == owner_ && area_ && (expectedEpoch == 0 || areaEpoch_ == expectedEpoch)) {
-        level->getTickingAreasMgr().removeScopedAreas({*area_});
-    }
-    area_.reset();
-    areaEpoch_ = 0;
+void PreGeneration::release(Level* level) {
+    const bool onOwnerThread = level && level == owner_ && serverThread_ == std::this_thread::get_id();
+    const auto ticket = std::exchange(area_, std::nullopt);
     sections_.clear();
-    neighbors_.reset();
     samplingChunk_.reset();
     if (active_) active_->memoryPaused.store(false, std::memory_order_relaxed);
     memoryGuard_.reset();
     nextMemoryCheck_ = {};
     active_.reset();
     owner_ = nullptr;
+    serverThread_ = {};
+    // Release the captured chunks and owner before invoking the host. A
+    // failing ticket removal must not retain references into a stopping world.
+    if (onOwnerThread && ticket) level->getTickingAreasMgr().removeScopedAreas({*ticket});
 }
 
-bool PreGeneration::retire(Level* currentServer) {
-    std::lock_guard tickLock(tickMutex_);
-    if (currentServer && currentServer == owner_ && area_ && serverThread_ != std::this_thread::get_id()) return false;
-    release(currentServer);
-    return true;
+bool PreGeneration::retired() {
+    return pre_generation_detail::tryRetire(tickMutex_, [this] { return owner_ == nullptr; });
+}
+
+void PreGeneration::retireOnTick(Level& server, bool cancelledOnly) {
+    std::lock_guard lock(tickMutex_);
+    if (owner_ != &server) return;
+    if (cancelledOnly && active_ && active_ == job_.load() && active_->state == State::Running) return;
+    release(&server);
+}
+
+void PreGeneration::stopServer(Level& server) {
+    // The caller stops accepting work for this server before waiting for its active tick.
+    std::lock_guard lock(tickMutex_);
+    auto job = job_.load();
+    if (job && job->server == &server && job_.compare_exchange_strong(job, {})) {
+        job->state.store(State::Cancelled);
+        resetScan_ = true;
+    }
+    if (owner_ == &server) release(&server);
 }
 
 void PreGeneration::ensureArea(Level& level, ChunkPos pos) {
@@ -236,7 +240,6 @@ void PreGeneration::ensureArea(Level& level, ChunkPos pos) {
     const auto ticket = manager.addTransientScopedArea(active_->dimension,"LLLayerRidge",id.a,id,bounds);
     if (static_cast<bool>(*ticket.mUuid)) {
         area_ = *ticket.mUuid;
-        areaEpoch_ = active_->epoch;
     }
 }
 
@@ -245,7 +248,7 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
     std::lock_guard tickLock(tickMutex_);
     const auto job = job_.load();
     if ((active_ || area_) && (owner_ != &level || job != active_ || !job || job->state != State::Running || job->epoch != epoch))
-        release(&level, epoch);
+        release(&level);
     if (!job || job->server != &level || job->epoch != epoch || job->state != State::Running) return;
     const auto now = Clock::now();
     const auto previous = job->lastServerTick.exchange(now.time_since_epoch().count());
@@ -306,7 +309,6 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
             area_.reset();
         }
         sections_.clear();
-        neighbors_.reset();
         samplingChunk_.reset();
         waitStage_ = "memory-pressure";
         return;
@@ -377,7 +379,6 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
         if (samplingChunk_ && (samplingChunk_ != chunk || (state != ChunkState::Loaded &&
                 state != ChunkState::LightingFinished && state != ChunkState::NeedsLighting))) {
             sections_.clear();
-            neighbors_.reset();
             samplingChunk_.reset();
         }
         if (state != ChunkState::NeedsLighting && state != ChunkState::LightingFinished && state != ChunkState::Loaded) {
@@ -387,7 +388,6 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
         }
         if (!sections_.empty() && !provisionalLight_ && state == ChunkState::NeedsLighting) {
             sections_.clear();
-            neighbors_.reset();
         }
         if (sections_.empty()) {
             samplingChunk_ = chunk;
@@ -395,10 +395,8 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
             provisionalLight_ = state == ChunkState::NeedsLighting;
             sections_.reserve(ymax-ymin+1);
         }
-        const bool lit = !provisionalLight_;
-        if (lit && !neighbors_) neighbors_ = lightNeighbors(source,pos);
-        const LightNeighbors emptyNeighbors{};
         for (int y = ymin + static_cast<int>(sections_.size()); y <= ymax; ++y) {
+            if (job->state != State::Running) { release(&level); return; }
             if (Clock::now() >= until) { waitStage_ = "sampling-budget"; return; }
             auto& out = sections_.emplace_back();
             auto* sub = chunk->getSubChunk(static_cast<short>(y));
@@ -409,9 +407,7 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
                   if (!guard) { waitStage_ = "section-lock"; sections_.pop_back(); return; }
                   if (sub->mBlocksReadPtr[0]) {
                     SubChunkCopyStats stats;
-                    captureSubChunkSnapshot(*chunk,*sub,job->dimension,epoch,columnRevision_,out,stats,guard,
-                        neighbors_ ? *neighbors_ : emptyNeighbors,lit);
-                    if (stats.borderLightContended) { waitStage_ = "border-light-lock"; sections_.pop_back(); return; }
+                    captureGeneratedSubChunk(*chunk, *sub, out, stats, guard);
                     incomplete = !stats.initialized || out.isPlaceholder || stats.unknownBlocks;
                     if (!incomplete) {
                         // 重复采同一列的前几节不算有进展。
@@ -429,13 +425,13 @@ void PreGeneration::tick(Level& level, std::int64_t epoch, lod_engine::LodEngine
             out.chunkX = pos.x; out.chunkZ = pos.z; out.sectionY = static_cast<std::int16_t>(y);
             out.mainLayer.fill(lod::kAirMaterialId);
         }
+        if (job->state != State::Running) { release(&level); return; }
         if (!engine.submitGeneratedColumn(epoch,job->dimension,columnRevision_,sections_,job->committed,provisionalLight_,job->radius == 0)) {
             waitStage_ = "submit-backpressure";
             return;
         }
         sampledHighWater_ = 0;
         sections_.clear();
-        neighbors_.reset();
         samplingChunk_.reset();
         ++next_;
         idleTicks_ = 0;
