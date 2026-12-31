@@ -2,6 +2,9 @@
 // No driver draw/submit work is timed, and no process code or vtables are patched.
 #pragma once
 
+#include "rd_bridge/live/bridge_test_access.hpp"
+#include "rd_bridge/probe/hook_activity.hpp"
+
 namespace recording_stress {
 using Microsoft::WRL::ComPtr;
 using List = ID3D12GraphicsCommandList;
@@ -9,6 +12,9 @@ using Device = ID3D12Device;
 using Queue = ID3D12CommandQueue;
 inline std::unordered_map<void*, void*> callbacks, hostStubs;
 inline std::atomic_bool parkDraw{}, parked{}, releaseDraw{};
+inline std::atomic_bool parkExecute{}, executing{}, releaseExecute{};
+inline ID3D12Resource* recycledResource{};
+inline ID3D12CommandList* parkedList{};
 
 template<class T> struct Method;
 template<class R, class I, class... A>
@@ -37,11 +43,150 @@ inline void STDMETHODCALLTYPE drawHost(List*, UINT, UINT, UINT, INT, UINT) {
     }
 }
 
-inline void run(unsigned workers, unsigned iterations) {
+inline Method<decltype(&Device::CreateCommittedResource)>::Fn nativeCommitted;
+
+inline HRESULT STDMETHODCALLTYPE createHost(Device* self, const D3D12_HEAP_PROPERTIES* heap, D3D12_HEAP_FLAGS flags,
+                                             const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES state,
+                                             const D3D12_CLEAR_VALUE* clear, REFIID iid, void** output) {
+    if (!recycledResource) return nativeCommitted(self, heap, flags, desc, state, clear, iid, output);
+    return recycledResource->QueryInterface(iid, output);
+}
+
+inline void STDMETHODCALLTYPE executeHost(Queue*, UINT count, ID3D12CommandList* const* lists) {
+    if (parkExecute && count && lists[0] == parkedList) {
+        executing.store(true);
+        executing.notify_one();
+        releaseExecute.wait(false);
+    }
+}
+
+inline void verifyHardening(horizon::rd::live::D3d12RenderBridge& bridge, Device* device, Queue* queue,
+                            ID3D12Resource* target, const D3D12_RESOURCE_DESC& texture,
+                            const D3D12_HEAP_PROPERTIES& heap, List* first, List* second) {
+    using namespace horizon::rd::live;
+    const auto create = callback<&Device::CreateCommittedResource>(device, 27);
+    const auto name = callback<&ID3D12Object::SetName>(target, 6);
+    const auto barrier = callback<&List::ResourceBarrier>(first, 26);
+    const auto submit = callback<&Queue::ExecuteCommandLists>(queue, 10);
+    ComPtr<ID3D12Resource> unrelated;
+    check(create(device, &heap, D3D12_HEAP_FLAG_NONE, &texture, D3D12_RESOURCE_STATE_RENDER_TARGET,
+                 nullptr, IID_PPV_ARGS(&unrelated)), "create unrelated RTV");
+    check(name(target, L"colortex21 main"), "tag Arke timing attachment");
+    std::array<HRESULT, 4> results{};
+    std::atomic_uint finished{};
+    std::vector<std::jthread> workers;
+    bool progressed;
+    {
+        const auto hold = BridgeTestAccess::holdReadGate();
+        for (unsigned i = 0; i < results.size(); ++i) workers.emplace_back([&, i] {
+            for (int j = 0; j < 128; ++j)
+                results[i] = name(unrelated.Get(), L"unrelated host name");
+            ++finished;
+        });
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (finished != results.size() && std::chrono::steady_clock::now() < end)
+            std::this_thread::yield();
+        progressed = finished == results.size();
+    }
+    workers.clear();
+    require(progressed && std::ranges::all_of(results, [](HRESULT hr) { return SUCCEEDED(hr); }) &&
+            BridgeTestAccess::read(bridge, target).label == AttachmentName::VoxyTiming,
+            "Unrelated SetName calls must finish with only shared access and preserve the other attachment label");
+    check(name(target, L"retagged host render target"), "clear Arke tag");
+    require(BridgeTestAccess::read(bridge, target).label == AttachmentName::Other,
+            "An actual attachment rename must still acquire the writer and clear the tag");
+
+    // The fake host forwards barriers only to the metadata callback. Observe
+    // one color transition before reusing its exact address as a non-attachment.
+    D3D12_RESOURCE_BARRIER transition{};
+    transition.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    transition.Transition = {target, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE};
+    barrier(first, 1, &transition);
+    const auto tracked = BridgeTestAccess::read(bridge, target, first);
+    require(tracked.transitions == 1 && tracked.label.has_value(), "Tracked attachment transition must reach the planner");
+    auto buffer = texture;
+    buffer.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer.Flags = D3D12_RESOURCE_FLAG_NONE;
+    recycledResource = target;
+    ComPtr<ID3D12Resource> recycled;
+    check(create(device, &heap, D3D12_HEAP_FLAG_NONE, &buffer, D3D12_RESOURCE_STATE_COMMON,
+                 nullptr, IID_PPV_ARGS(&recycled)), "simulate resource pointer ABA");
+    recycledResource = nullptr;
+    require(recycled.Get() == target && !BridgeTestAccess::read(bridge, target).label,
+            "Non-attachment creating a recycled address must invalidate the old attachment");
+    barrier(second, 1, &transition);
+    require(BridgeTestAccess::read(bridge, target, second).transitions == 0,
+            "A recycled non-attachment address must not populate barrier metadata");
+
+    bridge.setWorldEpoch(42);
+    BridgeTestAccess::stageArkeList(bridge, queue, first);
+    parkedList = first;
+    parkExecute = true;
+    std::jthread host([&] {
+        ID3D12CommandList* list = first;
+        submit(queue, 1, &list);
+    });
+    executing.wait(false);
+    const auto resizeResult = BridgeTestAccess::resizeWithBusyContext();
+    std::atomic_bool workerRecorded{};
+    std::jthread recorder([&] {
+        BridgeTestAccess::stageArkeList(bridge, queue, second);
+        workerRecorded = true;
+    });
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!workerRecorded && std::chrono::steady_clock::now() < end) std::this_thread::yield();
+    const bool hostUnlocked = workerRecorded.load();
+    std::atomic_bool secondForwarded{};
+    std::jthread nextHost([&] {
+        ID3D12CommandList* list = second;
+        submit(queue, 1, &list);
+        secondForwarded = true;
+    });
+    const auto forwarding = BridgeTestAccess::read(bridge);
+    const bool notSignalled = forwarding.submits == 1 && forwarding.fenceSignalled == 0 && !secondForwarded;
+    releaseExecute.store(true);
+    releaseExecute.notify_one();
+    host.join();
+    recorder.join();
+    nextHost.join();
+    parkExecute = false;
+    require(resizeResult == S_FALSE, "ResizeBuffers must forward even when the GPU context cannot drain");
+    require(hostUnlocked && notSignalled && BridgeTestAccess::read(bridge).fenceSignalled == 2,
+            "Host forwarding must allow another recording and signal only after both submissions return");
+
+    arke_state::resetForNewList(first, nullptr);
+    BridgeTestAccess::simulateArkeRecordFailure(first, DXGI_ERROR_DEVICE_REMOVED);
+    auto lost = BridgeTestAccess::read(bridge, unrelated.Get(), first);
+    require(lost.active && !lost.failed && !lost.gpu && !lost.resources && !lost.transitions &&
+            !arke_state::find(first) && bridge.takeReuploadEpoch() == 42,
+            "Arke device removal must clear stale state and request reupload without permanently failing");
+    BridgeTestAccess::stageArkeList(bridge, queue, second);
+    ID3D12CommandList* rebuiltList = second;
+    submit(queue, 1, &rebuiltList);
+    const auto rebuilt = BridgeTestAccess::read(bridge);
+    require(rebuilt.active && rebuilt.gpu && !rebuilt.failed && rebuilt.fenceSignalled == 1,
+            "Arke must submit against a freshly initialized context after device removal");
+    arke_state::resetForNewList(first, nullptr);
+    BridgeTestAccess::stageArkeList(bridge, queue, first);
+    bridge.setActive(false);
+    ID3D12CommandList* deactivatedList = first;
+    submit(queue, 1, &deactivatedList);
+    const auto inactive = BridgeTestAccess::read(bridge);
+    require(!arke_state::find(first) && inactive.gpu && rebuilt.v2Renderer &&
+            inactive.v2Renderer == rebuilt.v2Renderer && inactive.fenceSignalled == 2,
+            "World deactivation must retire open lists and retain the renderer and its PSOs");
+    bridge.setActive(true);
+    std::cout << "PASS bridge shared SetName, resource ABA, unlocked Arke submission, TDR recovery and world retirement\n";
+}
+
+inline void run(unsigned workers, unsigned iterations, bool hardening = false) {
     using namespace horizon::rd::live;
     callbacks.clear();
     hostStubs.clear();
     parkDraw = parked = releaseDraw = false;
+    parkExecute = executing = releaseExecute = false;
+    recycledResource = nullptr;
     D3d12RenderBridge bridge;
     bridge.start({
         [](void* target, void* detour, void** origin, bool) {
@@ -74,7 +219,9 @@ inline void run(unsigned workers, unsigned iterations) {
     stub<&List::ResourceBarrier>(seed.Get(),26);
     stub<&List::OMSetRenderTargets>(seed.Get(),46);
     stub<&Device::CopyDescriptors>(device.Get(),23);
-    stub<&Queue::ExecuteCommandLists>(seedQueue.Get(),10);
+    hostStubs[slot(seedQueue.Get(),10)] = reinterpret_cast<void*>(&executeHost);
+    nativeCommitted = reinterpret_cast<decltype(nativeCommitted)>(slot(device.Get(), 27));
+    hostStubs[slot(device.Get(),27)] = reinterpret_cast<void*>(&createHost);
     auto create = reinterpret_cast<decltype(&D3D12CreateDevice)>(callbacks.at(
         reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"d3d12.dll"),"D3D12CreateDevice"))));
     ComPtr<Device> observed;
@@ -132,6 +279,15 @@ inline void run(unsigned workers, unsigned iterations) {
     for (unsigned i = 0; i < iterations / 16; ++i) submit(queue.Get(),1,&closed);
     threads.clear();
     const auto ms = std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+    if (hardening) {
+        // Use a fresh recorded list: the threaded fixture may already contain
+        // older transitions on its workers.
+        ComPtr<List> clean;
+        check(callback<&Device::CreateCommandList>(observed.Get(), 12)(observed.Get(), 0,
+            D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&clean)), "clean ABA list");
+        check(clean->Close(), "close clean ABA list");
+        verifyHardening(bridge, observed.Get(), queue.Get(), target.Get(), tex, heap, seed.Get(), clean.Get());
+    }
     parkDraw = true;
     std::jthread blocked([&]{ draw(lists.front().Get(),6,1,0,0,0); });
     parked.wait(false);

@@ -299,7 +299,11 @@ void testLargeGrid(GpuHarness& gpu) {
     std::clog << "PASS padded 2D dispatch: spans=" << spanCount << " quads=" << quadCount << '\n';
 }
 
-void run(GpuHarness& gpu) {
+bool run(GpuHarness& gpu) {
+    if (gpu.software) {
+        std::clog << "SKIP Arke mesh indirect on WARP; software fallback is tested with DrawIndexed\n";
+        return false;
+    }
     D3D12_FEATURE_DATA_D3D12_OPTIONS7 features{};
     D3D12_FEATURE_DATA_D3D12_OPTIONS9 stats{};
     if (FAILED(gpu.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &features, sizeof(features))) ||
@@ -308,9 +312,10 @@ void run(GpuHarness& gpu) {
         !stats.MeshShaderPipelineStatsSupported) {
         std::clog << "SKIP Arke mesh indirect: tier=" << features.MeshShaderTier
                   << " stats=" << stats.MeshShaderPipelineStatsSupported << '\n';
-        return;
+        return false;
     }
     testArke(gpu);
     if (GetEnvironmentVariableW(L"LLLAYER_MESH_INDIRECT", nullptr, 0)) testLargeGrid(gpu);
+    return true;
 }
 } // namespace mesh_indirect

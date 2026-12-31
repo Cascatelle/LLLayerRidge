@@ -527,6 +527,7 @@ struct GpuHarness {
             }
         }
         require(!bad, "D3D12 Debug Layer reported warnings or errors");
+        std::cout << "PASS D3D12 Debug Layer warnings=0 errors=0\n";
     }
 };
 
@@ -1743,6 +1744,14 @@ void testTexturedRidges(GpuHarness& gpu, bool benchmark) {
     att.rtv = heap->GetCPUDescriptorHandleForHeapStart();
     gpu.device->CreateRenderTargetView(target.Get(),nullptr,att.rtv);
     V2PassOptions options{};
+    // This Windows WARP build advertises mesh features, but the actual mesh
+    // ExecuteIndirect stress run faults inside d3d10warp.dll. Validate software
+    // rendering with the indexed path and run the mesh comparison on hardware.
+    D3D12_FEATURE_DATA_D3D12_OPTIONS7 meshFeatures{};
+    const bool meshSupported = !gpu.software &&
+        SUCCEEDED(gpu.device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &meshFeatures, sizeof(meshFeatures))) &&
+        meshFeatures.MeshShaderTier >= D3D12_MESH_SHADER_TIER_1;
+    options.debugDisableMeshShaders = !meshSupported;
     const DWORD length = GetEnvironmentVariableW(L"LLLAYER_P1_CAPTURE", nullptr, 0);
     std::wstring capturePrefix(length, L'\0');
     if (length) capturePrefix.resize(GetEnvironmentVariableW(L"LLLAYER_P1_CAPTURE", capturePrefix.data(), length));
@@ -1895,7 +1904,7 @@ void testTexturedRidges(GpuHarness& gpu, bool benchmark) {
         require(tpMismatch == 0 && tpCulled > 0, "Two-Phase Hi-Z must occlude hidden slopes with zero pixel mismatch");
     }
     // WO-P10C: SM 6.5 Mesh Shader path (RTX/Tier-1) must match DrawIndexed VS fallback byte-for-byte.
-    {
+    if (meshSupported) {
         options.debugForceHierarchicalTraversal = false;
         options.debugForceTwoPhaseHiZ = false;
         options.debugDisableMeshShaders = false;
@@ -1907,6 +1916,8 @@ void testTexturedRidges(GpuHarness& gpu, bool benchmark) {
                                                    std::plus<>{}, std::not_equal_to<>{});
         std::cout << "PASS WO-P10C Mesh Shader vs DrawIndexed equivalence (mismatchBytes=" << msMismatch << ")\n";
         require(msMismatch == 0, "Mesh Shader path must match DrawIndexed VS fallback byte-for-byte");
+    } else {
+        std::cout << "SKIP WO-P10C mesh dispatch; indexed and Hi-Z comparisons ran\n";
     }
     gpu.checkDebugClean();
 }
@@ -2028,6 +2039,51 @@ void testGpuMemoryMaintenance(GpuHarness& gpu) {
         std::cout << "PASS Mega-Buffer 128 -> 192 MiB incremental growth and full replacement headroom\n";
     }
     gpu.checkDebugClean();
+}
+
+void testArkeListCache() {
+    using namespace horizon::rd::live::arke_state;
+    struct FakeList {
+        void** table;
+        unsigned queries{};
+        static HRESULT STDMETHODCALLTYPE query(FakeList* self, REFIID iid, void** out) {
+            ++self->queries;
+            if (iid != __uuidof(IUnknown)) return E_NOINTERFACE;
+            *out = self;
+            return S_OK;
+        }
+        static ULONG STDMETHODCALLTYPE release(FakeList*) { return 1; }
+        auto list() { return reinterpret_cast<ID3D12GraphicsCommandList*>(this); }
+    };
+    std::array<void*, 3> vtable{reinterpret_cast<void*>(&FakeList::query), nullptr,
+                                reinterpret_cast<void*>(&FakeList::release)};
+    std::vector<FakeList> lists(kMaxOpenLists + 1, FakeList{vtable.data()});
+    clearOpenLists();
+    resetForNewList(lists[0].list(), nullptr);
+    resetForNewList(lists[1].list(), nullptr);
+    for (unsigned i = 0; i < 4; ++i)
+        require(bool(find(lists[i].list())) == (i < 2), "Prime two positive and two negative entries");
+    std::array<unsigned, 4> counts{};
+    for (unsigned i = 0; i < 4; ++i) counts[i] = lists[i].queries;
+    for (unsigned round = 0; round < 64; ++round) {
+        for (unsigned i : {2u, 0u, 3u, 1u})
+            require(bool(find(lists[i].list())) == (i < 2) && lists[i].queries == counts[i],
+                    "Four hot positive and negative hits must skip IUnknown queries across interleaved lists");
+    }
+    std::jthread registerMissing([&] { resetForNewList(lists[2].list(), nullptr); });
+    registerMissing.join();
+    require(find(lists[2].list()) != nullptr, "Cross-thread publication invalidates a cached negative");
+    std::jthread clear([] { clearOpenLists(); });
+    clear.join();
+    require(!find(lists[0].list()) && !find(lists[2].list()), "Cross-thread clear invalidates cached positives");
+    for (auto& list : lists) resetForNewList(list.list(), nullptr);
+    {
+        std::shared_lock lock(listMutex);
+        require(openLists.size() == kMaxOpenLists, "Arke shadow list storage is bounded");
+    }
+    require(!find(lists.back().list()), "An overflow list must use the untracked path");
+    clearOpenLists();
+    std::cout << "PASS Arke 4-slot cache, zero warm IUnknown queries, cross-thread invalidation and open-list cap\n";
 }
 
 void testResourceBarrierFilter() {
@@ -2479,7 +2535,7 @@ void testV2B1B2B3() {
         gpu.runAndWait();
         renderer.collectCompleted(fLod1);
 
-        if (adapterIdx == 1) testTexturedRidges(gpu,false);
+        testTexturedRidges(gpu, false);
         testBalancedLodDistribution(gpu, makeV2Cam(128,40,-1));
         testPartialWallCoverage(gpu, makeV2Cam(32, 24, -65), att, clr.Color, colorTex.Get(), colors);
 
@@ -5082,9 +5138,11 @@ int main() {
         testPredictionOverlapPolicy();
         if (GetEnvironmentVariableW(L"LLLAYER_MESH_INDIRECT", nullptr, 0)) {
             UINT adapter = 0;
-            GpuHarness gpu(adapter);
-            mesh_indirect::run(gpu);
-            gpu.checkDebugClean();
+            do {
+                GpuHarness gpu(adapter);
+                if (!mesh_indirect::run(gpu)) testTexturedRidges(gpu, false);
+                gpu.checkDebugClean();
+            } while (adapter != UINT_MAX);
             return 0;
         }
         if (GetEnvironmentVariableW(L"LLLAYER_P2_HOOKS",nullptr,0)) {
@@ -5114,7 +5172,8 @@ int main() {
         testTrackerLifetime();
         testResourceBarrierFilter();
         testIndexedBatchBoundary();
-        recording_stress::run(4, 512);
+        testArkeListCache();
+        recording_stress::run(4, 512, true);
         testSplicePlannerAllModes();
         {
             // 3LR 只接管 Z 范围；X/Y 映射（含宿主可能写入的亚像素偏移）必须原样保留，

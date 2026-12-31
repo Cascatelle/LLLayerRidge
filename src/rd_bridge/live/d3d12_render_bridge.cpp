@@ -1,6 +1,7 @@
 #include "rd_bridge/probe/hook_activity.hpp"
 #include "rd_bridge/probe/hook_filter.hpp"
 #include "rd_bridge/live/d3d12_render_bridge.hpp"
+#include "rd_bridge/live/bridge_test_access.hpp"
 #include "rd_bridge/live/v2_transfer_queue.hpp"
 #include "horizon/lod_render_d3d12/v2_gpu_renderer.hpp"
 #include "horizon/lod_render_d3d12/lod_renderer.hpp"
@@ -50,8 +51,23 @@ constexpr GUID kMaterialIdStorage{0x9cfc9231, 0xfc69, 0x49e3, {0xba,0xcf,0xdf,0x
 constexpr GUID kShaderpackStorage{0x1f332ab9, 0x332c, 0x4bcb, {0xa6,0x91,0x76,0x67,0xa4,0x11,0xb0,0x0f}};
 constexpr auto kPixelResource = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
+struct D3dError : std::runtime_error {
+    HRESULT result;
+    D3dError(HRESULT hr, const char* operation)
+        : std::runtime_error(std::format("{} failed (0x{:08X})", operation, static_cast<UINT>(hr))), result(hr) {}
+};
+
 void check(HRESULT hr, const char* operation) {
-    if (FAILED(hr)) throw std::runtime_error(std::format("{} failed (0x{:08X})", operation, static_cast<UINT>(hr)));
+    if (FAILED(hr)) throw D3dError(hr, operation);
+}
+
+bool deviceLost(HRESULT result) noexcept {
+    return result == DXGI_ERROR_DEVICE_REMOVED || result == DXGI_ERROR_DEVICE_RESET;
+}
+
+HRESULT d3dResult(const std::exception& error) noexcept {
+    if (const auto* d3d = dynamic_cast<const D3dError*>(&error)) return d3d->result;
+    return S_OK;
 }
 
 std::int64_t now() noexcept {
@@ -73,11 +89,14 @@ const char* modeName(std::optional<RenderMode> mode) {
     return "unknown";
 }
 
-bool isAttachment(const D3D12_RESOURCE_DESC& desc) {
+template<class Desc>
+bool isAttachmentDesc(const Desc& desc) {
     return desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1 &&
         desc.Width <= D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION &&
         (desc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL));
 }
+
+bool isAttachment(const D3D12_RESOURCE_DESC& desc) { return isAttachmentDesc(desc); }
 
 bool trackedState(DXGI_FORMAT format) {
     return format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_R8G8B8A8_TYPELESS ||
@@ -140,11 +159,12 @@ struct GpuContext {
     CachedViewKey cachedRtv{}, cachedDsv{}, cachedDepthSrv{}, cachedSkySrv{};
     std::unique_ptr<render::LodRendererD3D12> renderer;
     std::unique_ptr<render::v2::V2GpuRenderer> v2Renderer;
-    std::uint64_t lastExecuted{}, lastSignalled{}, tileGeneration{};
+    std::uint64_t lastExecuted{}, lastSignalled{}, lastReserved{}, tileGeneration{};
+    bool arkeSubmitting{};
     std::uint64_t v2Generation{}, v2StyleRevision{}, v2AtlasRevision{};
     std::size_t nextFrame{};
-    std::unique_ptr<ClearDepthSample> clearDepthSample;
-    std::uint64_t clearDepthFence{};
+    std::unique_ptr<ClearDepthSample> clearDepthSample, retiredClearDepthSample;
+    std::uint64_t clearDepthFence{}, retiredClearDepthFence{};
     std::int64_t clearDepthEpoch{}, clearDepthQpc{};
     std::array<std::uint64_t, 5> clearDepthCounts{};
     bool clearDepthReady{}, clearDepthUnavailable{};
@@ -201,9 +221,22 @@ struct GpuContext {
     void retireSpliceTextures(std::uint64_t completed) {
         for (auto& frame : frames)
             if (frame.fence <= completed) frame.spliceTextures = {};
+        if (retiredClearDepthSample && retiredClearDepthFence <= completed) retiredClearDepthSample.reset();
+    }
+
+    void discardClearDepth() noexcept {
+        if (clearDepthSample && fence->GetCompletedValue() < clearDepthFence) {
+            retiredClearDepthFence = clearDepthFence;
+            retiredClearDepthSample = std::move(clearDepthSample);
+        }
+        clearDepthSample.reset();
+        clearDepthFence = 0;
+        clearDepthReady = clearDepthUnavailable = false;
+        clearCapture = {};
     }
 
     bool drain(bool allowWait = true) {
+        if (arkeSubmitting) return false;
         if (!lastExecuted || fence->GetCompletedValue() >= lastExecuted) {
             retireSpliceTextures(lastExecuted);
             return true;
@@ -260,10 +293,18 @@ struct D3d12RenderBridge::Impl {
     inline static std::shared_mutex gate;
     // Serializes submission+signal against resize and unload. Never held by metadata detours.
     inline static std::mutex submissionGate;
+    // Preserve ordering between calls forwarding to the host queue. The
+    // recorder never acquires this mutex and can run while origin is active.
+    inline static std::mutex arkeForwardGate;
     inline static Impl* observer{};
     inline static std::atomic<bool> tracking{};
     inline static std::atomic<bool> arkeStateTracking{};
     inline static std::atomic<std::uint64_t> drawCacheGen{1};
+    // Protected by gate; cache pointers are only used while holding a shared lock.
+    inline static std::uint64_t recordingGeneration{1};
+    inline static std::uint64_t arkeSubmissionCookie{}; // gate
+    inline static probe::AttachmentFilter transitionResources;
+    inline static probe::AttachmentFilter attachmentDescriptors;
     inline static thread_local DrawFastCache tlsDraw{};
     inline static thread_local bool internal{};
     inline static thread_local unsigned factoryDepth{}, exportDepth{}, executeDepth{}, presentDepth{}, resizeDepth{};
@@ -307,20 +348,25 @@ struct D3d12RenderBridge::Impl {
 
             template <std::size_t I>
             static Result STDMETHODCALLTYPE call(Interface* self, Args... args) {
+                probe::HookActivity activity;
                 const auto origin = reinterpret_cast<Fn>(origins[I].function);
                 const auto captureHostState = [] {
                     return !internal && arkeStateTracking.load(std::memory_order_relaxed) &&
                            tracking.load(std::memory_order_relaxed);
                 };
                 if constexpr (When == Timing::State) {
+                    if (depth) return origin(self, args...);
+                    DepthScope scope(depth);
                     if (captureHostState()) Callback(self, args...);
                     return origin(self, args...);
                 } else if constexpr (When == Timing::StateAfter) {
+                    if (depth) return origin(self, args...);
+                    DepthScope scope(depth);
                     const auto result = origin(self, args...);
                     if (SUCCEEDED(result) && captureHostState()) Callback(self, args...);
                     return result;
                 } else if constexpr (When == Timing::RecordAfter && HostState != nullptr) {
-                    horizon::rd::probe::HookActivity activity;
+                    if (depth) return origin(self, args...);
                     DepthScope scope(depth);
                     const auto result = origin(self, args...);
                     if (SUCCEEDED(result) && depth == 1) {
@@ -332,16 +378,25 @@ struct D3d12RenderBridge::Impl {
                     }
                     return result;
                 } else {
+                if (depth && (When == Timing::RecordBefore || When == Timing::HotVoidAfter))
+                    return origin(self, args...);
                 if constexpr (When == Timing::RecordBefore && HostState != nullptr) {
+                    DepthScope scope(depth);
                     if (!arke_state::observeBeforeRecording(captureHostState(), arkeDriving.load(std::memory_order_relaxed),
                                                             [&] { HostState(self, args...); })) return origin(self, args...);
                 } else if constexpr (When == Timing::RecordBefore || When == Timing::HotVoidAfter) {
                     if (arkeDriving.load(std::memory_order_relaxed)) return origin(self, args...);
                 }
-                horizon::rd::probe::HookActivity activity;
-                if (!horizon::rd::probe::observeHook<Method, true>(isAttachment, args...)) return origin(self, args...);
+                if constexpr (probe::sameMethod<Method, &ID3D12GraphicsCommandList::ResourceBarrier>) {
+                    if (!transitionMayMatter(args...)) return origin(self, args...);
+                } else if (!probe::observeHook<Method, true>(isAttachment, args...)) {
+                    return origin(self, args...);
+                }
                 if (internal) return origin(self, args...);
-                if constexpr (When == Timing::HotBefore || When == Timing::HotAfter || When == Timing::HotVoidAfter || When == Timing::Execute) {
+                if constexpr (When == Timing::Execute) {
+                    if (!tracking.load(std::memory_order_relaxed) && !arkePendingSubmission.load(std::memory_order_acquire))
+                        return origin(self, args...);
+                } else if constexpr (When == Timing::HotBefore || When == Timing::HotAfter || When == Timing::HotVoidAfter) {
                     if (!tracking.load(std::memory_order_relaxed)) return origin(self, args...);
                 }
                 if constexpr (When == Timing::RecordBefore || When == Timing::RecordAfter) {
@@ -355,7 +410,14 @@ struct D3d12RenderBridge::Impl {
                         }
                     }
                     DepthScope scope(depth);
-                    auto record = [&] { observeRecording(self,[&](Impl& state){ (state.*Callback)(self,args...); }); };
+                    auto record = [&] {
+                        const auto needEntry = [&] {
+                            if constexpr (probe::sameMethod<Method, &ID3D12GraphicsCommandList::OMSetRenderTargets>)
+                                return descriptorMayMatter(args...);
+                            return true;
+                        };
+                        observeRecording(self, [&](Impl& state) { (state.*Callback)(self,args...); }, needEntry);
+                    };
                     if constexpr (When == Timing::RecordBefore) { record(); return origin(self,args...); }
                     else { const auto result = origin(self,args...); if (SUCCEEDED(result)) record(); return result; }
                 } else if constexpr (When == Timing::Execute) {
@@ -379,7 +441,11 @@ struct D3d12RenderBridge::Impl {
                         return;
                     } else if constexpr (When == Timing::After || When == Timing::HotAfter || When == Timing::Factory) {
                         const auto result = origin(self, args...);
-                        if (SUCCEEDED(result)) observe([&](Impl& state) { (state.*Callback)(self, args...); });
+                        if (SUCCEEDED(result)) {
+                            if constexpr (probe::sameMethod<Method, &ID3D12Object::SetName>)
+                                observeName(self, args...);
+                            else observe([&](Impl& state) { (state.*Callback)(self, args...); });
+                        }
                         return result;
                     } else {
                         observe([&](Impl& state) { (state.*Callback)(self, args...); });
@@ -478,7 +544,7 @@ struct D3d12RenderBridge::Impl {
         bool batchOpen{};
         bool closed{};
         bool submitted{};
-        std::uint64_t lastUse{};
+        std::uint64_t lastUse{}, submissionCookie{};
         std::shared_ptr<DrawBatchEpoch> batchEpoch;
 
         void invalidateDrawBatch() noexcept {
@@ -504,6 +570,7 @@ struct D3d12RenderBridge::Impl {
         IDXGISwapChain3* chain3{}; // Non-owning alias, valid during calls on this swap.
         DXGI_COLOR_SPACE_TYPE colorSpace{DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709};
         ID3D12CommandQueue* queue{};
+        ID3D12Device* device{};
         UINT width{}, height{};
         std::optional<UINT> backBuffer;
         std::int64_t lastPresent{};
@@ -575,7 +642,7 @@ struct D3d12RenderBridge::Impl {
     std::atomic<std::int64_t> lastSplice{};
     std::int64_t lastEmptyModeCheck{};
     bool active{}, failed{};
-    std::unique_ptr<GpuContext> gpu;
+    std::shared_ptr<GpuContext> gpu;
     std::atomic<std::int64_t> reuploadEpoch{};
     struct ArkeApi {
         PFN_ArkeLodRegister registerProvider{};
@@ -585,7 +652,7 @@ struct D3d12RenderBridge::Impl {
     ArkeApi arkeApi;
     std::mutex arkeMutex;
     inline static std::atomic<PFN_ArkeLodStatus> arkeStatus{};
-    inline static std::atomic<bool> arkeDriving{};
+    inline static std::atomic<bool> arkeDriving{}, arkePendingSubmission{};
     std::vector<std::pair<std::string, std::uint32_t>> arkeBlocks;
     const void* arkePendingList{};
     std::uint64_t arkePendingFence{};
@@ -669,6 +736,84 @@ struct D3d12RenderBridge::Impl {
         }
     }
 
+    void clearPendingArkeList() noexcept {
+        arkePendingList = nullptr;
+        arkePendingFence = 0;
+        arkePendingSubmission.store(false, std::memory_order_release);
+    }
+
+    void releaseInactiveGpu() {
+        InternalScope internal;
+        auto* ctx = gpu.get();
+        if (!ctx) return;
+        ctx->discardClearDepth();
+        if (arkePendingList || !ctx->drain()) {
+            ctx->v2Generation = 0;
+            return;
+        }
+        const auto completed = ctx->fence->GetCompletedValue();
+        if (completed == UINT64_MAX) {
+            recoverDeviceLoss(ctx->device.Get(), DXGI_ERROR_DEVICE_REMOVED, "Release world resources");
+            return;
+        }
+        if (!ctx->renderer || ctx->renderer->releaseWorldResources(completed))
+            ctx->tileGeneration = tileGeneration;
+        if (ctx->v2Renderer)
+            ctx->v2Generation = ctx->v2Renderer->releaseWorldResources(completed) ? v2Queue.generation() : 0;
+    }
+
+    // Both bridge producers use this recovery entry with submissionGate held.
+    // A removed device can have in-flight host forwarding holding its own GPU pin.
+    bool recoverDeviceLoss(ID3D12Device* device, HRESULT result, const char* source) {
+        InternalScope internal;
+        const auto reason = device ? device->GetDeviceRemovedReason() : S_OK;
+        if (!deviceLost(result) && SUCCEEDED(reason)) return false;
+        std::unique_lock lock(gate);
+        if (gpu && device && gpu->device.Get() != device) return true;
+        if (mainSwap && device) {
+            const auto main = swaps.find(mainSwap);
+            if (main != swaps.end() && main->second.device && main->second.device != device) return true;
+        }
+        logDeviceLoss(result, reason, source);
+        gpu.reset();
+        resources.clear();
+        rtvs.clear();
+        dsvs.clear();
+        recordings.clear();
+        untrackedList = {};
+        submissionSummaries.clear();
+        listAliases.clear();
+        descriptorSteps.clear();
+        ++recordingGeneration;
+        ++resourceGeneration;
+        drawCacheGen.fetch_add(1, std::memory_order_relaxed);
+        transitionResources.clear();
+        attachmentDescriptors.clear();
+        currentInput.reset();
+        currentTranslucent.reset();
+        voxyCameras = {};
+        clearPendingArkeList();
+        arke_state::clearOpenLists();
+        arkeDriving.store(false, std::memory_order_release);
+        std::erase_if(swaps, [&](const auto& item) { return !device || item.second.device == device; });
+        std::erase_if(swapAliases, [&](const auto& item) { return !swaps.contains(item.second); });
+        if (!swaps.contains(mainSwap)) {
+            mainSwap = nullptr;
+            mainSwapQueue.store(nullptr, std::memory_order_release);
+        }
+        clearCaptureReady.store(false, std::memory_order_release);
+        diagGpu.clearDepthReady = diagGpu.clearDepthUnavailable = false;
+        uploaded = 0;
+        v2Queue.resetUploadedCounter();
+        vanillaMode = false;
+        matchedPath.store({});
+        lastSplice = 0;
+        lastTargets = {};
+        reuploadEpoch.store(worldEpoch);
+        ++errors;
+        return true;
+    }
+
     // 游戏或 Arke 调用 ID3D12Device::GetDeviceRemovedReason 时记录真实原因。
     void getDeviceRemovedReason(ID3D12Device*, HRESULT result) {
         if (FAILED(result)) logDeviceLoss(result, result, "GetDeviceRemovedReason");
@@ -691,6 +836,10 @@ struct D3d12RenderBridge::Impl {
         logDeviceLoss(result, reason, "Present");
     }
 
+    static bool captureArkeLists() noexcept {
+        return arkeStateTracking.load(std::memory_order_acquire) && tracking.load(std::memory_order_acquire);
+    }
+
     void deviceHooks(ID3D12Device* device) {
         descriptorSteps[device] = {device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV),
                                    device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV)};
@@ -708,6 +857,24 @@ struct D3d12RenderBridge::Impl {
         device->QueryInterface(IID_PPV_ARGS(&device4));
         hook<&ID3D12Device4::CreateCommandList1, &Impl::createdList1, Timing::After>(
             "CreateCommandList1", device4.Get(), 51);
+#if defined(__ID3D12Device8_INTERFACE_DEFINED__)
+        ComPtr<ID3D12Device8> device8;
+        if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&device8)))) {
+            hook<&ID3D12Device8::CreateCommittedResource2, &Impl::committed2, Timing::After>(
+                "CreateCommittedResource2", device8.Get(), 74);
+            hook<&ID3D12Device8::CreatePlacedResource1, &Impl::placed1, Timing::After>(
+                "CreatePlacedResource1", device8.Get(), 75);
+        }
+#endif
+#if defined(__ID3D12Device10_INTERFACE_DEFINED__)
+        ComPtr<ID3D12Device10> device10;
+        if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&device10)))) {
+            hook<&ID3D12Device10::CreateCommittedResource3, &Impl::committed3, Timing::After>(
+                "CreateCommittedResource3", device10.Get(), 81);
+            hook<&ID3D12Device10::CreatePlacedResource2, &Impl::placed2, Timing::After>(
+                "CreatePlacedResource2", device10.Get(), 82);
+        }
+#endif
     }
 
     void queueHooks(ID3D12CommandQueue* queue) {
@@ -720,8 +887,12 @@ struct D3d12RenderBridge::Impl {
         if (SUCCEEDED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&queue)))) queueHooks(queue.Get());
     }
 
+    static void clearArkeState(ID3D12GraphicsCommandList* list, ID3D12PipelineState* initial) noexcept {
+        arke_state::resetForNewList(list, initial, &captureArkeLists);
+    }
+
     static void resetArkeState(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator*, ID3D12PipelineState* initial) {
-        arke_state::resetForNewList(list, initial);
+        clearArkeState(list, initial);
     }
 
     void registerList(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE type, void** out,
@@ -741,6 +912,7 @@ struct D3d12RenderBridge::Impl {
         if (list7 && list7.Get() != list.Get()) listAliases[list7.Get()] = list.Get();
 #endif
         listAliases.erase(list.Get());
+        ++recordingGeneration;
         if (const auto old = recordings.find(list.Get()); old != recordings.end()) {
             old->second.invalidateDrawBatch();
             recordings.erase(old);
@@ -751,7 +923,7 @@ struct D3d12RenderBridge::Impl {
             device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         if (active) reset(list.Get(), nullptr, initial);
         if (arkeStateTracking.load(std::memory_order_relaxed)) {
-            if (initiallyOpen) arke_state::resetForNewList(list.Get(), initial);
+            if (initiallyOpen) arke_state::resetForNewList(list.Get(), initial, &captureArkeLists, true);
             else arke_state::closeList(list.Get());
         }
 
@@ -779,7 +951,7 @@ struct D3d12RenderBridge::Impl {
         using RootKind = arke_state::RootKind;
         hook<&List::Close, &arke_state::closeList, Timing::StateAfter>(
             "ArkeStateClose", list.Get(), 9);
-        hook<&List::ClearState, &arke_state::resetForNewList, Timing::State>(
+        hook<&List::ClearState, &clearArkeState, Timing::State>(
             "ArkeStateClearState", list.Get(), 11);
         hook<&List::IASetPrimitiveTopology, &arke_state::setTopology, Timing::State>(
             "ArkeStateIASetPrimitiveTopology", list.Get(), 20);
@@ -871,6 +1043,7 @@ struct D3d12RenderBridge::Impl {
             }, [](auto) {})) return nullptr;
         }
         identity = ++resourceId;
+        transitionResources.insert(reinterpret_cast<std::uintptr_t>(resource));
         check(resource->SetPrivateData(kAttachmentIdentity, sizeof(identity), &identity), "Tag LOD attachment");
         return &resources.insert_or_assign(resource, Resource{desc, identity, AttachmentName::Other, nullptr,
             std::nullopt, ++metadataUse}).first->second;
@@ -886,30 +1059,70 @@ struct D3d12RenderBridge::Impl {
             }, [](auto) {})) return;
         }
         view.lastUse = ++metadataUse;
+        attachmentDescriptors.insert(key);
         views.insert_or_assign(key,view);
     }
 
-    void resourceCreated(const D3D12_RESOURCE_DESC* desc, void** out) {
-        if (!desc || !out || !*out || !isAttachment(*desc)) return;
-        ComPtr<ID3D12Resource> resource;
-        if (FAILED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&resource)))) return;
-        remember(resource.Get(), *desc);
-        hook<&ID3D12Object::SetName, &Impl::setName, Timing::After>("SetName", resource.Get(), 6);
+    template<class Desc>
+    void resourceCreated(const Desc* requestedDesc, REFIID iid, void** out) {
+        if (!requestedDesc || !out || !*out) return;
+        ComPtr<ID3D12Resource> queried;
+        auto* resource = iid == __uuidof(ID3D12Resource) ? static_cast<ID3D12Resource*>(*out) : nullptr;
+        if (!resource) {
+            if (FAILED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(&queried)))) return;
+            resource = queried.Get();
+        }
+        if (!isAttachmentDesc(*requestedDesc)) {
+            // An aliasing allocation can reuse this COM address even when the
+            // new object is a buffer or a texture that is never bound as a target.
+            resources.erase(resource);
+            return;
+        }
+        remember(resource, resource->GetDesc());
+        hook<&ID3D12Object::SetName, &Impl::setName, Timing::After>("SetName", resource, 6);
     }
 
     void committed(ID3D12Device*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC* desc,
-                   D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void** out) {
-        resourceCreated(desc, out);
+                   D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID iid, void** out) {
+        resourceCreated(desc, iid, out);
     }
 
     void placed(ID3D12Device*, ID3D12Heap*, UINT64, const D3D12_RESOURCE_DESC* desc,
-                D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void** out) {
-        resourceCreated(desc, out);
+                D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID iid, void** out) {
+        resourceCreated(desc, iid, out);
+    }
+
+#if defined(__ID3D12Device8_INTERFACE_DEFINED__)
+    void committed2(ID3D12Device8*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC1* desc,
+                    D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, ID3D12ProtectedResourceSession*,
+                    REFIID iid, void** out) { resourceCreated(desc, iid, out); }
+
+    void placed1(ID3D12Device8*, ID3D12Heap*, UINT64, const D3D12_RESOURCE_DESC1* desc, D3D12_RESOURCE_STATES,
+                 const D3D12_CLEAR_VALUE*, REFIID iid, void** out) { resourceCreated(desc, iid, out); }
+#endif
+#if defined(__ID3D12Device10_INTERFACE_DEFINED__)
+    void committed3(ID3D12Device10*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC1* desc,
+                    D3D12_BARRIER_LAYOUT, const D3D12_CLEAR_VALUE*, ID3D12ProtectedResourceSession*, UINT32,
+                    const DXGI_FORMAT*, REFIID iid, void** out) { resourceCreated(desc, iid, out); }
+
+    void placed2(ID3D12Device10*, ID3D12Heap*, UINT64, const D3D12_RESOURCE_DESC1* desc, D3D12_BARRIER_LAYOUT,
+                 const D3D12_CLEAR_VALUE*, UINT32, const DXGI_FORMAT*, REFIID iid, void** out) {
+        resourceCreated(desc, iid, out);
+    }
+#endif
+
+    static void observeName(ID3D12Object* object, LPCWSTR name) noexcept {
+        if (!probe::isArkeAttachmentLabel(name)) {
+            std::shared_lock lock(gate);
+            if (!observer) return;
+            const auto found = observer->resources.find(reinterpret_cast<ID3D12Resource*>(object));
+            if (found == observer->resources.end() || found->second.name == AttachmentName::Other) return;
+        }
+        observe([&](Impl& state) { state.setName(object, name); });
     }
 
     void setName(ID3D12Object* object, LPCWSTR name) {
-        if (!name) return;
-        const std::wstring_view label(name);
+        const std::wstring_view label(name ? name : L"");
         auto kind = label == L"depthtex0" ? AttachmentName::Depthtex0 :
             label == L"arke final" ? AttachmentName::ArkeFinal :
             label == L"colortex15 main" ? AttachmentName::Colortex15Main :
@@ -919,7 +1132,10 @@ struct D3d12RenderBridge::Impl {
             label == L"colortex19 main" ? AttachmentName::Colortex19Main :
             label == L"colortex20 main" ? AttachmentName::Colortex20Main :
             (label == L"colortex21 main" || label == L"colortex21 alt") ? AttachmentName::VoxyTiming : AttachmentName::Other;
-        if (kind == AttachmentName::Other && !resources.contains(reinterpret_cast<ID3D12Resource*>(object))) return;
+        if (kind == AttachmentName::Other) {
+            const auto found = resources.find(reinterpret_cast<ID3D12Resource*>(object));
+            if (found == resources.end() || found->second.name == AttachmentName::Other) return;
+        }
         ComPtr<ID3D12Resource> resource;
         if (SUCCEEDED(object->QueryInterface(IID_PPV_ARGS(&resource))) && isAttachment(resource->GetDesc())) {
             if (auto* record = remember(resource.Get(), resource->GetDesc())) record->name = kind;
@@ -993,22 +1209,48 @@ struct D3d12RenderBridge::Impl {
     // D3D12 serializes recording on each individual list. Shared access pins
     // its map entry and aliases while unrelated lists can record in parallel.
     inline static thread_local Recording* currentRecording{};
-    template<class Fn>
-    static void observeRecording(const void* list, Fn fn) noexcept {
+    inline static thread_local probe::RecentFour<const void*, Recording*> recentRecordings;
+
+    static bool transitionMayMatter(UINT count, const D3D12_RESOURCE_BARRIER* barriers) noexcept {
+        for (UINT i = 0; barriers && i < count; ++i)
+            if (barriers[i].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
+                transitionResources.maybe(reinterpret_cast<std::uintptr_t>(barriers[i].Transition.pResource)))
+                return true;
+        return false;
+    }
+
+    static bool descriptorMayMatter(UINT count, const D3D12_CPU_DESCRIPTOR_HANDLE* handles,
+                                    BOOL contiguous, const D3D12_CPU_DESCRIPTOR_HANDLE* depth) noexcept {
+        if (depth && attachmentDescriptors.maybe(depth->ptr)) return true;
+        if (!handles || !count) return false;
+        if (contiguous && count > 1) return true; // The descriptor stride is per device.
+        for (UINT i = 0; i < std::min<UINT>(count, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT); ++i)
+            if (attachmentDescriptors.maybe(handles[i].ptr)) return true;
+        return false;
+    }
+
+    struct RegisterMissingRecording { bool operator()() const noexcept { return true; } };
+    template<class Fn, class NeedEntry = RegisterMissingRecording>
+    static void observeRecording(const void* list, Fn fn, NeedEntry needEntry = {}) noexcept {
         try {
             std::shared_lock lock(gate);
             if (!observer) return;
-            const auto it = observer->recordings.find(observer->listKey(list));
-            if (it != observer->recordings.end()) {
+            auto* cached = recentRecordings.find(list, recordingGeneration);
+            if (!cached) {
+                const auto it = observer->recordings.find(observer->listKey(list));
+                cached = &recentRecordings.put(list, it == observer->recordings.end() ? nullptr : &it->second,
+                                              recordingGeneration);
+            }
+            if (*cached) {
                 struct Scope {
                     Recording* previous;
                     ~Scope() { currentRecording = previous; }
-                } scope{std::exchange(currentRecording,&it->second)};
+                } scope{std::exchange(currentRecording, *cached)};
                 fn(*observer);
                 return;
             }
         } catch (...) { observe([](Impl& state){ state.fail("Command recording observation failed"); }); return; }
-        observe(fn); // A list created before attachment needs exclusive registration.
+        if (needEntry()) observe(fn); // A list created before attachment may need exclusive registration.
     }
 
     Recording& recording(const void* list) {
@@ -1033,14 +1275,41 @@ struct D3d12RenderBridge::Impl {
                     return std::ranges::binary_search(evicted, alias.second, order);
                 });
                 drawCacheGen.fetch_add(1, std::memory_order_relaxed);
+                ++recordingGeneration;
             }
             found = recordings.try_emplace(key).first;
+            ++recordingGeneration;
         }
         found->second.lastUse = ++metadataUse;
         return found->second;
     }
 
+    void repairListAliases(ID3D12GraphicsCommandList* list) {
+        ComPtr<ID3D12GraphicsCommandList> canonical;
+        if (FAILED(list->QueryInterface(IID_PPV_ARGS(&canonical)))) return;
+        const auto rememberAlias = [&](const void* alias) {
+            if (alias && alias != canonical.Get()) listAliases.insert_or_assign(alias, canonical.Get());
+        };
+        listAliases.erase(canonical.Get());
+        rememberAlias(list);
+        ComPtr<ID3D12CommandList> base;
+        ComPtr<ID3D12GraphicsCommandList4> list4;
+        canonical.As(&base);
+        canonical.As(&list4);
+        rememberAlias(base.Get());
+        rememberAlias(list4.Get());
+#if defined(__ID3D12GraphicsCommandList7_INTERFACE_DEFINED__)
+        ComPtr<ID3D12GraphicsCommandList7> list7;
+        canonical.As(&list7);
+        rememberAlias(list7.Get());
+#endif
+        ++recordingGeneration;
+    }
+
     void reset(ID3D12GraphicsCommandList* list, ID3D12CommandAllocator*, ID3D12PipelineState*) {
+        // Aliases cleared by resize are reconstructed once on the first Reset,
+        // when observeRecording has already taken the exclusive fallback.
+        if (!currentRecording && !recordings.contains(listKey(list))) repairListAliases(list);
         auto& record = recording(list);
         if (&record == &untrackedList) return;
         record.invalidateDrawBatch();
@@ -1053,6 +1322,7 @@ struct D3d12RenderBridge::Impl {
     void close(ID3D12GraphicsCommandList* list) { recording(list).closed = true; }
 
     Attachment attachment(std::unordered_map<SIZE_T, View>& views, D3D12_CPU_DESCRIPTOR_HANDLE handle) {
+        if (!attachmentDescriptors.maybe(handle.ptr)) return {};
         const auto view = views.find(handle.ptr);
         if (view == views.end()) return {};
         const auto found = resources.find(view->second.resource);
@@ -1341,6 +1611,7 @@ struct D3d12RenderBridge::Impl {
             const auto& barrier = barriers[i];
             if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) continue;
             const auto& transition = barrier.Transition;
+            if (count > 1 && !transitionResources.maybe(reinterpret_cast<std::uintptr_t>(transition.pResource))) continue;
             const auto found = resources.find(transition.pResource);
             if (found == resources.end()) continue;
             if (found->second.name == AttachmentName::VoxyTiming) {
@@ -1470,6 +1741,7 @@ struct D3d12RenderBridge::Impl {
         std::erase_if(swapAliases, [&](const auto& item) { return item.second == base.Get(); });
         auto& swap = swaps.insert_or_assign(base.Get(), Swap{}).first->second;
         swap.queue = queue.Get();
+        swap.lastPresent = now();
         refreshSwap(swap, base.Get());
         ComPtr<IDXGISwapChain1> swap1;
         ComPtr<IDXGISwapChain3> swap3;
@@ -1503,7 +1775,10 @@ struct D3d12RenderBridge::Impl {
         if (swap3.Get() != swap1.Get())
             hook<&IDXGISwapChain1::Present1, nullptr, Timing::Present>("Present1", swap3.Get(), 22);
         ComPtr<ID3D12Device> realDevice;
-        if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&realDevice)))) deviceHooks(realDevice.Get());
+        if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&realDevice)))) {
+            swap.device = realDevice.Get();
+            deviceHooks(realDevice.Get());
+        }
         queueHooks(queue.Get());
     }
 
@@ -1583,12 +1858,22 @@ struct D3d12RenderBridge::Impl {
         { std::lock_guard lock(gate); state = observer; }
         if (state && state->gpu) {
             InternalScope scope;
-            if (!state->gpu->drain()) return DXGI_ERROR_WAS_STILL_DRAWING;
+            state->gpu->drain();
+            state->gpu->discardClearDepth();
         }
         {
             std::lock_guard lock(gate);
             if (auto* state = observer) {
                 InternalScope scope;
+                state->currentInput.reset();
+                state->currentTranslucent.reset();
+                state->clearCaptureReady.store(false, std::memory_order_release);
+                state->diagGpu.clearDepthReady = state->diagGpu.clearDepthUnavailable = false;
+                state->clearPendingArkeList();
+                state->listAliases.clear();
+                state->recordings.clear();
+                ++recordingGeneration;
+                drawCacheGen.fetch_add(1, std::memory_order_relaxed);
                 if (auto* swapPtr = state->canonicalSwap(chain)) {
                     auto stale = [&](const auto& kv) {
                         auto it = state->resources.find(kv.second.resource);
@@ -1596,8 +1881,6 @@ struct D3d12RenderBridge::Impl {
                     };
                     std::erase_if(state->rtvs,stale);
                     std::erase_if(state->dsvs,stale);
-                    state->recordings.clear();
-                    drawCacheGen.fetch_add(1, std::memory_order_relaxed);
                     std::erase_if(state->resources, [&](const auto& kv) { return kv.second.swap == swapPtr; });
                     ++state->resourceGeneration;
                 }
@@ -1658,16 +1941,32 @@ struct D3d12RenderBridge::Impl {
         }
     }
 
+    static void handleArkeRecordFailure(ID3D12GraphicsCommandList* list, HRESULT result, const char* message) noexcept {
+        try {
+            std::lock_guard submission(submissionGate);
+            auto* state = observer;
+            if (!state) return;
+            InternalScope scope;
+            ComPtr<ID3D12Device> device;
+            list->GetDevice(IID_PPV_ARGS(&device));
+            if (state->recoverDeviceLoss(device.Get(), result, "Arke LOD record")) return;
+            std::lock_guard lock(gate);
+            state->fail(message);
+        } catch (...) {
+            std::lock_guard lock(gate);
+            if (auto* state = observer) state->fail("Arke distant terrain recording recovery failed");
+        }
+    }
+
     static void arkeRecord(void*, ID3D12GraphicsCommandList* list, const ArkeLodFrame* frame) noexcept {
+        probe::HookActivity activity;
         if (!list || !frame) return;
         try {
             recordArke(list, *frame);
         } catch (const std::exception& e) {
-            std::lock_guard lock(gate);
-            if (auto* state = observer) state->fail(e.what());
+            handleArkeRecordFailure(list, d3dResult(e), e.what());
         } catch (...) {
-            std::lock_guard lock(gate);
-            if (auto* state = observer) state->fail("Arke distant terrain recording failed");
+            handleArkeRecordFailure(list, S_OK, "Arke distant terrain recording failed");
         }
     }
 
@@ -1733,26 +2032,22 @@ struct D3d12RenderBridge::Impl {
         }
         InternalScope scope;
         auto* state = observer;
+        if (state->arkePendingList) return; // The preceding list still belongs to the host recorder.
         if (!state->gpu || state->gpu->queue.Get() != queue) {
             if (state->gpu && !state->gpu->drain(false)) return;
-            auto replacement = std::make_unique<GpuContext>();
+            auto replacement = std::make_shared<GpuContext>();
             replacement->initialize(queue);
             if (state->gpu) state->reuploadEpoch.store(cam.worldEpoch);
             state->gpu = std::move(replacement);
-            state->arkePendingList = nullptr;
+            state->clearPendingArkeList();
         }
         auto& ctx = *state->gpu;
-        if (state->arkePendingList) {
-            if (SUCCEEDED(queue->Signal(ctx.fence.Get(), state->arkePendingFence)))
-                ctx.lastSignalled = std::max(ctx.lastSignalled, state->arkePendingFence);
-            state->arkePendingList = nullptr;
-        }
-        if (ctx.lastSignalled < ctx.lastExecuted) {
-            if (FAILED(queue->Signal(ctx.fence.Get(), ctx.lastExecuted))) return;
+        if (!ctx.arkeSubmitting && ctx.lastSignalled < ctx.lastExecuted) {
+            check(queue->Signal(ctx.fence.Get(), ctx.lastExecuted), "Signal Arke LOD fence");
             ctx.lastSignalled = ctx.lastExecuted;
         }
         const auto completed = ctx.fence->GetCompletedValue();
-        if (completed == UINT64_MAX) throw std::runtime_error("D3D12 device removed before Arke distant terrain");
+        if (completed == UINT64_MAX) check(DXGI_ERROR_DEVICE_REMOVED, "Record Arke distant terrain");
         if (ctx.v2Renderer && ctx.v2Generation != curV2Gen && completed >= ctx.lastExecuted) {
             ctx.v2Renderer->clearNodes(completed);
             if (ctx.v2Renderer->releaseWorldResources(completed)) ctx.v2Generation = curV2Gen;
@@ -1760,7 +2055,7 @@ struct D3d12RenderBridge::Impl {
         auto& slot = ctx.frames[ctx.nextFrame % kFrameSlots];
         if (slot.fence > completed) return;
         ctx.retireSpliceTextures(completed);
-        const auto nextFenceValue = ctx.lastExecuted + 1;
+        const auto nextFenceValue = ++ctx.lastReserved;
         auto& v2 = ctx.ensureV2Renderer(RenderMode::ArkeShaderpack);
         auto v2Opts = state->v2Queue.consumeToRenderer(list, v2, cam.worldEpoch, completed, nextFenceValue,
             ctx.v2Generation, ctx.v2StyleRevision, ctx.v2AtlasRevision, queue, present);
@@ -1827,9 +2122,9 @@ struct D3d12RenderBridge::Impl {
         arke_state::restore(list, *hostState);
         slot.fence = nextFenceValue;
         ++ctx.nextFrame;
-        ctx.lastExecuted = nextFenceValue;
         state->arkePendingList = static_cast<ID3D12CommandList*>(list);
         state->arkePendingFence = nextFenceValue;
+        arkePendingSubmission.store(true, std::memory_order_release);
         std::lock_guard lock(gate);
         state->matchedPath.store({cam.worldEpoch, RenderMode::ArkeShaderpack});
         state->lastMode = RenderMode::ArkeShaderpack;
@@ -1840,23 +2135,25 @@ struct D3d12RenderBridge::Impl {
         ++state->spliceCount;
     }
 
-    Recording* markSubmitted(ID3D12CommandList* list) noexcept {
+    Recording* markSubmitted(ID3D12CommandList* list, std::uint64_t cookie = 0) noexcept {
         const auto it = recordings.find(listKey(list));
         if (it == recordings.end()) return nullptr;
         auto& record = it->second;
         record.submitted = true;
+        record.submissionCookie = cookie;
         record.lastUse = ++metadataUse;
         record.invalidateDrawBatch();
         return &record;
     }
 
-    static void releaseSubmitted(UINT count, ID3D12CommandList* const* lists) noexcept {
+    static void releaseSubmitted(UINT count, ID3D12CommandList* const* lists, std::uint64_t cookie = 0) noexcept {
         std::unique_lock lock(gate);
         if (!observer) return;
         for (UINT i = 0; i < count; ++i) {
             const auto it = observer->recordings.find(observer->listKey(lists[i]));
             // A Reset after native submission belongs to the next recording.
-            if (it == observer->recordings.end() || !it->second.submitted) continue;
+            if (it == observer->recordings.end() || !it->second.submitted ||
+                it->second.submissionCookie != cookie) continue;
             it->second.releaseAttachments();
             it->second.summary.complete = false;
         }
@@ -1874,27 +2171,44 @@ struct D3d12RenderBridge::Impl {
 
     template <class Fn>
     static void executeArke(Fn origin, ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists) {
+        std::lock_guard forward(arkeForwardGate);
         std::unique_lock submitLock(submissionGate);
         auto* state = observer;
-        bool submitsPending = false;
+        std::shared_ptr<GpuContext> pendingGpu;
+        std::uint64_t pendingFence{};
+        std::uint64_t cookie{};
         if (state) {
             std::unique_lock lock(gate);
+            cookie = ++arkeSubmissionCookie;
             const bool ours = state->arkePendingList && state->gpu && state->gpu->queue.Get() == queue;
             const auto pending = ours ? state->listKey(state->arkePendingList) : nullptr;
             for (UINT i = 0; i < count; ++i) {
                 if (!lists[i]) continue;
                 const auto key = state->listKey(lists[i]);
-                state->markSubmitted(lists[i]);
-                submitsPending = submitsPending || (ours && key == pending);
+                state->markSubmitted(lists[i], cookie);
+                if (ours && key == pending && !pendingGpu) {
+                    pendingGpu = state->gpu;
+                    pendingFence = state->arkePendingFence;
+                    state->clearPendingArkeList();
+                    pendingGpu->arkeSubmitting = true;
+                }
             }
         }
+        submitLock.unlock();
         origin(queue, count, lists);
-        releaseSubmitted(count, lists);
-        if (submitsPending) {
+        submitLock.lock();
+        if (observer == state) releaseSubmitted(count, lists, cookie);
+        if (pendingGpu) {
+            auto& ctx = *pendingGpu;
             InternalScope scope;
-            if (SUCCEEDED(queue->Signal(state->gpu->fence.Get(), state->arkePendingFence)))
-                state->gpu->lastSignalled = std::max(state->gpu->lastSignalled, state->arkePendingFence);
-            state->arkePendingList = nullptr;
+            ctx.arkeSubmitting = false;
+            ctx.lastExecuted = std::max(ctx.lastExecuted, pendingFence);
+            const auto hr = queue->Signal(ctx.fence.Get(), ctx.lastExecuted);
+            if (SUCCEEDED(hr)) ctx.lastSignalled = ctx.lastExecuted;
+            else if (observer == state && state && state->gpu == pendingGpu)
+                state->recoverDeviceLoss(ctx.device.Get(), hr, "Arke LOD signal");
+            if (observer == state && state && !state->active && state->gpu == pendingGpu)
+                state->releaseInactiveGpu();
         }
     }
 
@@ -1905,20 +2219,32 @@ struct D3d12RenderBridge::Impl {
             return;
         }
         DepthScope depth(executeDepth);
+        if (!tracking.load(std::memory_order_acquire)) {
+            executeArke(origin, queue, count, lists);
+            return;
+        }
         if (const auto* swapQueue = mainSwapQueue.load(std::memory_order_acquire);
             swapQueue && queue != swapQueue) {
-            executeUnplanned(origin, queue, count, lists);
+            if (arkePendingSubmission.load(std::memory_order_acquire)) executeArke(origin, queue, count, lists);
+            else executeUnplanned(origin, queue, count, lists);
             return;
         }
         const bool consuming = arkeConsumes();
-        arkeDriving.store(consuming, std::memory_order_relaxed);
-        if (consuming) {
+        arkeDriving.store(consuming, std::memory_order_release);
+        if (!arkeStatus.load(std::memory_order_acquire)) arkeDriving.store(false, std::memory_order_release);
+        if (consuming || arkePendingSubmission.load(std::memory_order_acquire)) {
             executeArke(origin, queue, count, lists);
             return;
         }
         std::unique_lock submitLock(submissionGate, std::try_to_lock);
         if (!submitLock) {
             executeUnplanned(origin, queue, count, lists);
+            return;
+        }
+        if (auto* state = observer; state && state->gpu && state->gpu->queue.Get() == queue &&
+            (state->gpu->arkeSubmitting || state->arkePendingList)) {
+            submitLock.unlock();
+            executeArke(origin, queue, count, lists);
             return;
         }
         const auto submit = [&](UINT submittedCount, ID3D12CommandList* const* submittedLists) {
@@ -2143,11 +2469,10 @@ struct D3d12RenderBridge::Impl {
             std::copy_n(lists + split, count - split, patched.begin() + split + 1);
             if (!state->gpu || state->gpu->queue.Get() != queue) {
                 ComPtr<ID3D12Device> device;
-                if (FAILED(queue->GetDevice(IID_PPV_ARGS(&device))) || FAILED(device->GetDeviceRemovedReason())) {
-                    submit(count, lists); return;
-                }
+                check(queue->GetDevice(IID_PPV_ARGS(&device)), "Get LOD splice device");
+                check(device->GetDeviceRemovedReason(), "Get LOD splice device status");
                 if (state->gpu && !state->gpu->drain(false)) { submit(count, lists); return; }
-                auto replacement = std::make_unique<GpuContext>();
+                auto replacement = std::make_shared<GpuContext>();
                 replacement->initialize(queue);
                 replacement->tileGeneration = curTileGen;
                 if (state->gpu) state->reuploadEpoch.store(cam.worldEpoch);
@@ -2167,7 +2492,7 @@ struct D3d12RenderBridge::Impl {
             auto& slot = ctx.frames[ctx.nextFrame % kFrameSlots];
             const auto completed = ctx.fence->GetCompletedValue();
             if (completed == UINT64_MAX) {
-                throw std::runtime_error("D3D12 device removed before LOD splice");
+                check(DXGI_ERROR_DEVICE_REMOVED, "Record LOD splice");
             }
             // 不在宿主提交线程等待 GPU。Marker 消费端会拒绝无新生产者的数据。
             if (slot.fence > completed) {
@@ -2233,7 +2558,7 @@ struct D3d12RenderBridge::Impl {
                 }
             }
 
-            nextFenceValue = ctx.lastExecuted + 1;
+            nextFenceValue = ++ctx.lastReserved;
             check(slot.allocator->Reset(), "Reset LOD allocator");
             check(slot.list->Reset(slot.allocator.Get(), nullptr), "Reset LOD command list");
             auto* cmd = slot.list.Get();
@@ -2424,7 +2749,7 @@ struct D3d12RenderBridge::Impl {
                 if (useV2ThisFrame) {
                     // 显式抓取才采集；只保留一份在途或待取的样本，不等待 GPU。
                     auto captureEpoch = cam.worldEpoch;
-                    if (v2Opts.watchedNode && captureEpoch > 0 && !ctx.clearDepthSample &&
+                    if (v2Opts.watchedNode && captureEpoch > 0 && !ctx.clearDepthSample && !ctx.retiredClearDepthSample &&
                         (ctx.clearCapture.counts.empty() || ctx.clearDepthEpoch != captureEpoch) &&
                         plan->mode == RenderMode::VanillaClassicDx12 &&
                         view.clearDepthOnly && att.hostDsv && plan->depthState == D3D12_RESOURCE_STATE_DEPTH_WRITE &&
@@ -2519,21 +2844,8 @@ struct D3d12RenderBridge::Impl {
             auto* state = observer;
             InternalScope scope;
             ComPtr<ID3D12Device> device;
-            HRESULT removedHr = S_OK;
-            if (state && SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device))) && FAILED(removedHr = device->GetDeviceRemovedReason())) {
-                if (state->gpu && state->gpu->queue.Get() == queue) state->gpu.reset();
-                state->clearCaptureReady.store(false, std::memory_order_release);
-                std::lock_guard lock(gate);
-                state->diagGpu.removed = removedHr;
-                state->logDeviceLoss(removedHr, removedHr, "LOD splice");
-                state->uploaded = 0;
-                state->v2Queue.resetUploadedCounter();
-                state->vanillaMode = false;
-                state->matchedPath.store({});
-                state->lastSplice = 0;
-                state->reuploadEpoch.store(cam.worldEpoch);
-                ++state->errors;
-            } else {
+            queue->GetDevice(IID_PPV_ARGS(&device));
+            if (!state || !state->recoverDeviceLoss(device.Get(), d3dResult(e), "LOD splice")) {
                 std::lock_guard lock(gate);
                 if (state) state->fail(e.what());
             }
@@ -2561,9 +2873,9 @@ struct D3d12RenderBridge::Impl {
             if (auto* state = observer) state->lastTerrainWork.store(terrainWork, std::memory_order_relaxed);
             InternalScope scope;
             if (auto* state = observer; state && state->gpu && state->gpu->fence) {
-                if (SUCCEEDED(queue->Signal(state->gpu->fence.Get(), nextFenceValue))) {
-                    state->gpu->lastSignalled = nextFenceValue;
-                }
+                const auto result = queue->Signal(state->gpu->fence.Get(), nextFenceValue);
+                if (SUCCEEDED(result)) state->gpu->lastSignalled = nextFenceValue;
+                else state->recoverDeviceLoss(state->gpu->device.Get(), result, "LOD splice signal");
             }
         } else {
             submit(count, lists);
@@ -2737,9 +3049,10 @@ void D3d12RenderBridge::disconnectArke() noexcept {
     auto& state = *impl_;
     std::lock_guard lock(state.arkeMutex);
     Impl::arkeStateTracking.store(false, std::memory_order_release);
+    Impl::arkeStatus.store(nullptr, std::memory_order_release);
+    Impl::arkeDriving.store(false, std::memory_order_release);
     arke_state::clearOpenLists();
     if (!state.arkeApi.unregisterProvider) return;
-    Impl::arkeStatus.store(nullptr, std::memory_order_release);
     state.arkeApi.unregisterProvider(&state);
     state.arkeApi = {};
 }
@@ -2752,6 +3065,8 @@ bool D3d12RenderBridge::stop() noexcept {
     auto& state = *impl_;
     disconnectArke();
     std::unique_lock submitLock(Impl::submissionGate);
+    Impl::arkeDriving.store(false, std::memory_order_release);
+    if (state.arkePendingList) return false;
     if (state.gpu) {
         Impl::InternalScope scope;
         if (!state.gpu->drain()) return false;
@@ -2761,6 +3076,9 @@ bool D3d12RenderBridge::stop() noexcept {
         if (Impl::observer == &state) {
             Impl::tracking.store(false, std::memory_order_release);
             Impl::drawCacheGen.fetch_add(1, std::memory_order_relaxed);
+            ++Impl::recordingGeneration;
+            Impl::transitionResources.clear();
+            Impl::attachmentDescriptors.clear();
             state.active = false;
             Impl::observer = nullptr;
         }
@@ -2846,13 +3164,30 @@ void D3d12RenderBridge::setActive(bool active) {
         state.v2Queue.setActive(state.active);
         Impl::tracking.store(state.active, std::memory_order_release);
         if (state.active) return;
+        arke_state::clearOpenLists();
+        state.currentInput.reset();
+        state.currentTranslucent.reset();
+        state.voxyCameras = {};
+        state.clearCaptureReady.store(false, std::memory_order_release);
+        state.diagGpu.clearDepthReady = state.diagGpu.clearDepthUnavailable = false;
         state.pending.clear();
         state.pendingCount = 0;
         state.uploaded = 0;
+        ++state.tileGeneration;
+        const auto cutoff = now() - 10 * state.frequency;
+        std::erase_if(state.swaps, [&](const auto& item) {
+            const auto& swap = item.second;
+            return (swap.window && !IsWindow(swap.window)) ||
+                   (item.first != state.mainSwap && swap.lastPresent < cutoff);
+        });
+        std::erase_if(state.swapAliases, [&](const auto& item) { return !state.swaps.contains(item.second); });
+        if (!state.swaps.contains(state.mainSwap)) {
+            state.mainSwap = nullptr;
+            Impl::mainSwapQueue.store(nullptr, std::memory_order_release);
+        }
         state.queueSpace.notify_all();
     }
-    Impl::InternalScope scope;
-    if (state.gpu && state.gpu->drain()) state.gpu.reset();
+    state.releaseInactiveGpu();
 }
 
 void D3d12RenderBridge::setWorldEpoch(std::int64_t epoch) noexcept {
@@ -3114,6 +3449,62 @@ std::string D3d12RenderBridge::diagnostics() const {
         v2Frame.cameraPosition[0], v2Frame.cameraPosition[1], v2Frame.cameraPosition[2], state.frequency,
         state.lastDepthContractFence, static_cast<unsigned>(state.lastDepthFormat),
         static_cast<unsigned>(state.lastDepthViewFormat), state.lastDepthShaderReadable, state.lastHardwareDepth, depthProbe);
+}
+
+std::shared_lock<std::shared_mutex> BridgeTestAccess::holdReadGate() {
+    return std::shared_lock(D3d12RenderBridge::Impl::gate);
+}
+
+BridgeTestAccess::State BridgeTestAccess::read(D3d12RenderBridge& bridge, ID3D12Resource* resource,
+                                              ID3D12GraphicsCommandList* list) {
+    auto& state = *bridge.impl_;
+    std::lock_guard submission(state.submissionGate);
+    std::shared_lock lock(state.gate);
+    State out{};
+    out.active = state.active;
+    out.failed = state.failed;
+    out.gpu = bool(state.gpu);
+    out.resources = state.resources.size();
+    if (const auto found = state.resources.find(resource); found != state.resources.end()) out.label = found->second.name;
+    if (const auto found = state.recordings.find(state.listKey(list)); found != state.recordings.end()) {
+        const auto& transitions = found->second.summary.endStates;
+        out.transitions = static_cast<std::size_t>(std::distance(transitions.begin(), transitions.end()));
+    }
+    if (state.gpu) {
+        out.submits = state.gpu->arkeSubmitting;
+        out.fenceSignalled = state.gpu->lastSignalled;
+        out.v2Renderer = state.gpu->v2Renderer.get();
+    }
+    return out;
+}
+
+void BridgeTestAccess::stageArkeList(D3d12RenderBridge& bridge, ID3D12CommandQueue* queue,
+                                   ID3D12GraphicsCommandList* list) {
+    using Impl = D3d12RenderBridge::Impl;
+    auto& state = *bridge.impl_;
+    std::lock_guard submission(state.submissionGate);
+    if (!state.gpu) {
+        Impl::InternalScope internal;
+        auto gpu = std::make_shared<GpuContext>();
+        gpu->initialize(queue);
+        gpu->ensureV2Renderer(RenderMode::ArkeShaderpack);
+        state.gpu = std::move(gpu);
+    }
+    std::lock_guard lock(state.gate);
+    state.syncEpoch();
+    state.arkePendingList = static_cast<ID3D12CommandList*>(list);
+    state.arkePendingFence = ++state.gpu->lastReserved;
+    state.arkePendingSubmission.store(true, std::memory_order_release);
+}
+
+HRESULT BridgeTestAccess::resizeWithBusyContext() {
+    // Exercise the detour dispatch without creating a real window or swapping buffers.
+    return D3d12RenderBridge::Impl::resize([](IDXGISwapChain*) { return S_FALSE; },
+                                           static_cast<IDXGISwapChain*>(nullptr));
+}
+
+void BridgeTestAccess::simulateArkeRecordFailure(ID3D12GraphicsCommandList* list, HRESULT result) noexcept {
+    D3d12RenderBridge::Impl::handleArkeRecordFailure(list, result, "Synthetic Arke recording failure");
 }
 
 } // namespace horizon::rd::live

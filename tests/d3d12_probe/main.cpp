@@ -1,6 +1,7 @@
 #include "rd_bridge/probe/d3d12_capture.hpp"
 #include "rd_bridge/probe/d3d12_topology_probe.hpp"
 #include "rd_bridge/probe/frame_probe.hpp"
+#include "rd_bridge/probe/hook_filter.hpp"
 
 #include "lod_render_d3d12/src/composite_constants.hpp"
 #include <fstream>
@@ -193,6 +194,29 @@ void testCompositeSunConstants() {
     check(!c.shadowSteps && c.sunDirInView[3] == 0, "no sun below the horizon or in Nether/End");
 }
 
+void testLiveAttachmentFiltering() {
+    const auto neverAttachment = [](const D3D12_RESOURCE_DESC&) { return false; };
+    D3D12_HEAP_PROPERTIES heap{};
+    D3D12_RESOURCE_DESC desc{};
+    void* out = nullptr;
+    const auto args = std::tuple{&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+                                 static_cast<const D3D12_CLEAR_VALUE*>(nullptr), __uuidof(ID3D12Resource), &out};
+    check(std::apply([&](auto... values) {
+        return probe::observeHook<&ID3D12Device::CreateCommittedResource, true>(neverAttachment, values...) &&
+               !probe::observeHook<&ID3D12Device::CreateCommittedResource, false>(neverAttachment, values...);
+    }, args), "Live creation must see non-attachments to retire recycled addresses");
+    check(probe::isArkeAttachmentLabel(L"colortex21 alt") && !probe::isArkeAttachmentLabel(nullptr) &&
+          !probe::isArkeAttachmentLabel(L"colortex21 unrelated"), "Arke attachment labels match exact supported names");
+    probe::AttachmentFilter filter;
+    constexpr std::uintptr_t first = 0x80000000;
+    check(!filter.maybe(first), "Empty filter must reject an unrelated resource pointer");
+    for (std::uintptr_t i = 0; i < 8192; ++i) filter.insert(first + 64 * i);
+    for (std::uintptr_t i = 0; i < 8192; ++i)
+        check(filter.maybe(first + 64 * i), "Pointer filter must retain every tracked attachment");
+    filter.clear();
+    check(!filter.maybe(first), "Device metadata reset clears old filter entries");
+}
+
 } // namespace
 
 int main() {
@@ -200,7 +224,8 @@ int main() {
         testCompositeSunConstants();
         testHeadlessDiscovery();
         testCaptureJson();
-        std::cout << "d3d12_probe_tests: 3 suites passed\n";
+        testLiveAttachmentFiltering();
+        std::cout << "d3d12_probe_tests: 4 suites passed\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

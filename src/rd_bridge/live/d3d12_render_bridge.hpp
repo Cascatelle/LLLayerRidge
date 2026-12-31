@@ -142,6 +142,7 @@ public:
     [[nodiscard]] std::string diagnostics() const;
 
 private:
+    friend struct BridgeTestAccess;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

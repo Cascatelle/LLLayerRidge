@@ -1,5 +1,7 @@
 #pragma once
 
+#include "rd_bridge/probe/hook_filter.hpp"
+
 #include <d3d12.h>
 
 #include <algorithm>
@@ -65,11 +67,9 @@ struct Entry {
 inline std::shared_mutex listMutex;
 inline std::unordered_map<IUnknown*, std::shared_ptr<Entry>> openLists;
 
-struct RecentList {
-    ID3D12GraphicsCommandList* list{};
-    std::shared_ptr<Entry> entry; // Pins the entry across concurrent close/eviction.
-};
-inline thread_local RecentList recentList;
+inline constexpr std::size_t kMaxOpenLists = 4096;
+inline std::atomic_uint64_t listGeneration{1}, shadowReset{1};
+inline thread_local probe::RecentFour<ID3D12GraphicsCommandList*, std::shared_ptr<Entry>> recentLists;
 
 inline IUnknown* listIdentity(ID3D12GraphicsCommandList* list) noexcept {
     IUnknown* identity{};
@@ -81,22 +81,37 @@ inline IUnknown* listIdentity(ID3D12GraphicsCommandList* list) noexcept {
 }
 
 inline Entry* find(ID3D12GraphicsCommandList* list) noexcept {
-    if (recentList.list == list && recentList.entry && recentList.entry->open.load(std::memory_order_acquire))
-        return recentList.entry.get();
+    if (!list) return nullptr;
+    const auto generation = listGeneration.load(std::memory_order_acquire);
+    if (const auto* cached = recentLists.find(list, generation))
+        return *cached && (*cached)->open.load(std::memory_order_acquire) ? cached->get() : nullptr;
+
     const auto key = listIdentity(list);
     std::shared_lock lock(listMutex);
     const auto it = openLists.find(key);
-    recentList = {list, it == openLists.end() ? nullptr : it->second};
-    return recentList.entry.get();
+    return recentLists.put(list, it == openLists.end() ? nullptr : it->second,
+                           listGeneration.load(std::memory_order_relaxed)).get();
 }
 
-inline void resetForNewList(ID3D12GraphicsCommandList* list, ID3D12PipelineState* initial) noexcept {
+inline void resetForNewList(ID3D12GraphicsCommandList* list, ID3D12PipelineState* initial,
+                            bool (*accept)() noexcept = nullptr, bool fresh = false) noexcept {
+    const auto reset = shadowReset.load(std::memory_order_acquire);
     const auto key = listIdentity(list);
     if (!key) return;
     std::unique_lock lock(listMutex);
+    if (reset != shadowReset.load(std::memory_order_relaxed) || (accept && !accept())) return;
     try {
         auto it = openLists.find(key);
-        if (it == openLists.end()) it = openLists.emplace(key, std::make_shared<Entry>()).first;
+        if (it == openLists.end()) {
+            if (openLists.size() >= kMaxOpenLists) return;
+            it = openLists.emplace(key, std::make_shared<Entry>()).first;
+            listGeneration.fetch_add(1, std::memory_order_release);
+        } else if (fresh) {
+            auto entry = std::make_shared<Entry>();
+            it->second->open.store(false, std::memory_order_release);
+            it->second = std::move(entry);
+            listGeneration.fetch_add(1, std::memory_order_release);
+        }
         auto& state = it->second->state;
         state.descriptorHeapCount = state.viewportCount = state.scissorCount = state.renderTargetCount = 0;
         state.graphics.reset();
@@ -107,10 +122,10 @@ inline void resetForNewList(ID3D12GraphicsCommandList* list, ID3D12PipelineState
         state.topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
         state.indexBuffer.reset();
         state.vertexBuffers = {};
-        recentList = {list, it->second};
+        if (auto* cached = recentLists.find(list, listGeneration.load(std::memory_order_relaxed))) *cached = it->second;
+        else recentLists.put(list, it->second, listGeneration.load(std::memory_order_relaxed));
     } catch (const std::bad_alloc&) {
         // Hook callbacks cannot throw into the host. An untracked list will not receive a splice.
-        recentList = {};
     }
 }
 
@@ -120,8 +135,8 @@ inline void closeList(ID3D12GraphicsCommandList* list) noexcept {
     std::unique_lock lock(listMutex);
     if (const auto it = openLists.find(key); it != openLists.end()) {
         it->second->open.store(false, std::memory_order_release);
-        if (recentList.entry == it->second) recentList = {};
         openLists.erase(it);
+        listGeneration.fetch_add(1, std::memory_order_release);
     }
 }
 
@@ -129,17 +144,14 @@ inline void clearOpenLists() noexcept {
     std::unique_lock lock(listMutex);
     for (const auto& [_, entry] : openLists) entry->open.store(false, std::memory_order_release);
     openLists.clear();
-    recentList = {};
+    shadowReset.fetch_add(1, std::memory_order_release);
+    listGeneration.fetch_add(1, std::memory_order_release);
+    recentLists = {};
 }
 
 inline std::optional<GraphicsState> snapshot(ID3D12GraphicsCommandList* list) {
-    const auto key = listIdentity(list);
-    std::shared_lock lock(listMutex);
-    if (const auto it = openLists.find(key); it != openLists.end()) {
-        // Recording and handoff of a single D3D12 list are externally serialized.
-        recentList = {list, it->second};
-        return it->second->state;
-    }
+    // Recording and handoff of a single D3D12 list are externally serialized.
+    if (const auto* entry = find(list)) return entry->state;
     return std::nullopt;
 }
 
