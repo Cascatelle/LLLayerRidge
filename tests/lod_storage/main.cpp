@@ -9,8 +9,10 @@
 
 #include "../fixtures/bedrock_world.hpp"
 #include "mesh_page_cache_test.hpp"
+#include "lmdb_overhaul_test.hpp"
 #include <sqlite3.h>
 #include <lmdb.h>
+#include <zstd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -636,7 +638,14 @@ void testVoxelReadBatch(const fs::path& file) {
 
 void testLegacyStamps(const fs::path& file) {
     using namespace horizon::lod::v2;
-    { NodeStore create(file); }
+    {
+        NodeStore create(file);
+        SubChunkSnapshot section;
+        section.chunkX = 4;
+        section.materialPalette.push_back("minecraft:stone");
+        section.mainLayer[0] = 1;
+        create.ingest(0, 0, std::array<const SubChunkSnapshot*, 1>{&section});
+    }
     MDB_env* envRaw{};
     const auto ok = [](int rc) { check(rc == MDB_SUCCESS, mdb_strerror(rc)); };
     ok(mdb_env_create(&envRaw));
@@ -649,7 +658,30 @@ void testLegacyStamps(const fs::path& file) {
         ok(mdb_txn_begin(envRaw, nullptr, 0, &txn));
         MDB_dbi nodes{};
         ok(mdb_dbi_open(txn, "nodes", 0, &nodes));
-        const Bytes frame{0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x04, 0x21, 0x00, 0x00, 'H', 'B', 'N', '1'};
+        Bytes payload{'H','B','N','1'};
+        little(payload, std::uint64_t{7});
+        payload.insert(payload.end(), {0, 0}); // Child mask and empty flag.
+        const auto names = [&](std::initializer_list<std::string_view> values) {
+            little(payload, static_cast<std::uint16_t>(values.size()));
+            for (const auto name : values) {
+                little(payload, static_cast<std::uint16_t>(name.size()));
+                payload.insert(payload.end(), name.begin(), name.end());
+            }
+        };
+        names({"minecraft:air", "minecraft:stone"});
+        names({"minecraft:plains"});
+        little(payload, std::uint16_t{2});
+        for (const auto material : {0, 1}) {
+            little(payload, static_cast<std::uint16_t>(material));
+            little(payload, std::uint16_t{0});
+            little(payload, std::uint16_t{0});
+            payload.insert(payload.end(), {0, 0, 0xc8, 0});
+        }
+        for (unsigned i = 0; i < kVoxelCount / 64; ++i) little(payload, i == 0 ? std::uint64_t{8} : 0);
+        Bytes frame(ZSTD_compressBound(payload.size()));
+        const auto size = ZSTD_compress(frame.data(), frame.size(), payload.data(), payload.size(), 1);
+        check(!ZSTD_isError(size), "Cannot make a valid legacy Zstd frame");
+        frame.resize(size);
         std::uint64_t hash = 14695981039346656037ULL;
         for (const auto byte : frame) hash = (hash ^ byte) * 1099511628211ULL;
         Bytes header{'H', 'B', 'N', '2'};
@@ -661,18 +693,30 @@ void testLegacyStamps(const fs::path& file) {
             ok(mdb_put(txn, nodes, &key, &value, 0));
             ++encoded[13];
         }
+        auto key = MDB_val{encoded.size(), encoded.data()};
+        MDB_val value{};
+        ok(mdb_get(txn, nodes, &key, &value));
+        check(value.mv_size > 12 && std::memcmp(value.mv_data, "HBN3", 4) == 0, "New record did not retain HBN3");
         ok(mdb_txn_commit(txn));
     }
     const NodeStore store(file);
-    const std::array keys{NodeKey{}, NodeKey{0, 0, 0, 1, 0, 0}, NodeKey{0, 0, 0, 2, 0, 0}};
+    const std::array keys{NodeKey{}, NodeKey{0, 0, 0, 1, 0, 0}, NodeKey{0, 0, 0, 2, 0, 0}, NodeKey{0, 0, 0, 3, 0, 0}};
     const auto stamps = store.readStamps(keys);
     const auto beforeFullRead = store.readStats();
     auto batch = store.readBatch(keys);
     check(stamps[0] == batch.stamp(keys[0]) && stamps[1] == batch.stamp(keys[1]) &&
-              stamps[0] && stamps[0] == stamps[1] && !stamps[2] &&
+              stamps[0] && stamps[0] == stamps[1] && stamps[2] && !stamps[3] &&
               beforeFullRead.compressedBytes == 0 && store.readStats().batchDecodes == 0,
           "HBN1 fallback and HBN2 header stamping must agree without decoding");
-    std::cout << "PASS HBN1 and HBN2 stamp-only reads without frame copy or decode\n";
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto* node = batch.decode(keys[i]);
+        check(node && node->revision == 7 && node->at(3, 0, 0).materialId == 1 &&
+              node->at(2, 0, 0).materialId == 0 && node->at(3, 0, 0).blockLight == 12,
+              "Legacy node decode changed packed words or light");
+    }
+    const auto* modern = batch.decode(keys[2]);
+    check(modern && modern->at(0,0,0).materialId == 1, "HBN3 dictionary decode lost the live block");
+    std::cout << "PASS HBN1/HBN2/HBN3 stamp and full decode, including packed word and lighting parity\n";
 }
 
 void testLiveSequenceRollback(const fs::path& file) {
@@ -886,8 +930,8 @@ void testRebuildRollback(const fs::path& path) {
         originalRevision = store.get(parentKey(leaf))->revision;
     }
 
-    // Damage the origin leaf in a closed test fixture. Rebuilding discovers this only
-    // after the old coarse keys have been removed inside the uncommitted transaction.
+    // Damage the origin leaf in a closed fixture. Rebuild must fail the leaf
+    // preflight without replacing the previously committed coarse pages.
     MDB_env* raw{};
     const auto ok = [](int rc) { check(rc == MDB_SUCCESS, mdb_strerror(rc)); };
     ok(mdb_env_create(&raw));
@@ -927,12 +971,26 @@ void testVoxelLibrary(const fs::path& root) {
       rejected([&]{copyCache(root,src,dst);},"Overwrote active v2 cache");
     }
     copyCache(root,src,dst);
+    const auto copiedBytes = fs::file_size(root / dst);
+    std::uint64_t payload{};
+    const auto owner = NodeStore::probeIdentity(root / dst, payload);
+    check(owner && owner->location == target.location && payload == 19 &&
+          NodeStore::probeSummary(root / dst, payload, 0).nodes == 10, "Incomplete v2 snapshot copy");
+    const auto compact = root / "parallel-compact.mdb";
     {
-        NodeStore copy(root/dst);
-        std::uint64_t payload{};
-        auto owner=copy.identity(payload);
-        check(copy.count()==10 && owner && owner->location==target.location && payload==19,"Incomplete v2 snapshot copy");
+        MDB_env* raw{};
+        const auto ok = [](int rc) { check(rc == MDB_SUCCESS, mdb_strerror(rc)); };
+        ok(mdb_env_create(&raw));
+        const std::unique_ptr<MDB_env, decltype(&mdb_env_close)> env(raw, mdb_env_close);
+        const auto compactPath = compact.u8string();
+        const auto targetPath = (root / dst).u8string();
+        ok(mdb_env_open(raw, reinterpret_cast<const char*>(targetPath.c_str()), MDB_RDONLY | MDB_NOSUBDIR | MDB_NOTLS, 0664));
+        ok(mdb_env_copy2(raw, reinterpret_cast<const char*>(compactPath.c_str()), MDB_CP_COMPACT));
     }
+    check(copiedBytes == fs::file_size(compact) && copiedBytes == fs::file_size(root / dst),
+          "copyCache did not keep the destination compact after re-identifying and probing");
+    check(fs::remove(compact), "Remove compact-size comparison fixture");
+    std::cout << "PASS compact LMDB copy size=" << copiedBytes << " B after identity and readonly probes\n";
     check(listCaches(root).size()==2,"v2 cache panel cannot list caches");
     deleteCache(root,dst);
     check(source->count()==10 && !fs::exists(root/dst),"v2 deletion affected source");
@@ -976,6 +1034,9 @@ int main(int argc,char** argv) {
         testLiveSequenceRollback(scratch.path / "v2" / "live-rollback.mdb");
         testDimensionMaintenance(scratch.path / "v2" / "maintenance.mdb");
         testVoxelLibrary(scratch.path/"v2-library");
+        testBoundedCoarseBatches(scratch.path / "v2" / "coarse-batches.mdb");
+        testLmdbReopen(scratch.path / "v2" / "reopen.mdb");
+        testLmdbReceiptAndStamps(scratch.path / "v2" / "receipt-bitmap.mdb");
         if (argc==5) {
             ImportOptions opts;
             opts.worldDir=fs::path(argv[1]); opts.outDb=scratch.path/"v2"/"real.mdb";

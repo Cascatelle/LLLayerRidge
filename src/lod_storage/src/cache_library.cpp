@@ -56,7 +56,7 @@ CacheEntry describe(const fs::path &path, sqlite3 *snapshot = nullptr) {
     std::from_chars(entry.file.data(), entry.file.data() + 16, entry.world, 16);
     if (path.extension()==".mdb") {
         entry.bytes=fs::file_size(path);
-        entry.owner=NodeStore::openShared(path)->identity(entry.world);
+        entry.owner=NodeStore::probeIdentity(path, entry.world);
         return entry;
     }
     for (const auto &suffix : {L"", L"-wal", L"-shm", L"-journal"}) {
@@ -187,8 +187,7 @@ void copyCache(const fs::path &root, const std::string &source, const std::strin
     if (src.extension()!=dst.extension()) throw std::runtime_error("Incompatible cache format");
     if (src.extension()==".mdb") {
         const auto origin=describe(src);
-        const auto database=NodeStore::openShared(src);
-        if (!canReuse(origin,targetEntry) || !database->count()) throw std::runtime_error("Incompatible or empty cache");
+        if (!canReuse(origin,targetEntry)) throw std::runtime_error("Incompatible cache");
         const auto staging=root/(".v2-copy-"+std::to_string(std::random_device{}()));
         if (!fs::create_directory(staging)) throw std::runtime_error("Cannot create staging directory");
         struct Cleanup {
@@ -197,14 +196,21 @@ void copyCache(const fs::path &root, const std::string &source, const std::strin
                 std::error_code ec;
                 fs::remove(directory/"copy.mdb-lock",ec);
                 fs::remove(directory/"copy.mdb",ec);
+                fs::remove(directory/"compact.mdb",ec);
                 fs::remove(directory,ec);
             }
         } cleanup{staging};
         const auto file=staging/"copy.mdb";
-        database->backupTo(file);
-        { NodeStore copy(file); copy.identify(*targetEntry.owner,origin.world); }
+        if (!NodeStore::probeBackupTo(src, file)) throw std::runtime_error("Empty cache");
+        const auto compact = staging / "compact.mdb";
+        {
+            auto copy = NodeStore::openShared(file);
+            copy->identify(*targetEntry.owner, origin.world);
+            // Recompact after the identity transaction, which can reserve pages on Windows.
+            copy->backupTo(compact);
+        }
         fs::remove(fs::path(dst.wstring()+L"-lock"));
-        if (!MoveFileExW(file.c_str(),dst.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
+        if (!MoveFileExW(compact.c_str(),dst.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH))
             throw std::runtime_error("Cannot replace destination cache");
         return;
     }

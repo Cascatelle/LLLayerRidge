@@ -384,6 +384,13 @@ struct Session {
     }
 
     ~Session() {
+        {
+            std::lock_guard lock(generatedCoverage.mutex);
+            if (generatedCoverage.epoch == config.worldEpoch) {
+                generatedCoverage.epoch = 0;
+                generatedCoverage.nodeStore.reset();
+            }
+        }
         if (importThread.joinable()) {
             importThread.request_stop();
             importThread.join();
@@ -1977,9 +1984,9 @@ bool LodEngine::wasGenerated(std::int64_t epoch, int dimension, ChunkCoord chunk
     std::unique_lock lock(coverage.mutex, std::try_to_lock);
     if (!lock || epoch != coverage.epoch || epoch != impl_->desiredEpoch) return false;
     if (auto store=coverage.nodeStore.lock()) {
-        const auto world=coverage.world;
-        lock.unlock();
-        try { return store->generated(world,dimension,chunk.x,chunk.z); }
+        // Keep the session owner alive through this nonblocking lookup. Otherwise
+        // the server tick could drop the last reference and run LMDB shutdown.
+        try { return store->tryGenerated(coverage.world,dimension,chunk.x,chunk.z).value_or(false); }
         catch (const std::exception&) { return false; }
     }
     const auto key = lod::lod0KeyForChunk(coverage.world,dimension,chunk.x,chunk.z);

@@ -3,6 +3,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -39,8 +40,13 @@ public:
 
     template <class T>
     T le() {
-        std::uint64_t value = 0;
         const auto part = take(sizeof(T));
+        if constexpr (std::endian::native == std::endian::little) {
+            T value;
+            std::memcpy(&value, part.data(), sizeof(value));
+            return value;
+        }
+        std::uint64_t value = 0;
         for (std::size_t i = 0; i < sizeof(T); ++i) {
             value |= static_cast<std::uint64_t>(part[i]) << (i * 8);
         }
@@ -75,6 +81,12 @@ private:
 
 template <class T>
 void appendLe(std::vector<std::uint8_t>& dest, T value) {
+    if constexpr (std::endian::native == std::endian::little) {
+        const auto offset = dest.size();
+        dest.resize(offset + sizeof(value));
+        std::memcpy(dest.data() + offset, &value, sizeof(value));
+        return;
+    }
     const auto bits = static_cast<std::uint64_t>(std::bit_cast<std::make_unsigned_t<T>>(value));
     for (std::size_t i = 0; i < sizeof(T); ++i) {
         dest.push_back(static_cast<std::uint8_t>(bits >> (i * 8)));

@@ -134,12 +134,11 @@ std::optional<RecoveredCache> recoverCacheBySeed(const std::filesystem::path& di
         const auto& path = it->path();
         if (!it->is_regular_file() || path.extension() != ".mdb") continue;
         try {
-            horizon::lod_storage::NodeStore store(path);
             std::uint64_t world{};
-            const auto identity = store.identity(world);
+            const auto identity = lod_storage::NodeStore::probeIdentity(path, world);
             if (!identity || identity->seed != want.seed || identity->generator != want.generator) continue;
             if (world == wantedWorld) continue;
-            const auto summary = store.summary(world, dimension);
+            const auto summary = lod_storage::NodeStore::probeSummary(path, world, dimension);
             if (summary.leaves == 0) continue;
             const bool labelled = identity->label == want.label || identity->location == want.location;
             hits.push_back({path, world, summary.leaves, labelled});

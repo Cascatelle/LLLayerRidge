@@ -136,6 +136,38 @@ inline void testMeshPageCache(const std::filesystem::path& root) {
         cache.invalidateDimension(key.node.worldHash, key.node.dimension, false);
         check(!cache.get(leaf) && cache.get(other), "Dimension invalidation scope");
     }
+    // Compact twice into fresh fixtures. The second copy has no free pages and
+    // inherits a map sized to exactly its committed page count.
+    const auto compactOnce = root / "mesh-compact";
+    const auto tight = root / "mesh-tight";
+    const auto compact = [&](const fs::path& source, const fs::path& target) {
+        fs::create_directories(target);
+        MDB_env* raw{};
+        const auto ok = [](int rc) { check(rc == MDB_SUCCESS, mdb_strerror(rc)); };
+        ok(mdb_env_create(&raw));
+        const std::unique_ptr<MDB_env, decltype(&mdb_env_close)> env(raw, mdb_env_close);
+        const auto src = source.u8string(), dst = target.u8string();
+        ok(mdb_env_open(raw, reinterpret_cast<const char*>(src.c_str()), MDB_RDONLY | MDB_NOTLS, 0664));
+        MDB_envinfo info{};
+        MDB_stat stat{};
+        ok(mdb_env_info(raw, &info));
+        ok(mdb_env_stat(raw, &stat));
+        ok(mdb_env_set_mapsize(raw, (info.me_last_pgno + 1) * stat.ms_psize));
+        ok(mdb_env_copy2(raw, reinterpret_cast<const char*>(dst.c_str()), MDB_CP_COMPACT));
+    };
+    compact(growing, compactOnce);
+    compact(compactOnce, tight);
+    {
+        const auto before = fs::file_size(tight / "data.mdb");
+        MeshPageCache cache(tight);
+        check(cache.get(key) && cache.get(writes.back().key), "Tight copy lost Morton records");
+        cache.invalidateDimension(key.node.worldHash, key.node.dimension, true);
+        check(!cache.get(key) && cache.get(writes.back().key), "Expanded invalidation lost its dimension scope");
+        cache.flush();
+        const auto after = fs::file_size(tight / "data.mdb");
+        check(after > before, "Tight map did not exercise MDB_MAP_FULL during invalidation");
+        std::cout << "PASS tight mesh invalidation remapped " << before << " -> " << after << " B\n";
+    }
     const auto corrupt = root / "corrupt-mesh-pages";
     fs::create_directories(corrupt);
     std::ofstream(corrupt / "data.mdb", std::ios::binary) << "not an LMDB file";
@@ -165,10 +197,10 @@ inline void testMeshPageCache(const std::filesystem::path& root) {
         // Clean initial state must NOT run spurious fsyncs.
         std::this_thread::sleep_for(std::chrono::milliseconds(120));
         check(!sync.isDirty() && sync.syncCount() == 0, "Read-only LMDB session must not trigger spurious syncs");
-        // While an exclusive remap guard is held, trySharedForSync must yield immediately.
+        // While an exclusive remap guard is held, trySharedLock must yield immediately.
         {
             auto remap = mapping.exclusiveRemapLock();
-            check(mapping.remapPending() && !mapping.trySharedForSync().owns_lock(),
+            check(mapping.remapPending() && !mapping.trySharedLock().owns_lock(),
                   "Background sync must yield while remap is active");
         }
         // Dirty below byte threshold flushes after idleDelay.

@@ -745,6 +745,8 @@ ImportStats importVoxelWorld(ImportOptions opts,std::stop_token stop) {
         for (const auto& s : batch) refs.push_back(&s);
         store->ingest(*opts.worldHash,opts.dimension,refs,{},{},true,nullptr,deferCoarse);
         batch.clear();
+        if (deferCoarse && store->deferredCoarseCount(*opts.worldHash, opts.dimension) >= 768)
+            store->flushDeferredCoarse(*opts.worldHash, opts.dimension);
     };
     opts.streamSections=[&](std::vector<SubChunkSnapshot>&& sections, std::stop_token) {
         std::move(sections.begin(),sections.end(),std::back_inserter(batch));

@@ -19,9 +19,13 @@ using namespace lod::v2;
 using namespace offline_io;
 using Buffer = std::vector<std::uint8_t>;
 using Environment = std::unique_ptr<MDB_env, decltype(&mdb_env_close)>;
-using Transaction = std::unique_ptr<MDB_txn, decltype(&mdb_txn_abort)>;
+struct DbError : std::runtime_error {
+    int code;
+    explicit DbError(int value) : std::runtime_error(mdb_strerror(value)), code(value) {}
+};
 
-constexpr std::uint32_t kMagic = 0x354d4248;
+constexpr std::uint32_t kMagic = 0x364d4248;
+constexpr char pageDb[] = "meshes_z1";
 constexpr std::size_t kHeaderBytes = 4 + 3 * 8;
 constexpr std::size_t kMeshHeaderBytes = 8 + 2 + 4 + 6 + 4 + kChannelCount * 4;
 constexpr std::size_t kMaxPageBytes = 16u << 20;
@@ -33,9 +37,26 @@ std::array<std::uint8_t, 25> nodeBytes(const NodeKey& node) {
     std::memcpy(out.data(), &node.worldHash, 8);
     std::memcpy(out.data() + 8, &node.dimension, 4);
     out[12] = node.lod;
-    std::memcpy(out.data() + 13, &node.x, 4);
-    std::memcpy(out.data() + 17, &node.y, 4);
-    std::memcpy(out.data() + 21, &node.z, 4);
+    const std::array biased{static_cast<std::uint32_t>(node.x) ^ 0x80000000u,
+                            static_cast<std::uint32_t>(node.y) ^ 0x80000000u,
+                            static_cast<std::uint32_t>(node.z) ^ 0x80000000u};
+    // Interleave eight bits at a time. X occupies the most significant bit of
+    // each XYZ group, and the 12 output bytes are stored most-significant first.
+    static constexpr auto spread = [] {
+        std::array<std::uint32_t, 256> table{};
+        for (unsigned value = 0; value < table.size(); ++value)
+            for (unsigned bit = 0; bit < 8; ++bit) table[value] |= ((value >> bit) & 1u) << (3 * bit);
+        return table;
+    }();
+    for (unsigned group = 0; group < 4; ++group) {
+        const auto shift = (3 - group) * 8;
+        const auto morton = (spread[(biased[0] >> shift) & 255] << 2) |
+                            (spread[(biased[1] >> shift) & 255] << 1) |
+                             spread[(biased[2] >> shift) & 255];
+        out[13 + 3 * group] = static_cast<std::uint8_t>(morton >> 16);
+        out[14 + 3 * group] = static_cast<std::uint8_t>(morton >> 8);
+        out[15 + 3 * group] = static_cast<std::uint8_t>(morton);
+    }
     return out;
 }
 
@@ -45,13 +66,15 @@ MDB_val valueOf(std::span<const std::uint8_t> bytes) {
 
 void check(int result) {
     if (result != MDB_SUCCESS)
-        throw std::runtime_error(mdb_strerror(result));
+        throw DbError(result);
 }
 
-Transaction begin(MDB_env* env, unsigned flags) {
-    MDB_txn* txn{};
-    check(mdb_txn_begin(env, nullptr, flags, &txn));
-    return {txn, mdb_txn_abort};
+Buffer& codecBuffer(std::size_t size, Buffer& large) {
+    thread_local Buffer scratch;
+    auto& raw = size <= (2u << 20) ? scratch : large;
+    raw.clear();
+    raw.reserve(size);
+    return raw;
 }
 
 bool validQuad(CompactQuad quad, std::size_t styles) {
@@ -125,8 +148,8 @@ Buffer encode(const MeshPageKey& key, const NodeQuadMesh& mesh, std::span<const 
     if (!validBounds(mesh, mesh.totalQuads()))
         return {};
 
-    Buffer raw;
-    raw.reserve(bytes);
+    Buffer large;
+    auto& raw = codecBuffer(bytes, large);
     appendLe(raw, mesh.revision);
     appendLe(raw, mesh.childMask);
     appendLe(raw, static_cast<std::uint8_t>((mesh.knownEmpty ? 1u : 0u) | (mesh.airWithUnknown ? 2u : 0u) |
@@ -152,13 +175,15 @@ Buffer encode(const MeshPageKey& key, const NodeQuadMesh& mesh, std::span<const 
             return {};
         putStyle(raw, style);
     }
+    static_assert(sizeof(CompactQuad) == 8 && std::is_trivially_copyable_v<CompactQuad>);
     for (const auto& channel : mesh.channels) {
-        for (const auto quad : channel) {
-            if (!validQuad(quad, styles.size()))
-                return {};
-            appendLe(raw, quad.lo);
-            appendLe(raw, quad.hi);
-        }
+        if (!std::ranges::all_of(channel, [&](CompactQuad q) { return validQuad(q, styles.size()); }))
+            return {};
+        if (channel.empty()) continue;
+        const auto offset = raw.size();
+        const auto count = channel.size() * sizeof(CompactQuad);
+        raw.resize(offset + count);
+        std::memcpy(raw.data() + offset, channel.data(), count);
     }
 
     Buffer out;
@@ -191,7 +216,9 @@ std::optional<MeshPage> decode(const MeshPageKey& key, Bytes bytes) {
     if (size < kMeshHeaderBytes || size > kMaxPageBytes ||
         ZSTD_findFrameCompressedSize(compressed.data(), compressed.size()) != compressed.size())
         return {};
-    Buffer raw(static_cast<std::size_t>(size));
+    Buffer large;
+    auto& raw = codecBuffer(static_cast<std::size_t>(size), large);
+    raw.resize(static_cast<std::size_t>(size));
     if (ZSTD_decompressDCtx(detail::decompressor(), raw.data(), raw.size(), compressed.data(), compressed.size()) != raw.size())
         return {};
 
@@ -248,13 +275,11 @@ std::optional<MeshPage> decode(const MeshPageKey& key, Bytes bytes) {
     }
     for (std::size_t channel = 0; channel < counts.size(); ++channel) {
         auto& out = mesh.channels[channel];
-        out.reserve(counts[channel]);
-        for (std::uint32_t i = 0; i < counts[channel]; ++i) {
-            const CompactQuad quad{c.le<std::uint32_t>(), c.le<std::uint32_t>()};
-            if (!validQuad(quad, styleCount))
-                return {};
-            out.push_back(quad);
-        }
+        out.resize(counts[channel]);
+        const auto packed = c.take(out.size() * sizeof(CompactQuad));
+        if (!packed.empty()) std::memcpy(out.data(), packed.data(), packed.size());
+        if (!std::ranges::all_of(out, [&](CompactQuad q) { return validQuad(q, styleCount); }))
+            return {};
     }
     // 方向面桶与簇区间不入盘：由已排序的四边形重建；顺序不对（旧格式）时宁可判定缓存失效。
     if (!lod::v2::rebuildMeshBuckets(mesh, page.styles))
@@ -267,23 +292,63 @@ struct MeshPageCache::Impl {
     Environment env{nullptr, mdb_env_close};
     MDB_dbi pages{};
     detail::LmdbMappingLock mapping;
+    std::mutex writer;
     std::optional<detail::DeferredSync> sync;
+
+    auto begin(unsigned flags) { return detail::beginMapped(env.get(), mapping, flags, check); }
+    template<class Operation>
+    void write(Operation operation) {
+        std::lock_guard serialized(writer);
+        for (;;) {
+            try {
+                auto txn = begin(0);
+                const auto bytes = operation(txn.get());
+                check(mdb_txn_commit(txn.release()));
+                if (bytes) sync->dirty(bytes);
+                return;
+            } catch (const DbError& error) {
+                if (error.code != MDB_MAP_FULL) throw;
+                detail::growMap(env.get(), mapping, check);
+            }
+        }
+    }
 
     Impl(const std::filesystem::path& directory, std::size_t initialMapBytes) {
         MDB_env* handle{};
         check(mdb_env_create(&handle));
         env.reset(handle);
-        check(mdb_env_set_mapsize(handle, initialMapBytes));
+        check(mdb_env_set_maxdbs(handle, 1));
+        check(mdb_env_set_mapsize(handle, std::filesystem::exists(directory / "data.mdb") ? 0 : initialMapBytes));
         const auto path = directory.u8string();
         check(mdb_env_open(handle, reinterpret_cast<const char*>(path.c_str()), MDB_NOTLS | MDB_NOSYNC | MDB_NOMETASYNC, 0664));
-        auto txn = begin(handle, MDB_RDONLY);
-        check(mdb_dbi_open(txn.get(), nullptr, 0, &pages));
-        check(mdb_txn_commit(txn.release()));
+        check(mdb_reader_check(handle, nullptr));
+        int status;
+        {
+            auto txn = begin(MDB_RDONLY);
+            status = mdb_dbi_open(txn.get(), pageDb, 0, &pages);
+            if (status != MDB_NOTFOUND) {
+                check(status);
+                check(mdb_txn_commit(txn.release()));
+            }
+        }
         detail::SyncPolicy policy{};
         policy.idleDelay = std::chrono::milliseconds(10000);
         policy.maxDirtyAge = std::chrono::milliseconds(90000);
         policy.maxDirtyBytes = 64u << 20;
         sync.emplace(handle, mapping, policy);
+        if (status == MDB_NOTFOUND) write([&](MDB_txn* txn) {
+            const auto present = mdb_dbi_open(txn, pageDb, 0, &pages);
+            if (present != MDB_NOTFOUND) { check(present); return std::size_t{}; }
+            // Older cache formats used the unnamed database. Reclaim its pages so
+            // regenerating Morton keys can reuse space from the legacy records.
+            MDB_dbi legacy{};
+            check(mdb_dbi_open(txn, nullptr, 0, &legacy));
+            MDB_stat stat{};
+            check(mdb_stat(txn, legacy, &stat));
+            if (stat.ms_entries) check(mdb_drop(txn, legacy, 0));
+            check(mdb_dbi_open(txn, pageDb, MDB_CREATE, &pages));
+            return 64 * (stat.ms_entries + 1);
+        });
     }
 };
 
@@ -349,8 +414,7 @@ std::optional<MeshPage> MeshPageCache::get(const MeshPageKey& key) const noexcep
             return {};
         const auto node = nodeBytes(key.node);
         auto slot = valueOf(node);
-        auto mapping = impl->mapping.sharedLock();
-        auto txn = begin(impl->env.get(), MDB_RDONLY);
+        auto txn = impl->begin(MDB_RDONLY);
         MDB_val record{};
         if (mdb_get(txn.get(), impl->pages, &slot, &record) != MDB_SUCCESS)
             return {};
@@ -363,12 +427,13 @@ std::optional<MeshPage> MeshPageCache::get(const MeshPageKey& key) const noexcep
 void MeshPageCache::invalidateDimension(std::uint64_t world, int dim, bool coarseOnly) {
     const auto impl = open(false);
     if (!impl) return;
-    auto mapping = impl->mapping.sharedLock();
-    auto txn = begin(impl->env.get(), 0);
-    detail::visitDimension(txn.get(), impl->pages, world, dim, coarseOnly ? 1 : 0,
-                           [](NodeKey) { return true; }, check);
-    check(mdb_txn_commit(txn.release()));
-    impl->sync->dirty(64u << 10);
+    impl->write([&](MDB_txn* txn) {
+        std::size_t bytes = 0;
+        // The shared prefix is independent of Morton encoding. Only deletion is used here.
+        detail::visitDimension(txn, impl->pages, world, dim, coarseOnly ? 1 : 0,
+                               [&](NodeKey) { bytes += 64; return true; }, check);
+        return bytes;
+    });
 }
 
 bool MeshPageCache::put(const MeshPageKey& key, const NodeQuadMesh& mesh,
@@ -388,35 +453,20 @@ bool MeshPageCache::putBatch(std::span<const Write> pages) const noexcept {
             encodedBytes += value.size();
             records.emplace_back(nodeBytes(p.key.node),std::move(value));
         }
+        if (records.empty()) return true;
+        std::stable_sort(records.begin(), records.end(), [](const auto& a, const auto& b) {
+            return a.first < b.first;
+        });
         const auto impl = open(true);
         if (!impl) return false;
-        for (;;) {
-            std::size_t priorSize;
-            {
-                auto mapping = impl->mapping.sharedLock();
-                MDB_envinfo info{};
-                check(mdb_env_info(impl->env.get(),&info));
-                priorSize = info.me_mapsize;
-                auto txn = begin(impl->env.get(),0);
-                int rc = MDB_SUCCESS;
-                for (const auto& [key,value] : records) {
-                    auto k = valueOf(key), v = valueOf(value);
-                    rc = mdb_put(txn.get(),impl->pages,&k,&v,0);
-                    if (rc != MDB_SUCCESS) break;
-                }
-                if (rc == MDB_SUCCESS) rc = mdb_txn_commit(txn.release());
-                if (rc == MDB_SUCCESS) { impl->sync->dirty(encodedBytes); return true; }
-                if (rc != MDB_MAP_FULL) return false;
+        impl->write([&](MDB_txn* txn) {
+            for (const auto& [key, value] : records) {
+                auto k = valueOf(key), v = valueOf(value);
+                check(mdb_put(txn, impl->pages, &k, &v, 0));
             }
-            auto mapping = impl->mapping.exclusiveRemapLock();
-            MDB_envinfo info{};
-            check(mdb_env_info(impl->env.get(),&info));
-            if (info.me_mapsize == priorSize) {
-                const auto increase = std::min<std::size_t>(priorSize,512u << 20);
-                if (priorSize > SIZE_MAX - increase) return false;
-                check(mdb_env_set_mapsize(impl->env.get(),priorSize+increase));
-            }
-        }
+            return encodedBytes + records.size() * 25;
+        });
+        return true;
     } catch (...) {
         return false;
     }

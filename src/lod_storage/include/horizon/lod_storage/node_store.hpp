@@ -5,6 +5,7 @@
 #include "horizon/lod_storage/cache_library.hpp"
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <unordered_map>
@@ -20,6 +21,7 @@ class NodeStore {
     explicit NodeStore(const std::filesystem::path& file);
     static std::shared_ptr<NodeStore> openShared(const std::filesystem::path& file);
     ~NodeStore();
+    static std::optional<CacheIdentity> probeIdentity(const std::filesystem::path& file, std::uint64_t& world);
     NodeStore(const NodeStore&) = delete;
     NodeStore& operator=(const NodeStore&) = delete;
     // A missing or unreadable record produces no node; contains() tests physical key presence.
@@ -58,17 +60,21 @@ class NodeStore {
     };
     // Counts are scoped to the dimension; fileBytes is the shared world node database.
     [[nodiscard]] DimensionSummary summary(std::uint64_t world, int dimension) const;
+    static DimensionSummary probeSummary(const std::filesystem::path& file, std::uint64_t world, int dimension);
     void rebuildCoarseLevels(std::uint64_t world, int dimension);
     void clearDimension(std::uint64_t world, int dimension);
     struct ReadStats {
         std::uint64_t pointReads{}, compressedBytes{};
         std::uint64_t batchReads{}, batchLookups{}, batchDecodes{};
+        std::uint64_t summaryScans{}, generatedLookups{};
     };
     [[nodiscard]] ReadStats readStats() const noexcept;
     [[nodiscard]] std::optional<CacheIdentity> identity(std::uint64_t& payloadWorld) const;
     std::uint64_t identify(const CacheIdentity& identity, std::uint64_t defaultWorld);
+    static bool probeBackupTo(const std::filesystem::path& file, const std::filesystem::path& newFile);
     void backupTo(const std::filesystem::path& newFile) const;
     [[nodiscard]] bool generated(std::uint64_t world, int dim, int chunkX, int chunkZ) const;
+    [[nodiscard]] std::optional<bool> tryGenerated(std::uint64_t world, int dim, int chunkX, int chunkZ) const;
     // All leaves, affected ancestors and generated-column markers commit atomically.
     // Only sections with data participate. Returned keys can invalidate resident meshes.
     using BoundaryMasks = std::map<NodeKey,std::uint16_t>; // W/E/D/U/N/S, then four horizontal corners.
@@ -86,8 +92,12 @@ class NodeStore {
                                 std::vector<lod::TileKey>* committedSurveyed = nullptr);
 
   private:
+    friend struct NodeStoreTestAccess;
+    void withRemapLockForTest(const std::function<void()>& work) const;
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    explicit NodeStore(std::shared_ptr<Impl> impl);
+    template<class Operation> static auto probe(const std::filesystem::path& file, Operation operation);
+    std::shared_ptr<Impl> impl_;
 };
 
 } // namespace horizon::lod_storage
