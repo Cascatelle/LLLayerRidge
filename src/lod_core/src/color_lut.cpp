@@ -87,8 +87,14 @@ bool TesseraVisuals::probesCtm(const std::string& material, unsigned face, std::
     return ctm && !ctm(material, face, mask, x, y, z, above).empty();
 }
 
-ColorLut::ColorLut()
-    : defaults_{
+ColorLut::ColorLut() {
+    static const auto defaults = makeDefaults();
+    data_ = defaults;
+}
+
+std::shared_ptr<const ColorLut::Data> ColorLut::makeDefaults() {
+    auto data = std::make_shared<Data>();
+    Table defaults_{
         {"minecraft:air", style(0, 0, SpanFlags::None, 0.0F)},
         {"minecraft:cave_air", style(0, 0, SpanFlags::None, 0.0F)},
         {"minecraft:void_air", style(0, 0, SpanFlags::None, 0.0F)},
@@ -116,8 +122,8 @@ ColorLut::ColorLut()
         {"minecraft:stained_glass_pane", style(0xdadada, 0xc4c4c4, SpanFlags::Translucent, 0.42F)},
         {"minecraft:ice", style(0x9cc8fa, 0x82b0e9, SpanFlags::Translucent, 0.72F)},
         {"minecraft:lava", style(0xff8b22, 0xe95115)}
-    },
-      fallback_(style(0xab9b91, 0x8a7b74)) {
+    };
+    data->fallback = style(0xab9b91, 0x8a7b74);
     const auto add = [&](std::string_view name, std::uint32_t top, std::uint32_t side,
                          SpanFlags surface = SpanFlags::Opaque, float alpha = 1.0F) {
         defaults_.try_emplace("minecraft:" + std::string(name), style(top, side, surface, alpha));
@@ -310,94 +316,81 @@ ColorLut::ColorLut()
         "beetroot","big_dripleaf","brewing_stand","carrots","fire",
         "frame","glow_frame","nether_wart","piston_arm_collision","pumpkin_stem","redstone_wire",
         "scaffolding","sea_pickle","torchflower","trip_wire","tripwire_hook","turtle_egg","wall_sign"}) add(name,0,0,SpanFlags::None,0.0F);
-    indexBlocks();
+    data->blocks.reserve(defaults_.size());
+    for (const auto& [name, value] : defaults_) data->blocks[name].defaults = value;
+    data->indexBlocks();
+    return data;
 }
 
-ColorLut::ColorLut(ColorLut const& other)
-    : nativeModels(other.nativeModels),
-      atlas_(other.atlas_),
-      waterColors_(other.waterColors_),
-      biomeColors_(other.biomeColors_),
-      snowyGrassFace_(other.snowyGrassFace_),
-      lilyPadTint_(other.lilyPadTint_),
-      wheatFaces_(other.wheatFaces_),
-      defaults_(other.defaults_),
-      overrides_(other.overrides_),
-      emissions_(other.emissions_),
-      models_(other.models_),
-      blockIndex_(other.blockIndex_),
-      tesseraVisuals_(other.tesseraVisuals_),
-      ctmTextureNames_(other.ctmTextureNames_),
-      ctmIds_(other.ctmIds_),
-      ctmIdNames_(other.ctmIdNames_),
-      ctmCacheGeneration_(other.ctmCacheGeneration_),
-      ctmFaces_(other.ctmFaces_),
-      fallback_(other.fallback_) {}
+std::uint32_t ColorLut::MaterialLookup::blockKey(std::string_view material, std::uint8_t shape) const noexcept {
+    return index == 0 ? 0u : index << kBlockVariantBits | blockVariant(blockFamily(material), shape);
+}
 
-ColorLut& ColorLut::operator=(ColorLut const& other) {
-    if (this == &other) return *this;
-    styleGeneration_ = nextStyleGeneration();
-    nativeModels    = other.nativeModels;
-    atlas_          = other.atlas_;
-    waterColors_    = other.waterColors_;
-    biomeColors_    = other.biomeColors_;
-    snowyGrassFace_ = other.snowyGrassFace_;
-    lilyPadTint_    = other.lilyPadTint_;
-    wheatFaces_     = other.wheatFaces_;
-    defaults_       = other.defaults_;
-    overrides_      = other.overrides_;
-    emissions_      = other.emissions_;
-    models_         = other.models_;
-    blockIndex_     = other.blockIndex_;
-    tesseraVisuals_ = other.tesseraVisuals_;
-    ctmTextureNames_ = other.ctmTextureNames_;
-    ctmIds_         = other.ctmIds_;
-    ctmIdNames_     = other.ctmIdNames_;
-    ctmCacheGeneration_ = other.ctmCacheGeneration_;
-    ctmFaces_       = other.ctmFaces_;
-    fallback_       = other.fallback_;
-    return *this;
+std::uint8_t ColorLut::MaterialLookup::emission(std::string_view material, std::uint8_t shape) const noexcept {
+    if (shape == kExtinguishedCampfireShape) return 0;
+    return emissionOverride ? *emissionOverride : detail::vanillaEmission(material);
 }
 
 std::uint32_t ColorLut::blockKey(std::string_view material, std::uint8_t shape) const noexcept {
-    const auto it = blockIndex_.find(material);
-    return it == blockIndex_.end() ? 0u : it->second << kBlockVariantBits | blockVariant(blockFamily(material), shape);
+    MaterialLookup value{};
+    if (const auto* entry = data_->find(material)) value.index = entry->index;
+    return value.blockKey(material, shape);
 }
 
 std::vector<std::pair<std::string, std::uint32_t>> ColorLut::blockKeys() const {
     std::vector<std::pair<std::string, std::uint32_t>> keys;
-    for (const auto& [name, index] : blockIndex_) {
+    std::vector<const decltype(Data::blocks)::value_type*> indexed;
+    for (const auto& block : data_->blocks)
+        if (block.second.index) indexed.push_back(&block);
+    std::ranges::sort(indexed, {}, [](const auto* block) { return block->second.index; });
+    for (const auto* block : indexed) {
+        const auto& [name, entry] = *block;
         const auto states = blockStates(blockFamily(name));
-        for (std::uint32_t variant = 0; variant < states.size(); ++variant) {
+        for (std::uint32_t variant = 0; variant < states.size(); ++variant)
             keys.emplace_back(states[variant].empty() ? name : name + "[" + std::string(states[variant]) + "]",
-                              index << kBlockVariantBits | variant);
-        }
+                              entry.index << kBlockVariantBits | variant);
     }
     return keys;
 }
 
-void ColorLut::indexBlocks() {
-    blockIndex_.clear();
-    for (const auto* table : {&defaults_, &overrides_})
-        for (const auto& entry : *table) blockIndex_.try_emplace(entry.first, 0u);
-    std::uint32_t index = 0;
-    for (auto it = blockIndex_.begin(); it != blockIndex_.end();) {
-        if (++index < kBlockKeyNames) (it++)->second = index;
-        else it = blockIndex_.erase(it);
+void ColorLut::Data::indexBlocks() {
+    longestBlockName = 0;
+    std::vector<decltype(blocks)::value_type*> indexed;
+    indexed.reserve(blocks.size());
+    for (auto& block : blocks) {
+        longestBlockName = std::max(longestBlockName, block.first.size());
+        block.second.index = 0;
+        if (block.second.defaults || block.second.overrideStyle) indexed.push_back(&block);
     }
+    std::ranges::sort(indexed, {}, [](const auto* block) -> const std::string& { return block->first; });
+    for (std::uint32_t index = 1; index < kBlockKeyNames && index <= indexed.size(); ++index)
+        indexed[index - 1]->second.index = index;
 }
 
 std::uint8_t ColorLut::emission(std::string_view material, std::uint8_t shape) const noexcept {
-    if (shape == kExtinguishedCampfireShape) return 0;
-    if (const auto it = emissions_.find(material); it != emissions_.end()) return it->second;
-    return detail::vanillaEmission(material);
+    MaterialLookup value{};
+    if (const auto* entry = data_->find(material)) value.emissionOverride = entry->emission;
+    return value.emission(material, shape);
+}
+
+const BlockModel* ColorLut::model(std::string_view name) const noexcept {
+    const auto* entry = data_->find(name);
+    return entry ? entry->model.get() : nullptr;
+}
+
+ColorLut::MaterialLookup ColorLut::describe(std::string_view material) const {
+    const auto* entry = data_->find(material);
+    auto value = lookup(*data_, entry, material);
+    return {value, entry ? entry->model.get() : nullptr, entry ? entry->emission : std::nullopt, entry ? entry->index : 0};
 }
 
 MaterialStyle ColorLut::lookup(std::string_view material) const {
+    return lookup(*data_, data_->find(material), material);
+}
+
+MaterialStyle ColorLut::lookup(const Data& data, const BlockEntry* entry, std::string_view material) {
     if (isInvisibleTechnicalBlock(material)) return style(0, 0, SpanFlags::None, 0.0F);
-    if (const auto it = overrides_.find(material); it != overrides_.end()) {
-        return it->second;
-    }
+    if (entry && entry->overrideStyle) return *entry->overrideStyle;
     if (isAnvil(material)) return style(0x525253,0x484849);
     if (material == "minecraft:redstone_torch") return style(0xff4433,0x966327);
     if (material == "minecraft:unlit_redstone_torch") return style(0x762820,0x715133);
@@ -409,23 +402,26 @@ MaterialStyle ColorLut::lookup(std::string_view material) const {
     if (isSingleFlower(material) || isTallFlower(material)) return style(0x839858, 0x839858);
     if (material == "minecraft:iron_bars") return style(0x898b8b, 0x898b8b);
     if (material == "minecraft:moss_carpet") return style(0x627a32, 0x627a32);
-    if (const auto it = defaults_.find(material); it != defaults_.end()) {
-        return it->second;
-    }
+    if (entry && entry->defaults) return *entry->defaults;
     const auto colon = material.find(':');
     auto name = material.substr(colon == material.npos ? 0 : colon + 1);
-    if (name.empty()) return fallback_;
+    if (name.empty()) return data.fallback;
     for (auto suffix : {"_carpet","_banner","_sign","_button","_pressure_plate","_pane","_chain",
                         "_lantern","_candle","_skull","_head","_anvil","_torch","_rail","_sapling","_coral",
                         "_coral_fan","_wall_fan","_lightning_rod","_repeater","_comparator","_campfire","_fire"}) {
         if (name.ends_with(suffix)) return style(0,0,SpanFlags::None,0);
     }
     for (;;) {
-        std::string key = "minecraft:" + std::string(name);
-        for (auto ending : {"","s","_planks"}) {
-            const auto candidate = key + ending;
-            if (auto it = overrides_.find(candidate); it != overrides_.end()) return it->second;
-            if (auto it = defaults_.find(candidate); it != defaults_.end()) return it->second;
+        constexpr std::string_view prefix = "minecraft:";
+        for (std::string_view ending : {"", "s", "_planks"}) {
+            const auto length = prefix.size() + name.size() + ending.size();
+            if (length > data.longestBlockName) continue;
+            // Resource identifiers are almost always short. A long registered alias
+            // still resolves without creating a temporary owning lookup key.
+            if (const auto* alias = data.findAlias(prefix, name, ending)) {
+                if (alias->overrideStyle) return *alias->overrideStyle;
+                if (alias->defaults) return *alias->defaults;
+            }
         }
         const auto before = name;
         for (std::string_view suffix : {"_double_slab","_slab","_stairs","_wall","_fence_gate","_fence","_trapdoor","_door","_shelf"}) {
@@ -441,20 +437,20 @@ MaterialStyle ColorLut::lookup(std::string_view material) const {
         else if (name == "wooden" || name == "fence" || name == "fence_gate" || name == "trapdoor") name = "oak_planks";
         else break;
     }
-    return fallback_;
+    return data.fallback;
 }
 
 std::uint16_t ColorLut::ctmId(std::string_view material) const noexcept {
-    const auto it = ctmIds_.find(material);
-    return it == ctmIds_.end() ? 0u : it->second;
+    const auto* entry = data_->find(material);
+    return entry ? entry->ctmId : 0;
 }
 
 std::uint32_t ColorLut::ctmFaceId(std::uint16_t ctmId, unsigned face, std::uint8_t neighbours,
                                   int x, int y, int z, bool aboveSame, std::uint32_t original) const {
-    if (!ctmEnabled() || !original || face >= 6 || ctmId == 0 || ctmId > ctmIdNames_.size()) return 0;
+    if (!ctmEnabled() || !original || face >= 6 || ctmId == 0 || ctmId > data_->ctmIdNames.size()) return 0;
 
-    // Tessera API 6 does not certify position-independence. Cache exact inputs
-    // in a bounded, lock-free per-worker table, including negative lookups.
+    // Cache full coordinates unless the provider explicitly certifies all rules
+    // for this material. Negative results are cached in the same bounded table.
     struct Entry {
         std::uint64_t generation{};
         std::uint32_t context{}, atlasFace{};
@@ -463,21 +459,21 @@ std::uint32_t ColorLut::ctmFaceId(std::uint16_t ctmId, unsigned face, std::uint8
     static thread_local std::array<Entry, 4096> cache;
     const std::uint32_t context = (std::uint32_t{ctmId} << 12u) | (face << 9u) |
                                   (aboveSame ? 256u : 0u) | neighbours;
-    const std::array position{x, y, z};
+    const auto position = data_->ctmPositionIndependent[ctmId - 1] ? std::array{0, 0, 0} : std::array{x, y, z};
     std::uint32_t hash = context;
     for (const auto axis : position) hash = (hash ^ static_cast<std::uint32_t>(axis)) * 0x9e3779b1u;
     hash ^= hash >> 16u;
     auto& entry = cache[hash % cache.size()];
-    if (entry.generation != ctmCacheGeneration_ || entry.context != context || entry.position != position) {
+    if (entry.generation != data_->ctmCacheGeneration || entry.context != context || entry.position != position) {
         const auto findFace = [&](std::string_view name) {
-            const auto found = ctmFaces_.find(name);
-            return found == ctmFaces_.end() ? 0u : found->second;
+            const auto found = data_->ctmFaces.find(name);
+            return found == data_->ctmFaces.end() ? 0u : found->second;
         };
-        const auto& material = ctmIdNames_[ctmId - 1];
+        const auto& material = data_->ctmIdNames[ctmId - 1];
         std::uint32_t atlasFace{};
-        if (tesseraVisuals_->ctmRaw) {
+        if (data_->tesseraVisuals->ctmRaw) {
             const auto query = [&](char* out, int capacity) {
-                return tesseraVisuals_->ctmRaw(material.c_str(), face, neighbours, x, y, z, aboveSame, out, capacity);
+                return data_->tesseraVisuals->ctmRaw(material.c_str(), face, neighbours, x, y, z, aboveSame, out, capacity);
             };
             std::array<char, 256> buffer;
             const auto length = query(buffer.data(), int(buffer.size()));
@@ -492,9 +488,9 @@ std::uint32_t ColorLut::ctmFaceId(std::uint16_t ctmId, unsigned face, std::uint8
                     atlasFace = findFace({longName.data(), static_cast<std::size_t>(written)});
             }
         } else {
-            atlasFace = findFace(tesseraVisuals_->ctm(material, face, neighbours, x, y, z, aboveSame));
+            atlasFace = findFace(data_->tesseraVisuals->ctm(material, face, neighbours, x, y, z, aboveSame));
         }
-        entry = {ctmCacheGeneration_, context, atlasFace, position};
+        entry = {data_->ctmCacheGeneration, context, atlasFace, position};
     }
     return entry.atlasFace == 0 ? 0 : (original & ~0xFFFFU) | entry.atlasFace;
 }
@@ -505,10 +501,13 @@ std::uint32_t ColorLut::ctmFace(std::string_view material, unsigned face, std::u
 }
 
 MaterialStyle ColorLut::tinted(std::string_view material, std::string_view biome) const {
-    auto result = lookup(material);
+    return tinted(lookup(material), material, biome);
+}
+
+MaterialStyle ColorLut::tinted(MaterialStyle result, std::string_view material, std::string_view biome) const {
     if (result.bakedFaces >= 0) return result;
     if (material == "minecraft:waterlily") {
-        result.textureTint = linearRgb(lilyPadTint_);
+        result.textureTint = linearRgb(data_->lilyPadTint);
         return result;
     }
     const bool grass = material == "minecraft:grass" || material == "minecraft:grass_block";
@@ -517,7 +516,7 @@ MaterialStyle ColorLut::tinted(std::string_view material, std::string_view biome
     if (!grass && !leaves && !isGrassPlant(material) && !isReeds(material) && material != "minecraft:leaf_litter" && result.surface != SpanFlags::Water) return result;
     if (biome.starts_with("minecraft:")) biome.remove_prefix(10);
     const auto index = detail::biomeClimateIndex(biome);
-    const auto& palette = biomeColors_.empty() ? detail::biomeClimates[index].fallback : biomeColors_[index];
+    const auto& palette = data_->biomeColors.empty() ? detail::biomeClimates[index].fallback : data_->biomeColors[index];
     unsigned vegetation = palette[leaves ? 1 : material == "minecraft:leaf_litter" ? 2 : 0];
     unsigned water = 0x448bca;
     const auto has = [&](std::string_view part) { return biome.find(part) != biome.npos; };
@@ -526,9 +525,9 @@ MaterialStyle ColorLut::tinted(std::string_view material, std::string_view biome
     else if (has("warm_ocean")) water = has("lukewarm") ? 0x45a4bd : 0x43c5bc;
     else if (has("cold_ocean")) water = 0x405ead;
     if (result.surface == SpanFlags::Water) {
-        auto it = waterColors_.find(biome);
-        if (it == waterColors_.end()) it = waterColors_.find("default");
-        if (it != waterColors_.end()) water = it->second;
+        auto it = data_->waterColors.find(biome);
+        if (it == data_->waterColors.end()) it = data_->waterColors.find("default");
+        if (it != data_->waterColors.end()) water = it->second;
         result.textureTint = result.topLinear = linearRgb(water);
         result.sideLinear = result.topLinear;
     } else {
@@ -571,12 +570,21 @@ std::uint64_t ColorLut::meshFingerprint() const {
         for (const auto face : value.faces) add(face);
         for (const auto c : value.textureTint) real(c);
     };
-    const auto table = [&](const Table& entries) {
-        size(entries);
-        for (const auto& [name, value] : entries) {
-            text(name);
-            material(value);
+    const auto visitSorted = [&](const auto& entries, const auto& select, const auto& emit) {
+        using Entry = typename std::remove_cvref_t<decltype(entries)>::value_type;
+        std::vector<const Entry*> ordered;
+        for (const auto& entry : entries)
+            if (select(entry.second)) ordered.push_back(&entry);
+        std::ranges::sort(ordered, {}, [](const auto* entry) -> const std::string& { return entry->first; });
+        size(ordered);
+        for (const auto* entry : ordered) {
+            text(entry->first);
+            emit(entry->second);
         }
+    };
+    const auto field = [&](auto member, const auto& emit) {
+        visitSorted(data_->blocks, [&](const BlockEntry& value) { return bool(value.*member); },
+                    [&](const BlockEntry& value) { emit(value.*member); });
     };
     const auto model = [&](const BlockModel& faces) {
         size(faces);
@@ -592,38 +600,28 @@ std::uint64_t ColorLut::meshFingerprint() const {
     };
 
     // Mesh generation revision. Rebuild derived pages while retaining recorded voxels.
-    add(std::uint32_t{26});
+    add(std::uint32_t{27});
     add(v2::photonMaterialFingerprint());
-    add(lilyPadTint_);
-    size(emissions_);
-    for (const auto& [id, level] : emissions_) { text(id); add(level); }
-    table(defaults_);
-    table(overrides_);
-    material(fallback_);
-    add(snowyGrassFace_);
-    size(biomeColors_);
-    for (const auto& palette : biomeColors_) for (auto rgb : palette) add(rgb);
-    size(waterColors_);
-    for (const auto& [biome, rgb] : waterColors_) {
-        text(biome);
-        add(rgb);
-    }
-    for (const auto face : wheatFaces_) add(face);
-    add(tesseraVisuals_ ? tesseraVisuals_->revision : std::uint64_t{});
-    size(ctmIds_);
-    for (const auto& [id, index] : ctmIds_) { text(id); add(index); }
-    size(ctmFaces_);
-    // Keep the existing lexical fingerprint order after switching to hash lookups.
-    for (const auto& name : ctmTextureNames_) {
-        if (const auto found = ctmFaces_.find(name); found != ctmFaces_.end()) { text(name); add(found->second); }
-    }
+    add(data_->lilyPadTint);
+    field(&BlockEntry::emission, [&](auto value) { add(*value); });
+    field(&BlockEntry::defaults, [&](const auto& value) { material(*value); });
+    field(&BlockEntry::overrideStyle, [&](const auto& value) { material(*value); });
+    material(data_->fallback);
+    add(data_->snowyGrassFace);
+    size(data_->biomeColors);
+    for (const auto& palette : data_->biomeColors) for (auto rgb : palette) add(rgb);
+    visitSorted(data_->waterColors, [](auto) { return true; }, add);
+    for (const auto face : data_->wheatFaces) add(face);
+    add(data_->tesseraVisuals ? data_->tesseraVisuals->revision : std::uint64_t{});
+    field(&BlockEntry::ctmId, add);
+    visitSorted(data_->ctmFaces, [](auto) { return true; }, add);
 
     add(static_cast<std::uint32_t>(FaceTextureAtlas::width));
     add(static_cast<std::uint32_t>(FaceTextureAtlas::texelsPerFace));
-    add(static_cast<std::uint8_t>(atlas_ != nullptr));
-    if (atlas_) {
-        size(atlas_->faces);
-        for (const auto& face : atlas_->faces)
+    add(static_cast<std::uint8_t>(data_->atlas != nullptr));
+    if (data_->atlas) {
+        size(data_->atlas->faces);
+        for (const auto& face : data_->atlas->faces)
             for (const auto pixel : face) add(pixel);
         const auto index = [&](const auto& entries) {
             size(entries);
@@ -632,16 +630,11 @@ std::uint64_t ColorLut::meshFingerprint() const {
                 add(value);
             }
         };
-        index(atlas_->animations);
-        index(atlas_->distantLeaves);
+        index(data_->atlas->animations);
+        index(data_->atlas->distantLeaves);
     }
 
-    size(models_);
-    for (const auto& [name, faces] : models_) {
-        text(name);
-        add(static_cast<std::uint8_t>(faces != nullptr));
-        if (faces) model(*faces);
-    }
+    field(&BlockEntry::model, [&](const auto& faces) { model(*faces); });
     add(static_cast<std::uint8_t>(nativeModels != nullptr));
     if (nativeModels) {
         for (const auto occupancy : nativeModels->stairOccupancy) add(occupancy);
@@ -649,8 +642,7 @@ std::uint64_t ColorLut::meshFingerprint() const {
     return hash == 0 ? 1 : hash;
 }
 
-void ColorLut::replaceOverrides(Table overrides) {
-    styleGeneration_ = nextStyleGeneration();
+void ColorLut::Data::setOverrides(const Table& overrides) {
     for (const auto& [name, value] : overrides) {
         const auto validChannel = [](float channel) { return channel >= 0.0F && channel <= 1.0F; };
         const bool validSurface = value.surface == SpanFlags::None || value.surface == SpanFlags::Opaque
@@ -661,9 +653,21 @@ void ColorLut::replaceOverrides(Table overrides) {
             throw std::invalid_argument("Invalid material color override");
         }
     }
-    overrides_ = std::move(overrides);
-    atlas_.reset();
+    for (auto& [name, entry] : blocks) entry.overrideStyle.reset();
+    std::erase_if(blocks, [](const auto& pair) {
+        const auto& entry = pair.second;
+        return !entry.defaults && !entry.model && !entry.emission && !entry.ctmId;
+    });
+    for (const auto& [name, value] : overrides) blocks[name].overrideStyle = value;
     indexBlocks();
+}
+
+void ColorLut::replaceOverrides(Table overrides) {
+    auto data = std::make_shared<Data>(*data_);
+    data->styleGeneration = nextStyleGeneration();
+    data->setOverrides(overrides);
+    data->atlas.reset();
+    data_ = std::move(data);
 }
 
 } // namespace horizon::lod

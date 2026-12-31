@@ -10,6 +10,7 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <fstream>
@@ -603,6 +604,7 @@ void testPackBlockModels() {
     std::ofstream(unicodePack/"textures"/"terrain_texture.json") << R"({"texture_data":{"test":{"textures":[]}}})";
     fs::create_directories(rp/"textures"/"blocks");
     fs::create_directories(rp/"models"/"blocks");
+    fs::create_directories(rp/"models"/"entity");
     fs::create_directories(bp/"blocks");
     struct Cleanup {
         fs::path dir;
@@ -624,6 +626,12 @@ void testPackBlockModels() {
           "minecraft:transformation":{"translation":[0.25,0,0],"scale":[2,1,1]},
           "minecraft:material_instances":{"*":{"texture":"test","render_method":"alpha_test"},
            "alias":"*","glass":{"texture":"test","render_method":"blend"}}}}})";
+    std::ofstream(rp/"models"/"entity"/"unrelated.geo.json") << R"({
+        "minecraft:geometry":[{"description":{"identifier":"geometry.entity_only","texture_width":16,"texture_height":16},
+          "bones":[{"name":"root","cubes":[{"origin":[-8,0,-8],"size":[16,16,16],"uv":[0,0]}]}]}]})";
+    std::ofstream(bp/"blocks"/"entity_only.json") << R"({"minecraft:block":{"description":{"identifier":"qa:entity_only"},
+        "components":{"minecraft:geometry":"geometry.entity_only",
+          "minecraft:material_instances":{"*":{"texture":"test"}}}}})";
     std::ofstream(bp/"blocks"/"invalid.json") << R"({"minecraft:block":{"description":{"identifier":"qa:invalid"},
         "components":{"minecraft:geometry":"geometry.signal","minecraft:material_instances":{"*":"cycle","cycle":"*"}}}})";
     std::ofstream(bp/"blocks"/"raised.json") << R"({"minecraft:block":{"description":{"identifier":"qa:raised"},
@@ -632,7 +640,8 @@ void testPackBlockModels() {
     ColorLut colors;
     const std::array packs{bp};
     const std::array layers{unicodePack};
-    check(colors.loadResourcePack(rp,layers,packs)==2 && !colors.model("qa:invalid"),"Bad material cycles must not mask valid definitions");
+    check(colors.loadResourcePack(rp,layers,packs)==2 && !colors.model("qa:invalid") && !colors.model("qa:entity_only"),
+          "Model baking keeps usable block geometry and skips the entity subtree and material cycles");
     const auto* raised=colors.model("qa:raised");
     check(raised && raised->size()==6 && std::ranges::all_of(*raised,[](const auto& face) {
         return std::ranges::all_of(face.corners,[](auto corner){return corner[1]==4 || corner[1]==12;});
@@ -2304,6 +2313,306 @@ static void testStyleCacheGeneration() {
     std::cout << "PASS mesh style cache generation and stable old indices\n";
 }
 
+static void hashResolvedQuads(const v2::NodeQuadMesh& mesh, const v2::QuadStyleTable& styles, std::uint64_t& hash) {
+    const auto add = [&](std::uint32_t word) { hash = (hash ^ word) * 1099511628211ULL; };
+    for (const auto& channel : mesh.channels) {
+        add(static_cast<std::uint32_t>(channel.size()));
+        for (const auto quad : channel) {
+            const auto& style = styles.entries()[v2::unpackQuad(quad).styleId];
+            // Keep every packed geometry, light and AO bit. Resolve mesh-local style IDs before comparing.
+            add(quad.lo);
+            add(quad.hi & ~0xffff0U);
+            for (const auto face : style.faceTextures) add(face);
+            add(style.boxMinMax);
+            add(style.channelAndFlags);
+            add(style.textureTintRgb);
+            add(style.blockKey);
+            for (const auto c : style.topColor) add(std::bit_cast<std::uint32_t>(c));
+            for (const auto c : style.sideColor) add(std::bit_cast<std::uint32_t>(c));
+        }
+    }
+}
+
+static std::uint64_t greedyFixtureFingerprint() {
+    using namespace horizon::lod::v2;
+    const ColorLut colors;
+    const std::vector<std::string> materials{"minecraft:air", "minecraft:stone", "minecraft:oak_slab",
+        "minecraft:snow_layer", "minecraft:water", "minecraft:glass", "minecraft:oak_leaves", "minecraft:lava",
+        "minecraft:glowstone", "minecraft:grass_block", "minecraft:short_grass", "minecraft:oak_stairs"};
+    const std::vector<std::string> biomes{"minecraft:plains", "minecraft:swampland"};
+    OwnedVoxelNode center;
+    center.materialPalette = materials;
+    center.biomePalette = biomes;
+    center.voxels.resize(kNodeVoxelCount);
+    const auto put = [&](unsigned x, unsigned y, unsigned z, unsigned material, unsigned shape = 0) {
+        auto& cell = center.voxels[voxelIndex(x, y, z)];
+        cell.materialId = static_cast<std::uint16_t>(material);
+        cell.shape = static_cast<std::uint8_t>(shape);
+        cell.skyLight = static_cast<std::uint8_t>(8 + (y & 7));
+        // Grass uses the dense LUT fast path and the mixed boundary slow path.
+        if (material == 9) cell.biomeId = x >= 20;
+    };
+
+    for (unsigned i = 0; i < 6; ++i) {
+        std::array<unsigned, 3> pos{14, 14, 14};
+        pos[i / 2] = i & 1 ? 31 : 0;
+        const auto tangential = (i / 2 + 1) % 3;
+        for (unsigned step = 0; step < 5; ++step) {
+            put(pos[0], pos[1], pos[2], 1);
+            ++pos[tangential];
+        }
+    }
+    for (unsigned x = 3; x < 9; ++x) for (unsigned z = 3; z < 7; ++z) {
+        put(x, 7, z, 2);
+        put(x, 9, z, 3);
+        put(x, 11, z, 4, 0xf0 | (z & 3));
+        put(x, 13, z, 5);
+        put(x, 16, z, 6);
+    }
+    const auto stairs = verticalShape("minecraft:oak_stairs", false, 0, 1);
+    put(6, 19, 5, 10);
+    put(9, 15, 7, 11, stairs);
+    put(9, 15, 8, 11, stairs);
+    put(11, 7, 11, 1);
+    put(10, 8, 11, 1);
+    put(10, 8, 10, 1);
+    put(12, 8, 10, 1);
+    put(1, 4, 1, 8);
+    for (unsigned y = 9; y < 15; ++y)
+        for (unsigned x = 15; x < 21; ++x)
+            for (unsigned z = 20; z < 26; ++z) put(x, y, z, 7);
+    for (unsigned x = 14; x < 28; ++x)
+        for (unsigned z = 24; z < 30; ++z) put(x, 20, z, 9);
+
+    center.neighborState.fill(BoundaryState::Occupied);
+    const auto pack = [&](const OwnedVoxelNode& input) {
+        std::array<SubChunkSnapshot, 8> sections;
+        std::array<const SubChunkSnapshot*, 8> inputs{};
+        for (unsigned i = 0; i < sections.size(); ++i) {
+            auto& s = sections[i];
+            inputs[i] = &s;
+            s.chunkX = i & 1;
+            s.sectionY = (i >> 1) & 1;
+            s.chunkZ = i >> 2;
+            s.materialPalette = materials;
+            s.materialShapes.resize(materials.size());
+            s.materialShapes[11] = stairs;
+            s.biomePalette = biomes;
+            for (unsigned y = 0; y < 16; ++y) for (unsigned z = 0; z < 16; ++z) for (unsigned x = 0; x < 16; ++x) {
+                const auto& cell = input.voxels[voxelIndex(s.chunkX * 16 + x, s.sectionY * 16 + y, s.chunkZ * 16 + z)];
+                const auto index = SubChunkSnapshot::blockIndex(x, y, z);
+                s.mainLayer[index] = cell.materialId;
+                s.skyLight[index] = cell.skyLight;
+                s.blockLight[index] = cell.blockLight;
+                s.biomeIds[z * 16 + x] = std::max(s.biomeIds[z * 16 + x], cell.biomeId);
+            }
+        }
+        return ingestSections({}, inputs, 1);
+    };
+    auto packedCenter = pack(center);
+    std::array<OwnedVoxelNode, 6> adjacent;
+    std::array<VoxelNode, 6> packedAdjacent;
+    std::array<VoxelNodeView, 6> views;
+    std::array<const VoxelNodeView*, 6> viewHalos{};
+    NodeNeighbors packedHalos;
+    for (unsigned face = 0; face < 6; ++face) {
+        auto& neighbor = adjacent[face];
+        neighbor.materialPalette = materials;
+        neighbor.biomePalette = biomes;
+        neighbor.voxels.resize(kNodeVoxelCount);
+        std::array<unsigned, 3> pos{14, 14, 14};
+        pos[face / 2] = face & 1 ? 0 : 31;
+        neighbor.voxels[voxelIndex(pos[0], pos[1], pos[2])].materialId = 1;
+        pos[(face / 2 + 1) % 3] += 2;
+        neighbor.voxels[voxelIndex(pos[0], pos[1], pos[2])].materialId = 8;
+        packedAdjacent[face] = pack(neighbor);
+        packedHalos.faces[face] = &packedAdjacent[face];
+        views[face] = neighbor.view();
+        viewHalos[face] = &views[face];
+    }
+
+    std::uint64_t hash = 14695981039346656037ULL;
+    for (unsigned lod = 0; lod < 4; ++lod) {
+        center.key.lod = packedCenter.key.lod = static_cast<std::uint8_t>(lod);
+        for (unsigned face = 0; face < 6; ++face)
+            views[face].key.lod = packedAdjacent[face].key.lod = static_cast<std::uint8_t>(lod);
+        for (const bool packed : {false, true}) {
+            QuadStyleTable styles;
+            const auto mesh = packed ? buildNodeQuadMesh(packedCenter, packedHalos, colors, styles)
+                                     : buildNodeQuadMesh(center.view(viewHalos), colors, styles);
+            hashResolvedQuads(mesh, styles, hash);
+            unsigned directions = 0;
+            bool asymmetricAo = false;
+            for (std::size_t pass = 0; pass < mesh.channels.size(); ++pass) {
+                const auto& channel = mesh.channels[pass];
+                if (lod < 2 || pass != unsigned(MaterialChannel::Cutout))
+                    check(!channel.empty(), "Greedy reference covers the expected material pass");
+                for (const auto quad : channel) {
+                    const auto unpacked = unpackQuad(quad);
+                    directions |= 1U << static_cast<unsigned>(unpacked.face);
+                    const auto& ao = unpacked.cornerAo;
+                    asymmetricAo |= pass == 0 && ao[0] + ao[3] != ao[1] + ao[2];
+                }
+            }
+            check(directions == 63, "Greedy reference fixture exposes all six face directions");
+            // Coarse LODs quantize AO. The near-field fixture still needs an asymmetric corner.
+            if (lod == 0) check(asymmetricAo, "Greedy reference fixture must exercise AO-selected diagonals");
+        }
+    }
+    return hash;
+}
+
+static void testUntintedStyleDeduplication() {
+    using namespace horizon::lod::v2;
+    const ColorLut colors;
+    QuadStyleTable styles;
+    const auto first = styles.intern("minecraft:stone", "minecraft:plains", 0, colors);
+    const auto version = styles.version();
+    for (const auto biome : {"minecraft:swampland", "minecraft:desert", "minecraft:taiga"})
+        check(styles.intern("minecraft:stone", biome, 0, colors) == first &&
+              styles.entries().size() == 2 && styles.version() == version,
+              "Identical raw styles across biomes share an ID and keep the table version");
+
+    OwnedVoxelNode node;
+    node.materialPalette.push_back("minecraft:stone");
+    node.biomePalette = {"minecraft:plains", "minecraft:swampland", "minecraft:desert"};
+    node.voxels.resize(kNodeVoxelCount);
+    for (unsigned x = 10; x < 16; ++x)
+        for (unsigned z = 12; z < 15; ++z) {
+            auto& cell = node.voxels[voxelIndex(x, 11, z)];
+            cell.materialId = 1;
+            cell.biomeId = (x - 10) / 2;
+            cell.skyLight = 15;
+        }
+    const auto mesh = buildNodeQuadMesh(node.view(), colors, styles);
+    unsigned top = 0;
+    for (auto quad : mesh.channels[unsigned(MaterialChannel::Opaque)]) {
+        const auto q = unpackQuad(quad);
+        if (q.face != FaceDir::PosY) continue;
+        check(q.x == 10 && q.y == 11 && q.z == 12 && q.width == 3 && q.height == 6 && q.styleId == first,
+              "Untinted stone merges across both biome boundaries");
+        ++top;
+    }
+    check(top == 1, "One greedy quad covers the entire stone top");
+    std::cout << "PASS untinted style ID/version reuse and greedy merging across three biomes\n";
+}
+
+static void testPackedVoxelWorkspace() {
+    using namespace horizon::lod::v2;
+    auto section = airSection(0, 0);
+    for (unsigned id = 0; id < 135; ++id)
+        section.materialPalette.push_back("test:voxel_" + std::to_string(id));
+    for (unsigned i = 0; i < section.mainLayer.size(); ++i) {
+        section.mainLayer[i] = static_cast<std::uint16_t>(1 + i % (section.materialPalette.size() - 1));
+        section.blockLight[i] = static_cast<std::uint8_t>((i / 64) & 15);
+    }
+    const std::array<const SubChunkSnapshot*, 1> sections{&section};
+    const NodeKey key = leafKey(17, -1, section);
+    const auto leaf = ingestSections(key, sections, 1);
+    check(leaf.bits > 8 && 64 % leaf.bits != 0, "Fixture crosses packed word boundaries");
+    for (unsigned y = 0; y < 16; ++y)
+        for (unsigned z = 0; z < 16; ++z)
+            for (unsigned x = 0; x < 16; ++x) {
+                const auto i = SubChunkSnapshot::blockIndex(x, y, z);
+                const auto v = leaf.at(x, y, z);
+                check(leaf.materialPalette[v.materialId] == section.materialPalette[section.mainLayer[i]] &&
+                      v.blockLight == section.blockLight[i], "Flat packing preserves voxel IDs and light");
+            }
+    const NodeKey parent = parentKey(key);
+    const std::array<const VoxelNode*, 8> children{&leaf};
+    const auto coarse = downsample(parent, children, 2);
+    auto malformed = leaf;
+    malformed.words.pop_back();
+    bool rejected = false;
+    try {
+        (void)downsample(parent, {&malformed}, 3);
+    } catch (const std::out_of_range&) {
+        rejected = true;
+    }
+    check(rejected, "Packed child is length-checked before reduction");
+    const auto retried = downsample(parent, children, 4);
+    const auto reused = downsample(parent, {}, 5, &coarse);
+    for (const auto* result : {&retried, &reused})
+        check(result->childMask == coarse.childMask && result->materialPalette == coarse.materialPalette &&
+              result->biomePalette == coarse.biomePalette && result->palette == coarse.palette &&
+              result->bits == coarse.bits && result->words == coarse.words,
+              "Workspace reuse and an interrupted unpack preserve byte-stable coarse palettes and words");
+    std::cout << "PASS packed voxel word crossings, invalid input and deterministic coarse rebuild\n";
+}
+
+static void testResourcePackWinners() {
+    namespace fs = std::filesystem;
+    const auto root = fs::temp_directory_path() / ("horizon-pack-winner-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ec; fs::remove_all(path, ec); }
+    } cleanup{root};
+    const auto base = root / "base", overlay = root / "overlay", behavior = root / "behavior";
+    fs::create_directories(behavior / "blocks");
+    std::ofstream(behavior / "blocks" / "half.json") << R"({"minecraft:block":{"description":{"identifier":"qa:half"},
+        "components":{"minecraft:geometry":"minecraft:geometry.full_block","minecraft:transformation":{"scale":[1,0.5,1]},
+          "minecraft:material_instances":{"*":{"texture":"used"}}}}})";
+    const auto archiveDir = base / "__brarchive" / "textures";
+    fs::create_directories(base / "textures");
+    fs::create_directories(archiveDir);
+    fs::create_directories(overlay / "textures" / "blocks");
+    std::ofstream(base / "blocks.json") << R"({"stone":{"textures":"used"},"dirt":{"textures":"alias"}})";
+    std::ofstream(base / "textures" / "terrain_texture.json") << R"({"texture_data":{
+        "used":{"textures":"textures/blocks/used"},"alias":{"textures":"textures/blocks/used"},
+        "unreferenced":{"textures":"textures/blocks/unused"}}})";
+    const auto tga = [](std::uint8_t r, std::uint8_t g, std::uint8_t b) {
+        return std::array<std::uint8_t, 22>{0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 32, 40, b, g, r, 255};
+    };
+    const auto red = tga(255, 0, 0), green = tga(0, 255, 0);
+    constexpr std::size_t archiveIndex = 16 + 2 * 256;
+    std::vector<std::uint8_t> archive(archiveIndex + 2 * red.size());
+    const auto write32 = [&](unsigned offset, std::uint32_t value) {
+        for (unsigned i = 0; i < 4; ++i) archive[offset + i] = static_cast<std::uint8_t>(value >> (8 * i));
+    };
+    write32(0, 0xb125277d);
+    write32(4, 0x267052a0);
+    write32(8, 2);
+    write32(12, 1);
+    for (const auto& [i, name] : {std::pair{0U, std::string_view{"used.tga"}}, {1U, std::string_view{"unused.tga"}}}) {
+        const auto offset = 16 + 256 * i;
+        archive[offset] = static_cast<std::uint8_t>(name.size());
+        std::ranges::copy(name, archive.begin() + offset + 1);
+        write32(offset + 248, static_cast<std::uint32_t>(i * red.size()));
+        write32(offset + 252, static_cast<std::uint32_t>(red.size()));
+        std::ranges::copy(red, archive.begin() + archiveIndex + i * red.size());
+    }
+    std::ofstream(archiveDir / "blocks.brarchive", std::ios::binary)
+        .write(reinterpret_cast<const char*>(archive.data()), archive.size());
+    const auto loose = overlay / "textures" / "blocks" / "used.tga";
+    std::ofstream(loose, std::ios::binary).write(reinterpret_cast<const char*>(green.data()), green.size());
+
+    ColorLut colors;
+    ColorLut::ResourcePackLoadStats stats;
+    const std::array overlays{overlay};
+    const std::array behaviors{behavior};
+    check(colors.loadResourcePack(base, overlays, behaviors, true, {}, &stats) == 3 &&
+          stats.blockArchivesRead == 1 && stats.textureCandidatesTried == 1 && colors.model("qa:half"),
+          "Two texture keys and a model UV crop share one winning decode; overridden and unused entries are skipped");
+    const ColorLut copy = colors;
+    const std::string_view substring = std::string_view{"!minecraft:stone!"}.substr(1, 15);
+    const auto greenStyle = colors.lookup(substring);
+    check(copy.atlas() == colors.atlas() && copy.styleGeneration() == colors.styleGeneration() &&
+          greenStyle.topLinear == std::array{0.0F, 1.0F, 0.0F} && copy.blockKey(substring, 0) != 0 &&
+          copy.describe(substring).style.faces == greenStyle.faces,
+          "A shared LUT accepts a non-NUL-terminated string_view and preserves the winning atlas");
+    const auto fingerprint = copy.meshFingerprint();
+    std::ofstream(loose, std::ios::binary | std::ios::trunc) << "invalid texture";
+    check(colors.loadResourcePack(base, overlays, behaviors, true, {}, &stats) == 3 &&
+          stats.blockArchivesRead == 1 && stats.textureCandidatesTried == 2 &&
+          colors.lookup(substring).topLinear == std::array{1.0F, 0.0F, 0.0F},
+          "An unusable winning file falls back to the archived base");
+    check(copy.meshFingerprint() == fingerprint && copy.lookup(substring).faces == greenStyle.faces &&
+          colors.meshFingerprint() != fingerprint,
+          "Reload publishes new immutable data and leaves existing copies valid");
+    std::cout << "PASS winning resource-layer decode, corrupt override fallback and shared transparent LUT\n";
+}
+
 static void testTesseraCtm() {
     namespace fs = std::filesystem;
     using namespace horizon::lod::v2;
@@ -2373,6 +2682,9 @@ static void testTesseraCtm() {
     }
     QuadStyleTable styles;
     const auto mesh = buildNodeQuadMesh(node.view(), colors, styles);
+    std::uint64_t reference = 14695981039346656037ULL;
+    hashResolvedQuads(mesh, styles, reference);
+    check(reference == 0x7c810019a9669d9bULL, "The interior CTM mesh matches each resolved quad from a35bbe1");
     const auto plain = base.faces[3];
     const auto textureA = colors.ctmFace("minecraft:stone", 3, 0xFF, 5, 16, 5, false, plain);
     const auto textureB = colors.ctmFace("minecraft:stone", 3, 0x00, 5, 16, 5, false, plain);
@@ -2456,6 +2768,56 @@ static void testTesseraCtm() {
           "A center palette without CTM must skip all face queries after a CTM page");
     std::cout << "PASS raw CTM buffer, legacy parity and no-CTM page bypass\n";
 
+    for (unsigned corner = 0; corner < 4; ++corner) {
+        OwnedVoxelNode edge, sideX, sideZ;
+        for (auto* page : {&edge, &sideX, &sideZ}) {
+            page->materialPalette = node.materialPalette;
+            page->voxels.resize(kNodeVoxelCount);
+        }
+        const unsigned x = (corner & 1) ? 31 : 0, z = (corner & 2) ? 31 : 0;
+        const unsigned innerX = x ? 30 : 1, innerZ = z ? 30 : 1;
+        constexpr unsigned y = 16;
+        for (auto cx : {x, innerX})
+            for (auto cz : {z, innerZ}) edge.voxels[voxelIndex(cx, y, cz)].materialId = 1;
+        for (auto cz : {z, innerZ}) sideX.voxels[voxelIndex(31 - x, y, cz)].materialId = 1;
+        for (auto cx : {x, innerX}) sideZ.voxels[voxelIndex(cx, y, 31 - z)].materialId = 1;
+        const auto xView = sideX.view(), zView = sideZ.view();
+        std::array<const VoxelNodeView*, 6> neighbors{};
+        neighbors[x != 0] = &xView;
+        neighbors[4 + (z != 0)] = &zView;
+        auto view = edge.view(neighbors);
+        view.neighborState[x != 0] = BoundaryState::Occupied;
+        view.neighborState[4 + (z != 0)] = BoundaryState::Occupied;
+        VoxelNode diagonal;
+        diagonal.materialPalette = node.materialPalette;
+        diagonal.palette[0].materialId = 1;
+        const auto edgeTexture = [&](const VoxelNode* diagonalNode) {
+            view.biomeDiagonals[corner] = diagonalNode;
+            QuadStyleTable table;
+            const auto page = buildNodeQuadMesh(view, colors, table);
+            for (const auto quad : page.channels[unsigned(MaterialChannel::Opaque)]) {
+                const auto q = unpackQuad(quad);
+                if (q.face == FaceDir::PosY && q.x <= x && x < q.x + q.height &&
+                    q.z <= z && z < q.z + q.width) return table.entries()[q.styleId].faceTextures[3];
+            }
+            return std::uint32_t{0};
+        };
+        check(edgeTexture(nullptr) == textureB && edgeTexture(&diagonal) == textureA,
+              "Each XZ corner picks the fully connected tile only when its diagonal is observed");
+    }
+    auto staticRules = std::make_shared<TesseraVisuals>(*raw);
+    staticRules->ctmPositionIndependent = [](std::string_view name) { return name == "minecraft:stone"; };
+    ColorLut staticColors;
+    staticColors.loadResourcePack(rp, {}, {}, true, staticRules);
+    const auto beforeStatic = rawCalls;
+    const auto staticTile = staticColors.ctmFace("minecraft:stone", 5, 46, 11, 21, 31, true, plain);
+    check(staticTile != 0 && staticColors.ctmFace("minecraft:stone", 5, 46, -99, 21, -70, true, plain) == staticTile &&
+          rawCalls == beforeStatic + 1, "Position-independent CTM consults Tessera once for the same mask");
+    check(staticColors.ctmFace("minecraft:deepslate", 3, 0, -240, 320, 400, false, deepFace) == stationary &&
+          staticColors.ctmFace("minecraft:deepslate", 3, 0, -236, 320, 400, false, deepFace) == positionVariant,
+          "Repeat/random-capable rules still receive exact signed world coordinates");
+    std::cout << "PASS four CTM diagonals, position-independent cache and exact coordinate variants\n";
+
     const auto fingerprint = colors.meshFingerprint();
     ColorLut reloaded;
     auto revised = std::make_shared<TesseraVisuals>(*visuals);
@@ -2476,6 +2838,12 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--mesh-benchmark") { meshBenchmark(false); return 0; }
     try {
         meshBenchmark(true);
+        testUntintedStyleDeduplication();
+        check(greedyFixtureFingerprint() == 0x014e16a0d5483fe1ULL,
+              "Resolved greedy geometry and styles match a35bbe1 at LOD0-3");
+        std::cout << "PASS packed greedy match against a35bbe1 for all six faces at LOD0-3\n";
+        testPackedVoxelWorkspace();
+        testResourcePackWinners();
         testTesseraCtm();
         testNeighborLightSlices();
         testStyleCacheGeneration();

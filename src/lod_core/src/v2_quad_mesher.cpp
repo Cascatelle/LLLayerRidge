@@ -326,8 +326,9 @@ SampledVoxel classifyVoxel(const VoxelNodeView& node, const Cell& cell, const Co
     out.mainBiomeId = cell.biomeId;
     if (cell.materialId != kAirMaterialId && cell.materialId < node.materialPalette.size()) {
         const auto& name = node.materialPalette[cell.materialId];
-        out.emission = colors.emission(name,cell.shape);
-        auto style = colors.lookup(name);
+        const auto material = colors.describe(name);
+        out.emission = material.emission(name, cell.shape);
+        auto style = material.style;
         if (cell.shape == kExtinguishedCampfireShape) detail::useUnlitLogs(style);
         if (style.surface != SpanFlags::None) {
             out.boundary = BoundaryState::Occupied;
@@ -341,10 +342,10 @@ SampledVoxel classifyVoxel(const VoxelNodeView& node, const Cell& cell, const Co
                     if (style.faces[d]&kFaceCutout) out.cutoutFaces |= 1u<<d;
                 }
             }
-            if (node.key.lod == 0 || style.bakedFaces < 0) out.model = colors.model(name);
+            if (node.key.lod == 0 || style.bakedFaces < 0) out.model = material.model;
             if (out.model) {
                 out.modelMaterial = photonMaterial(name,out.mainShape,out.emission);
-                out.modelBlockKey = colors.blockKey(name,out.mainShape);
+                out.modelBlockKey = material.blockKey(name, out.mainShape);
             }
             const auto ch = classifyChannel(name, style);
             out.mainWater = (ch == MaterialChannel::Water);
@@ -395,6 +396,17 @@ struct MeshWorkspace {
     std::array<std::vector<std::uint8_t>, 7> inferredLight;
     std::array<std::vector<unsigned>, 16> lightBuckets;
     std::array<std::vector<std::uint16_t>, 7> ctmPalette;
+    std::vector<std::uint64_t> emittingPalette;
+    std::vector<std::uint16_t> diagonalCtmPalette;
+    std::vector<std::uint16_t> biomeIndices;
+    struct BiomeTint {
+        std::array<float, 3> linear{};
+        std::array<std::uint32_t, 3> uniformRgb{}; // 4, 9 or 16 equal samples.
+    };
+    std::array<std::vector<BiomeTint>, 3> denseBiomeTints;
+    std::array<std::array<std::uint64_t, kNodeSliceCount>, kChannelCount> masks;
+    std::array<std::array<std::uint32_t, kNodeSize>, kChannelCount> rowValid;
+    std::array<std::array<std::uint32_t, kNodeSize>, kNodeSize> transposedCandidates;
     std::array<Entry<unsigned, SampledVoxel>, 512> materials{};
     std::array<Entry<std::uint64_t, std::uint16_t>, 512> ids{};
     // A column's biome may differ with height. Keep the last Y at each X/Z and footprint.
@@ -568,19 +580,36 @@ struct MeshSamples {
         };
         auto& buckets = workspace.lightBuckets;
         for (auto& bucket : buckets) bucket.clear();
-        auto add = [&](unsigned slot, unsigned index, unsigned level) {
+        auto add = [&](unsigned slot, unsigned index, unsigned level, bool propagate = true) {
             auto& field = inferredLight[slot];
             if (field.empty()) field.resize(kNodeVoxelCount);
             if (field[index] >= level) return;
             field[index] = static_cast<std::uint8_t>(level);
-            if (level > unsigned(step)) buckets[level].push_back(slot * kNodeVoxelCount + index);
+            if (propagate && level > unsigned(step)) buckets[level].push_back(slot * kNodeVoxelCount + index);
         };
         for (unsigned slot = 0; slot < 7; ++slot) {
             const auto* view = slot ? node.neighbors[slot-1] : &node;
             if (!view || view->knownEmpty) continue;
-            if (!classified[slot].empty()) {
-                if (std::ranges::none_of(classified[slot], [&](const auto& s) { return s.emission > step; })) continue;
-            } else if (std::ranges::none_of(view->materialPalette, [&](const auto& id) { return colors.emission(id) > step; })) continue;
+            const auto& palette = classified[slot];
+            const auto* packed = view->packed;
+            const auto isEmitter = [&](const auto& sample) { return sample.emission > step; };
+            if (!palette.empty()) {
+                if (std::ranges::none_of(palette, isEmitter)) continue;
+            } else if (std::ranges::none_of(view->materialPalette, [&](const auto& id) {
+                           return colors.emission(id) > step;
+                       })) continue;
+            auto& emitting = workspace.emittingPalette;
+            if (packed) {
+                emitting.assign((palette.size() + 63) / 64, 0);
+                for (std::size_t id = 0; id < palette.size(); ++id) {
+                    if (isEmitter(palette[id])) emitting[id >> 6] |= std::uint64_t{1} << (id & 63);
+                }
+            }
+            const auto paletteIndex = [&](unsigned i) {
+                if (!packed) return i;
+                if (!slot) return indices.empty() ? 0U : unsigned(indices[i]);
+                return packed->paletteIndex(i);
+            };
             // Preserve ascending voxel order. With a step of 1 the existing
             // test admits distances 0..14, and at larger steps ceil(15/step) cells.
             std::array<unsigned, 3> first{}, end{32, 32, 32};
@@ -594,8 +623,43 @@ struct MeshSamples {
                 for (unsigned z = first[2]; z < end[2]; ++z)
                     for (unsigned x = first[0]; x < end[0]; ++x) {
                         const auto i = voxelIndex(x, y, z);
-                        const auto sample = slot ? rawNeighbor(slot - 1, i) : rawCenter(i);
-                        if (sample.emission > step && needsLight(slot, i, sample)) add(slot, i, sample.emission);
+                        const SampledVoxel* sample;
+                        SampledVoxel unpacked;
+                        if (packed) {
+                            const auto id = paletteIndex(i);
+                            if (id >= palette.size() || !(emitting[id >> 6] & (std::uint64_t{1} << (id & 63))))
+                                continue;
+                            sample = &palette[id];
+                        } else if (slot) {
+                            unpacked = rawNeighbor(slot - 1, i);
+                            if (!isEmitter(unpacked)) continue;
+                            sample = &unpacked;
+                        } else {
+                            sample = &palette[i];
+                            if (!isEmitter(*sample)) continue;
+                        }
+                        if (packed && x > first[0] && x + 1 < end[0] && y > first[1] && y + 1 < end[1] &&
+                            z > first[2] && z + 1 < end[2]) {
+                            if (!packed->bits && sample->blockLight >= sample->emission) continue;
+                            // A buried source still needs its own light. Its propagation
+                            // is redundant only if each adjacent emitter is opaque or
+                            // supplies at least the same light independently.
+                            if (sample->blockLight < sample->emission &&
+                                std::ranges::all_of(strides, [&](int stride) {
+                                    for (const int offset : {-stride, stride}) {
+                                        const auto id = paletteIndex(i + offset);
+                                        if (id >= palette.size()) return false;
+                                        const auto& peer = palette[id];
+                                        if (peer.emission < sample->emission ||
+                                            (!peer.mainOpaqueFull && peer.blockLight >= peer.emission)) return false;
+                                    }
+                                    return true;
+                                })) {
+                                add(slot, i, sample->emission, false);
+                                continue;
+                            }
+                        }
+                        if (needsLight(slot, i, *sample)) add(slot, i, sample->emission);
                     }
         }
         for (int level=15; level>step; --level) for (auto pos : buckets[level]) {
@@ -657,20 +721,12 @@ struct NodeBitmasks {
     std::array<std::uint8_t, kPaddedCount> flags{};
     // Dense CTM material id per padded cell (zero for non-CTM materials) for O(1) neighbour masks.
     std::array<std::uint16_t, kPaddedCount> ctmIds{};
-    // 3 symmetric 34x34 bitmask planes so ALL 6 faces compute 32-voxel row candidates in 1 instruction!
-    // YZ planes (bit = x): serves NegY (f=2) and PosZ (f=5).
-    std::array<std::array<std::uint32_t, 34>, 34> opaqueYZ{}; // [y+1][z+1], bit x
-    std::array<std::array<std::uint32_t, 32>, 32> occYZ{};    // [y][z], bit x
-    std::array<std::array<std::uint32_t, 32>, 32> specAllYZ{};// [y][z], bit x
-    // XY planes (bit = z): serves NegX (f=0) and PosY (f=3).
-    std::array<std::array<std::uint32_t, 34>, 34> opaqueXY{}; // [x+1][y+1], bit z
-    std::array<std::array<std::uint32_t, 32>, 32> occXY{};    // [x][y], bit z
-    std::array<std::array<std::uint32_t, 32>, 32> specAllXY{};// [x][y], bit z
-    std::array<std::array<std::uint32_t, 32>, 32> specF0XY{}; // [x][y], bit z (f == 0 only)
-    // XZ planes (bit = y): serves PosX (f=1) and NegZ (f=4).
-    std::array<std::array<std::uint32_t, 34>, 34> opaqueXZ{}; // [x+1][z+1], bit y
-    std::array<std::array<std::uint32_t, 32>, 32> occXZ{};    // [x][z], bit y
-    std::array<std::array<std::uint32_t, 32>, 32> specAllXZ{};// [x][z], bit y
+    // All source rows are contiguous in X. The two Y/Z halos are padded;
+    // X halos live in flags and contribute the missing bit on a shift.
+    std::array<std::array<std::uint32_t, 34>, 34> opaqueYZ{};
+    std::array<std::array<std::uint32_t, 32>, 32> occYZ{};
+    std::array<std::array<std::uint32_t, 32>, 32> specialYZ{};
+    std::array<std::array<std::uint32_t, 32>, 32> specialNegX{};
 };
 
 void buildPaddedFlags(const VoxelNodeView& node, const MeshSamples& center, NodeBitmasks& bm, bool ctm) {
@@ -692,53 +748,31 @@ void buildPaddedFlags(const VoxelNodeView& node, const MeshSamples& center, Node
         return ctmPalette[slot][s.mainMaterialId];
     };
     for (auto& plane : bm.opaqueYZ) plane.fill(0);
-    for (auto& plane : bm.opaqueXY) plane.fill(0);
-    for (auto& plane : bm.opaqueXZ) plane.fill(0);
-    for (auto& plane : bm.occXY) plane.fill(0);
-    for (auto& plane : bm.specAllXY) plane.fill(0);
-    for (auto& plane : bm.specF0XY) plane.fill(0);
-    for (auto& plane : bm.occXZ) plane.fill(0);
-    for (auto& plane : bm.specAllXZ) plane.fill(0);
-
-    // Interior 32x32x32: build flags + YZ/XY/XZ bitmasks in one linear L1-friendly pass!
+    // Build the bit planes and padded flags in a single contiguous pass.
     for (int y = 0; y < 32; ++y) {
         const unsigned yBase = static_cast<unsigned>(y + 1) * kPaddedSize * kPaddedSize;
-        const std::uint32_t yBit = 1U << static_cast<unsigned>(y);
         for (int z = 0; z < 32; ++z) {
             const unsigned rowDst = yBase + static_cast<unsigned>(z + 1) * kPaddedSize + 1U;
             const unsigned rowSrc = voxelIndex(0, y, z);
-            const std::uint32_t zBit = 1U << static_cast<unsigned>(z);
             std::uint32_t rowOpaque = 0U;
             std::uint32_t rowOcc = 0U;
-            std::uint32_t rowSpecAll = 0U;
+            std::uint32_t rowSpecial = 0U;
+            std::uint32_t rowSpecialNegX = 0U;
             for (int x = 0; x < 32; ++x) {
                 const auto& sample = center.rawCenter(rowSrc + static_cast<unsigned>(x));
                 const std::uint8_t fl = voxelBitflags(sample);
                 bm.flags[rowDst + static_cast<unsigned>(x)] = fl;
                 if (ctm) bm.ctmIds[rowDst + static_cast<unsigned>(x)] = ctmOf(0, sample);
                 const std::uint32_t xBit = 1U << static_cast<unsigned>(x);
-                if (fl & 8U) {
-                    rowOpaque |= xBit;
-                    bm.opaqueXY[x + 1][y + 1] |= zBit;
-                    bm.opaqueXZ[x + 1][z + 1] |= yBit;
-                }
-                if (fl & 16U) {
-                    rowOcc |= xBit;
-                    bm.occXY[x][y] |= zBit;
-                    bm.occXZ[x][z] |= yBit;
-                }
-                if (fl & 32U) {
-                    rowSpecAll |= xBit;
-                    bm.specAllXY[x][y] |= zBit;
-                    bm.specAllXZ[x][z] |= yBit;
-                }
-                if (fl & 64U) {
-                    bm.specF0XY[x][y] |= zBit;
-                }
+                if (fl & 8U) rowOpaque |= xBit;
+                if (fl & 16U) rowOcc |= xBit;
+                if (fl & 32U) rowSpecial |= xBit;
+                if (fl & 64U) rowSpecialNegX |= xBit;
             }
             bm.opaqueYZ[y + 1][z + 1] = rowOpaque;
             bm.occYZ[y][z] = rowOcc;
-            bm.specAllYZ[y][z] = rowSpecAll;
+            bm.specialYZ[y][z] = rowSpecial;
+            bm.specialNegX[y][z] = rowSpecialNegX;
         }
     }
     // 6 face halos (32x32 each; edge/corner strips stay 0 = KnownAir matching sampleAt).
@@ -759,21 +793,83 @@ void buildPaddedFlags(const VoxelNodeView& node, const MeshSamples& center, Node
                 const std::uint8_t fl = voxelBitflags(s);
                 bm.flags[paddedIndex(dp[0], dp[1], dp[2])] = fl;
                 if (ctm) bm.ctmIds[paddedIndex(dp[0], dp[1], dp[2])] = ctmOf(face + 1, s);
-                if (fl & 8U) {
-                    if (axis == 0) {
-                        bm.opaqueXY[dp[0] + 1][dp[1] + 1] |= (1U << static_cast<unsigned>(dp[2]));
-                        bm.opaqueXZ[dp[0] + 1][dp[2] + 1] |= (1U << static_cast<unsigned>(dp[1]));
-                    } else if (axis == 1) {
-                        bm.opaqueYZ[dp[1] + 1][dp[2] + 1] |= (1U << static_cast<unsigned>(dp[0]));
-                        bm.opaqueXY[dp[0] + 1][dp[1] + 1] |= (1U << static_cast<unsigned>(dp[2]));
-                    } else {
-                        bm.opaqueYZ[dp[1] + 1][dp[2] + 1] |= (1U << static_cast<unsigned>(dp[0]));
-                        bm.opaqueXZ[dp[0] + 1][dp[2] + 1] |= (1U << static_cast<unsigned>(dp[1]));
-                    }
-                }
+                if (axis != 0 && (fl & 8U))
+                    bm.opaqueYZ[dp[1] + 1][dp[2] + 1] |= 1U << static_cast<unsigned>(dp[0]);
             }
         }
     }
+    if (ctm) {
+        auto& diagonalIds = center.workspace.diagonalCtmPalette;
+        for (unsigned corner = 0; corner < node.biomeDiagonals.size(); ++corner) {
+            const auto* diagonal = node.biomeDiagonals[corner];
+            if (!diagonal || diagonal->knownEmpty) continue;
+            const int x = (corner & 1) ? 32 : -1, z = (corner & 2) ? 32 : -1;
+            diagonalIds.clear();
+            for (const auto& name : diagonal->materialPalette) {
+                const auto id = center.colors.ctmId(name);
+                diagonalIds.push_back(id && center.colors.lookup(name).surface != SpanFlags::None ? id : 0);
+            }
+            if (std::ranges::none_of(diagonalIds, [](auto id) { return id != 0; })) continue;
+            for (int y = 0; y < 32; ++y) {
+                const auto paletteId = diagonal->paletteIndex(voxelIndex(x & 31, y, z & 31));
+                if (paletteId >= diagonal->palette.size()) continue;
+                const auto id = diagonal->palette[paletteId].materialId;
+                if (id != kAirMaterialId && id < diagonalIds.size())
+                    bm.ctmIds[paddedIndex(x, y, z)] = diagonalIds[id];
+            }
+        }
+    }
+}
+
+// Reorient 32 X-contiguous rows in place. The output row i contains input bit i
+// from each row, in the same order as the face's greedy U coordinate.
+void transposeRows(std::array<std::uint32_t, kNodeSize>& rows, std::uint32_t active) {
+    // Partial layers often have just one or two rows. Scatter their set bits
+    // without paying for a full 32x32 transpose.
+    if (std::popcount(active) <= 4) {
+        std::array<std::uint32_t, kNodeSize> transposed{};
+        while (active) {
+            const auto row = std::countr_zero(active);
+            active &= active - 1;
+            for (auto bits = rows[row]; bits; bits &= bits - 1)
+                transposed[std::countr_zero(bits)] |= 1U << row;
+        }
+        rows = transposed;
+        return;
+    }
+    constexpr std::array masks{0x0000ffffU, 0x00ff00ffU, 0x0f0f0f0fU, 0x33333333U, 0x55555555U};
+    for (unsigned stage = 0; stage < masks.size(); ++stage) {
+        const unsigned stride = 16U >> stage;
+        for (unsigned block = 0; block < kNodeSize; block += 2 * stride) {
+            for (unsigned i = block; i < block + stride; ++i) {
+                auto& low = rows[i];
+                auto& high = rows[i + stride];
+                const auto swap = ((low >> stride) ^ high) & masks[stage];
+                low ^= swap << stride;
+                high ^= swap;
+            }
+        }
+    }
+}
+
+std::uint32_t faceCandidates(const NodeBitmasks& bm, unsigned face, int y, int z) {
+    const auto opaque = bm.opaqueYZ[y + 1][z + 1];
+    std::uint32_t adjacent;
+    auto special = bm.specialYZ[y][z];
+    switch (face) {
+    case 0:
+        adjacent = (opaque << 1) | ((bm.flags[paddedIndex(-1, y, z)] & 8U) != 0);
+        special |= bm.specialNegX[y][z];
+        break;
+    case 1:
+        adjacent = (opaque >> 1) | (std::uint32_t{(bm.flags[paddedIndex(32, y, z)] & 8U) != 0} << 31);
+        break;
+    case 2: adjacent = bm.opaqueYZ[y][z + 1]; break;
+    case 3: adjacent = bm.opaqueYZ[y + 2][z + 1]; break;
+    case 4: adjacent = bm.opaqueYZ[y + 1][z]; break;
+    default: adjacent = bm.opaqueYZ[y + 1][z + 2]; break;
+    }
+    return (bm.occYZ[y][z] & ~adjacent) | special;
 }
 
 SampledVoxel sampleAt(const VoxelNodeView& node, int x, int y, int z, const MeshSamples& center) {
@@ -952,7 +1048,6 @@ std::array<std::uint8_t, 4> computeFaceAo(int x, int y, int z, std::size_t face,
 }
 
 struct MaskEntry {
-    bool valid{};
     bool mergeable{true};
     std::uint16_t styleId{};
     std::uint8_t skyLight{};
@@ -960,7 +1055,17 @@ struct MaskEntry {
     std::array<std::uint8_t, 4> cornerAo{};
     std::uint8_t aux{};
 
-    bool operator==(const MaskEntry&) const = default;
+    static constexpr std::uint64_t kMergeable = 1ULL << 40;
+    static constexpr std::uint64_t kPartialHeight = 1ULL << 41;
+
+    [[nodiscard]] std::uint64_t packed(std::uint32_t box) const {
+        const bool partialHeight = !touchesBoundary(box, 2) || !touchesBoundary(box, 3);
+        return (1ULL << 42) | (partialHeight ? kPartialHeight : 0) | (mergeable ? kMergeable : 0) |
+            (std::uint64_t{aux} << 32) | (std::uint64_t{cornerAo[3]} << 30) |
+            (std::uint64_t{cornerAo[2]} << 28) | (std::uint64_t{cornerAo[1]} << 26) |
+            (std::uint64_t{cornerAo[0]} << 24) | (std::uint64_t{blockLight} << 20) |
+            (std::uint64_t{skyLight} << 16) | styleId;
+    }
 };
 
 } // namespace
@@ -1002,14 +1107,20 @@ QuadStyleTable::QuadStyleTable() {
 }
 
 std::uint16_t QuadStyleTable::append(const GpuQuadStyle& style) {
-    if (entries_.size() > std::numeric_limits<std::uint16_t>::max())
+    const auto [it, inserted] = rawIndex_.try_emplace(style, static_cast<std::uint32_t>(entries_.size()));
+    if (!inserted) {
+        if (it->second > UINT16_MAX) throw std::overflow_error("Local quad style out of range");
+        return static_cast<std::uint16_t>(it->second);
+    }
+    if (entries_.size() > UINT16_MAX) {
+        rawIndex_.erase(it);
         throw std::overflow_error("Quad style table exhausted");
+    }
     const auto id = static_cast<std::uint16_t>(entries_.size());
-    const auto [it, inserted] = rawIndex_.try_emplace(style, id);
     try {
         entries_.push_back(style);
     } catch (...) {
-        if (inserted) rawIndex_.erase(it);
+        rawIndex_.erase(it);
         throw;
     }
     ++version_;
@@ -1064,15 +1175,16 @@ std::uint16_t QuadStyleTable::intern(std::string_view material, std::string_view
         lookup_.emplace(cached.key, id);
         return id;
     }
-    const auto blockKey = colors.blockKey(material, shape);
-    auto tinted = colors.tinted(material, biome);
+    const auto materialInfo = colors.describe(material);
+    const auto blockKey = materialInfo.blockKey(material, shape);
+    auto tinted = colors.tinted(materialInfo.style, material, biome);
     if (tinted.bakedFaces >= 0) shape = kAddonModelShape;
     if (shape == kExtinguishedCampfireShape) detail::useUnlitLogs(tinted);
     const auto channel = classifyChannel(material, tinted);
     bool nonFull = false;
     const auto box = boxForShape(material, shape, nonFull);
 
-    const auto emission = channel == MaterialChannel::Water ? std::uint8_t{} : colors.emission(material,shape);
+    const auto emission = channel == MaterialChannel::Water ? std::uint8_t{} : materialInfo.emission(material, shape);
     std::uint32_t flags = emissionFlags(emission);
     if (tinted.bakedFaces >= 0) flags |= kStyleFlagBakedModel;
     if (channel == MaterialChannel::Opaque && !nonFull && !(flags & kStyleFlagEmissive) && naturalTerrain(material))
@@ -1526,6 +1638,53 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
     auto& biomeTints = workspace.biomeTints;
     // Corner and 3x3 cell footprints have different origins, and therefore separate cache keys.
     const auto tintGeneration = workspace.advance();
+    auto& biomeIndices = workspace.biomeIndices;
+    biomeIndices.clear();
+    const auto buildBiomeIndices = [&] {
+        if (!biomeIndices.empty()) return;
+        biomeIndices.resize(kNodeVoxelCount);
+        for (unsigned i = 0; i < biomeIndices.size(); ++i) {
+            const auto& sample = center.rawCenter(i);
+            biomeIndices[i] = sample.owner && sample.boundary != BoundaryState::Unsampled &&
+                sample.mainBiomeId < node.biomePalette.size() ? sample.mainBiomeId : UINT16_MAX;
+        }
+    };
+    const auto rgbFromSum = [](const std::array<float, 3>& sum, unsigned count) {
+        std::uint32_t rgb = 0;
+        for (unsigned ch = 0; ch < 3; ++ch)
+            rgb |= static_cast<std::uint32_t>(std::lround(sum[ch] * 255.0F / count)) << (8 * ch);
+        return rgb;
+    };
+    for (auto& table : workspace.denseBiomeTints) table.clear();
+    const auto denseTints = [&](TintSource source) -> const auto& {
+        auto& table = workspace.denseBiomeTints[source];
+        if (table.empty()) {
+            for (const auto& biome : node.biomePalette) {
+                auto& tint = table.emplace_back();
+                tint.linear = colors.tinted(tintMaterials[source], biome).textureTint;
+                constexpr std::array counts{4U, 9U, 16U};
+                for (unsigned i = 0; i < counts.size(); ++i) {
+                    std::array<float, 3> sum{};
+                    for (unsigned n = 0; n < counts[i]; ++n)
+                        for (unsigned ch = 0; ch < 3; ++ch) sum[ch] += tint.linear[ch];
+                    tint.uniformRgb[i] = rgbFromSum(sum, counts[i]);
+                }
+            }
+        }
+        return table;
+    };
+    const auto uniformBiome = [&](int x, int y, int z, int radius) {
+        if (x < radius || z < radius || x + radius >= int(kNodeSize) || z + radius >= int(kNodeSize))
+            return std::uint16_t{UINT16_MAX};
+        buildBiomeIndices();
+        const auto id = biomeIndices[voxelIndex(x - radius, y, z - radius)];
+        if (id == UINT16_MAX) return id;
+        for (int dz = -radius; dz <= radius; ++dz) {
+            const auto* row = biomeIndices.data() + voxelIndex(x - radius, y, z + dz);
+            if (!std::all_of(row, row + 2 * radius + 1, [&](auto other) { return id == other; })) return std::uint16_t{UINT16_MAX};
+        }
+        return id;
+    };
     const auto averageTint = [&](TintSource source, bool corner, int x, int y, int z, std::uint32_t fallback) {
         auto& entry = workspace.sampledTints[unsigned(source) * 2 + unsigned(corner)]
             [static_cast<unsigned>(x + 1) + 34 * static_cast<unsigned>(z + 1)];
@@ -1534,8 +1693,18 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
         unsigned count = 0;
         const int radius = corner && source == Water && node.key.lod == 0 ? 2 : 1;
         const int end = corner ? radius : 2;
+        buildBiomeIndices();
+        const auto& dense = denseTints(source);
         for (int dz = -radius; dz < end; ++dz) for (int dx = -radius; dx < end; ++dx) {
             const int sx = x+dx, sz = z+dz;
+            if (unsigned(sx) < kNodeSize && unsigned(sz) < kNodeSize) {
+                const auto id = biomeIndices[voxelIndex(sx, y, sz)];
+                if (id != UINT16_MAX) {
+                    for (unsigned ch = 0; ch < 3; ++ch) sum[ch] += dense[id].linear[ch];
+                    ++count;
+                }
+                continue;
+            }
             std::string_view biome;
             if ((unsigned(sx) >= kNodeSize && unsigned(sz) >= kNodeSize) && source != Water) {
                 const auto* diagonal = node.biomeDiagonals[(sx >= int(kNodeSize)) + 2*(sz >= int(kNodeSize))];
@@ -1557,12 +1726,16 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
             ++count;
         }
         if (!count) return fallback;
-        std::uint32_t tint=0;
-        for (unsigned ch=0; ch<3; ++ch) tint |= static_cast<std::uint32_t>(std::lround(sum[ch]*255.0F/count)) << (8*ch);
+        const auto tint = rgbFromSum(sum, count);
         entry = {y, tint, tintGeneration};
         return tint;
     };
     const auto tintSurface = [&](MaskEntry& entry, TintSource source, int x, int y, int z) {
+        const int radius = source == Water && node.key.lod == 0 ? 2 : 1;
+        if (const auto id = uniformBiome(x, y, z, radius); id != UINT16_MAX) {
+            entry.styleId = styles.tintedStyle(entry.styleId, denseTints(source)[id].uniformRgb[radius == 2 ? 2 : 0]);
+            return;
+        }
         const auto base = styles.entries()[entry.styleId].textureTintRgb & 0xffffffu;
         const auto corner = [&](int cx,int cz) { return averageTint(source,true,cx,y,cz,base); };
         // +Y quad U points along Z, V along X.
@@ -1571,7 +1744,9 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
         if (!std::ranges::all_of(tints,[&](auto value){return value == tints[0];})) entry.mergeable = false;
     };
     const auto tintCell = [&](std::uint16_t base,TintSource source,int x,int y,int z) {
-        return styles.tintedStyle(base,averageTint(source,false,x,y,z,styles.entries()[base].textureTintRgb & 0xffffffu));
+        if (const auto id = uniformBiome(x, y, z, 1); id != UINT16_MAX)
+            return styles.tintedStyle(base, denseTints(source)[id].uniformRgb[1]);
+        return styles.tintedStyle(base, averageTint(source, false, x, y, z, styles.entries()[base].textureTintRgb & 0xffffffu));
     };
     const auto otherBiomes = [&](const auto* view) {
         return view && !std::ranges::equal(node.biomePalette,view->biomePalette);
@@ -1642,7 +1817,13 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
             static_cast<std::uint8_t>((blocks >> 2) & 3), static_cast<std::uint8_t>((blocks >> 4) & 3),
             static_cast<std::uint8_t>((blocks >> 6) & 3)};
     };
-    std::array<std::array<MaskEntry, kNodeSliceCount>, kChannelCount> masks{};
+    auto& masks = center.workspace.masks;
+    auto& rowValid = center.workspace.rowValid;
+    for (auto& rows : rowValid) rows.fill(0);
+    auto& candidates = center.workspace.transposedCandidates;
+    const auto bitRange = [](int first, int count) {
+        return static_cast<std::uint32_t>(((std::uint64_t{1} << count) - 1) << first);
+    };
 
     for (std::size_t f = 0; f < 6; ++f) {
         const int axis = kFaceAxis[f];
@@ -1651,39 +1832,36 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
         const auto& vVec = kFaceV[f];
         const int uAxis = uVec[0] ? 0 : (uVec[1] ? 1 : 2);
         const int vAxis = vVec[0] ? 0 : (vVec[1] ? 1 : 2);
+        if (lo[axis] >= hi[axis]) continue;
+        const auto bounds = bitRange(lo[uAxis], hi[uAxis] - lo[uAxis]);
 
-        for (int slice = lo[axis]; slice < hi[axis]; ++slice) {
-            std::array<bool, kChannelCount> used{};
-            const int dir = kFacePositive[f] ? 1 : -1;
-            for (int v = lo[vAxis]; v < hi[vAxis]; ++v) {
-                // Binary bitmask surface culling: all 6 faces compute 32-voxel candidates in 1 instruction!
-                std::uint32_t rowMask = 0U;
-                switch (f) {
-                case 0U: // NegX: axis=X(slice), v=Y, u=Z(bit)
-                    rowMask = (bm.occXY[slice][v] & ~bm.opaqueXY[slice + 1 + dir][v + 1]) |
-                              bm.specAllXY[slice][v] | bm.specF0XY[slice][v];
-                    break;
-                case 1U: // PosX: axis=X(slice), v=Z, u=Y(bit)
-                    rowMask = (bm.occXZ[slice][v] & ~bm.opaqueXZ[slice + 1 + dir][v + 1]) |
-                              bm.specAllXZ[slice][v];
-                    break;
-                case 2U: // NegY: axis=Y(slice), v=Z, u=X(bit)
-                    rowMask = (bm.occYZ[slice][v] & ~bm.opaqueYZ[slice + 1 + dir][v + 1]) |
-                              bm.specAllYZ[slice][v];
-                    break;
-                case 3U: // PosY: axis=Y(slice), v=X, u=Z(bit)
-                    rowMask = (bm.occXY[v][slice] & ~bm.opaqueXY[v + 1][slice + 1 + dir]) |
-                              bm.specAllXY[v][slice];
-                    break;
-                case 4U: // NegZ: axis=Z(slice), v=X, u=Y(bit)
-                    rowMask = (bm.occXZ[v][slice] & ~bm.opaqueXZ[v + 1][slice + 1 + dir]) |
-                              bm.specAllXZ[v][slice];
-                    break;
-                default: // PosZ: axis=Z(slice), v=Y, u=X(bit)
-                    rowMask = (bm.occYZ[v][slice] & ~bm.opaqueYZ[v + 1][slice + 1 + dir]) |
-                              bm.specAllYZ[v][slice];
-                    break;
+        if (uAxis != 0) {
+            const int fixedAxis = f < 2 ? vAxis : axis;
+            const int rowAxis = 3 - fixedAxis;
+            for (int fixed = lo[fixedAxis]; fixed < hi[fixedAxis]; ++fixed) {
+                auto& rows = candidates[fixed];
+                rows.fill(0);
+                std::uint32_t active = 0;
+                for (int row = lo[rowAxis]; row < hi[rowAxis]; ++row) {
+                    rows[row] = fixedAxis == 1 ? faceCandidates(bm, unsigned(f), fixed, row)
+                                               : faceCandidates(bm, unsigned(f), row, fixed);
+                    if (rows[row]) active |= 1U << row;
                 }
+                if (active) transposeRows(rows, active);
+            }
+        }
+        for (int slice = lo[axis]; slice < hi[axis]; ++slice) {
+            const auto put = [&](std::size_t channel, int u, int v, const MaskEntry& entry) {
+                masks[channel][v * kNodeSize + u] = entry.packed(styles.entries()[entry.styleId].boxMinMax);
+                rowValid[channel][v] |= 1U << u;
+            };
+            for (int v = lo[vAxis]; v < hi[vAxis]; ++v) {
+                std::uint32_t rowMask;
+                if (f < 2) rowMask = candidates[v][slice];
+                else if (uAxis != 0) rowMask = candidates[slice][v];
+                else if (f == 2) rowMask = faceCandidates(bm, unsigned(f), slice, v);
+                else rowMask = faceCandidates(bm, unsigned(f), v, slice);
+                rowMask &= bounds;
                 while (rowMask != 0U) {
                     const int u = std::countr_zero(rowMask);
                     rowMask &= rowMask - 1U;
@@ -1871,7 +2049,6 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                         } else if (emit) {
                             const auto styleId = cur.styleId;
                             MaskEntry entry{};
-                            entry.valid = true;
                             entry.mergeable = cur.fullWidthLayer || (cur.mainWater && axis == 1) || cur.mainBox == packBoxSixteenths(0,0,0,16,16,16);
                             entry.styleId = styleId;
                             if ((cur.glassFaces || cur.cutoutFaces || opaqueFoliage) &&
@@ -1966,9 +2143,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                                     entry.styleId = cached.style;
                                 }
                             }
-                            used[static_cast<std::size_t>(ch)] = true;
-                            masks[static_cast<std::size_t>(ch)][static_cast<std::size_t>(v) * kNodeSize +
-                                                                static_cast<std::size_t>(u)] = entry;
+                            put(static_cast<std::size_t>(ch), u, v, entry);
                             updateBounds(x, y, z);
                         }
                     }
@@ -1979,7 +2154,6 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                         if (!adj.mainOpaqueFull && !adjHasWater) {
                             const auto styleId = cur.extraStyleId;
                             MaskEntry entry{};
-                            entry.valid = true;
                             entry.mergeable = true;
                             entry.styleId = styleId;
                             entry.skyLight = faceSky;
@@ -1991,9 +2165,7 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                             entry.aux = (f == static_cast<std::size_t>(FaceDir::PosY)) ? std::uint8_t{2} : std::uint8_t{0};
                             if (f != static_cast<std::size_t>(FaceDir::NegY))
                                 entry.styleId = waterStyle(entry.styleId, x, y, z);
-                            used[static_cast<std::size_t>(MaterialChannel::Water)] = true;
-                            masks[static_cast<std::size_t>(MaterialChannel::Water)][
-                                static_cast<std::size_t>(v) * kNodeSize + static_cast<std::size_t>(u)] = entry;
+                            put(static_cast<std::size_t>(MaterialChannel::Water), u, v, entry);
                             updateBounds(x, y, z);
                         }
                     }
@@ -2002,38 +2174,28 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
 
             // Greedy 2D merge per channel on the (u, v) slice.
             for (std::size_t ch = 0; ch < kChannelCount; ++ch) {
-                if (!used[ch]) continue; // Every emitted entry is cleared below.
                 auto& mask = masks[ch];
+                auto& valid = rowValid[ch];
                 for (int v = lo[vAxis]; v < hi[vAxis]; ++v) {
-                    for (int u = lo[uAxis]; u < hi[uAxis];) {
-                        const auto& base = mask[static_cast<std::size_t>(v) * kNodeSize + static_cast<std::size_t>(u)];
-                        if (!base.valid) {
-                            ++u;
-                            continue;
-                        }
+                    while (const auto pending = valid[v]) {
+                        const int u = std::countr_zero(pending);
+                        const auto base = mask[v * kNodeSize + u];
                         int width = 1;
                         int height = 1;
-                        if (base.mergeable) {
-                            // Coarse clusters can retire independently at the node midplanes.
+                        if (base & MaskEntry::kMergeable) {
                             const int half = kNodeSize / 2;
-                            const bool partialHeight = !touchesBoundary(styles.entries()[base.styleId].boxMinMax,2) ||
-                                                       !touchesBoundary(styles.entries()[base.styleId].boxMinMax,3);
-                            const int uEnd = partialHeight && uAxis == 1 ? u+1 : node.key.lod && u < half ? std::min(hi[uAxis], half) : hi[uAxis];
-                            const int vEnd = partialHeight && vAxis == 1 ? v+1 : node.key.lod && v < half ? std::min(hi[vAxis], half) : hi[vAxis];
-                            while (u + width < uEnd &&
-                                   mask[static_cast<std::size_t>(v) * kNodeSize + static_cast<std::size_t>(u + width)] == base) {
-                                ++width;
-                            }
-                            bool canGrow = true;
-                            while (v + height < vEnd && canGrow) {
-                                for (int du = 0; du < width; ++du) {
-                                    if (!(mask[static_cast<std::size_t>(v + height) * kNodeSize +
-                                               static_cast<std::size_t>(u + du)] == base)) {
-                                        canGrow = false;
-                                        break;
-                                    }
-                                }
-                                if (canGrow) ++height;
+                            const bool partialHeight = (base & MaskEntry::kPartialHeight) != 0;
+                            const int uEnd = partialHeight && uAxis == 1 ? u + 1 :
+                                             node.key.lod && u < half ? std::min(hi[uAxis], half) : hi[uAxis];
+                            const int vEnd = partialHeight && vAxis == 1 ? v + 1 :
+                                             node.key.lod && v < half ? std::min(hi[vAxis], half) : hi[vAxis];
+                            const int run = std::min<int>(std::countr_one(pending >> u), uEnd - u);
+                            while (width < run && mask[v * kNodeSize + u + width] == base) ++width;
+                            const auto span = bitRange(u, width);
+                            while (v + height < vEnd && (valid[v + height] & span) == span) {
+                                const auto* row = &mask[(v + height) * kNodeSize + u];
+                                if (!std::all_of(row, row + width, [&](auto entry) { return entry == base; })) break;
+                                ++height;
                             }
                         }
 
@@ -2049,20 +2211,19 @@ NodeQuadMesh buildNodeQuadMesh(const VoxelNodeView& node, const ColorLut& colors
                         uq.width = static_cast<std::uint8_t>(width);
                         uq.height = static_cast<std::uint8_t>(height);
                         uq.face = static_cast<FaceDir>(f);
-                        uq.skyLight = base.skyLight;
-                        uq.blockLight = base.blockLight;
-                        uq.styleId = base.styleId;
-                        uq.cornerAo = base.cornerAo;
-                        uq.aux = base.aux;
+                        uq.skyLight = static_cast<std::uint8_t>((base >> 16) & 15);
+                        uq.blockLight = static_cast<std::uint8_t>((base >> 20) & 15);
+                        uq.styleId = static_cast<std::uint16_t>(base);
+                        for (unsigned corner = 0; corner < uq.cornerAo.size(); ++corner)
+                            uq.cornerAo[corner] = static_cast<std::uint8_t>((base >> (24 + 2 * corner)) & 3);
+                        uq.aux = static_cast<std::uint8_t>(base >> 32);
                         mesh.channels[ch].push_back(packQuad(uq));
 
+                        const auto keep = ~bitRange(u, width);
                         for (int dv = 0; dv < height; ++dv) {
-                            for (int du = 0; du < width; ++du) {
-                                mask[static_cast<std::size_t>(v + dv) * kNodeSize +
-                                     static_cast<std::size_t>(u + du)].valid = false;
-                            }
+                            valid[v + dv] &= keep;
+                            std::fill_n(&mask[(v + dv) * kNodeSize + u], width, std::uint64_t{0});
                         }
-                        u += width;
                     }
                 }
             }

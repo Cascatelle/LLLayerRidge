@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -32,6 +33,9 @@ struct TesseraVisuals {
     std::uint64_t    revision{};
     // Returns the number of bytes (excluding NUL), including when capacity is insufficient.
     CtmRawQuery ctmRaw;
+    // True only when every rule for the material is independent of x/y/z.
+    // Providers without rule metadata leave this empty.
+    std::function<bool(std::string_view)> ctmPositionIndependent;
     [[nodiscard]] bool hasCtmQuery() const noexcept { return bool(ctmRaw) || bool(ctm); }
     [[nodiscard]] bool probesCtm(const std::string& material, unsigned face, std::uint8_t mask,
                                  int x, int y, int z, bool above) const;
@@ -97,20 +101,32 @@ public:
     using Emissions = std::map<std::string, std::uint8_t, std::less<>>;
 
     ColorLut();
-    ColorLut(ColorLut const& other);
-    ColorLut& operator=(ColorLut const& other);
+    ColorLut(const ColorLut&) = default;
+    ColorLut& operator=(const ColorLut&) = default;
+    struct MaterialLookup {
+        MaterialStyle style;
+        const BlockModel* model{};
+        std::optional<std::uint8_t> emissionOverride;
+        std::uint32_t index{};
+
+        [[nodiscard]] std::uint8_t emission(std::string_view material, std::uint8_t shape) const noexcept;
+        [[nodiscard]] std::uint32_t blockKey(std::string_view material, std::uint8_t shape) const noexcept;
+    };
+
+    [[nodiscard]] MaterialLookup describe(std::string_view material) const;
     [[nodiscard]] MaterialStyle lookup(std::string_view material) const;
     [[nodiscard]] bool blocksLight(std::string_view name) const {
-        const auto style = lookup(name);
-        return style.surface == SpanFlags::Opaque && style.sealsCell() && !model(name);
+        const auto material = describe(name);
+        return material.style.surface == SpanFlags::Opaque && material.style.sealsCell() && !material.model;
     }
     [[nodiscard]] std::uint8_t emission(std::string_view material, std::uint8_t shape = 0) const noexcept;
     [[nodiscard]] MaterialStyle tinted(std::string_view material, std::string_view biome) const;
+    [[nodiscard]] MaterialStyle tinted(MaterialStyle style, std::string_view material, std::string_view biome) const;
     [[nodiscard]] std::uint64_t meshFingerprint() const;
-    [[nodiscard]] std::uint64_t styleGeneration() const noexcept { return styleGeneration_; }
+    [[nodiscard]] std::uint64_t styleGeneration() const noexcept { return data_->styleGeneration; }
     [[nodiscard]] std::uint32_t blockKey(std::string_view material, std::uint8_t shape) const noexcept;
-    [[nodiscard]] bool ctmEnabled() const noexcept { return tesseraVisuals_ && tesseraVisuals_->hasCtmQuery() && !ctmFaces_.empty(); }
-    [[nodiscard]] bool ctmEnabledFor(std::string_view material) const noexcept { return ctmIds_.contains(material); }
+    [[nodiscard]] bool ctmEnabled() const noexcept { return data_->tesseraVisuals && data_->tesseraVisuals->hasCtmQuery() && !data_->ctmFaces.empty(); }
+    [[nodiscard]] bool ctmEnabledFor(std::string_view material) const noexcept { return ctmId(material) != 0; }
     // Dense, stable id of a material with CTM rules (zero when it has none).
     [[nodiscard]] std::uint16_t ctmId(std::string_view material) const noexcept;
     [[nodiscard]] std::uint32_t ctmFaceId(std::uint16_t ctmId, unsigned face, std::uint8_t neighbours,
@@ -118,6 +134,11 @@ public:
     [[nodiscard]] std::uint32_t ctmFace(std::string_view material, unsigned face, std::uint8_t neighbours,
                                          int x, int y, int z, bool aboveSame, std::uint32_t original) const;
     [[nodiscard]] std::vector<std::pair<std::string, std::uint32_t>> blockKeys() const;
+    struct ResourcePackLoadStats {
+        std::size_t blockArchivesRead{};
+        std::size_t textureCandidatesTried{};
+    };
+
     // Returns the number of block definitions with usable texture samples.
     std::size_t loadResourcePack(const std::filesystem::path& root,
                                  std::span<const std::filesystem::path> overlays = {},
@@ -125,51 +146,92 @@ public:
     std::size_t loadResourcePack(const std::filesystem::path& root,
                                  std::span<const std::filesystem::path> overlays,
                                  std::span<const std::filesystem::path> behaviors, bool transparentLeaves,
-                                 std::shared_ptr<const TesseraVisuals> const& external);
-    [[nodiscard]] const BlockModel* model(std::string_view name) const noexcept {
-        const auto it = models_.find(name);
-        return it == models_.end() ? nullptr : it->second.get();
-    }
-    [[nodiscard]] std::uint32_t wheatFace(unsigned stage) const noexcept { return wheatFaces_[stage & 7]; }
+                                 std::shared_ptr<const TesseraVisuals> const& external,
+                                 ResourcePackLoadStats* stats = nullptr);
+    [[nodiscard]] const BlockModel* model(std::string_view name) const noexcept;
+    [[nodiscard]] std::uint32_t wheatFace(unsigned stage) const noexcept { return data_->wheatFaces[stage & 7]; }
     std::shared_ptr<const NativeBlockModels> nativeModels;
     [[nodiscard]] const BlockModel* nativeModel(unsigned key) const noexcept {
         if (!nativeModels) return nullptr;
         const auto it = nativeModels->models.find(key);
         return it == nativeModels->models.end() ? nullptr : &it->second;
     }
-    [[nodiscard]] std::uint32_t snowyGrassFace() const noexcept { return snowyGrassFace_; }
+    [[nodiscard]] std::uint32_t snowyGrassFace() const noexcept { return data_->snowyGrassFace; }
     void replaceOverrides(Table overrides);
-    [[nodiscard]] const auto& atlas() const noexcept { return atlas_; }
+    [[nodiscard]] const auto& atlas() const noexcept { return data_->atlas; }
 
 private:
-    void indexBlocks();
-
-    std::shared_ptr<const FaceTextureAtlas> atlas_;
-    std::map<std::string, std::uint32_t, std::less<>> waterColors_;
-    std::vector<std::array<std::uint32_t,3>> biomeColors_;
-    std::uint32_t snowyGrassFace_{};
-    std::uint32_t lilyPadTint_{0x208030}; // Vanilla terrain atlas tint for waterlily.
-    std::array<std::uint32_t,8> wheatFaces_{};
-    Table defaults_;
-    Table overrides_;
-    Emissions emissions_;
-    std::map<std::string, std::shared_ptr<const BlockModel>, std::less<>> models_;
-    std::map<std::string, std::uint32_t, std::less<>> blockIndex_;
-    std::shared_ptr<const TesseraVisuals> tesseraVisuals_;
-    std::set<std::string> ctmTextureNames_;
-    std::map<std::string, std::uint16_t, std::less<>> ctmIds_;
-    std::vector<std::string> ctmIdNames_;
-    // Immutable structure after load: one atomic slot per (ctm id, face, mask+above).
-    // Identifies the loaded atlas mappings across copies of the same LUT.
-    std::uint64_t ctmCacheGeneration_{};
-    struct TextureNameHash {
+    struct TransparentHash {
         using is_transparent = void;
         std::size_t operator()(std::string_view name) const noexcept { return std::hash<std::string_view>{}(name); }
     };
-    std::unordered_map<std::string, std::uint32_t, TextureNameHash, std::equal_to<>> ctmFaces_;
+
+    struct NameParts {
+        std::string_view prefix, name, suffix;
+    };
+    struct BlockNameHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view name) const noexcept { return (*this)(NameParts{{}, name, {}}); }
+        std::size_t operator()(NameParts key) const noexcept {
+            std::uint64_t hash = 14695981039346656037ULL;
+            for (const auto part : {key.prefix, key.name, key.suffix})
+                for (const unsigned char byte : part) hash = (hash ^ byte) * 1099511628211ULL;
+            return static_cast<std::size_t>(hash);
+        }
+    };
+    struct BlockNameEqual {
+        using is_transparent = void;
+        bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+        bool operator()(std::string_view a, NameParts b) const noexcept {
+            return a.size() == b.prefix.size() + b.name.size() + b.suffix.size() &&
+                   a.starts_with(b.prefix) && a.ends_with(b.suffix) &&
+                   a.substr(b.prefix.size(), b.name.size()) == b.name;
+        }
+        bool operator()(NameParts a, std::string_view b) const noexcept { return (*this)(b, a); }
+    };
+
+    struct BlockEntry {
+        std::optional<MaterialStyle> defaults;
+        std::optional<MaterialStyle> overrideStyle;
+        std::optional<std::uint8_t> emission;
+        std::shared_ptr<const BlockModel> model;
+        std::uint32_t index{};
+        std::uint16_t ctmId{};
+    };
+
+    struct Data {
+        std::unordered_map<std::string, BlockEntry, BlockNameHash, BlockNameEqual> blocks;
+        std::size_t longestBlockName{};
+        std::shared_ptr<const FaceTextureAtlas> atlas;
+        std::unordered_map<std::string, std::uint32_t, TransparentHash, std::equal_to<>> waterColors;
+        std::vector<std::array<std::uint32_t, 3>> biomeColors;
+        std::uint32_t snowyGrassFace{};
+        std::uint32_t lilyPadTint{0x208030};
+        std::array<std::uint32_t, 8> wheatFaces{};
+        std::shared_ptr<const TesseraVisuals> tesseraVisuals;
+        std::unordered_map<std::string, std::uint32_t, TransparentHash, std::equal_to<>> ctmFaces;
+        std::vector<std::string> ctmIdNames;
+        std::vector<bool> ctmPositionIndependent;
+        std::uint64_t ctmCacheGeneration{};
+        std::uint64_t styleGeneration{nextStyleGeneration()};
+        MaterialStyle fallback;
+
+        [[nodiscard]] const BlockEntry* find(std::string_view name) const noexcept {
+            const auto it = blocks.find(name);
+            return it == blocks.end() ? nullptr : &it->second;
+        }
+        [[nodiscard]] const BlockEntry* findAlias(std::string_view prefix, std::string_view name, std::string_view suffix) const noexcept {
+            const auto it = blocks.find(NameParts{prefix, name, suffix});
+            return it == blocks.end() ? nullptr : &it->second;
+        }
+        void indexBlocks();
+        void setOverrides(const Table& overrides);
+    };
+
+    static std::shared_ptr<const Data> makeDefaults();
     static std::uint64_t nextStyleGeneration() noexcept;
-    std::uint64_t styleGeneration_{nextStyleGeneration()};
-    MaterialStyle fallback_;
+    [[nodiscard]] static MaterialStyle lookup(const Data& data, const BlockEntry* entry, std::string_view material);
+    std::shared_ptr<const Data> data_;
 };
 
 } // namespace horizon::lod

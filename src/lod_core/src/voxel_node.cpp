@@ -3,7 +3,7 @@
 
 #include <algorithm>
 #include <bit>
-#include <unordered_map>
+#include <functional>
 #include <utility>
 
 namespace horizon::lod::v2 {
@@ -20,38 +20,148 @@ struct VoxelHash {
         const auto attributes = std::uint64_t{v.shape} | (std::uint64_t{v.extraShape} << 8) |
                                 (std::uint64_t{v.skyLight} << 16) | (std::uint64_t{v.blockLight} << 20) |
                                 (std::uint64_t{v.partial} << 24);
-        return static_cast<std::size_t>((ids * 0x9e3779b97f4a7c15ULL) ^ attributes);
+        const auto hash = ((ids * 0x9e3779b97f4a7c15ULL) ^ attributes) * 0xbf58476d1ce4e5b9ULL;
+        return static_cast<std::size_t>(hash ^ (hash >> 32));
     }
 };
 
+// 16-bit IDs allow at most 65,535 names, and a voxel palette contains at most
+// 32,768 entries. Grow on demand and keep the scratch capacity between nodes.
+class ScratchIndex {
+public:
+    void reset() {
+        if (++generation_ == 0) {
+            for (auto& slot : slots_) slot.generation = 0;
+            generation_ = 1;
+        }
+    }
+
+    template<class Value, class Hash>
+    std::uint16_t intern(std::vector<Value>& values, const Value& value, Hash hash) {
+        if (values.size() * 2 >= slots_.size()) {
+            slots_.resize(std::bit_ceil(std::max<std::size_t>(64, values.size() * 4)));
+            reset();
+            for (std::size_t i = 0; i < values.size(); ++i)
+                insert(values, values[i], static_cast<std::uint16_t>(i), hash);
+        }
+        const auto id = static_cast<std::uint16_t>(values.size());
+        const auto found = insert(values, value, id, hash);
+        if (found != id) return found;
+        if (id == kUnknownMaterialId) {
+            // Keep the scratch index invalid if the operation exits exceptionally.
+            reset();
+            throw std::length_error("Voxel palette exhausted");
+        }
+        values.push_back(value);
+        return id;
+    }
+
+    template<class Value, class Hash>
+    void assign(const std::vector<Value>& values, Hash hash) {
+        const auto minimum = std::bit_ceil(std::max<std::size_t>(64, values.size() * 2));
+        if (slots_.size() < minimum) slots_.resize(minimum);
+        reset();
+        for (std::size_t i = 0; i < values.size(); ++i)
+            insert(values, values[i], static_cast<std::uint16_t>(i), hash);
+    }
+
+private:
+    struct Slot {
+        std::uint32_t generation{};
+        std::uint16_t id{};
+    };
+
+    template<class Value, class Hash>
+    std::uint16_t insert(const std::vector<Value>& values, const Value& value, std::uint16_t id, Hash hash) {
+        const auto mask = slots_.size() - 1;
+        auto index = hash(value) & mask;
+        while (slots_[index].generation == generation_) {
+            if (values[slots_[index].id] == value) return slots_[index].id;
+            index = (index + 1) & mask;
+        }
+        slots_[index] = {generation_, id};
+        return id;
+    }
+
+    std::vector<Slot> slots_;
+    std::uint32_t generation_{};
+};
+
+enum class SampleKind { Surface, Other, Plant, Water, Invisible };
+
+struct NodeWorkspace {
+    std::array<Voxel, kVoxelCount> cells;
+    std::array<std::uint16_t, kVoxelCount> indices;
+    ScratchIndex voxels, materials, biomes;
+    std::vector<std::uint16_t> materialIds, biomeIds;
+    std::vector<std::uint8_t> shapes;
+    std::vector<Voxel> normalized;
+    std::vector<SampleKind> kinds;
+};
+
+thread_local NodeWorkspace workspace;
+constexpr std::hash<std::string_view> hashName{};
+
+void unpack(const VoxelNode& node) {
+    auto& indices = workspace.indices;
+    if (node.palette.empty() || node.bits > 15 || node.words.size() < (indices.size() * node.bits + 63) / 64)
+        throw std::out_of_range("Invalid packed voxel node");
+    if (!node.bits) {
+        indices.fill(0);
+        return;
+    }
+    const unsigned mask = (1U << node.bits) - 1U;
+    const auto* words = node.words.data();
+    std::uint64_t word = *words++;
+    unsigned remaining = 64;
+    unsigned largest = 0;
+    for (auto& out : indices) {
+        unsigned id = static_cast<unsigned>(word) & mask;
+        if (remaining < node.bits) {
+            word = *words++;
+            id |= (static_cast<unsigned>(word) << remaining) & mask;
+            const unsigned consumed = node.bits - remaining;
+            word >>= consumed;
+            remaining = 64 - consumed;
+        } else {
+            word >>= node.bits;
+            remaining -= node.bits;
+        }
+        largest = std::max(largest, id);
+        out = static_cast<std::uint16_t>(id);
+    }
+    if (largest >= node.palette.size())
+        throw std::out_of_range("Invalid packed voxel palette index");
+}
+
 void pack(VoxelNode& node, std::span<const Voxel> cells) {
-    std::unordered_map<Voxel, unsigned, VoxelHash> lookup;
-    std::vector<std::uint16_t> indices;
-    indices.reserve(cells.size());
+    auto& lookup = workspace.voxels;
+    auto& indices = workspace.indices;
+    lookup.reset();
     node.palette.clear();
     node.knownEmpty = true;
     // Long horizontal runs of a single voxel are common in both leaves and coarse parents.
     for (std::size_t first = 0; first < cells.size();) {
         const auto& v = cells[first];
-        const auto [it, fresh] = lookup.try_emplace(v, static_cast<unsigned>(node.palette.size()));
-        if (fresh) {
-            node.palette.push_back(v);
-            node.knownEmpty &= v.coverage() == Coverage::KnownAir && !v.partial;
-        }
+        const auto nextId = node.palette.size();
+        const auto id = lookup.intern(node.palette, v, VoxelHash{});
+        if (id == nextId) node.knownEmpty &= v.coverage() == Coverage::KnownAir && !v.partial;
         auto end = first + 1;
         while (end < cells.size() && cells[end] == v) ++end;
-        indices.insert(indices.end(), end - first, static_cast<std::uint16_t>(it->second));
+        std::fill(indices.begin() + first, indices.begin() + end, id);
         first = end;
     }
     // A parent may see many materials in its children which do not survive reduction. Persist
     // only the names referenced by its own representatives, including both waterlogged layers.
     auto materials = std::exchange(node.materialPalette, {"minecraft:air"});
     auto biomes = std::exchange(node.biomePalette, {"minecraft:unknown"});
-    detail::PaletteBuilder materialIds(node.materialPalette), biomeIds(node.biomePalette);
+    workspace.materials.assign(node.materialPalette, hashName);
+    workspace.biomes.assign(node.biomePalette, hashName);
     for (auto& v : node.palette) {
-        if (v.materialId != kUnknownMaterialId) v.materialId = materialIds.intern(materials.at(v.materialId));
-        v.extraMaterialId = materialIds.intern(materials.at(v.extraMaterialId));
-        v.biomeId = biomeIds.intern(biomes.at(v.biomeId));
+        if (v.materialId != kUnknownMaterialId)
+            v.materialId = workspace.materials.intern(node.materialPalette, materials.at(v.materialId), hashName);
+        v.extraMaterialId = workspace.materials.intern(node.materialPalette, materials.at(v.extraMaterialId), hashName);
+        v.biomeId = workspace.biomes.intern(node.biomePalette, biomes.at(v.biomeId), hashName);
     }
     node.bits = static_cast<std::uint8_t>(std::bit_width(static_cast<unsigned>(node.palette.size() - 1)));
     if (!node.bits)
@@ -67,15 +177,18 @@ void pack(VoxelNode& node, std::span<const Voxel> cells) {
     }
 }
 
-std::vector<std::uint16_t> remap(detail::PaletteBuilder& builder, const std::vector<std::string>& names) {
-    std::vector<std::uint16_t> ids;
+void remap(ScratchIndex& index, std::vector<std::string>& palette,
+           const std::vector<std::string>& names, std::vector<std::uint16_t>& ids) {
+    ids.clear();
     ids.reserve(names.size());
-    for (const auto& name : names)
-        ids.push_back(builder.intern(name));
-    return ids;
+    for (const auto& name : names) ids.push_back(index.intern(palette, name, hashName));
 }
 
-enum class SampleKind { Surface, Other, Plant, Water, Invisible };
+void remapPalettes(VoxelNode& node, const std::vector<std::string>& materials,
+                   const std::vector<std::string>& biomes) {
+    remap(workspace.materials, node.materialPalette, materials, workspace.materialIds);
+    remap(workspace.biomes, node.biomePalette, biomes, workspace.biomeIds);
+}
 
 SampleKind sampleKind(std::string_view name) {
     if (isInvisibleTechnicalBlock(name)) return SampleKind::Invisible;
@@ -89,22 +202,26 @@ SampleKind sampleKind(std::string_view name) {
     return SampleKind::Surface;
 }
 
-Voxel representative(const VoxelNode& child, const std::vector<SampleKind>& kinds, unsigned x, unsigned y, unsigned z) {
-    const auto normalize = [&](Voxel v) {
-        if (v.coverage() == Coverage::Occupied && kinds.at(v.materialId) == SampleKind::Invisible) {
+Voxel normalize(Voxel v, std::span<const SampleKind> kinds) {
+    if (v.coverage() == Coverage::Occupied) {
+        if (v.materialId >= kinds.size()) throw std::out_of_range("Invalid material index");
+        if (kinds[v.materialId] == SampleKind::Invisible) {
             v.materialId = v.extraMaterialId;
             v.shape = v.extraShape;
             v.extraMaterialId = kAirMaterialId;
             v.extraShape = 0;
         }
-        return v;
-    };
-    const unsigned first = voxelIndex(x*2, y*2, z*2);
-    std::array<unsigned, 8> indices;
+    }
+    return v;
+}
+
+Voxel representative(unsigned x, unsigned y, unsigned z) {
+    const auto* indices = workspace.indices.data() + voxelIndex(x * 2, y * 2, z * 2);
+    std::array<std::uint16_t, 8> ids;
     for (unsigned i = 0; i < 8; ++i)
-        indices[i] = child.paletteIndex(first + voxelIndex(i & 1, (i >> 1) & 1, i >> 2));
-    if (std::all_of(indices.begin() + 1, indices.end(), [&](auto id) { return id == indices[0]; })) {
-        const auto value = normalize(child.palette.at(indices[0]));
+        ids[i] = indices[voxelIndex(i & 1, (i >> 1) & 1, i >> 2)];
+    if (std::all_of(ids.begin() + 1, ids.end(), [&](auto id) { return id == ids[0]; })) {
+        const auto value = workspace.normalized[ids[0]];
         if (value.coverage() == Coverage::Unsampled || (value.coverage() == Coverage::KnownAir && value.partial))
             return {};
         return value;
@@ -115,7 +232,7 @@ Voxel representative(const VoxelNode& child, const std::vector<SampleKind>& kind
     std::uint8_t sky{}, light{};
     Voxel air;
     for (unsigned i = 0; i < 8; ++i) {
-        const auto v = samples[i] = normalize(child.palette.at(indices[i]));
+        const auto v = samples[i] = workspace.normalized[ids[i]];
         incomplete |= v.partial || v.coverage() == Coverage::Unsampled;
         sky = std::max(sky, v.skyLight);
         light = std::max(light, v.blockLight);
@@ -124,7 +241,7 @@ Voxel representative(const VoxelNode& child, const std::vector<SampleKind>& kind
             air = v;
         } else if (v.coverage() == Coverage::Occupied) {
             occupied |= 1u << i;
-            const auto kind = kinds.at(v.materialId);
+            const auto kind = workspace.kinds[v.materialId];
             if (kind != SampleKind::Plant) nonPlant |= 1u << i;
             if (i & 2u) {
                 if (kind == SampleKind::Surface) upperSurface |= 1u << i;
@@ -219,45 +336,45 @@ VoxelNode ingestSections(NodeKey key, std::span<const SubChunkSnapshot* const> s
     VoxelNode node;
     node.key = key;
     node.revision = revision;
-    std::vector<Voxel> cells(kVoxelCount);
+    auto& cells = workspace.cells;
+    cells.fill(Voxel{});
     if (previous) {
         node.materialPalette = previous->materialPalette;
         node.biomePalette = previous->biomePalette;
-        for (unsigned i = 0; i < cells.size(); ++i)
-            cells[i] = previous->at(i & 31, i >> 10, (i >> 5) & 31);
+        unpack(*previous);
+        for (unsigned i = 0; i < cells.size(); ++i) cells[i] = previous->palette[workspace.indices[i]];
     }
-    detail::PaletteBuilder materials(node.materialPalette), biomes(node.biomePalette);
+    workspace.materials.assign(node.materialPalette, hashName);
+    workspace.biomes.assign(node.biomePalette, hashName);
     for (const auto* s : sections) {
         if (!s || s->isPlaceholder)
             continue;
         if (leafKey(key.worldHash, key.dimension, *s) != key)
             throw std::invalid_argument("Subchunk outside leaf");
-        const auto ids = remap(materials, s->materialPalette);
-        const auto biomeIds = remap(biomes, s->biomePalette);
-        const auto shape = [&](unsigned id) -> std::uint8_t {
-            if (id < s->materialShapes.size() && s->materialShapes[id])
-                return s->materialShapes[id];
-            return staticModelShape(s->materialPalette.at(id));
-        };
-        std::vector<std::uint8_t> shapes(ids.size());
+        remapPalettes(node, s->materialPalette, s->biomePalette);
+        const auto& ids = workspace.materialIds;
+        const auto& biomeIds = workspace.biomeIds;
+        auto& shapes = workspace.shapes;
+        shapes.resize(ids.size());
         for (unsigned i = 0; i < shapes.size(); ++i)
-            shapes[i] = shape(i);
+            shapes[i] = i < s->materialShapes.size() && s->materialShapes[i]
+                ? s->materialShapes[i] : staticModelShape(s->materialPalette[i]);
+        const auto* extraLayer = s->extraLayer ? &*s->extraLayer : nullptr;
         const unsigned dx = (s->chunkX & 1) * 16, dy = (s->sectionY & 1) * 16, dz = (s->chunkZ & 1) * 16;
         for (unsigned y = 0; y < 16; ++y)
             for (unsigned z = 0; z < 16; ++z)
                 for (unsigned x = 0; x < 16; ++x) {
                     const auto i = SubChunkSnapshot::blockIndex(x, y, z);
-                    const auto main = s->mainLayer[i], extra = s->extraLayer ? (*s->extraLayer)[i] : kAirMaterialId;
+                    const auto main = s->mainLayer[i], extra = extraLayer ? (*extraLayer)[i] : kAirMaterialId;
                     if (main == kUnknownMaterialId || extra == kUnknownMaterialId)
                         continue;
                     auto& cell = cells[voxelIndex(dx + x, dy + y, dz + z)];
                     if (fillUnsampledOnly && cell.coverage() != Coverage::Unsampled)
                         continue;
-                    cell = {ids.at(main),
-                            biomeIds.at(s->biomeIds[z * 16 + x]),
-                            ids.at(extra),
-                            shapes.at(main),
-                            shapes.at(extra),
+                    const auto biome = s->biomeIds[z * 16 + x];
+                    if (std::max(main, extra) >= ids.size() || biome >= biomeIds.size())
+                        throw std::out_of_range("Invalid subchunk palette index");
+                    cell = {ids[main], biomeIds[biome], ids[extra], shapes[main], shapes[extra],
                             std::min<std::uint8_t>(15, s->skyLight[i]),
                             std::min<std::uint8_t>(15, s->blockLight[i])};
                 }
@@ -278,31 +395,45 @@ VoxelNode downsample(NodeKey parent, const std::array<const VoxelNode*, 8>& chil
         node.materialPalette = previous->materialPalette;
         node.biomePalette = previous->biomePalette;
     }
-    detail::PaletteBuilder materials(node.materialPalette), biomes(node.biomePalette);
-    std::vector<Voxel> cells(kVoxelCount);
+    workspace.materials.assign(node.materialPalette, hashName);
+    workspace.biomes.assign(node.biomePalette, hashName);
+    auto& cells = workspace.cells;
+    cells.fill(Voxel{});
+    if (previous) {
+        const auto reuse = [&](unsigned i) { return !children[i] && (previous->childMask & (1U << i)); };
+        bool unpacked = false;
+        for (unsigned oct = 0; oct < 8; ++oct) {
+            if (!reuse(oct)) continue;
+            if (!unpacked) {
+                unpack(*previous);
+                unpacked = true;
+            }
+            const auto dx = (oct & 1) * 16, dy = ((oct >> 1) & 1) * 16, dz = (oct >> 2) * 16;
+            for (unsigned y = dy; y < dy + 16; ++y)
+                for (unsigned z = dz; z < dz + 16; ++z) {
+                    const auto row = voxelIndex(dx, y, z);
+                    for (unsigned x = 0; x < 16; ++x)
+                        cells[row + x] = previous->palette[workspace.indices[row + x]];
+                }
+        }
+    }
     for (unsigned i = 0; i < 8; ++i) {
         const auto dx = (i & 1) * 16, dy = ((i >> 1) & 1) * 16, dz = (i >> 2) * 16;
         const auto* child = children[i];
-        if (!child) {
-            if (previous && (previous->childMask & (1u << i))) {
-                for (unsigned y = dy; y < dy + 16; ++y)
-                    for (unsigned z = dz; z < dz + 16; ++z) {
-                        const auto row = voxelIndex(dx,y,z);
-                        if (!previous->bits) std::fill_n(&cells[row], 16, previous->palette.at(0));
-                        else for (unsigned x = 0; x < 16; ++x)
-                            cells[row+x] = previous->palette.at(previous->paletteIndex(row+x));
-                    }
-            }
-            continue;
-        }
+        if (!child) continue;
         if (parentKey(child->key) != parent || octant(child->key.x, child->key.y, child->key.z) != i)
             throw std::invalid_argument("Child in wrong octant");
         node.childMask |= static_cast<std::uint8_t>(1u << i);
-        const auto ids = remap(materials, child->materialPalette), biomeIds = remap(biomes, child->biomePalette);
+        remapPalettes(node, child->materialPalette, child->biomePalette);
+        const auto& ids = workspace.materialIds;
+        const auto& biomeIds = workspace.biomeIds;
         const auto remapVoxel = [&](Voxel v) {
-            if (v.materialId != kUnknownMaterialId) v.materialId = ids.at(v.materialId);
-            v.biomeId = biomeIds.at(v.biomeId);
-            v.extraMaterialId = ids.at(v.extraMaterialId);
+            if ((v.materialId != kUnknownMaterialId && v.materialId >= ids.size()) ||
+                v.extraMaterialId >= ids.size() || v.biomeId >= biomeIds.size())
+                throw std::out_of_range("Invalid child palette index");
+            if (v.materialId != kUnknownMaterialId) v.materialId = ids[v.materialId];
+            v.biomeId = biomeIds[v.biomeId];
+            v.extraMaterialId = ids[v.extraMaterialId];
             return v;
         };
         if (!child->bits) {
@@ -318,14 +449,24 @@ VoxelNode downsample(NodeKey parent, const std::array<const VoxelNode*, 8>& chil
                 for (unsigned z = 0; z < 16; ++z)
                     std::fill_n(&cells[voxelIndex(dx, dy + y, dz + z)], 16, uniform);
         } else {
-            std::vector<SampleKind> kinds;
+            unpack(*child);
+            auto& kinds = workspace.kinds;
+            kinds.clear();
             kinds.reserve(child->materialPalette.size());
-            for (const auto& name : child->materialPalette)
-                kinds.push_back(sampleKind(name));
+            for (const auto& name : child->materialPalette) kinds.push_back(sampleKind(name));
+            auto& normalized = workspace.normalized;
+            normalized.clear();
+            normalized.reserve(child->palette.size());
+            for (const auto& value : child->palette) {
+                auto v = normalize(value, kinds);
+                if (v.coverage() == Coverage::Occupied && v.materialId >= kinds.size())
+                    throw std::out_of_range("Invalid normalized material index");
+                normalized.push_back(v);
+            }
             for (unsigned y = 0; y < 16; ++y)
                 for (unsigned z = 0; z < 16; ++z)
                     for (unsigned x = 0; x < 16; ++x)
-                        cells[voxelIndex(dx+x,dy+y,dz+z)] = remapVoxel(representative(*child,kinds,x,y,z));
+                        cells[voxelIndex(dx+x,dy+y,dz+z)] = remapVoxel(representative(x, y, z));
         }
     }
     pack(node, cells);

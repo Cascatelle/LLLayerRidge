@@ -89,15 +89,27 @@ struct BlockTransform {
     }
 };
 
-void jsonFiles(const fs::path& dir, const auto& consume) {
+void jsonFiles(const fs::path& dir, const auto& consume, bool blockGeometry = false) {
     std::error_code ec;
     for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end;
          !ec && it != end; it.increment(ec)) {
+        if (blockGeometry && it.depth() == 0 && it->path().filename() == "entity" && it->is_directory(ec)) {
+            it.disable_recursion_pending();
+            continue;
+        }
         if (it->path().extension() != ".json" || !it->is_regular_file(ec) || it->file_size(ec) > 8 * 1024 * 1024)
             continue;
         std::ifstream in(it->path());
-        if (in)
+        if (!in) continue;
+        if (!blockGeometry) {
             consume(Json::parse(in, nullptr, false, true));
+            continue;
+        }
+        // Older packs put custom block models directly under models/ or in
+        // a custom directory. Reject unrelated JSON before constructing its DOM.
+        const std::string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>{});
+        if (json.find("minecraft:geometry") != json.npos || json.find("\\u") != json.npos)
+            consume(Json::parse(json, nullptr, false, true));
     }
 }
 
@@ -438,7 +450,7 @@ std::map<std::string, PackBlock> bakePackBlocks(std::span<const fs::path> resour
                         if (requestedGeometry.contains(identifier))
                             geometry[identifier] = g;
                     }
-            });
+            }, true);
     std::map<std::string, PackBlock> result;
     for (const auto& [id, block] : blocks) {
         try {

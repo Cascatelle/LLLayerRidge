@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <ranges>
 #include <limits>
 #include <optional>
 #include <span>
@@ -154,16 +155,28 @@ TextureSample bakeFrame(const unsigned char* pixels, int w, int h, bool tintMask
     return sample;
 }
 
-std::vector<TextureSample> readTexture(std::span<const unsigned char> bytes, bool tintMask, bool animated,
-                                       std::vector<TextureSample>* foliageFrames) {
+using Pixels = std::unique_ptr<stbi_uc, decltype(&stbi_image_free)>;
+
+struct DecodedImage {
+    Pixels pixels{nullptr, stbi_image_free};
+    int width{}, height{};
+};
+
+DecodedImage decodeTexture(std::span<const unsigned char> bytes) {
     if (bytes.empty()) return {};
-    int w{}, h{}, channels{};
+    DecodedImage image;
+    int channels{};
     const auto size = static_cast<int>(bytes.size());
+    auto& [pixels, w, h] = image;
     if (!stbi_info_from_memory(bytes.data(), size, &w, &h, &channels) || w <= 0 || h <= 0 ||
-        static_cast<long long>(w) * h > 4194304)
-        return {};
-    std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
-        stbi_load_from_memory(bytes.data(), size, &w, &h, &channels, 4), stbi_image_free);
+        std::int64_t(w) * h > 4194304) return {};
+    pixels.reset(stbi_load_from_memory(bytes.data(), size, &w, &h, &channels, 4));
+    return image;
+}
+
+std::vector<TextureSample> bakeTexture(const DecodedImage& image, bool tintMask, bool animated,
+                                       std::vector<TextureSample>* foliageFrames = nullptr) {
+    const auto& [pixels, w, h] = image;
     if (!pixels) return {};
     const int frameHeight = h > w && h % w == 0 ? w : h;
     const int count = animated ? h / frameHeight : 1;
@@ -191,7 +204,7 @@ void applyTesseraVisuals(std::map<std::string, std::array<std::string, 6>>& face
                 auto png = visuals.texture ? visuals.texture(target) : std::vector<unsigned char>{};
                 if (png.empty()) continue;
                 std::string const key = "tessera/" + target;
-                auto frames = readTexture(png, false, false, nullptr);
+                auto frames = bakeTexture(decodeTexture(png), false, false);
                 if (frames.empty()) continue;
                 samples[key] = std::move(frames);
                 paths[target] = key;
@@ -227,8 +240,14 @@ std::string imageSuffix(const fs::path& path) {
     return {};
 }
 
+fs::path utf8FilePath(std::string_view s) {
+    if (s.empty()) return {};
+    const auto* bytes = reinterpret_cast<const char8_t*>(s.data());
+    return fs::path(std::u8string_view(bytes, s.size()));
+}
+
 std::string textureKey(std::string name) {
-    auto path = fs::u8path(name);
+    auto path = utf8FilePath(name);
     if (path.empty() || path.has_root_path() || std::ranges::find(path, fs::path("..")) != path.end()) return {};
     if (!imageSuffix(path).empty()) path.replace_extension();
     auto bytes = path.lexically_normal().generic_u8string();
@@ -343,7 +362,7 @@ std::vector<fs::path> selectedPacks(const fs::path& world, const fs::path& commo
             if (found == installed.end()) continue;
             result.push_back(found->second);
             if (it->contains("subpack") && (*it)["subpack"].is_string()) {
-                const auto sub = fs::u8path((*it)["subpack"].get<std::string>());
+                const auto sub = utf8FilePath((*it)["subpack"].get<std::string>());
                 if (!sub.empty() && sub == sub.filename() && sub != "." && sub != "..")
                     result.push_back(found->second / "subpacks" / sub);
             }
@@ -366,10 +385,15 @@ std::vector<fs::path> activeWorldBehaviorPacks(const fs::path& world) {
 
 std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs::path> overlays,
                                        std::span<const fs::path> behaviors, bool transparentLeaves,
-                                       std::shared_ptr<const TesseraVisuals> const& tesseraVisuals) {
+                                       std::shared_ptr<const TesseraVisuals> const& tesseraVisuals,
+                                       ResourcePackLoadStats* stats) {
+    if (stats) *stats = {};
     std::error_code ec;
     if (!fs::is_directory(root, ec)) return 0;
-    styleGeneration_ = nextStyleGeneration();
+    auto data = std::make_shared<Data>();
+    data->fallback = data_->fallback;
+    for (const auto& [name, value] : data_->blocks)
+        if (value.defaults) data->blocks[name].defaults = value.defaults;
     std::map<std::vector<unsigned>, fs::path> versions{{{}, root}};
     if (root.filename() == "vanilla") {
         for (fs::directory_iterator it(root.parent_path(),fs::directory_options::skip_permission_denied,ec),end;
@@ -382,16 +406,8 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
     std::vector<fs::path> layers;
     for (const auto& [_, path] : versions) layers.push_back(path);
     layers.insert(layers.end(), overlays.begin(), overlays.end());
-    models_.clear();
-    emissions_.clear();
-    overrides_.clear();
-    atlas_.reset();
-    tesseraVisuals_ = tesseraVisuals;
-    ctmTextureNames_.clear();
-    ctmIds_.clear();
-    ctmIdNames_.clear();
-    ctmFaces_.clear();
-    ctmCacheGeneration_ = 0;
+    data->tesseraVisuals = tesseraVisuals;
+    std::set<std::string> ctmTextureNames;
     std::map<std::string, std::array<std::string, 6>> faces;
     std::map<std::string, std::string> paths;
     std::map<std::string, std::string> opaquePaths;
@@ -402,12 +418,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
     std::map<std::string, std::vector<TextureSample>> samples;
     struct ImageSource { fs::path path; std::string entry; std::size_t layer; };
     std::map<std::string, ImageSource> sources;
-    waterColors_.clear();
-    biomeColors_.clear();
-    for (const auto& climate : detail::biomeClimates) biomeColors_.push_back(climate.fallback);
-    snowyGrassFace_ = 0;
-    lilyPadTint_ = 0x208030;
-    wheatFaces_.fill(0);
+    for (const auto& climate : detail::biomeClimates) data->biomeColors.push_back(climate.fallback);
     for (const auto& layer : layers) {
         const auto terrain = jsonFile(layer / "textures" / "terrain_texture.json");
         if (terrain.contains("texture_data")) {
@@ -432,7 +443,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
                     variantPaths.erase(id);
                     if (variants.is_array() && variants.size()>1) {
                         auto& stages = variantPaths[id];
-                        for (std::size_t i=0;i<std::min(variants.size(),wheatFaces_.size());++i)
+                        for (std::size_t i=0;i<std::min(variants.size(),data->wheatFaces.size());++i)
                             stages.push_back(textureKey(textureName(variants[i])));
                     }
                     if (id == "waterlily") {
@@ -442,7 +453,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
                             if (hex.size() == 7 && hex.front() == '#') {
                                 std::uint32_t rgb{};
                                 const auto [end,error] = std::from_chars(hex.data()+1,hex.data()+7,rgb,16);
-                                if (error == std::errc{} && end == hex.data()+7) lilyPadTint_ = rgb;
+                                if (error == std::errc{} && end == hex.data()+7) data->lilyPadTint = rgb;
                             }
                         }
                     }
@@ -475,14 +486,14 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
                 if (value.size() != 7 || value.front() != '#') continue;
                 unsigned rgb{};
                 if (std::from_chars(value.data() + 1, value.data() + 7, rgb, 16).ec == std::errc{})
-                    waterColors_[id.starts_with("minecraft:") ? id.substr(10) : id] = rgb;
+                    data->waterColors[id.starts_with("minecraft:") ? id.substr(10) : id] = rgb;
             }
     }
     if (const auto wheat=faces.find("minecraft:wheat"); wheat!=faces.end()) {
         const auto& key=wheat->second[0];
         if (const auto base=paths.find(key); base!=paths.end()) {
             const auto stages=variantPaths.find(key);
-            for (unsigned i=0;i<wheatFaces_.size();++i) {
+            for (unsigned i=0;i<data->wheatFaces.size();++i) {
                 paths["horizon:wheat_" + std::to_string(i)] = stages==variantPaths.end() ? base->second :
                     stages->second[std::min<std::size_t>(i,stages->second.size()-1)];
             }
@@ -493,20 +504,20 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
         for (auto const& name : tesseraVisuals->ctmTextures()) {
             if (name.empty()) continue;
             if (paths.contains(name)) {
-                ctmTextureNames_.insert(name);
+                ctmTextureNames.insert(name);
                 continue;
             }
             auto png = tesseraVisuals->texture ? tesseraVisuals->texture(name) : std::vector<unsigned char>{};
             if (png.empty()) continue;
             std::string const key = "tessera/" + name;
-            auto frames = readTexture(png, false, false, nullptr);
+            auto frames = bakeTexture(decodeTexture(png), false, false);
             if (frames.empty()) continue;
             samples[key] = std::move(frames);
             paths[name]  = key;
-            ctmTextureNames_.insert(name);
+            ctmTextureNames.insert(name);
         }
     }
-    if (tesseraVisuals && tesseraVisuals->hasCtmQuery() && !ctmTextureNames_.empty()) {
+    if (tesseraVisuals && tesseraVisuals->hasCtmQuery() && !ctmTextureNames.empty()) {
         for (auto const& [id, _] : faces) {
             constexpr std::array probePositions{std::array{0, 0, 0}, std::array{1, 2, 3},
                 std::array{-31, -64, 17}, std::array{29, 128, -23}, std::array{19, 319, 11}};
@@ -521,16 +532,18 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
                     }
                 }
             }
-            if (has && ctmIdNames_.size() < std::numeric_limits<std::uint16_t>::max()) {
-                const auto next = static_cast<std::uint16_t>(ctmIdNames_.size() + 1u);
-                ctmIds_.emplace(id, next);
-                ctmIdNames_.push_back(id);
+            if (has && data->ctmIdNames.size() < std::numeric_limits<std::uint16_t>::max()) {
+                const auto next = static_cast<std::uint16_t>(data->ctmIdNames.size() + 1u);
+                data->blocks[id].ctmId = next;
+                data->ctmPositionIndependent.push_back(tesseraVisuals->ctmPositionIndependent &&
+                                                       tesseraVisuals->ctmPositionIndependent(id));
+                data->ctmIdNames.push_back(id);
             }
         }
     }
-    if (!ctmIds_.empty()) {
+    if (!data->ctmIdNames.empty()) {
         static std::atomic_uint64_t nextCtmGeneration{1};
-        ctmCacheGeneration_ = nextCtmGeneration.fetch_add(1, std::memory_order_relaxed);
+        data->ctmCacheGeneration = nextCtmGeneration.fetch_add(1, std::memory_order_relaxed);
     }
     // Declarations and image overrides may come from different pack layers.
     std::set<std::string> foliagePaths;
@@ -542,32 +555,40 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
             if (auto it = flipbooks.find(key); it != flipbooks.end()) foliagePaths.insert(it->second.path);
         }
     }
-    std::set<std::string> external;
+    std::set<std::string, std::less<>> referenced;
     for (const auto& [_, path] : paths)
-        if (!path.empty() && !path.starts_with("textures/blocks/")) external.insert(path);
+        if (!path.empty()) referenced.insert(path);
     for (const auto& [_, path] : opaquePaths)
-        if (!path.empty() && !path.starts_with("textures/blocks/")) external.insert(path);
-    for (const auto& path : animatedPaths)
-        if (!path.starts_with("textures/blocks/")) external.insert(path);
-    for (std::size_t layerIndex = 0; layerIndex < layers.size(); ++layerIndex) {
-        const auto& layer = layers[layerIndex];
+        if (!path.empty()) referenced.insert(path);
+    referenced.insert(animatedPaths.begin(), animatedPaths.end());
+    referenced.emplace("textures/blocks/grass_side_snowed");
+
+    // Index each archive once. The entry spans remain valid until both cube
+    // faces and model UV crops have been baked.
+    std::map<fs::path, Archive> archives;
+    std::map<std::string, std::vector<ImageSource>, std::less<>> candidates;
+    std::set<std::string_view> loadedMaps;
+    for (const auto& layer : layers | std::views::reverse) {
+        if (loadedMaps.size() == 6) break;
         const Archive colormaps(layer / "__brarchive" / "textures" / "colormap.brarchive");
         for (const std::string_view file : {"grass.png", "foliage.png", "dry_foliage.png", "swamp_grass.png",
                                             "swamp_foliage.png", "mangrove_swamp_foliage.png"}) {
+            if (loadedMaps.contains(file)) continue;
             const auto loose = read(layer / "textures" / "colormap" / file);
-            std::span<const unsigned char> data = loose;
-            if (data.empty()) {
+            std::span<const unsigned char> bytes = loose;
+            if (bytes.empty()) {
                 const auto entry = colormaps.entries.find(file);
                 if (entry == colormaps.entries.end()) continue;
-                data = entry->second;
+                bytes = entry->second;
             }
             int w{}, h{}, channels{};
-            if (!stbi_info_from_memory(data.data(), static_cast<int>(data.size()), &w, &h, &channels)
+            if (!stbi_info_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &channels)
                 || w != 256 || h != 256) continue;
             std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> pixels(
-                stbi_load_from_memory(data.data(), static_cast<int>(data.size()), &w, &h, &channels, 3), stbi_image_free);
+                stbi_load_from_memory(bytes.data(), static_cast<int>(bytes.size()), &w, &h, &channels, 3), stbi_image_free);
             if (!pixels) continue;
-            for (std::size_t i = 0; i < biomeColors_.size(); ++i) {
+            loadedMaps.insert(file);
+            for (std::size_t i = 0; i < data->biomeColors.size(); ++i) {
                 const auto& climate = detail::biomeClimates[i];
                 const unsigned x = static_cast<unsigned>(255 * (1 - climate.temperature));
                 const unsigned y = static_cast<unsigned>(255 * (1 - climate.temperature * climate.downfall));
@@ -575,45 +596,87 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
                 const unsigned rgb = (unsigned(c[0]) << 16) | (unsigned(c[1]) << 8) | c[2];
                 for (unsigned channel = 0; channel < 3; ++channel)
                     if (climate.maps[channel] == file)
-                        biomeColors_[i][channel] = channel == 0 && climate.shadedGrass
+                        data->biomeColors[i][channel] = channel == 0 && climate.shadedGrass
                             ? ((rgb & 0xfefefeU) + 0x28340aU) >> 1 : rgb;
             }
         }
+    }
+    for (std::size_t layerIndex = 0; layerIndex < layers.size(); ++layerIndex) {
+        const auto& layer = layers[layerIndex];
         const auto archivePath = layer / "__brarchive" / "textures" / "blocks.brarchive";
         const auto loose = layer / "textures" / "blocks";
-        const auto accept = [&](const std::string& key, const fs::path& file, const std::string& entry, std::span<const unsigned char> data) {
-            std::vector<TextureSample> foliage;
-            auto frames = readTexture(data, key == "textures/blocks/grass_side", animatedPaths.contains(key),
-                                      foliagePaths.contains(key) ? &foliage : nullptr);
-            if (!frames.empty() && (frames.front().tintMask || std::ranges::any_of(frames, [](const auto& frame) {
-                    return (frame.mips.back() >> 24) || std::ranges::any_of(frame.mips, [](auto rgba) { return rgba >> 24; });
-                }))) {
-                samples[key] = std::move(frames);
-                if (!foliage.empty()) foliageSamples[key] = std::move(foliage);
-                sources[key] = {file,entry,layerIndex};
-            }
+        const auto addCandidate = [&](std::string key, const fs::path& file, const std::string& entry) {
+            if (referenced.contains(key)) candidates[std::move(key)].push_back({file, entry, layerIndex});
         };
-        Archive archive(archivePath);
-        for (const auto& [name, data] : archive.entries)
-            if (!imageSuffix(fs::u8path(name)).empty())
-                accept(textureKey("textures/blocks/" + name),archivePath,name,data);
-        for (const auto& key : external) {
-            for (const char* ext : {".png",".tga"}) {
-                const auto file = layer / fs::u8path(key + ext);
-                if (fs::is_regular_file(file,ec)) {
-                    accept(key,file,{},read(file));
+        if (fs::is_regular_file(archivePath, ec)) {
+            const auto [source, opened] = archives.try_emplace(archivePath, archivePath);
+            if (opened && stats) ++stats->blockArchivesRead;
+            const auto& archive = source->second;
+            for (const auto& [name, _] : archive.entries)
+                if (!imageSuffix(utf8FilePath(name)).empty())
+                    addCandidate(textureKey("textures/blocks/" + name), archivePath, name);
+        }
+        for (const auto& key : referenced) {
+            if (key.starts_with("textures/blocks/") || samples.contains(key)) continue;
+            for (const char* ext : {".png", ".tga"}) {
+                const auto file = layer / utf8FilePath(key + ext);
+                if (fs::is_regular_file(file, ec)) {
+                    addCandidate(key, file, {});
                     break;
                 }
             }
         }
         if (fs::is_directory(loose, ec))
-            for (fs::recursive_directory_iterator it(loose,fs::directory_options::skip_permission_denied,ec),end;
+            for (fs::recursive_directory_iterator it(loose, fs::directory_options::skip_permission_denied, ec), end;
                  !ec && it != end; it.increment(ec)) {
-                if (it->is_regular_file(ec) && !imageSuffix(it->path()).empty()) {
-                    accept(textureKey(utf8Path(it->path().lexically_relative(layer))),it->path(),{},read(it->path()));
-                }
+                if (it->is_regular_file(ec) && !imageSuffix(it->path()).empty())
+                    addCandidate(textureKey(utf8Path(it->path().lexically_relative(layer))), it->path(), {});
             }
     }
+    const auto imageBytes = [&](const ImageSource& source, Bytes& looseData) -> std::span<const unsigned char> {
+        if (source.entry.empty()) {
+            looseData = read(source.path);
+            return looseData;
+        }
+        const auto& entries = archives.at(source.path).entries;
+        const auto found = entries.find(source.entry);
+        return found == entries.end() ? std::span<const unsigned char>{} : found->second;
+    };
+    // Preserve full pixels only for model crops. With behavior packs loaded a
+    // model may refer to any registered key, so keep each used source until baking ends.
+    std::set<std::string, std::less<>> cropSources;
+    const auto requestCrop = [&](std::string_view key) {
+        if (const auto path = paths.find(std::string(key)); path != paths.end()) cropSources.insert(path->second);
+    };
+    requestCrop("end_rod");
+    for (unsigned i = 0; i < data->wheatFaces.size(); ++i) requestCrop("horizon:wheat_" + std::to_string(i));
+    for (auto block : {"minecraft:chain", "minecraft:iron_chain", "minecraft:lantern", "minecraft:soul_lantern"})
+        if (const auto face = faces.find(block); face != faces.end()) requestCrop(face->second[0]);
+    std::map<std::string, DecodedImage, std::less<>> originals;
+    const auto findSample = [&](const std::string& key) {
+        if (const auto sample = samples.find(key); sample != samples.end()) return sample;
+        const auto pending = candidates.find(key);
+        if (pending == candidates.end()) return samples.end();
+        auto locations = std::move(pending->second);
+        candidates.erase(pending);
+        // Later layers win, and loose files override archive entries in the same layer.
+        for (const auto& source : locations | std::views::reverse) {
+            if (stats) ++stats->textureCandidatesTried;
+            Bytes looseData;
+            std::vector<TextureSample> foliage;
+            auto image = decodeTexture(imageBytes(source, looseData));
+            auto frames = bakeTexture(image, key == "textures/blocks/grass_side", animatedPaths.contains(key),
+                                     foliagePaths.contains(key) ? &foliage : nullptr);
+            if (frames.empty() || (!frames.front().tintMask && std::ranges::none_of(frames, [](const auto& frame) {
+                    return (frame.mips.back() >> 24) || std::ranges::any_of(frame.mips, [](auto rgba) { return rgba >> 24; });
+                }))) continue;
+            if (!foliage.empty()) foliageSamples.emplace(key, std::move(foliage));
+            sources.emplace(key, source);
+            if (!behaviors.empty() || cropSources.contains(key)) originals.emplace(key, std::move(image));
+            return samples.emplace(key, std::move(frames)).first;
+        }
+        return samples.end();
+    };
     Table table;
     auto atlas = std::make_shared<FaceTextureAtlas>();
     std::map<std::tuple<std::string, std::string, std::optional<std::string>>, std::uint32_t> indices;
@@ -625,10 +688,10 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
     }
     const auto snowPath = paths.contains("grass_side_snowed") ? paths.at("grass_side_snowed")
         : paths.contains("horizon:snowed_side") ? paths.at("horizon:snowed_side") : "textures/blocks/grass_side_snowed";
-    if (const auto snow = samples.find(snowPath);
+    if (const auto snow = findSample(snowPath);
         snow != samples.end()) {
         atlas->faces.push_back(snow->second.front().mips);
-        snowyGrassFace_ = static_cast<std::uint32_t>(atlas->faces.size());
+        data->snowyGrassFace = static_cast<std::uint32_t>(atlas->faces.size());
     }
     if (faces.contains("minecraft:grass")) faces.try_emplace("minecraft:grass_block", faces.at("minecraft:grass"));
     if (faces.contains("minecraft:short_grass")) faces.try_emplace("minecraft:tallgrass", faces.at("minecraft:short_grass"));
@@ -636,7 +699,7 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
         flower->second[1]="horizon:dead_chorus"; // Runtime flower meshing selects a single sprite for all six faces.
     if (faces.contains("minecraft:reeds")) faces.try_emplace("minecraft:sugar_cane",faces.at("minecraft:reeds"));
     const auto loadCubeFaces = [&](const std::string& id, const auto& keys) {
-        auto result = lookup(id);
+        auto result = lookup(*data, data->find(id), id);
         result.faces = {};
         if (result.surface == SpanFlags::None) return;
         const bool grass = id == "minecraft:grass" || id == "minecraft:grass_block";
@@ -646,13 +709,13 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
             if (path == paths.end()) continue;
             const auto animIt = flipbooks.find(keys[face]);
             const Flipbook* anim = animIt == flipbooks.end() ? nullptr : &animIt->second;
-            auto found = samples.find(anim ? anim->path : path->second);
+            auto found = findSample(anim ? anim->path : path->second);
             if (anim && found == samples.end()) {
                 anim = nullptr;
-                found = samples.find(path->second);
+                found = findSample(path->second);
             }
             const auto opaqueEntry = opaquePaths.find(keys[face]);
-            const auto dense = leaves && opaqueEntry != opaquePaths.end() ? samples.find(opaqueEntry->second) : samples.end();
+            const auto dense = leaves && opaqueEntry != opaquePaths.end() ? findSample(opaqueEntry->second) : samples.end();
             if (found == samples.end()) found = dense;
             if (found == samples.end()) continue;
             const auto leaf = leaves ? foliageSamples.find(found->first) : foliageSamples.end();
@@ -738,52 +801,36 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
         if (id.starts_with("minecraft:")) loadCubeFaces(id,keys);
     // Bedrock model UVs can refer to a small rectangle in a large sheet. Crop
     // from the source image before building each 16x16 face and its mip chain.
-    using Pixels = std::unique_ptr<stbi_uc, decltype(&stbi_image_free)>;
-    struct ModelImage { Pixels pixels{nullptr,stbi_image_free}; int width{}, height{}; };
-    std::map<std::string,ModelImage> originals;
-    std::map<fs::path,Archive> modelArchives;
     std::map<std::pair<std::string,std::array<float,4>>,std::uint32_t> regions;
     const auto imageFor = [&](const std::string& texture) -> detail::ImageView {
         const auto entry=paths.find(texture);
         if (entry==paths.end()) return {};
         const auto& name=entry->second;
-        const auto relative=fs::u8path(name);
+        const auto relative=utf8FilePath(name);
         if (relative.has_root_path() || std::ranges::find(relative,fs::path(".."))!=relative.end()) return {};
-        auto [src,inserted]=originals.try_emplace(name);
-        auto& original=src->second;
-        if (auto source = sources.find(name); inserted && source != sources.end()) {
-            const auto& [file,entryName,layerIndex] = source->second;
-            Bytes looseData;
-            std::span<const unsigned char> data;
-            if (entryName.empty()) {
-                looseData = read(file);
-                data = looseData;
-            } else {
-                const auto& entries = modelArchives.try_emplace(file,file).first->second.entries;
-                if (const auto found = entries.find(entryName); found != entries.end()) data = found->second;
-            }
-            int channels{},w{},h{};
-            if (!data.empty() && stbi_info_from_memory(data.data(),int(data.size()),&w,&h,&channels) &&
-                w>0 && h>0 && std::int64_t(w)*h<=4194304) {
-                original.pixels.reset(stbi_load_from_memory(data.data(),int(data.size()),&w,&h,&channels,4));
-                const bool strip = animatedPaths.contains(name) || name == "textures/blocks/lantern" || name == "textures/blocks/soul_lantern";
-                original.width=w; original.height=strip && h>w && h%w==0 ? w : h;
-            }
-        } else if (inserted) {
-            // Add-on model atlases can live outside textures/blocks.
-            for (auto layer=layers.rbegin(); layer!=layers.rend() && !original.pixels; ++layer) {
-                for (auto ext : {".png",".tga"}) {
-                    const auto data=read(*layer / fs::u8path(name+ext));
-                    int channels{},w{},h{};
-                    if (data.empty() || !stbi_info_from_memory(data.data(),int(data.size()),&w,&h,&channels) ||
-                        w<=0 || h<=0 || std::int64_t(w)*h>4194304) continue;
-                    original.pixels.reset(stbi_load_from_memory(data.data(),int(data.size()),&w,&h,&channels,4));
-                    if (original.pixels) {original.width=w; original.height=h; break;}
+        findSample(name);
+        auto [src, inserted] = originals.try_emplace(name);
+        auto& original = src->second;
+        const bool fromTerrain = sources.contains(name);
+        if (inserted && !fromTerrain) {
+            // For model-only loose images also allow transparent sheets and alternate extensions.
+            for (auto layer = layers.rbegin(); layer != layers.rend() && !original.pixels; ++layer) {
+                for (auto ext : {".png", ".tga"}) {
+                    const auto bytes = read(*layer / utf8FilePath(name + ext));
+                    if (bytes.empty()) continue;
+                    if (stats) ++stats->textureCandidatesTried;
+                    original = decodeTexture(bytes);
+                    if (original.pixels) break;
                 }
             }
         }
-        if (original.pixels) return {{original.pixels.get(),std::size_t(original.width)*original.height*4},
-                                     original.width,original.height};
+        if (original.pixels) {
+            const int w = original.width, h = original.height;
+            const bool strip = fromTerrain && (animatedPaths.contains(name) || name == "textures/blocks/lantern" ||
+                                              name == "textures/blocks/soul_lantern");
+            const int cropHeight = strip && h > w && h % w == 0 ? w : h;
+            return {{original.pixels.get(), std::size_t(w) * cropHeight * 4}, w, cropHeight};
+        }
         const auto fallback=samples.find(name);
         if (fallback==samples.end() || fallback->second.empty()) return {};
         // Sample mip words are RGBA in increasing byte order on supported Windows targets.
@@ -823,18 +870,18 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
         auto face = resolve(key,pixels);
         return face ? face | kFaceModelUv : 0u;
     };
-    for (auto const& name : ctmTextureNames_) {
+    for (auto const& name : ctmTextureNames) {
         const auto& path = paths.at(name);
         if (const auto face = indices.find({path, std::string{}, std::nullopt}); face != indices.end()) {
-            ctmFaces_[name] = face->second & 0xFFFFu;
-        } else if (const auto image = samples.find(path); image != samples.end() && atlas->faces.size() < 65535) {
+            data->ctmFaces[name] = face->second & 0xFFFFu;
+        } else if (const auto image = findSample(path); image != samples.end() && atlas->faces.size() < 65535) {
             atlas->faces.push_back(image->second.front().mips);
-            ctmFaces_[name] = static_cast<std::uint32_t>(atlas->faces.size());
+            data->ctmFaces[name] = static_cast<std::uint32_t>(atlas->faces.size());
         }
     }
-    for (unsigned stage = 0; stage < wheatFaces_.size(); ++stage) {
+    for (unsigned stage = 0; stage < data->wheatFaces.size(); ++stage) {
         const auto index = resolve("horizon:wheat_" + std::to_string(stage),{0,0,1,1});
-        if (index) wheatFaces_[stage] = index | kFaceCutout;
+        if (index) data->wheatFaces[stage] = index | kFaceCutout;
     }
     if (auto rod = table.find("minecraft:end_rod"); rod != table.end()) {
         if (auto face = modelFace("end_rod",{0,0,2,14})) rod->second.faces.fill(face);
@@ -883,16 +930,19 @@ std::size_t ColorLut::loadResourcePack(const fs::path& root, std::span<const fs:
         candidates.push_back(index);
         return index;
     };
-    for (auto& [id,block] : detail::bakePackBlocks(layers,behaviors,imageFor,storeBaked,resolveModel,emissions_)) {
+    Emissions emissions;
+    for (auto& [id,block] : detail::bakePackBlocks(layers,behaviors,imageFor,storeBaked,resolveModel,emissions)) {
         table[id]=block.style;
-        if (block.geometry) models_.emplace(id,std::move(block.geometry));
+        if (block.geometry) data->blocks[id].model = std::move(block.geometry);
     }
     // RP-only blocks still use their block textures if no usable behavior geometry was supplied.
     for (const auto& [id, keys] : faces)
         if (!id.starts_with("minecraft:") && !table.contains(id)) loadCubeFaces(id,keys);
+    for (const auto& [id, level] : emissions) data->blocks[id].emission = level;
     const auto count = table.size();
-    replaceOverrides(std::move(table));
-    if (!atlas->faces.empty()) atlas_ = std::move(atlas);
+    data->setOverrides(table);
+    if (!atlas->faces.empty()) data->atlas = std::move(atlas);
+    data_ = std::move(data);
     return count;
 }
 
